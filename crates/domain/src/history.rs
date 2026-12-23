@@ -163,6 +163,9 @@ pub struct Status {
     pub ahead_behind: Option<(u64, u64)>,
     /// 正在进行的合并、变基或其他流程。
     pub operation: Option<String>,
+    /// 进行中操作是否归属不明或由外部进程发起（为 `true` 时仅提示占用，禁止自动接管或清理）。
+    #[serde(default)]
+    pub operation_external: bool,
 }
 
 /// 引用与解引用后的提交分开，标签可能指向非提交对象。
@@ -178,6 +181,12 @@ pub struct Reference {
     pub upstream: Option<String>,
     /// 符号引用的目标。
     pub symbolic: Option<String>,
+    /// 相对本地上游跟踪分支的领先、落后提交数（无上游或上游已失效时为 `None`）。
+    #[serde(default)]
+    pub ahead_behind: Option<(u64, u64)>,
+    /// 上游跟踪引用是否已失效（`gone`）。
+    #[serde(default)]
+    pub upstream_gone: bool,
 }
 
 impl Reference {
@@ -271,6 +280,21 @@ impl PullStrategy {
     }
 }
 
+/// 提交图追踪的最大活跃泳道数；超出时折叠远端新分支而非清空整张提交图。
+pub const MAX_TRACKED_LANES: usize = 128;
+
+/// 提交节点的拓扑语义类型（普通、合并、根提交）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeKind {
+    /// 常规单父提交。
+    #[default]
+    Regular,
+    /// 含两个及以上父提交的合并节点。
+    Merge,
+    /// 无父提交的仓库初始根提交。
+    Root,
+}
+
 /// 按原始拓扑排序推导的显示泳道。连线以半行端点为单位。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
@@ -288,6 +312,155 @@ pub struct Lane {
     pub parents: Vec<usize>,
     /// 与 `parents` 一一对应的父边连线颜色槽位。
     pub parent_colors: Vec<usize>,
+    /// 当前提交的拓扑节点类型。
+    pub kind: NodeKind,
+    /// 当前行是否存在超出硬上限而被折叠的远端活跃泳道。
+    pub overflowed: bool,
+}
+
+/// 过滤子图下的轻量泳道连接：仅保留当前可见提交之间的直连与祖先虚线连接，避免筛选时拓扑列完全消失。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilteredLane {
+    /// 节点所在列（统一紧凑排布于 0..4）。
+    pub node: usize,
+    /// 节点颜色槽位。
+    pub color: usize,
+    /// 上方是否有来自更近可见提交的虚线连接（表示跨越了隐藏提交）。
+    pub up_dashed: bool,
+    /// 下方是否通向更旧可见提交（虚线表示跨越了隐藏提交）。
+    pub down_dashed: bool,
+    /// 下方是否直连紧邻的下一条可见提交（实线表示直接父子关系）。
+    pub down_direct: bool,
+    /// 节点类型。
+    pub kind: NodeKind,
+}
+
+/// 全仓范围历史检索模式（突破当前已加载分页窗口）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullHistorySearch {
+    /// 按提交说明（主题与正文）字面量不区分大小写检索。
+    Message,
+    /// 按作者名检索。
+    Author,
+    /// 按变更文件路径片段检索。
+    Path,
+    /// 按增删代码内容字面量检索（Git pickaxe `-S`）。
+    Delta,
+}
+
+/// 增量提交图拓扑状态。支持分页追加提交时续算泳道，无需全量重算。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphState {
+    active: Vec<(Oid, usize)>,
+    next_color: usize,
+    max_lane: usize,
+}
+
+impl GraphState {
+    /// 创建空的增量提交图状态。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回当前已观测到的最大泳道宽度（至少为 1）。
+    pub fn max_lane(&self) -> usize {
+        self.max_lane.max(1)
+    }
+
+    /// 基于当前活跃泳道状态增量计算一批新提交的泳道行，超出上限时仅折叠新增远端泳道。
+    pub fn push_commits(&mut self, commits: &[Commit]) -> Vec<Lane> {
+        let mut result = Vec::with_capacity(commits.len());
+        for commit in commits {
+            let kind = if commit.parents.is_empty() {
+                NodeKind::Root
+            } else if commit.parents.len() > 1 {
+                NodeKind::Merge
+            } else {
+                NodeKind::Regular
+            };
+            let found = self.active.iter().position(|(id, _)| id == &commit.oid);
+            let mut overflowed = false;
+            let (node, incoming, node_color) = match found {
+                Some(idx) => (idx, true, self.active[idx].1),
+                None => {
+                    let avoid = self.active.last().map(|(_, c)| *c);
+                    let color = alloc_branch_color(&mut self.next_color, avoid, None);
+                    if self.active.len() >= MAX_TRACKED_LANES {
+                        overflowed = true;
+                    }
+                    (self.active.len(), false, color)
+                }
+            };
+            let old = self.active.clone();
+            if incoming {
+                self.active.remove(node);
+            }
+            let mut at = node;
+            for (p_idx, parent) in commit.parents.iter().enumerate() {
+                if !self.active.iter().any(|(id, _)| id == parent) {
+                    if self.active.len() >= MAX_TRACKED_LANES {
+                        overflowed = true;
+                        continue;
+                    }
+                    let p_color = if p_idx == 0 {
+                        node_color
+                    } else {
+                        let left = at
+                            .checked_sub(1)
+                            .and_then(|k| self.active.get(k))
+                            .map(|(_, c)| *c);
+                        alloc_branch_color(&mut self.next_color, Some(node_color), left)
+                    };
+                    let insert_at = at.min(self.active.len());
+                    self.active.insert(insert_at, (parent.clone(), p_color));
+                    at = insert_at + 1;
+                }
+            }
+            let mut continuing = Vec::new();
+            let mut continuing_colors = Vec::new();
+            for (i, (id, col_color)) in old.iter().enumerate() {
+                if i == node {
+                    continue;
+                }
+                if let Some(pos) = self.active.iter().position(|(v, _)| v == id) {
+                    continuing.push((i, pos));
+                    continuing_colors.push(*col_color);
+                }
+            }
+            let mut parents = Vec::new();
+            let mut parent_colors = Vec::new();
+            for (p_idx, parent) in commit.parents.iter().enumerate() {
+                if let Some((pos, (_, target_color))) =
+                    self.active.iter().enumerate().find(|(_, (v, _))| v == parent)
+                {
+                    parents.push(pos);
+                    let edge_color = if p_idx == 0 {
+                        node_color
+                    } else {
+                        *target_color
+                    };
+                    parent_colors.push(edge_color);
+                }
+            }
+            self.max_lane = self
+                .max_lane
+                .max(node + 1)
+                .max(old.len())
+                .max(self.active.len());
+            result.push(Lane {
+                node,
+                node_color,
+                incoming,
+                continuing,
+                continuing_colors,
+                parents,
+                parent_colors,
+                kind,
+                overflowed,
+            });
+        }
+        result
+    }
 }
 
 /// 分配一个尽量不与相邻泳道或当前节点同模撞色的新颜色槽位（调色板周期为 8）。
@@ -310,80 +483,51 @@ fn alloc_branch_color(next: &mut usize, avoid_a: Option<usize>, avoid_b: Option<
 
 /// 维护尚未走到的父节点集合。合并时分叉并赋予持久分支色，共同祖先只保留一条待接线。
 pub fn lanes(commits: &[Commit]) -> Vec<Lane> {
-    let mut active: Vec<(&Oid, usize)> = vec![];
-    let mut next_color: usize = 0;
-    let mut result = Vec::with_capacity(commits.len());
-    for commit in commits {
-        let found = active.iter().position(|(id, _)| **id == commit.oid);
-        let (node, incoming, node_color) = match found {
-            Some(idx) => (idx, true, active[idx].1),
-            None => {
-                let avoid = active.last().map(|(_, c)| *c);
-                let color = alloc_branch_color(&mut next_color, avoid, None);
-                (active.len(), false, color)
+    GraphState::new().push_commits(commits)
+}
+
+/// 按当前可见提交下标序列生成紧凑的过滤子图连接（实线表示直接父子，虚线表示跨过隐藏提交）。
+pub fn filtered_lanes(
+    commits: &[Commit],
+    visible: &[usize],
+    full_graph: &[Lane],
+) -> Vec<FilteredLane> {
+    let mut out = Vec::with_capacity(visible.len());
+    for (row, &idx) in visible.iter().enumerate() {
+        let cur = commits.get(idx);
+        let lane = full_graph.get(idx);
+        let kind = lane.map(|l| l.kind).unwrap_or_else(|| match cur {
+            Some(c) if c.parents.is_empty() => NodeKind::Root,
+            Some(c) if c.parents.len() > 1 => NodeKind::Merge,
+            _ => NodeKind::Regular,
+        });
+        let color = lane.map_or(row % 8, |l| l.node_color);
+        let up_direct = if row > 0 {
+            match (visible.get(row - 1).and_then(|&p| commits.get(p)), cur) {
+                (Some(prev), Some(c)) => prev.parents.contains(&c.oid),
+                _ => false,
             }
+        } else {
+            false
         };
-        let old = active.clone();
-        if incoming {
-            active.remove(node);
-        }
-        let mut at = node;
-        for (p_idx, parent) in commit.parents.iter().enumerate() {
-            if !active.iter().any(|(id, _)| *id == parent) {
-                // 极宽提交图改用对象号，避免每行保存无限增长的分支连线。
-                if active.len() >= 64 {
-                    return vec![];
-                }
-                let p_color = if p_idx == 0 {
-                    node_color
-                } else {
-                    let left = at
-                        .checked_sub(1)
-                        .and_then(|k| active.get(k))
-                        .map(|(_, c)| *c);
-                    alloc_branch_color(&mut next_color, Some(node_color), left)
-                };
-                active.insert(at, (parent, p_color));
-                at += 1;
+        let (down_direct, down_dashed) = if row + 1 < visible.len() {
+            match (cur, visible.get(row + 1).and_then(|&n| commits.get(n))) {
+                (Some(c), Some(next)) if c.parents.contains(&next.oid) => (true, false),
+                _ => (false, true),
             }
-        }
-        let mut continuing = Vec::new();
-        let mut continuing_colors = Vec::new();
-        for (i, (id, col_color)) in old.iter().enumerate() {
-            if i == node {
-                continue;
-            }
-            if let Some(pos) = active.iter().position(|(v, _)| v == id) {
-                continuing.push((i, pos));
-                continuing_colors.push(*col_color);
-            }
-        }
-        let mut parents = Vec::new();
-        let mut parent_colors = Vec::new();
-        for (p_idx, parent) in commit.parents.iter().enumerate() {
-            if let Some((pos, (_, target_color))) =
-                active.iter().enumerate().find(|(_, (v, _))| *v == parent)
-            {
-                parents.push(pos);
-                let edge_color = if p_idx == 0 {
-                    node_color
-                } else {
-                    *target_color
-                };
-                parent_colors.push(edge_color);
-            }
-        }
-        result.push(Lane {
-            node,
-            node_color,
-            incoming,
-            continuing,
-            continuing_colors,
-            parents,
-            parent_colors,
+        } else {
+            (false, false)
+        };
+        out.push(FilteredLane {
+            node: 0,
+            color,
+            up_dashed: row > 0 && !up_direct,
+            down_dashed,
+            down_direct,
+            kind,
         });
     }
-    result
+    out
 }
 
 /// Stash 和 Reflog 只把解析出的 OID 用于后续读取，显示名不能充当命令。
@@ -674,8 +818,41 @@ pub struct Intent {
     pub commit: Option<Oid>,
 }
 
+/// 远端推送附加选项（默认严格非强推、不改上游跟踪）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PushOptions {
+    /// 是否在推送成功后绑定上游跟踪分支（`-u`）。
+    pub set_upstream: bool,
+    /// 是否启用租约保护强推（`--force-with-lease`，严禁无保护 `--force`）。
+    pub force_with_lease: bool,
+}
+
+/// 创建储藏时的附加选项。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct StashOptions {
+    /// 可选储藏说明（`-m`），留空使用 Git 默认说明。
+    pub message: String,
+    /// 是否一并储藏未跟踪文件（`-u`）。
+    pub include_untracked: bool,
+    /// 是否在储藏后保留暂存区条目（`--keep-index`）。
+    pub keep_index: bool,
+}
+
+impl Default for StashOptions {
+    fn default() -> Self {
+        Self {
+            message: String::new(),
+            include_untracked: false,
+            keep_index: true,
+        }
+    }
+}
+
 /// 存在未提交修改时阻断切分支、拉取或变基等操作的原因文案（供应用层与桌面端精确识别）。
 pub const DIRTY_WORKTREE_REASON: &str = "暂存区或工作区有修改，请先核对并保护";
+
+/// 工作区无已跟踪修改时阻断默认储藏的原因文案（供 `-u` 含未跟踪选项精确识别）。
+pub const NO_TRACKED_STASH_REASON: &str = "没有可储藏的已跟踪修改";
 
 /// 限定已知引用与已核对快照。未合并索引和占用不能被人工批准放宽。
 pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
@@ -834,12 +1011,22 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
                 block("请按「相对路径|分支名」格式填写");
                 return reasons;
             };
-            if rel.trim().is_empty()
-                || rel.starts_with('/')
-                || rel.contains("..")
-                || !branch_name(branch.trim())
-            {
+            let rel = rel.trim();
+            let branch = branch.trim();
+            if !work_path(Path::new(rel)) || !branch_name(branch) {
                 block("工作树路径须为安全相对路径且分支名合法");
+            } else if history
+                .refs
+                .iter()
+                .any(|r| r.name == format!("refs/heads/{branch}"))
+            {
+                block("目标本地分支已存在，请更换新分支名");
+            }
+            if let Some(id) = intent.commit.as_ref()
+                && !history.commits.iter().any(|c| c.oid == *id)
+                && !history.refs.iter().any(|r| r.commit.as_ref() == Some(id))
+            {
+                block("所选基线提交不在当前提交图或引用列表中");
             }
         }
         WorktreeRemove => {
@@ -909,7 +1096,7 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
                 .iter()
                 .any(|c| matches!(c.side, Side::Working | Side::Index)) =>
         {
-            block("没有可储藏的已跟踪修改")
+            block(NO_TRACKED_STASH_REASON)
         }
         _ => {}
     }

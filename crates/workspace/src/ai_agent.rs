@@ -915,55 +915,434 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// 从指定仓库/工作树读取暂存差异（为空则回退工作区变更）并拼接提交说明生成 Prompt。
+/// 提交说明生成模板预设。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitTemplate {
+    /// Conventional Commits 中文说明（默认）。
+    #[default]
+    ConventionalZh,
+    /// Conventional Commits 英文说明。
+    ConventionalEn,
+    /// 简洁单行或两行摘要。
+    Concise,
+    /// 包含背景与要点的详细说明。
+    Detailed,
+}
+
+impl CommitTemplate {
+    /// 返回面向界面的中文模板名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ConventionalZh => "Conventional 中文",
+            Self::ConventionalEn => "Conventional 英文",
+            Self::Concise => "简洁摘要",
+            Self::Detailed => "详细要点",
+        }
+    }
+
+    /// 返回追加到提交说明 Prompt 的模板指引。
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::ConventionalZh => {
+                "格式要求：使用中文 Conventional Commits，首行 `<type>(<scope>): <不超过50字主题>`，必要时空一行用 `- ` 列出要点。"
+            }
+            Self::ConventionalEn => {
+                "Format: Use English Conventional Commits, first line `<type>(<scope>): <imperative summary under 72 chars>`, optional bullet body."
+            }
+            Self::Concise => {
+                "格式要求：只输出 1 行简洁中文提交说明（不超过 50 字），不要输出正文要点。"
+            }
+            Self::Detailed => {
+                "格式要求：首行使用 `<type>(<scope>): <主题>`，空一行后分条详述关键改动动机、影响范围与边界处理（3~6 条 `- ` 要点）。"
+            }
+        }
+    }
+}
+
+/// 生成提交说明时的上下文与微调选项。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitPromptOptions {
+    /// 目标提交说明模板。
+    pub template: CommitTemplate,
+    /// 当前是否处于修补末次提交（Amend）模式。
+    pub amend: bool,
+    /// 可选的一键微调指令（例如「精简为一两句」）。
+    pub refine_instruction: Option<String>,
+    /// 微调时基于的上一版草稿正文。
+    pub previous_draft: Option<String>,
+}
+
+/// 提交前 Diff 风险自检的严重级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskSeverity {
+    /// 高危：可能导致崩溃、数据丢失或安全/凭据泄露。
+    High,
+    /// 中危：存在边界缺陷、竞态风险或潜在回归。
+    Medium,
+    /// 低危：可维护性隐患或遗留调试代码。
+    Low,
+}
+
+impl RiskSeverity {
+    /// 返回中文严重级别标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "高危",
+            Self::Medium => "中危",
+            Self::Low => "低危",
+        }
+    }
+}
+
+/// 提交前 Diff 风险自检提取的单条风险项。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRiskFinding {
+    /// 风险严重级别。
+    pub severity: RiskSeverity,
+    /// 经 `work_path` 校验的仓库相对路径。
+    pub file: PathBuf,
+    /// 可选的目标源码行号（1-based）。
+    pub line: Option<usize>,
+    /// 简短风险标题。
+    pub title: String,
+    /// 风险细节说明。
+    pub detail: String,
+    /// 修复或复核建议。
+    pub suggestion: String,
+}
+
+/// 提交前 Diff 风险自检的完整结构化报告（仅限用户按需触发，绝不自动提交或推送）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRiskReport {
+    /// 执行本次自检的 Agent 名称。
+    pub agent_name: String,
+    /// 报告总体摘要。
+    pub summary: String,
+    /// 按严重级别降序（`High -> Medium -> Low`）排列的风险条目。
+    pub findings: Vec<DiffRiskFinding>,
+    /// 本次纳入检查的已暂存文件数。
+    pub checked_files: usize,
+}
+
+/// 判断差异路径是否属于锁文件或生成产物（降权仅保留单行摘要）。
+fn is_deferred_diff_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        name,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "go.sum"
+            | "poetry.lock"
+            | "composer.lock"
+    ) || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".snap")
+}
+
+/// 对单行文本执行常见凭据与密钥模式脱敏，避免将真实密钥发送到外部 AI Agent。
+fn redact_secret_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return "[REDACTED_PRIVATE_KEY_HEADER]".to_owned();
+    }
+    for prefix_key in ["authorization:", "password=", "password:", "secret=", "api_key=", "apikey="] {
+        if let Some(pos) = lower.find(prefix_key) {
+            let cut = pos + prefix_key.len();
+            if cut <= line.len() && line.is_char_boundary(cut) {
+                return format!("{} [REDACTED]", line[..cut].trim_end());
+            }
+        }
+    }
+    let mut out = line.to_owned();
+    for marker in ["Bearer ", "sk-", "ghp_", "AKIA"] {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let Some(rel_pos) = out[cursor..].find(marker) else {
+                break;
+            };
+            let pos = cursor + rel_pos;
+            let preceded_by_ident = out[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let start = pos + marker.len();
+            if preceded_by_ident && marker != "Bearer " {
+                cursor = start;
+                continue;
+            }
+            if marker == "Bearer " && preceded_by_ident {
+                cursor = start;
+                continue;
+            }
+            let rest = &out[start..];
+            let end_offset = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                .unwrap_or(rest.len());
+            if end_offset == 0 {
+                cursor = start;
+                continue;
+            }
+            let end = start + end_offset;
+            if &out[start..end] == "[REDACTED]" {
+                cursor = end;
+                continue;
+            }
+            out.replace_range(start..end, "[REDACTED]");
+            cursor = start + "[REDACTED]".len();
+        }
+    }
+    out
+}
+
+/// 从 `+++ b/...` 或 `--- a/...` 差异头解析真实路径（保留空格并剥离可选引号，忽略 `/dev/null`）。
+fn parse_header_path(line: &str, prefix: &str, strip_dir: &str) -> Option<String> {
+    let raw = line
+        .strip_prefix(prefix)?
+        .trim_end_matches(['\r', '\n']);
+    let unquoted = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    if unquoted == "/dev/null" {
+        return None;
+    }
+    Some(unquoted.strip_prefix(strip_dir).unwrap_or(unquoted).to_owned())
+}
+
+/// 从 `diff --git a/... b/...` 回退解析路径（优先处理含空格且对称的 `a/X b/X`）。
+fn parse_diff_git_fallback_path(rest: &str) -> String {
+    let rest = rest.trim_end_matches(['\r', '\n']);
+    if let Some(after_a) = rest.strip_prefix("a/")
+        && let Some(idx) = after_a.rfind(" b/")
+    {
+        let right = after_a[idx + 3..].trim_matches('"');
+        if !right.is_empty() {
+            return right.to_owned();
+        }
+    }
+    rest.split_whitespace()
+        .nth(1)
+        .map(|p| {
+            let p = p.trim_matches('"');
+            p.strip_prefix("b/").unwrap_or(p).to_owned()
+        })
+        .unwrap_or_default()
+}
+
+/// 按 `diff --git` 文件区块执行敏感路径/内容脱敏、行级凭据脱敏与锁文件降权，并按预算截断。
+pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (String, usize) {
+    let mut sections: Vec<(Option<String>, String, String)> = Vec::new();
+    let mut cur_fallback = String::new();
+    let mut cur_old_path: Option<String> = None;
+    let mut cur_new_path: Option<String> = None;
+    let mut cur_body = String::new();
+    let flush = |sections: &mut Vec<(Option<String>, String, String)>,
+                 fallback_path: &mut String,
+                 old_path: &mut Option<String>,
+                 new_path: &mut Option<String>,
+                 body: &mut String| {
+        if !body.is_empty() {
+            let old = old_path.take();
+            let final_path = new_path
+                .take()
+                .or_else(|| old.clone())
+                .unwrap_or_else(|| std::mem::take(fallback_path));
+            fallback_path.clear();
+            sections.push((old, final_path, std::mem::take(body)));
+        }
+    };
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(
+                &mut sections,
+                &mut cur_fallback,
+                &mut cur_old_path,
+                &mut cur_new_path,
+                &mut cur_body,
+            );
+            cur_fallback = parse_diff_git_fallback_path(rest);
+        } else if let Some(p) = parse_header_path(line, "+++ ", "b/") {
+            cur_new_path = Some(p);
+        } else if let Some(p) = parse_header_path(line, "--- ", "a/") {
+            cur_old_path = Some(p);
+        } else if let Some(p) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let trimmed = p.trim_end_matches(['\r', '\n']).trim_matches('"');
+            if !trimmed.is_empty() {
+                cur_new_path = Some(trimmed.to_owned());
+            }
+        } else if let Some(p) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            let trimmed = p.trim_end_matches(['\r', '\n']).trim_matches('"');
+            if !trimmed.is_empty() {
+                cur_old_path = Some(trimmed.to_owned());
+            }
+        }
+        cur_body.push_str(line);
+    }
+    flush(
+        &mut sections,
+        &mut cur_fallback,
+        &mut cur_old_path,
+        &mut cur_new_path,
+        &mut cur_body,
+    );
+    if sections.is_empty() {
+        return (String::new(), 0);
+    }
+    let file_count = sections.len();
+    let mut primary = Vec::new();
+    let mut deferred = Vec::new();
+    for (old_path, path, body) in sections {
+        let check_path = if path.is_empty() { "diff.patch" } else { path.as_str() };
+        if is_deferred_diff_path(check_path) {
+            deferred.push(format!("[锁文件/生成产物略去详细补丁：{check_path}]\n"));
+            continue;
+        }
+        let blocked_new = !gitspace_domain::review::snapshot_allowed(
+            Path::new(check_path),
+            body.as_bytes(),
+            usize::MAX,
+        );
+        let blocked_old = old_path
+            .as_deref()
+            .filter(|o| !o.is_empty() && *o != check_path)
+            .is_some_and(|o| {
+                !gitspace_domain::review::snapshot_allowed(Path::new(o), body.as_bytes(), usize::MAX)
+            });
+        if blocked_new || blocked_old {
+            primary.push(format!(
+                "--- 敏感文件 {check_path}（已脱敏跳过正文）---\n"
+            ));
+            continue;
+        }
+        let mut cleaned = String::with_capacity(body.len());
+        let mut in_private_key = false;
+        for seg in body.split_inclusive('\n') {
+            let trimmed = seg.trim_end_matches(['\r', '\n']);
+            let low = trimmed.to_ascii_lowercase();
+            if low.contains("-----begin ") && low.contains("private key-----") {
+                in_private_key = true;
+                cleaned.push_str("[REDACTED_PRIVATE_KEY]\n");
+                continue;
+            }
+            if in_private_key {
+                if low.contains("-----end ") && low.contains("private key-----") {
+                    in_private_key = false;
+                }
+                continue;
+            }
+            let eol = &seg[trimmed.len()..];
+            cleaned.push_str(&redact_secret_line(trimmed));
+            cleaned.push_str(eol);
+        }
+        primary.push(cleaned);
+    }
+    let mut out = String::new();
+    for block in primary.into_iter().chain(deferred) {
+        if out.len() >= max_bytes {
+            out.push_str("\n…（已达提示词字节预算，后续补丁已截断）\n");
+            break;
+        }
+        let remain = max_bytes - out.len();
+        if block.len() <= remain {
+            out.push_str(&block);
+        } else {
+            out.push_str(truncate_utf8(&block, remain));
+            out.push_str("\n…（已达提示词字节预算，当前文件已截断）\n");
+            break;
+        }
+    }
+    (out, file_count)
+}
+
+/// 从指定仓库/工作树通过 `gitspace-git` 读取暂存差异（为空则回退工作区变更与脱敏未跟踪片段）并拼接提交说明生成 Prompt。
 pub fn build_commit_prompt(
     repo_root: &Path,
     branch: &str,
     custom_prompt: &str,
 ) -> io::Result<String> {
-    let git_out = |args: &[&str]| -> String {
-        Command::new("git")
-            .current_dir(repo_root)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C")
-            .args(["--no-pager", "-c", "core.quotePath=false"])
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
-    };
+    build_commit_prompt_with_options(
+        repo_root,
+        branch,
+        custom_prompt,
+        &CommitPromptOptions::default(),
+        None,
+    )
+}
 
-    let staged_stat = git_out(&["diff", "--cached", "--stat"]);
-    let staged_diff = git_out(&["diff", "--cached", "--no-color"]);
-    let (scope_label, stat, diff_text) = if !staged_diff.trim().is_empty() {
-        ("已暂存变更", staged_stat, staged_diff)
+/// 携带模板、Amend 上下文、最近提交风格与微调指令构建脱敏后的提交说明 Prompt。
+pub fn build_commit_prompt_with_options(
+    repo_root: &Path,
+    branch: &str,
+    custom_prompt: &str,
+    opts: &CommitPromptOptions,
+    cancel: Option<&gitspace_git::CancelToken>,
+) -> io::Result<String> {
+    let ctx = gitspace_git::history::read_commit_context(repo_root, 8, cancel)?;
+    let (scope_label, stat, raw_diff) = if !ctx.staged_diff.trim().is_empty() {
+        ("已暂存变更", ctx.staged_stat, ctx.staged_diff)
     } else {
-        let st = git_out(&["status", "--short"]);
-        let mut wt_diff = git_out(&["diff", "--no-color"]);
-        // 若无已跟踪文件差异但存在未跟踪文件，补充最多 4 个未跟踪文件的前 3 KiB 内容片段。
-        if wt_diff.trim().is_empty() {
+        let mut wt_diff = ctx.working_diff;
+        // 若无已跟踪文件差异但存在未跟踪文件，仅读取通过敏感规则校验的非符号链接普通文件片段（最多 4 个 × 3 KiB）。
+        if wt_diff.trim().is_empty() && !ctx.untracked_paths.is_empty() {
+            let root_canon = repo_root.canonicalize().ok();
             let mut extra = String::new();
-            for line in st.lines().filter(|l| l.starts_with("?? ")).take(4) {
-                let rel = line.trim_start_matches("?? ").trim();
-                let abs = repo_root.join(rel);
-                if let Ok(mut f) = std::fs::File::open(&abs) {
-                    let mut buf = [0u8; 3072];
-                    if let Ok(n) = f.read(&mut buf) {
-                        extra.push_str(&format!("\n--- 新增文件: {rel} ---\n"));
-                        extra.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        extra.push('\n');
-                    }
+            let mut taken = 0usize;
+            for rel in &ctx.untracked_paths {
+                if taken >= 4 {
+                    break;
                 }
+                let abs = repo_root.join(rel);
+                let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    continue;
+                }
+                if let (Some(root_c), Ok(abs_c)) = (&root_canon, abs.canonicalize())
+                    && !abs_c.starts_with(root_c)
+                {
+                    continue;
+                }
+                let Ok(mut f) = std::fs::File::open(&abs) else {
+                    continue;
+                };
+                let mut buf = [0u8; 3072];
+                let Ok(n) = f.read(&mut buf) else {
+                    continue;
+                };
+                let rel_str = rel.display().to_string();
+                if !gitspace_domain::review::snapshot_allowed(rel, &buf[..n], 3072) {
+                    extra.push_str(&format!(
+                        "diff --git a/{rel_str} b/{rel_str}\n--- 新增文件: {rel_str}（含敏感特征，已脱敏跳过正文）---\n"
+                    ));
+                    taken += 1;
+                    continue;
+                }
+                extra.push_str(&format!(
+                    "diff --git a/{rel_str} b/{rel_str}\n--- 新增文件: {rel_str} ---\n"
+                ));
+                extra.push_str(&String::from_utf8_lossy(&buf[..n]));
+                extra.push('\n');
+                taken += 1;
             }
             wt_diff = extra;
         }
-        ("当前工作区变更（暂存区为空）", st, wt_diff)
+        ("当前工作区变更（暂存区为空）", ctx.working_stat, wt_diff)
     };
 
-    if stat.trim().is_empty() && diff_text.trim().is_empty() {
+    if stat.trim().is_empty() && raw_diff.trim().is_empty() {
         return Err(io::Error::other("当前工作区没有可用于生成提交说明的变更"));
     }
 
@@ -972,11 +1351,161 @@ pub fn build_commit_prompt(
     } else {
         custom_prompt.trim().to_owned()
     };
-    let clipped_diff = truncate_utf8(&diff_text, 24 * 1024);
-    Ok(format!(
-        "{head}\n\n分支：{branch}\n范围：{scope_label}\n\n文件清单：\n{}\n\n变更内容：\n{clipped_diff}",
+    let (clipped_diff, _) = redact_and_prioritize_diff(&raw_diff, 24 * 1024);
+    let mut prompt = format!("{head}\n\n{}", opts.template.guidance());
+    if !ctx.recent_subjects.is_empty() {
+        prompt.push_str("\n\n近期提交风格参考（最多 8 条）：\n");
+        for subj in &ctx.recent_subjects {
+            prompt.push_str("- ");
+            prompt.push_str(subj);
+            prompt.push('\n');
+        }
+    }
+    if opts.amend && !ctx.head_message.trim().is_empty() {
+        prompt.push_str("\n当前正在修补（Amend）末次提交，原提交说明为：\n");
+        prompt.push_str(truncate_utf8(ctx.head_message.trim(), 2048));
+        prompt.push('\n');
+    }
+    if let Some(instr) = opts
+        .refine_instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(prev) = opts
+            .previous_draft
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!(
+            "\n微调要求：{instr}\n基于以下草稿修订（仍以实际变更内容为准，只输出最终正文）：\n{}\n",
+            truncate_utf8(prev, 4096)
+        ));
+    }
+    prompt.push_str(&format!(
+        "\n分支：{branch}\n范围：{scope_label}\n\n文件清单：\n{}\n\n变更内容（已脱敏）：\n{clipped_diff}",
         stat.trim()
-    ))
+    ));
+    Ok(prompt)
+}
+
+/// 决策 4A：构建提交前 Diff 风险自检 Prompt（严格仅读取已暂存、已脱敏的 Diff）。
+pub fn build_risk_check_prompt(
+    repo_root: &Path,
+    branch: &str,
+    cancel: Option<&gitspace_git::CancelToken>,
+) -> io::Result<(String, usize)> {
+    let ctx = gitspace_git::history::read_commit_context(repo_root, 4, cancel)?;
+    if ctx.staged_diff.trim().is_empty() {
+        return Err(io::Error::other(
+            "暂存区为空：请先暂存待提交的变更后再执行提交前 AI 自检",
+        ));
+    }
+    let (redacted_diff, file_count) = redact_and_prioritize_diff(&ctx.staged_diff, 28 * 1024);
+    let prompt = format!(
+        "请作为资深代码审阅专家，对下方 Git 已暂存变更（已脱敏）进行提交前风险自检。\n\
+         重点排查：逻辑缺陷、边界与空值/panic 风险、安全漏洞与凭据泄露、并发竞态、遗留调试代码。\n\
+         严格只输出一个 JSON 对象，不要附加任何解释或 Markdown 围栏，格式如下：\n\
+         {{\"summary\":\"一句话总评\",\"findings\":[{{\"severity\":\"high|medium|low\",\"file\":\"相对路径\",\"line\":42,\"title\":\"风险标题\",\"detail\":\"说明\",\"suggestion\":\"建议\"}}]}}\n\
+         若未发现明显风险，请返回空数组 findings: []。\n\n\
+         分支：{branch}\n已暂存文件清单：\n{}\n\n已暂存差异：\n{redacted_diff}",
+        ctx.staged_stat.trim()
+    );
+    Ok((prompt, file_count))
+}
+
+/// 解析模型返回的提交前风险自检文本为结构化报告（过滤越界路径，失败时安全降级）。
+pub fn parse_risk_report(agent_name: String, raw: &str, checked_files: usize) -> DiffRiskReport {
+    let clean = strip_code_fence(raw);
+    let json_slice = if let (Some(start), Some(end)) = (clean.find('{'), clean.rfind('}'))
+        && end >= start
+    {
+        &clean[start..=end]
+    } else {
+        clean.as_str()
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) {
+        let summary = val
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("已完成已暂存变更风险自检")
+            .to_owned();
+        let mut findings = Vec::new();
+        if let Some(items) = val.get("findings").and_then(|v| v.as_array()) {
+            for item in items.iter().take(40) {
+                let Some(file_raw) = item
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let rel = PathBuf::from(file_raw);
+                if !gitspace_domain::history::work_path(&rel) {
+                    continue;
+                }
+                let sev = match item
+                    .get("severity")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("high" | "critical" | "error") => RiskSeverity::High,
+                    Some("low" | "info" | "minor") => RiskSeverity::Low,
+                    _ => RiskSeverity::Medium,
+                };
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("待复核风险项")
+                    .to_owned();
+                let detail = item
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let suggestion = item
+                    .get("suggestion")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let line = item
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0 && n <= 1_000_000)
+                    .map(|n| n as usize);
+                findings.push(DiffRiskFinding {
+                    severity: sev,
+                    file: rel,
+                    line,
+                    title,
+                    detail,
+                    suggestion,
+                });
+            }
+        }
+        findings.sort_by_key(|f| f.severity);
+        findings.truncate(20);
+        return DiffRiskReport {
+            agent_name,
+            summary,
+            findings,
+            checked_files,
+        };
+    }
+    DiffRiskReport {
+        agent_name,
+        summary: truncate_utf8(clean.trim(), 1200).to_owned(),
+        findings: Vec::new(),
+        checked_files,
+    }
 }
 
 /// 临时文件守卫（RAII 删除，用于 Header 文件与 CLI `-o` 输出文件）。
@@ -992,12 +1521,27 @@ impl Drop for TempFileGuard {
 
 /// 调用配置的第三方 AI Agent 生成文本响应（带超时与安全传参）。
 pub fn invoke_ai_agent(agent: &AiAgentProfile, prompt: &str, cwd: &Path) -> io::Result<String> {
+    let mut noop = |_chunk: &str| {};
+    invoke_ai_agent_streaming(agent, prompt, cwd, None, &mut noop)
+}
+
+/// 支持协作取消与流式增量回调的第三方 AI Agent 调用入口。
+pub fn invoke_ai_agent_streaming(
+    agent: &AiAgentProfile,
+    prompt: &str,
+    cwd: &Path,
+    cancel: Option<&gitspace_git::CancelToken>,
+    on_chunk: &mut dyn FnMut(&str),
+) -> io::Result<String> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     let timeout = Duration::from_secs(agent.timeout_secs.clamp(10, 300));
     match agent.kind {
-        AiAgentKind::Cli => invoke_cli(agent, prompt, cwd, timeout),
+        AiAgentKind::Cli => invoke_cli(agent, prompt, cwd, timeout, cancel, on_chunk),
         AiAgentKind::OpenAiCompat
         | AiAgentKind::OpenAiResponses
-        | AiAgentKind::AnthropicMessages => invoke_http_api(agent, prompt, timeout),
+        | AiAgentKind::AnthropicMessages => invoke_http_api(agent, prompt, timeout, cancel),
     }
 }
 
@@ -1025,11 +1569,16 @@ fn invoke_cli(
     prompt: &str,
     cwd: &Path,
     timeout: Duration,
+    cancel: Option<&gitspace_git::CancelToken>,
+    on_chunk: &mut dyn FnMut(&str),
 ) -> io::Result<String> {
-    let first = invoke_cli_once(agent, prompt, cwd, timeout);
+    let first = invoke_cli_once(agent, prompt, cwd, timeout, cancel, on_chunk);
     let Err(err) = first else {
         return first;
     };
+    if err.kind() == io::ErrorKind::Interrupted {
+        return Err(err);
+    }
     let prog = agent.command.trim();
     let is_codex = Path::new(prog)
         .file_name()
@@ -1047,19 +1596,21 @@ fn invoke_cli(
         if !same {
             let mut retry_profile = agent.clone();
             retry_profile.command = newer.display().to_string();
-            return invoke_cli_once(&retry_profile, prompt, cwd, timeout);
+            return invoke_cli_once(&retry_profile, prompt, cwd, timeout, cancel, on_chunk);
         }
     }
     Err(err)
 }
 
 /// 单次结构化 `Command` 调用本机 CLI Agent。
-/// 自动装配交互式登录 Shell 与 `mise` 环境，并发有界读取 `stdout`/`stderr` 防止管道缓冲死锁。
+/// 自动装配交互式登录 Shell 与 `mise` 环境，并发有界读取 `stdout`/`stderr` 并支持流式推送与协作取消。
 fn invoke_cli_once(
     agent: &AiAgentProfile,
     prompt: &str,
     cwd: &Path,
     timeout: Duration,
+    cancel: Option<&gitspace_git::CancelToken>,
+    on_chunk: &mut dyn FnMut(&str),
 ) -> io::Result<String> {
     let prog = agent.command.trim();
     if prog.is_empty() {
@@ -1157,19 +1708,55 @@ fn invoke_cli_once(
             agent.name
         ))
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
-        let _ = stdin.flush();
-    }
-
-    // 立即并发有界读取 stdout / stderr，避免输出超过系统管道缓冲区时发生死锁。
+    // 先启动 stdout / stderr 并发有界读取线程，再由独立线程写入 stdin，避免大 prompt 与大输出相互死锁。
+    let stdin_pipe = child.stdin.take();
+    let stream_stdout = output_guard.is_none();
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<String>();
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let stdout_thread = child.stdout.take().map(|so| {
+    let stdout_thread = child.stdout.take().map(|mut so| {
         let b = Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
             let mut raw = Vec::new();
-            let _ = so.take(1024 * 1024).read_to_end(&mut raw);
+            let mut pending = Vec::<u8>::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match so.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remain = (1024 * 1024usize).saturating_sub(raw.len());
+                        let take = n.min(remain);
+                        if take > 0 {
+                            raw.extend_from_slice(&buf[..take]);
+                            if stream_stdout {
+                                pending.extend_from_slice(&buf[..take]);
+                                match std::str::from_utf8(&pending) {
+                                    Ok(text) => {
+                                        if !text.is_empty() {
+                                            let _ = chunk_tx.send(text.to_owned());
+                                        }
+                                        pending.clear();
+                                    }
+                                    Err(err) => {
+                                        let valid = err.valid_up_to();
+                                        if valid > 0 {
+                                            if let Ok(text) = std::str::from_utf8(&pending[..valid]) {
+                                                let _ = chunk_tx.send(text.to_owned());
+                                            }
+                                            pending.drain(..valid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if stream_stdout && !pending.is_empty() {
+                let _ = chunk_tx.send(String::from_utf8_lossy(&pending).into_owned());
+            }
             if let Ok(mut g) = b.lock() {
                 *g = raw;
             }
@@ -1185,15 +1772,45 @@ fn invoke_cli_once(
             }
         })
     });
+    let stdin_thread = stdin_pipe.map(|mut stdin| {
+        let bytes = prompt.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+            let _ = stdin.flush();
+        })
+    });
 
     let start = Instant::now();
     let status = loop {
+        while let Ok(chunk) = chunk_rx.try_recv() {
+            on_chunk(&chunk);
+        }
+        if cancel.is_some_and(gitspace_git::CancelToken::is_cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(t) = stdin_thread {
+                let _ = t.join();
+            }
+            if let Some(t) = stdout_thread {
+                let _ = t.join();
+            }
+            if let Some(t) = stderr_thread {
+                let _ = t.join();
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "已取消 AI 生成",
+            ));
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(t) = stdin_thread {
+                let _ = t.join();
+            }
             if let Some(t) = stdout_thread {
                 let _ = t.join();
             }
@@ -1205,13 +1822,19 @@ fn invoke_cli_once(
                 format!("「{}」响应超时（{}s）", agent.name, timeout.as_secs()),
             ));
         }
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(50));
     };
+    if let Some(t) = stdin_thread {
+        let _ = t.join();
+    }
     if let Some(t) = stdout_thread {
         let _ = t.join();
     }
     if let Some(t) = stderr_thread {
         let _ = t.join();
+    }
+    while let Ok(chunk) = chunk_rx.try_recv() {
+        on_chunk(&chunk);
     }
 
     let out = stdout_buf
@@ -1302,8 +1925,13 @@ fn extract_anthropic_messages_text(val: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// 通过系统 `curl` 调用 HTTP API（支持 OpenAI Chat / Responses 与 Anthropic Messages；密钥走 `0600` 临时 Header 文件）。
-fn invoke_http_api(agent: &AiAgentProfile, prompt: &str, timeout: Duration) -> io::Result<String> {
+/// 通过系统 `curl` 调用 HTTP API（支持 OpenAI Chat / Responses 与 Anthropic Messages；密钥走 `0600` 临时 Header 文件，支持取消）。
+fn invoke_http_api(
+    agent: &AiAgentProfile,
+    prompt: &str,
+    timeout: Duration,
+    cancel: Option<&gitspace_git::CancelToken>,
+) -> io::Result<String> {
     let base = agent.base_url.trim().trim_end_matches('/');
     if base.is_empty() || !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err(io::Error::new(
@@ -1429,18 +2057,86 @@ fn invoke_http_api(agent: &AiAgentProfile, prompt: &str, timeout: Duration) -> i
         .spawn()
         .map_err(|e| io::Error::other(format!("无法调用 curl 请求接口 · {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body);
-        let _ = stdin.flush();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&body);
+            let _ = stdin.flush();
+        });
     }
-    let output = child.wait_with_output()?;
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let so_t = child.stdout.take().map(|so| {
+        let b = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = so.take(1024 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = b.lock() {
+                *g = raw;
+            }
+        })
+    });
+    let se_t = child.stderr.take().map(|se| {
+        let b = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = se.take(256 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = b.lock() {
+                *g = raw;
+            }
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        if cancel.is_some_and(gitspace_git::CancelToken::is_cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(t) = so_t {
+                let _ = t.join();
+            }
+            if let Some(t) = se_t {
+                let _ = t.join();
+            }
+            drop(header_guard);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "已取消 AI 请求",
+            ));
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if start.elapsed() >= timeout + Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(t) = so_t {
+                let _ = t.join();
+            }
+            if let Some(t) = se_t {
+                let _ = t.join();
+            }
+            drop(header_guard);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("「{}」接口响应超时（{}s）", agent.name, timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(t) = so_t {
+        let _ = t.join();
+    }
+    if let Some(t) = se_t {
+        let _ = t.join();
+    }
     drop(header_guard);
+    let out_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let err_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
 
-    if !output.status.success() {
-        let err = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&output.stderr))
+    if !status.success() {
+        let err = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&err_bytes))
             .trim()
             .to_owned();
         let body_err =
-            gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&output.stdout))
+            gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&out_bytes))
                 .trim()
                 .to_owned();
         let msg = match (err.is_empty(), body_err.is_empty()) {
@@ -1458,7 +2154,7 @@ fn invoke_http_api(agent: &AiAgentProfile, prompt: &str, timeout: Duration) -> i
         return Err(io::Error::other(if msg.is_empty() {
             format!(
                 "接口调用失败（退出码 {}）",
-                output.status.code().unwrap_or(-1)
+                status.code().unwrap_or(-1)
             )
         } else if msg.contains('\n') {
             format!("接口调用失败：\n{msg}")
@@ -1466,7 +2162,7 @@ fn invoke_http_api(agent: &AiAgentProfile, prompt: &str, timeout: Duration) -> i
             format!("接口调用失败 · {msg}")
         }));
     }
-    let val: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let val: serde_json::Value = serde_json::from_slice(&out_bytes)
         .map_err(|e| io::Error::other(format!("响应解析失败 · {e}")))?;
     let content = match agent.kind {
         AiAgentKind::OpenAiCompat => val
@@ -1699,5 +2395,131 @@ ERROR: {\"error\":{\"code\":\"model_not_found\",\"message\":\"The requested mode
         assert!(combined.contains("line-6"));
         assert!(combined.contains(&"z".repeat(360)));
         assert!(combined.contains(stdout));
+    }
+
+    #[test]
+    fn redact_and_prioritize_diff_scrubs_secrets_and_defers_lockfiles() {
+        let raw = "\
+diff --git a/Cargo.lock b/Cargo.lock
+index 111..222 100644
++checksum = \"deadbeef\"
+diff --git a/.env.local b/.env.local
+new file mode 100644
++DATABASE_URL=secret
+diff --git a/src/auth.rs b/src/auth.rs
++let hdr = \"Authorization: Bearer placeholder\";
+diff --git a/src/main.rs b/src/main.rs
++let tok = \"sk-abc123456789\";
++let ok = 42;
+";
+        let (out, count) = redact_and_prioritize_diff(raw, 4096);
+        assert_eq!(count, 4);
+        assert!(!out.contains("DATABASE_URL=secret"));
+        assert!(out.contains("敏感文件 .env.local"));
+        assert!(out.contains("敏感文件 src/auth.rs"));
+        assert!(!out.contains("sk-abc123456789"));
+        assert!(out.contains("[REDACTED]"));
+        assert!(out.contains("let ok = 42;"));
+        let pos_main = out.find("src/main.rs").unwrap_or(usize::MAX);
+        let pos_lock = out.find("略去详细补丁：Cargo.lock").unwrap_or(0);
+        assert!(pos_main < pos_lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invoke_cli_streaming_cancels_promptly_and_emits_chunks() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stream_script = write_exec_script(
+            tmp.path(),
+            "stream-agent.sh",
+            "#!/bin/sh\nprintf 'feat(git): '\nsleep 0.08\nprintf '流式输出\\n'\n",
+        )?;
+        let profile = AiAgentProfile {
+            id: "test-stream".to_owned(),
+            name: "Stream Agent".to_owned(),
+            kind: AiAgentKind::Cli,
+            command: stream_script.display().to_string(),
+            args: Vec::new(),
+            pass_via_stdin: false,
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            extra_env: BTreeMap::new(),
+            timeout_secs: 15,
+            custom: true,
+        };
+        let mut chunks = Vec::new();
+        let full = invoke_ai_agent_streaming(&profile, "", tmp.path(), None, &mut |c| {
+            chunks.push(c.to_owned());
+        })?;
+        assert_eq!(full, "feat(git): 流式输出");
+        assert!(!chunks.is_empty());
+
+        let slow_script = write_exec_script(
+            tmp.path(),
+            "slow-agent.sh",
+            "#!/bin/sh\nsleep 10\necho late\n",
+        )?;
+        let slow_profile = AiAgentProfile {
+            command: slow_script.display().to_string(),
+            ..profile
+        };
+        let cancel = gitspace_git::CancelToken::new();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_bg.cancel();
+        });
+        let err = invoke_ai_agent_streaming(&slow_profile, "", tmp.path(), Some(&cancel), &mut |_| {})
+            .err()
+            .ok_or_else(|| io::Error::other("expected cancel error"))?;
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_risk_report_handles_json_fences_path_guards_and_fallback() {
+        let fenced = "```json\n{\n  \"summary\": \"发现 2 项需复核\",\n  \"findings\": [\n    {\"severity\":\"low\",\"file\":\"src/lib.rs\",\"line\":10,\"title\":\"低危提示\",\"detail\":\"d\",\"suggestion\":\"s\"},\n    {\"severity\":\"high\",\"file\":\"../escape.rs\",\"line\":1,\"title\":\"越界\",\"detail\":\"d\",\"suggestion\":\"s\"},\n    {\"severity\":\"high\",\"file\":\"src/main.rs\",\"line\":42,\"title\":\"高危 panic\",\"detail\":\"unwrap\",\"suggestion\":\"返回 Err\"}\n  ]\n}\n```";
+        let report = parse_risk_report("TestAgent".into(), fenced, 3);
+        assert_eq!(report.summary, "发现 2 项需复核");
+        assert_eq!(report.checked_files, 3);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].severity, RiskSeverity::High);
+        assert_eq!(report.findings[0].file, PathBuf::from("src/main.rs"));
+        assert_eq!(report.findings[0].line, Some(42));
+        assert_eq!(report.findings[1].severity, RiskSeverity::Low);
+
+        let fallback = parse_risk_report("TestAgent".into(), "未返回 JSON 的普通建议", 1);
+        assert_eq!(fallback.summary, "未返回 JSON 的普通建议");
+        assert!(fallback.findings.is_empty());
+    }
+
+    #[test]
+    fn redact_secret_line_handles_multiple_secrets_and_benign_prefixes() {
+        let line = "task-id=123 disk-size=10 token=sk-first123456 backup=sk-second789012 ghp_abc123";
+        let redacted = redact_secret_line(line);
+        assert!(redacted.contains("task-id=123"));
+        assert!(redacted.contains("disk-size=10"));
+        assert!(!redacted.contains("first123456"));
+        assert!(!redacted.contains("second789012"));
+        assert!(!redacted.contains("abc123"));
+        assert_eq!(redacted.matches("[REDACTED]").count(), 3);
+    }
+
+    #[test]
+    fn redact_and_prioritize_diff_handles_spaces_in_sensitive_paths() {
+        let diff = "diff --git a/my dir/.env b/my dir/.env\nnew file mode 100644\n--- /dev/null\n+++ b/my dir/.env\n@@ -0,0 +1 @@\n+FOO=secretvalue\n";
+        let (out, count) = redact_and_prioritize_diff(diff, 4096);
+        assert_eq!(count, 1);
+        assert!(out.contains("敏感文件 my dir/.env"));
+        assert!(!out.contains("secretvalue"));
+
+        let rename_diff = "diff --git a/.env b/safe.txt\nsimilarity index 90%\nrename from .env\nrename to safe.txt\n--- a/.env\n+++ b/safe.txt\n@@ -1 +1 @@\n-BAR=oldsecret\n+BAR=newval\n";
+        let (out2, count2) = redact_and_prioritize_diff(rename_diff, 4096);
+        assert_eq!(count2, 1);
+        assert!(out2.contains("敏感文件 safe.txt"));
+        assert!(!out2.contains("oldsecret"));
+        assert!(!out2.contains("newval"));
     }
 }

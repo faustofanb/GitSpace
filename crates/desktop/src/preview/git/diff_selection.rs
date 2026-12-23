@@ -2,8 +2,9 @@
 use gitspace_domain::review::Line;
 use std::ops::Range;
 
-/// 显示视图展开 Tab 时的固定制表宽度。
-pub(super) const TAB_SPACES: usize = 4;
+/// 测试使用的默认制表宽度。
+#[cfg(test)]
+const TAB_SPACES: usize = 4;
 
 /// 差异选区所属面板侧（统一模式与双栏模式严格隔离，防止跨侧混拼）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,10 +114,26 @@ pub(super) fn line_visible_on_side(line: &Line, side: DiffSelSide) -> bool {
     }
 }
 
-/// 将 4 空格展开后的显示字节区间映射回保留真实 `\t` 的原始文本。
-/// - 完整覆盖某个 Tab 展开的 4 个空格时还原为 `\t`；
+/// 按指定制表宽度（2..=8）将行内 `\t` 展开为空格，无 Tab 时零额外遍历替换。
+pub(super) fn expand_tabs(raw: &str, tab_width: usize) -> String {
+    let tw = tab_width.clamp(2, 8);
+    if !raw.contains('\t') {
+        return raw.to_owned();
+    }
+    let spaces = " ".repeat(tw);
+    raw.replace('\t', &spaces)
+}
+
+/// 将指定制表宽度展开后的显示字节区间映射回保留真实 `\t` 的原始文本。
+/// - 完整覆盖某个 Tab 展开的空格段时还原为 `\t`；
 /// - 仅部分覆盖时输出重叠的空格数，避免凭空多出字符。
-pub(super) fn display_slice_to_raw(raw: &str, display_start: usize, display_end: usize) -> String {
+pub(super) fn display_slice_to_raw(
+    raw: &str,
+    display_start: usize,
+    display_end: usize,
+    tab_width: usize,
+) -> String {
+    let tw = tab_width.max(1);
     if display_start >= display_end {
         return String::new();
     }
@@ -124,7 +141,7 @@ pub(super) fn display_slice_to_raw(raw: &str, display_start: usize, display_end:
     let mut disp_pos = 0usize;
     for ch in raw.chars() {
         if ch == '\t' {
-            let seg_end = disp_pos + TAB_SPACES;
+            let seg_end = disp_pos + tw;
             if disp_pos >= display_start && seg_end <= display_end {
                 out.push('\t');
             } else {
@@ -229,8 +246,9 @@ impl PlainSelectionState {
         }
     }
 
-    /// 按原始行列表提取选区文本（含 Tab 保真映射）。
-    pub(super) fn selected_text(&self, raw_lines: &[String]) -> Option<String> {
+    /// 按原始行列表提取选区文本（含动态 Tab 宽度保真映射）。
+    pub(super) fn selected_text(&self, raw_lines: &[String], tab_width: usize) -> Option<String> {
+        let tw = tab_width.max(1);
         let (start, end) = self.normalized()?;
         if raw_lines.is_empty() || start.line_idx >= raw_lines.len() {
             return None;
@@ -248,7 +266,7 @@ impl PlainSelectionState {
             }
             let display_len = if raw.contains('\t') {
                 raw.bytes()
-                    .map(|b| if b == b'\t' { TAB_SPACES } else { 1 })
+                    .map(|b| if b == b'\t' { tw } else { 1 })
                     .sum()
             } else {
                 raw.len()
@@ -267,7 +285,7 @@ impl PlainSelectionState {
                 continue;
             }
             if raw.contains('\t') {
-                out.push(display_slice_to_raw(raw, s, e));
+                out.push(display_slice_to_raw(raw, s, e, tw));
             } else {
                 let cs = clamp_char_boundary(raw, s);
                 let ce = clamp_char_boundary(raw, e);
@@ -282,13 +300,14 @@ impl PlainSelectionState {
     }
 
     /// 全选所有行。
-    pub(super) fn select_all(&mut self, raw_lines: &[String]) -> bool {
+    pub(super) fn select_all(&mut self, raw_lines: &[String], tab_width: usize) -> bool {
+        let tw = tab_width.max(1);
         let Some(last) = raw_lines.last() else {
             return false;
         };
         let end_len = if last.contains('\t') {
             last.bytes()
-                .map(|b| if b == b'\t' { TAB_SPACES } else { 1 })
+                .map(|b| if b == b'\t' { tw } else { 1 })
                 .sum()
         } else {
             last.len()
@@ -334,12 +353,19 @@ mod tests {
     #[::core::prelude::v1::test]
     fn display_slice_to_raw_preserves_tabs_and_unicode() {
         let raw = "\t你好\tval";
-        // 显示文本为 "    你好    val"
-        assert_eq!(display_slice_to_raw(raw, 0, 4 + "你好".len() + 4 + 3), raw);
-        assert_eq!(display_slice_to_raw(raw, 0, 4), "\t");
-        assert_eq!(display_slice_to_raw(raw, 2, 4), "  ");
-        assert_eq!(display_slice_to_raw(raw, 2, 4 + "你好".len()), "  你好");
-        assert_eq!(display_slice_to_raw(raw, 4, 4 + "你好".len()), "你好");
+        // 显示文本为 "    你好    val"（4 空格）
+        assert_eq!(display_slice_to_raw(raw, 0, 4 + "你好".len() + 4 + 3, 4), raw);
+        assert_eq!(display_slice_to_raw(raw, 0, 4, 4), "\t");
+        assert_eq!(display_slice_to_raw(raw, 2, 4, 4), "  ");
+        assert_eq!(display_slice_to_raw(raw, 2, 4 + "你好".len(), 4), "  你好");
+        assert_eq!(display_slice_to_raw(raw, 4, 4 + "你好".len(), 4), "你好");
+        // 动态制表宽度 2 与 8 均保持无损还原。
+        assert_eq!(display_slice_to_raw(raw, 0, 2 + "你好".len() + 2 + 3, 2), raw);
+        assert_eq!(display_slice_to_raw(raw, 0, 2, 2), "\t");
+        assert_eq!(display_slice_to_raw(raw, 0, 8, 8), "\t");
+        assert_eq!(display_slice_to_raw(raw, 4, 8, 8), "    ");
+        assert_eq!(expand_tabs("\ta", 2), "  a");
+        assert_eq!(expand_tabs("\ta", 8), "        a");
     }
 
     /// 纯文本选区支持反向拖选、全选与 Tab 保真提取。
@@ -364,10 +390,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(st.selected_line_count(lines.len()), 2);
-        assert_eq!(st.selected_text(&lines).as_deref(), Some("\tline1\nline2"));
-        assert!(st.select_all(&lines));
+        assert_eq!(st.selected_text(&lines, TAB_SPACES).as_deref(), Some("\tline1\nline2"));
+        assert!(st.select_all(&lines, TAB_SPACES));
         assert_eq!(
-            st.selected_text(&lines).as_deref(),
+            st.selected_text(&lines, TAB_SPACES).as_deref(),
             Some("\tline1\nline2中文\nend")
         );
         assert!(st.clear());

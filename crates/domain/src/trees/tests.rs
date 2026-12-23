@@ -39,6 +39,8 @@ fn sample() -> Result<(Task, History), String> {
             commit: Some(id.clone()),
             upstream: None,
             symbolic: None,
+            ahead_behind: None,
+            upstream_gone: false,
         })
         .collect();
     Ok((

@@ -1,7 +1,7 @@
-//! 单工作区有界 LRU Git 只读缓存。严格按检出身份与完整对象隔离，仅缓存不可变的已提交对象。
+//! 单工作区有界 LRU Git 只读缓存。按物理仓库（`RepoKey`）与完整对象共享不可变的已提交对象，支持工作树复用。
 
 use gitspace_domain::{
-    CheckoutIdentity,
+    CheckoutIdentity, RepoKey,
     history::{Change, LineOrigin, Oid, Side},
     review::Comparison,
 };
@@ -13,16 +13,16 @@ use std::{
 
 const MAX_FILES_ENTRIES: usize = 64;
 const MAX_PATCH_ENTRIES: usize = 32;
-const MAX_PATCH_BYTES: usize = 12 * 1024 * 1024;
+const DEFAULT_PATCH_BYTES: usize = 12 * 1024 * 1024;
 const MAX_ORIGINS_ENTRIES: usize = 24;
 
-/// 变更文件列表缓存键，绑定检出身份与完整提交对象。
+/// 变更文件列表缓存键，绑定物理仓库键与完整提交对象（主仓与工作树共享）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FilesKey {
     /// 单次提交相对指定父提交的变更列表。
     Commit {
-        /// 检出身份（含工作区键与公共目录身份）。
-        checkout: CheckoutIdentity,
+        /// 物理仓库键（含工作区键与公共目录身份）。
+        repo: RepoKey,
         /// 目标提交完整对象号。
         oid: Oid,
         /// 父提交索引。
@@ -30,8 +30,8 @@ pub(super) enum FilesKey {
     },
     /// 两个任意完整提交之间的变更列表。
     Compare {
-        /// 检出身份。
-        checkout: CheckoutIdentity,
+        /// 物理仓库键。
+        repo: RepoKey,
         /// 左侧完整对象号。
         left: Oid,
         /// 右侧完整对象号。
@@ -39,39 +39,32 @@ pub(super) enum FilesKey {
     },
 }
 
-impl FilesKey {
-    /// 取出所属检出身份，用于刷新时按仓精确失效。
-    fn checkout(&self) -> &CheckoutIdentity {
-        match self {
-            Self::Commit { checkout, .. } | Self::Compare { checkout, .. } => checkout,
-        }
-    }
-}
-
 /// 不可变已提交差异缓存键。工作区、索引、未跟踪与冲突内容禁止进入此键。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PatchKey {
-    checkout: CheckoutIdentity,
+    repo: RepoKey,
     side_parent: Option<Oid>,
     side_oid: Oid,
     code: char,
     path: PathBuf,
     previous: Option<PathBuf>,
+    ignore_ws: bool,
 }
 
 impl PatchKey {
     /// 仅接受 `Side::Commit`，其余可变状态一律返回 `None`。
-    fn from_change(checkout: &CheckoutIdentity, change: &Change) -> Option<Self> {
+    fn from_change(checkout: &CheckoutIdentity, change: &Change, ignore_ws: bool) -> Option<Self> {
         let Side::Commit { parent, oid } = &change.side else {
             return None;
         };
         Some(Self {
-            checkout: checkout.clone(),
+            repo: checkout.repo.clone(),
             side_parent: parent.clone(),
             side_oid: oid.clone(),
             code: change.code,
             path: change.path.clone(),
             previous: change.previous.clone(),
+            ignore_ws,
         })
     }
 }
@@ -93,6 +86,8 @@ pub(super) struct CachedPatch {
     pub(super) no_eof_newline: Arc<std::collections::BTreeSet<usize>>,
     /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制时保真还原 `\t`）。
     pub(super) tab_lines: Arc<std::collections::BTreeMap<usize, String>>,
+    /// 当前差异文本已展开的 Tab 宽度。
+    pub(super) tab_width: u8,
     /// 新增行数。
     pub(super) added: usize,
     /// 删除行数。
@@ -135,21 +130,18 @@ impl<K: PartialEq, V: Clone> Lru<K, V> {
         }
     }
 
-    fn retain(&mut self, keep: impl Fn(&K) -> bool) {
-        self.entries.retain(|(k, _)| keep(k));
-    }
-
     fn clear(&mut self) {
         self.entries.clear();
     }
 }
 
-/// 单工作区独占的 Git 只读缓存。禁止跨工作区共享实例。
+/// 单工作区独占的 Git 只读缓存。禁止跨工作区共享实例，同物理仓主检出与工作树共享不可变提交对象。
 pub(super) struct GitCache {
     files: Lru<FilesKey, Arc<Vec<Change>>>,
     patches: Lru<PatchKey, CachedPatch>,
     patch_bytes: usize,
-    origins: Lru<(CheckoutIdentity, Oid, PathBuf), Arc<Vec<LineOrigin>>>,
+    max_patch_bytes: usize,
+    origins: Lru<(RepoKey, Oid, PathBuf), Arc<Vec<LineOrigin>>>,
 }
 
 impl Default for GitCache {
@@ -158,12 +150,32 @@ impl Default for GitCache {
             files: Lru::new(MAX_FILES_ENTRIES),
             patches: Lru::new(MAX_PATCH_ENTRIES),
             patch_bytes: 0,
+            max_patch_bytes: DEFAULT_PATCH_BYTES,
             origins: Lru::new(MAX_ORIGINS_ENTRIES),
         }
     }
 }
 
 impl GitCache {
+    /// 动态调整差异补丁缓存字节上限（单位 MiB，钳制在 4..=128 MiB），并立即执行 LRU 淘汰。
+    pub(super) fn set_budget_mb(&mut self, mb: usize) {
+        self.max_patch_bytes = mb.clamp(4, 128) * 1024 * 1024;
+        self.evict_patches();
+    }
+
+    fn evict_patches(&mut self) {
+        while self.patches.entries.len() > MAX_PATCH_ENTRIES
+            || self.patch_bytes > self.max_patch_bytes
+        {
+            if let Some((_, evicted)) = self.patches.entries.pop_front() {
+                self.patch_bytes = self.patch_bytes.saturating_sub(evicted.bytes);
+            } else {
+                self.patch_bytes = 0;
+                break;
+            }
+        }
+    }
+
     /// 读取已缓存的变更文件列表并更新 LRU 顺序。
     pub(super) fn get_files(&mut self, key: &FilesKey) -> Option<Arc<Vec<Change>>> {
         self.files.get(key)
@@ -179,8 +191,9 @@ impl GitCache {
         &mut self,
         checkout: &CheckoutIdentity,
         change: &Change,
+        ignore_ws: bool,
     ) -> Option<CachedPatch> {
-        let key = PatchKey::from_change(checkout, change)?;
+        let key = PatchKey::from_change(checkout, change, ignore_ws)?;
         self.patches.get(&key)
     }
 
@@ -189,12 +202,13 @@ impl GitCache {
         &mut self,
         checkout: &CheckoutIdentity,
         change: &Change,
+        ignore_ws: bool,
         patch: CachedPatch,
     ) {
-        let Some(key) = PatchKey::from_change(checkout, change) else {
+        let Some(key) = PatchKey::from_change(checkout, change, ignore_ws) else {
             return;
         };
-        if patch.bytes > MAX_PATCH_BYTES {
+        if patch.bytes > self.max_patch_bytes {
             return;
         }
         if let Some(pos) = self.patches.entries.iter().position(|(k, _)| k == &key)
@@ -204,14 +218,7 @@ impl GitCache {
         }
         self.patch_bytes = self.patch_bytes.saturating_add(patch.bytes);
         self.patches.entries.push_back((key, patch));
-        while self.patches.entries.len() > MAX_PATCH_ENTRIES || self.patch_bytes > MAX_PATCH_BYTES {
-            if let Some((_, evicted)) = self.patches.entries.pop_front() {
-                self.patch_bytes = self.patch_bytes.saturating_sub(evicted.bytes);
-            } else {
-                self.patch_bytes = 0;
-                break;
-            }
-        }
+        self.evict_patches();
     }
 
     /// 查询不可变提交文件的逐行作者缓存。
@@ -221,35 +228,22 @@ impl GitCache {
         oid: &Oid,
         path: &Path,
     ) -> Option<Arc<Vec<LineOrigin>>> {
-        let key = (checkout.clone(), oid.clone(), path.to_path_buf());
+        let key = (checkout.repo.clone(), oid.clone(), path.to_path_buf());
         self.origins.get(&key)
     }
 
     /// 写入逐行作者缓存。
     pub(super) fn insert_origins(
         &mut self,
-        checkout: CheckoutIdentity,
+        checkout: &CheckoutIdentity,
         oid: Oid,
         path: PathBuf,
         items: Arc<Vec<LineOrigin>>,
     ) {
-        self.origins.insert((checkout, oid, path), items);
-    }
-
-    /// 写操作或显式刷新后清除指定检出位置的全部缓存项。
-    pub(super) fn clear_checkout(&mut self, checkout: &CheckoutIdentity) {
-        self.files.retain(|k| k.checkout() != checkout);
-        let mut bytes = 0usize;
-        self.patches.retain(|k| &k.checkout != checkout);
-        for (_, v) in &self.patches.entries {
-            bytes = bytes.saturating_add(v.bytes);
-        }
-        self.patch_bytes = bytes;
-        self.origins.retain(|(co, _, _)| co != checkout);
+        self.origins.insert((checkout.repo.clone(), oid, path), items);
     }
 
     /// 清空本工作区全部缓存。
-    #[allow(dead_code)]
     pub(super) fn clear_all(&mut self) {
         self.files.clear();
         self.patches.clear();
@@ -279,6 +273,14 @@ mod tests {
         }
     }
 
+    fn sample_worktree(primary: &CheckoutIdentity, wt_name: &str) -> CheckoutIdentity {
+        CheckoutIdentity {
+            repo: primary.repo.clone(),
+            git_dir: primary.repo.common.path.join("worktrees").join(wt_name),
+            relative_path: format!(".worktrees/{wt_name}").into(),
+        }
+    }
+
     fn sample_oid(ch: char) -> Option<Oid> {
         Oid::parse(&ch.to_string().repeat(40))
     }
@@ -292,6 +294,7 @@ mod tests {
             hunk_headers: Arc::default(),
             no_eof_newline: Arc::default(),
             tab_lines: Arc::default(),
+            tab_width: 4,
             added: 1,
             removed: 0,
             widest: 10,
@@ -314,8 +317,8 @@ mod tests {
                 path: "src/lib.rs".into(),
                 previous: None,
             };
-            cache.insert_patch(&co_a, &change, sample_patch(100));
-            assert!(cache.get_patch(&co_a, &change).is_none());
+            cache.insert_patch(&co_a, &change, false, sample_patch(100));
+            assert!(cache.get_patch(&co_a, &change, false).is_none());
         }
 
         let commit_change = Change {
@@ -327,14 +330,52 @@ mod tests {
             path: "src/lib.rs".into(),
             previous: None,
         };
-        cache.insert_patch(&co_a, &commit_change, sample_patch(128));
-        assert!(cache.get_patch(&co_a, &commit_change).is_some());
-        assert!(cache.get_patch(&co_b, &commit_change).is_none());
+        cache.insert_patch(&co_a, &commit_change, false, sample_patch(128));
+        assert!(cache.get_patch(&co_a, &commit_change, false).is_some());
+        assert!(cache.get_patch(&co_a, &commit_change, true).is_none());
+        assert!(cache.get_patch(&co_b, &commit_change, false).is_none());
     }
 
-    /// 验证总字节预算超限时按 FIFO/LRU 顺序淘汰旧条目。
+    /// 验证同物理仓的主检出与关联工作树共享不可变提交文件、补丁与 Blame 缓存。
     #[test]
-    fn evicts_patches_when_byte_budget_exceeded() {
+    fn shares_immutable_caches_across_linked_worktrees() {
+        let mut cache = GitCache::default();
+        let primary = sample_checkout(WorkspaceKey::fresh(), "backend");
+        let wt = sample_worktree(&primary, "task-1");
+        let Some(oid) = sample_oid('c') else { return };
+
+        let files_key_primary = FilesKey::Commit {
+            repo: primary.repo.clone(),
+            oid: oid.clone(),
+            parent: 0,
+        };
+        let files_key_wt = FilesKey::Commit {
+            repo: wt.repo.clone(),
+            oid: oid.clone(),
+            parent: 0,
+        };
+        cache.insert_files(files_key_primary, Arc::new(vec![]));
+        assert!(cache.get_files(&files_key_wt).is_some());
+
+        let commit_change = Change {
+            side: Side::Commit {
+                parent: None,
+                oid: oid.clone(),
+            },
+            code: 'M',
+            path: "src/lib.rs".into(),
+            previous: None,
+        };
+        cache.insert_patch(&primary, &commit_change, false, sample_patch(256));
+        assert!(cache.get_patch(&wt, &commit_change, false).is_some());
+
+        cache.insert_origins(&primary, oid.clone(), "src/lib.rs".into(), Arc::new(vec![]));
+        assert!(cache.get_origins(&wt, &oid, Path::new("src/lib.rs")).is_some());
+    }
+
+    /// 验证总字节预算超限及动态下调 `set_budget_mb` 时均按 LRU 顺序淘汰旧条目。
+    #[test]
+    fn evicts_patches_when_byte_budget_exceeded_or_shrunk() {
         let mut cache = GitCache::default();
         let co = sample_checkout(WorkspaceKey::fresh(), "backend");
         let Some(oid_a) = sample_oid('a') else { return };
@@ -357,9 +398,14 @@ mod tests {
             path: "b.rs".into(),
             previous: None,
         };
-        cache.insert_patch(&co, &change_a, sample_patch(7 * 1024 * 1024));
-        cache.insert_patch(&co, &change_b, sample_patch(7 * 1024 * 1024));
-        assert!(cache.get_patch(&co, &change_a).is_none());
-        assert!(cache.get_patch(&co, &change_b).is_some());
+        cache.insert_patch(&co, &change_a, false, sample_patch(7 * 1024 * 1024));
+        cache.insert_patch(&co, &change_b, false, sample_patch(7 * 1024 * 1024));
+        assert!(cache.get_patch(&co, &change_a, false).is_none());
+        assert!(cache.get_patch(&co, &change_b, false).is_some());
+
+        // 动态下调预算至 4 MiB 时应立即淘汰 7 MiB 的缓存项
+        cache.set_budget_mb(4);
+        assert!(cache.get_patch(&co, &change_b, false).is_none());
+        assert_eq!(cache.patch_bytes, 0);
     }
 }

@@ -45,7 +45,7 @@ fn git_tab_group_color(req_id: &str, cx: &App) -> Hsla {
 }
 
 /// 按 Git 变更状态返回高对比语义色（徽标色、文件名着色、删除线标记），脱离中性主题的近黑主色。
-fn git_change_style(code: char, cx: &App) -> (Hsla, Hsla, bool) {
+pub(super) fn git_change_style(code: char, cx: &App) -> (Hsla, Hsla, bool) {
     let dark = cx.theme().is_dark();
     match code {
         // 暂存新增：翠绿
@@ -165,6 +165,7 @@ pub(in crate::preview) struct Layout {
     pub(in crate::preview) split: Option<bool>,
     pub(in crate::preview) full: bool,
     pub(in crate::preview) wrap: bool,
+    pub(in crate::preview) ignore_ws: bool,
     pub(in crate::preview) bottom: bool,
     hide_files: bool,
 }
@@ -194,6 +195,7 @@ impl Layout {
             split: None,
             full: false,
             wrap: true,
+            ignore_ws: false,
             bottom: false,
             hide_files: false,
         }
@@ -206,45 +208,66 @@ impl Layout {
             && (!docked || w.viewport_size().width >= px(1120.))
     }
 
-    /// 右栏实际宽度用于双栏和折行，首次布局前按当前模式使用窗口估计。
-    pub(super) fn diff_width(&self, changes_mode: bool, w: &Window, cx: &App) -> Pixels {
-        if self.focus_diff {
-            return w.viewport_size().width - px(78.);
-        }
-        let width = if changes_mode {
-            self.changes_split
-                .read(cx)
-                .sizes()
-                .get(1)
-                .copied()
-                .filter(|v| *v >= px(320.))
-                .unwrap_or((w.viewport_size().width - px(420.)).max(px(400.)))
-        } else if self.bottom {
-            self.files
-                .read(cx)
-                .sizes()
-                .get(1)
-                .copied()
-                .filter(|v| *v >= px(320.))
-                .unwrap_or((w.viewport_size().width - px(580.)).max(px(400.)))
+    /// 右栏实际宽度用于双栏和折行，首次布局前按当前模式使用窗口估计，并扣除批注侧栏宽度。
+    pub(super) fn diff_width(
+        &self,
+        changes_mode: bool,
+        annotations_open: bool,
+        w: &Window,
+        cx: &App,
+    ) -> Pixels {
+        let base = if self.focus_diff {
+            w.viewport_size().width - px(78.)
         } else {
-            self.panes
-                .read(cx)
-                .sizes()
-                .get(1)
-                .copied()
-                .filter(|v| *v >= px(320.))
-                .unwrap_or((w.viewport_size().width * 0.435).max(px(350.)))
+            let width = if changes_mode {
+                self.changes_split
+                    .read(cx)
+                    .sizes()
+                    .get(1)
+                    .copied()
+                    .filter(|v| *v >= px(320.))
+                    .unwrap_or((w.viewport_size().width - px(420.)).max(px(400.)))
+            } else if self.bottom {
+                self.files
+                    .read(cx)
+                    .sizes()
+                    .get(1)
+                    .copied()
+                    .filter(|v| *v >= px(320.))
+                    .unwrap_or((w.viewport_size().width - px(580.)).max(px(400.)))
+            } else {
+                self.panes
+                    .read(cx)
+                    .sizes()
+                    .get(1)
+                    .copied()
+                    .filter(|v| *v >= px(320.))
+                    .unwrap_or((w.viewport_size().width * 0.435).max(px(350.)))
+            };
+            width - px(12.)
         };
-        width - px(12.)
+        if annotations_open {
+            (base - px(290.)).max(px(240.))
+        } else {
+            base
+        }
     }
 }
 
-/// 分支泳道按分支持久着色，双亲合并节点空心，拐弯使用平滑贝塞尔过渡。
-fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
+/// 分支泳道按分支持久着色，区分普通、合并、根提交、HEAD 与储藏节点，溢出远端泳道时保持左侧主干不断裂。
+fn graph(
+    lane: GraphLane,
+    columns: usize,
+    width: Pixels,
+    selected: bool,
+    is_head: bool,
+    is_stash: bool,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, w, cx| {
+            let cols = columns.max(1);
+            let max_col = cols - 1;
             let x = |i: usize| bounds.origin.x + px(7. + i as f32 * 11.);
             let y = |v| bounds.origin.y + px(v);
             let t = cx.theme();
@@ -263,58 +286,224 @@ fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
                     w.paint_path(path, stroke_color);
                 }
             };
-            if lane.incoming {
+            if lane.incoming && lane.node < cols {
                 draw(lane.node, lane.node, 0., 15., color(lane.node_color));
             }
             for (idx, (a, b)) in lane.continuing.iter().copied().enumerate() {
                 let slot = lane.continuing_colors.get(idx).copied().unwrap_or(b);
-                draw(a, b, 0., 30., color(slot));
+                if a < cols && b < cols {
+                    draw(a, b, 0., 30., color(slot));
+                } else if !(a >= cols && b >= cols) {
+                    draw(
+                        a.min(max_col),
+                        b.min(max_col),
+                        0.,
+                        30.,
+                        color(slot).opacity(0.45),
+                    );
+                }
             }
-            for (idx, &b) in lane.parents.iter().enumerate() {
-                let slot = lane.parent_colors.get(idx).copied().unwrap_or(b);
-                draw(lane.node, b, 15., 30., color(slot));
-            }
-            if selected {
-                let accent = shell::selection_accent(cx);
-                w.paint_quad(
-                    fill(
-                        Bounds::new(
-                            point(x(lane.node) - px(6.5), y(15. - 6.5)),
-                            size(px(13.), px(13.)),
-                        ),
-                        accent.opacity(0.26),
-                    )
-                    .corner_radii(px(6.5)),
+            if lane.node < cols {
+                for (idx, &b) in lane.parents.iter().enumerate() {
+                    let slot = lane.parent_colors.get(idx).copied().unwrap_or(b);
+                    if b < cols {
+                        draw(lane.node, b, 15., 30., color(slot));
+                    } else {
+                        draw(lane.node, max_col, 15., 30., color(slot).opacity(0.45));
+                    }
+                }
+                draw_commit_node(
+                    w,
+                    x(lane.node),
+                    y(15.),
+                    color(lane.node_color),
+                    lane.kind,
+                    selected,
+                    is_head,
+                    is_stash,
+                    t,
                 );
-            }
-            let node_fill = color(lane.node_color);
-            let dot = |radius: f32| {
-                fill(
-                    Bounds::new(
-                        point(x(lane.node) - px(radius), y(15. - radius)),
-                        size(px(radius * 2.), px(radius * 2.)),
-                    ),
-                    node_fill,
-                )
-                .corner_radii(px(radius))
-            };
-            w.paint_quad(dot(if selected { 4.3 } else { 3.7 }));
-            if lane.parents.len() > 1 {
+            } else {
+                // 节点本身超出可见列上限时，在最右轨绘制紧凑溢出锚点，绝不掩盖左侧继续下行的主干泳道。
+                let rail_x = x(max_col);
+                let fill_color = if selected {
+                    shell::selection_accent(cx)
+                } else {
+                    t.muted_foreground.opacity(0.72)
+                };
                 w.paint_quad(
                     fill(
-                        Bounds::new(
-                            point(x(lane.node) - px(1.8), y(13.2)),
-                            size(px(3.6), px(3.6)),
-                        ),
+                        Bounds::new(point(rail_x - px(3.), y(11.)), size(px(6.), px(8.))),
+                        fill_color,
+                    )
+                    .corner_radii(px(2.5)),
+                );
+                w.paint_quad(
+                    fill(
+                        Bounds::new(point(rail_x - px(1.2), y(13.5)), size(px(2.4), px(3.))),
                         t.background,
                     )
-                    .corner_radii(px(1.8)),
+                    .corner_radii(px(1.)),
                 );
             }
         },
     )
     .w(width)
     .h(px(30.))
+}
+
+/// 绘制过滤子图下的单轨轻量拓扑连接：直接父子实线相连，跨过隐藏提交采用虚线示意。
+fn filtered_graph(
+    lane: gitspace_domain::history::FilteredLane,
+    has_up: bool,
+    width: Pixels,
+    selected: bool,
+    is_head: bool,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, w, cx| {
+            let cx_x = bounds.origin.x + px(10.);
+            let y = |v| bounds.origin.y + px(v);
+            let t = cx.theme();
+            let colors = crate::themes::graph_palette(t.is_dark());
+            let stroke = colors[lane.color % colors.len()].opacity(0.78);
+            let mut seg = |from: f32, to: f32, c: Hsla| {
+                let mut path = PathBuilder::stroke(px(1.6));
+                path.move_to(point(cx_x, y(from)));
+                path.line_to(point(cx_x, y(to)));
+                if let Ok(built) = path.build() {
+                    w.paint_path(built, c);
+                }
+            };
+            if has_up {
+                if lane.up_dashed {
+                    seg(1., 5., stroke.opacity(0.55));
+                    seg(7.5, 11., stroke.opacity(0.55));
+                } else {
+                    seg(0., 15., stroke);
+                }
+            }
+            if lane.down_direct {
+                seg(15., 30., stroke);
+            } else if lane.down_dashed {
+                seg(19., 22.5, stroke.opacity(0.55));
+                seg(25., 29., stroke.opacity(0.55));
+            }
+            draw_commit_node(w, cx_x, y(15.), stroke, lane.kind, selected, is_head, false, t);
+        },
+    )
+    .w(width)
+    .h(px(30.))
+}
+
+/// 按节点语义绘制圆点、合并空心圈、根提交方块、HEAD 双环或储藏空心环。
+#[allow(clippy::too_many_arguments)]
+fn draw_commit_node(
+    w: &mut Window,
+    cx_x: Pixels,
+    cy: Pixels,
+    node_fill: Hsla,
+    kind: gitspace_domain::history::NodeKind,
+    selected: bool,
+    is_head: bool,
+    is_stash: bool,
+    t: &gpui_kit::component::Theme,
+) {
+    if selected {
+        w.paint_quad(
+            fill(
+                Bounds::new(point(cx_x - px(6.5), cy - px(6.5)), size(px(13.), px(13.))),
+                t.primary.opacity(0.24),
+            )
+            .corner_radii(px(6.5)),
+        );
+    }
+    if is_head {
+        w.paint_quad(
+            fill(
+                Bounds::new(point(cx_x - px(5.6), cy - px(5.6)), size(px(11.2), px(11.2))),
+                t.success.opacity(0.32),
+            )
+            .corner_radii(px(5.6)),
+        );
+        w.paint_quad(
+            fill(
+                Bounds::new(point(cx_x - px(3.8), cy - px(3.8)), size(px(7.6), px(7.6))),
+                t.success,
+            )
+            .corner_radii(px(3.8)),
+        );
+        w.paint_quad(
+            fill(
+                Bounds::new(point(cx_x - px(1.5), cy - px(1.5)), size(px(3.0), px(3.0))),
+                t.background,
+            )
+            .corner_radii(px(1.5)),
+        );
+        return;
+    }
+    if is_stash {
+        w.paint_quad(
+            fill(
+                Bounds::new(point(cx_x - px(4.0), cy - px(4.0)), size(px(8.0), px(8.0))),
+                t.muted_foreground,
+            )
+            .corner_radii(px(4.0)),
+        );
+        w.paint_quad(
+            fill(
+                Bounds::new(point(cx_x - px(2.1), cy - px(2.1)), size(px(4.2), px(4.2))),
+                t.background,
+            )
+            .corner_radii(px(2.1)),
+        );
+        return;
+    }
+    match kind {
+        gitspace_domain::history::NodeKind::Root => {
+            let half = if selected { 4.0 } else { 3.5 };
+            w.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(cx_x - px(half), cy - px(half)),
+                        size(px(half * 2.), px(half * 2.)),
+                    ),
+                    node_fill,
+                )
+                .corner_radii(px(1.5)),
+            );
+        }
+        gitspace_domain::history::NodeKind::Merge => {
+            w.paint_quad(
+                fill(
+                    Bounds::new(point(cx_x - px(4.2), cy - px(4.2)), size(px(8.4), px(8.4))),
+                    node_fill,
+                )
+                .corner_radii(px(4.2)),
+            );
+            w.paint_quad(
+                fill(
+                    Bounds::new(point(cx_x - px(1.9), cy - px(1.9)), size(px(3.8), px(3.8))),
+                    t.background,
+                )
+                .corner_radii(px(1.9)),
+            );
+        }
+        gitspace_domain::history::NodeKind::Regular => {
+            let radius = if selected { 4.3 } else { 3.7 };
+            w.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(cx_x - px(radius), cy - px(radius)),
+                        size(px(radius * 2.), px(radius * 2.)),
+                    ),
+                    node_fill,
+                )
+                .corner_radii(px(radius)),
+            );
+        }
+    }
 }
 
 /// 同一行同时保留新旧路径，避免把重命名误读为新增。
@@ -343,6 +532,19 @@ pub(super) enum FileEntry {
 
 /// 将变更列表按路径分段组织为可折叠的虚拟行清单。
 pub(super) fn build_file_tree(files: &[Change], folded: &BTreeSet<String>) -> Vec<FileEntry> {
+    build_path_tree_iter(files.iter().map(|f| f.path.as_path()), folded)
+}
+
+/// 直接基于路径切片构建可折叠目录树（消除仓库文件视图每帧构造临时 `Vec<Change>` 的开销）。
+pub(super) fn build_path_tree(paths: &[PathBuf], folded: &BTreeSet<String>) -> Vec<FileEntry> {
+    build_path_tree_iter(paths.iter().map(PathBuf::as_path), folded)
+}
+
+/// 公共目录树构造实现：合并单链空目录（Compact Folders）并输出扁平虚拟化行。
+fn build_path_tree_iter<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    folded: &BTreeSet<String>,
+) -> Vec<FileEntry> {
     #[derive(Default)]
     struct Node {
         dirs: BTreeMap<String, Node>,
@@ -394,9 +596,9 @@ pub(super) fn build_file_tree(files: &[Change], folded: &BTreeSet<String>) -> Ve
         }
     }
     let mut root = Node::default();
-    for (idx, f) in files.iter().enumerate() {
+    for (idx, path) in paths.enumerate() {
         let mut cursor = &mut root;
-        if let Some(parent) = f.path.parent() {
+        if let Some(parent) = path.parent() {
             for part in parent.components() {
                 let seg = part.as_os_str().to_string_lossy().into_owned();
                 if !seg.is_empty() && seg != "." {

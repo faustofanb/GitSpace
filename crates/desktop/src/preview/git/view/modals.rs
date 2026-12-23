@@ -67,8 +67,50 @@ impl WorkspacePreview {
             GitAction::CommitIndex | GitAction::AmendCommit
         );
         let is_drop_commit = plan.intent.action == GitAction::DropCommit;
+        let is_push = plan.intent.action == GitAction::Push;
+        let cur_push_options = action.push_options();
         let is_dirty_wt_remove =
             plan.intent.action == GitAction::WorktreeRemove && !action.worktree_dirty().is_empty();
+        let is_destructive = is_dirty_wt_remove
+            || matches!(
+                plan.intent.action,
+                GitAction::ResetHard
+                    | GitAction::DeleteBranch
+                    | GitAction::DeleteTag
+                    | GitAction::DropStash
+                    | GitAction::DropCommit
+                    | GitAction::Rebase
+                    | GitAction::DiscardFile
+            )
+            || (is_push && cur_push_options.force_with_lease);
+        let running_cmd_warnings: Vec<String> = if matches!(
+            plan.intent.action,
+            GitAction::Switch
+                | GitAction::ResetHard
+                | GitAction::Rebase
+                | GitAction::DropCommit
+                | GitAction::WorktreeRemove
+        ) {
+            let target_wt_path = (plan.intent.action == GitAction::WorktreeRemove)
+                .then(|| PathBuf::from(plan.intent.parameter.trim()));
+            let cur_co = &p.snapshot.checkout;
+            self.bg_runs
+                .iter()
+                .filter(|r| {
+                    r.is_running()
+                        && !r.is_shell
+                        && if let Some(tp) = &target_wt_path {
+                            &r.cwd == tp || r.cwd.starts_with(tp)
+                        } else {
+                            &r.checkout == cur_co
+                        }
+                })
+                .map(|r| r.title.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ticket = self.ticket;
         let wt_dirty_rows: Vec<Change> = if is_dirty_wt_remove {
             action.worktree_dirty().to_vec()
         } else {
@@ -391,6 +433,9 @@ impl WorkspacePreview {
                                                 el.on_click(move |_, w, cx| {
                                                     w.close_dialog(cx);
                                                     let _ = owner_rebase.update(cx, |v, cx| {
+                                                        if v.ticket != ticket {
+                                                            return;
+                                                        }
                                                         v.ui_state.git_pull_strategy =
                                                             gitspace_domain::history::PullStrategy::Rebase;
                                                         v.persist_ui_state(cx);
@@ -406,6 +451,9 @@ impl WorkspacePreview {
                                                 el.on_click(move |_, w, cx| {
                                                     w.close_dialog(cx);
                                                     let _ = owner_merge.update(cx, |v, cx| {
+                                                        if v.ticket != ticket {
+                                                            return;
+                                                        }
                                                         v.ui_state.git_pull_strategy =
                                                             gitspace_domain::history::PullStrategy::Merge;
                                                         v.persist_ui_state(cx);
@@ -439,6 +487,9 @@ impl WorkspacePreview {
                                             el.on_click(move |_, w, cx| {
                                                 w.close_dialog(cx);
                                                 let _ = owner_cur.update(cx, |v, cx| {
+                                                    if v.ticket != ticket {
+                                                        return;
+                                                    }
                                                     v.ui_state.git_pull_all_branches = false;
                                                     v.persist_ui_state(cx);
                                                     v.preview_action(w, cx);
@@ -453,6 +504,9 @@ impl WorkspacePreview {
                                             el.on_click(move |_, w, cx| {
                                                 w.close_dialog(cx);
                                                 let _ = owner_all.update(cx, |v, cx| {
+                                                    if v.ticket != ticket {
+                                                        return;
+                                                    }
                                                     v.ui_state.git_pull_all_branches = true;
                                                     v.persist_ui_state(cx);
                                                     v.preview_action(w, cx);
@@ -463,6 +517,105 @@ impl WorkspacePreview {
                         ),
                 );
                 data = data.child(opts_card);
+            }
+
+            if is_push {
+                let o_u = owner.clone();
+                let o_fwl = owner.clone();
+                let p_param = plan.intent.parameter.clone();
+                let p_param2 = plan.intent.parameter.clone();
+                let set_u = cur_push_options.set_upstream;
+                let fwl = cur_push_options.force_with_lease;
+                let push_opts_card = v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if fwl {
+                        t.danger.opacity(0.4)
+                    } else {
+                        t.border
+                    })
+                    .bg(t.muted.opacity(0.18))
+                    .p_2p5()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.foreground)
+                                    .child("设置上游跟踪 (-u)"),
+                            )
+                            .child(
+                                Button::new("push-opt-upstream")
+                                    .xsmall()
+                                    .when(set_u, |b| b.primary())
+                                    .when(!set_u, |b| b.outline())
+                                    .label(if set_u { "已开启" } else { "关闭" })
+                                    .on_click(move |_, w, cx| {
+                                        w.close_dialog(cx);
+                                        let param = p_param.clone();
+                                        let _ = o_u.update(cx, |v, cx| {
+                                            if v.ticket == ticket {
+                                                if let Some(p) = &mut v.git {
+                                                    p.action_modal.push_options.set_upstream = !set_u;
+                                                }
+                                                v.repreview_push_action(param, w, cx);
+                                            }
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if fwl { t.danger } else { t.foreground })
+                                    .child("租约安全强推 (--force-with-lease)"),
+                            )
+                            .child(
+                                Button::new("push-opt-fwl")
+                                    .xsmall()
+                                    .when(fwl, |b| b.danger())
+                                    .when(!fwl, |b| b.outline())
+                                    .label(if fwl { "已开启" } else { "关闭" })
+                                    .on_click(move |_, w, cx| {
+                                        w.close_dialog(cx);
+                                        let param = p_param2.clone();
+                                        let _ = o_fwl.update(cx, |v, cx| {
+                                            if v.ticket == ticket {
+                                                if let Some(p) = &mut v.git {
+                                                    p.action_modal.push_options.force_with_lease = !fwl;
+                                                }
+                                                v.repreview_push_action(param, w, cx);
+                                            }
+                                        });
+                                    }),
+                            ),
+                    );
+                data = data.child(push_opts_card);
+            }
+
+            if !running_cmd_warnings.is_empty() {
+                data = data.child(shell::dialog_notice(
+                    "triangle-alert",
+                    format!(
+                        "当前检出仍有运行中的终端命令（{}），切换、重置或移除工作树可能中断任务，请先确认。",
+                        running_cmd_warnings.join("、")
+                    ),
+                    shell::Tone::Warning,
+                    cx,
+                ));
             }
 
             if is_dirty_wt_remove {
@@ -587,6 +740,9 @@ impl WorkspacePreview {
                                     w.close_dialog(cx);
                                     let op_c = op_c.clone();
                                     let _ = o_c.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
                                         v.control_git_operation(
                                             op_c,
                                             gitspace_workspace::OperationAction::Continue,
@@ -610,6 +766,9 @@ impl WorkspacePreview {
                             w.close_dialog(cx);
                             let op_s = op_s.clone();
                             let _ = o_s.update(cx, |v, cx| {
+                                if v.ticket != ticket {
+                                    return;
+                                }
                                 v.control_git_operation(
                                     op_s,
                                     gitspace_workspace::OperationAction::Skip,
@@ -636,6 +795,9 @@ impl WorkspacePreview {
                                     w.close_dialog(cx);
                                     let op_a = op_a.clone();
                                     let _ = o_a.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
                                         v.control_git_operation(
                                             op_a,
                                             gitspace_workspace::OperationAction::Abort,
@@ -659,6 +821,9 @@ impl WorkspacePreview {
                                     w.close_dialog(cx);
                                     let op_q = op_q.clone();
                                     let _ = o_q.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
                                         v.control_git_operation(
                                             op_q,
                                             gitspace_workspace::OperationAction::Quit,
@@ -937,12 +1102,21 @@ impl WorkspacePreview {
                 )
                 .footer(
                     DialogFooter::new()
-                        .child(
+                        .child({
+                            let owner_cancel = owner.clone();
                             Button::new("git-back")
                                 .small()
                                 .label("取消")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = owner_cancel.update(cx, |v, _| {
+                                        if let Some(p) = &mut v.git {
+                                            p.action_modal.push_options =
+                                                gitspace_domain::history::PushOptions::default();
+                                        }
+                                    });
+                                })
+                        })
                         .when(
                             (plan.intent.action == GitAction::Pull
                                 || active_op.is_some()
@@ -958,6 +1132,9 @@ impl WorkspacePreview {
                                         .on_click(move |_, w, cx| {
                                             w.close_dialog(cx);
                                             let _ = owner_go.update(cx, |v, cx| {
+                                                if v.ticket != ticket {
+                                                    return;
+                                                }
                                                 v.switch_git_mode(GitMode::Changes, w, cx);
                                             });
                                         }),
@@ -970,6 +1147,11 @@ impl WorkspacePreview {
                                 btn.danger().label("丢弃变更并强制移除")
                             } else if is_drop_commit {
                                 btn.danger().label("本人确认删除提交")
+                            } else if is_push && cur_push_options.force_with_lease {
+                                btn.danger().label("本人确认安全强推")
+                            } else if is_destructive {
+                                btn.danger()
+                                    .label(format!("本人确认{}", plan.intent.action.label()))
                             } else if is_pull {
                                 btn.primary()
                                     .label(format!("本人确认{}拉取", cur_pull_strategy.label()))
@@ -980,7 +1162,9 @@ impl WorkspacePreview {
                             f.child(btn.on_click(move |_, w, cx| {
                                 w.close_dialog(cx);
                                 let _ = owner.update(cx, |v, cx| {
-                                    v.run_action(action.clone(), w, cx)
+                                    if v.ticket == ticket {
+                                        v.run_action(action.clone(), w, cx);
+                                    }
                                 });
                             }))
                         }),
@@ -1025,12 +1209,35 @@ impl WorkspacePreview {
                 .map(|e| format!("策略不允许丢弃变更：{e}"))
         })();
 
+        let auto_stash_block_reason: Option<String> = (|| {
+            let db = self.workspace_db().ok()?;
+            let ws_key = p.query.checkout.repo.workspace;
+            if db.manual(ws_key).unwrap_or(false) {
+                return Some("当前工作区处于人工验收保护期，已禁止自动储藏并拉取".into());
+            }
+            let profile = self.session.profile.as_ref()?;
+            let primary_name = profile
+                .repositories
+                .iter()
+                .find(|r| r.repo == p.query.checkout.repo)
+                .and_then(|r| r.relative_path.to_str())?;
+            let inputs = db.inputs(ws_key, Source::Active).ok()?;
+            if let Err(e) = inputs.active.allows_git_action(primary_name, GitAction::SaveStash) {
+                return Some(format!("策略不允许创建储藏：{e}"));
+            }
+            if let Err(e) = inputs.active.allows_git_action(primary_name, GitAction::PopStash) {
+                return Some(format!("策略不允许弹出储藏：{e}"));
+            }
+            None
+        })();
+        let ticket = self.ticket;
         let all_branches_state = cx.new(|_| self.ui_state.git_pull_all_branches);
         let pull_strategy_state = cx.new(|_| self.ui_state.git_pull_strategy);
         let owner = cx.weak_entity();
         w.open_dialog(cx, move |dialog, _, cx| {
             let t = cx.theme();
             let owner_go = owner.clone();
+            let owner_stash = owner.clone();
             let owner_discard = owner.clone();
             let owner_scope_cur = owner.clone();
             let owner_scope_all = owner.clone();
@@ -1044,8 +1251,10 @@ impl WorkspacePreview {
             let cur_strategy = *pull_strategy_state.read(cx);
             let rebase_on = cur_strategy == gitspace_domain::history::PullStrategy::Rebase;
             let remote_for_pull = remote.clone();
+            let remote_for_stash = remote.clone();
             let tip_full_title = full_repo_title.clone();
             let block_tip = discard_block_reason.clone();
+            let stash_block_tip = auto_stash_block_reason.clone();
             let summary = h_flex()
                 .w_full()
                 .min_w_0()
@@ -1157,6 +1366,25 @@ impl WorkspacePreview {
                 );
             }
 
+            let mut auto_stash_btn = Button::new("dirty-pull-autostash")
+                .small()
+                .primary()
+                .label(format!("自动储藏并{}拉取 (推荐)", cur_strategy.label()))
+                .disabled(auto_stash_block_reason.is_some());
+            if let Some(reason) = stash_block_tip {
+                auto_stash_btn = auto_stash_btn.tooltip(reason);
+            } else {
+                auto_stash_btn = auto_stash_btn.on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let remote = remote_for_stash.clone();
+                    let _ = owner_stash.update(cx, |v, cx| {
+                        if v.ticket == ticket {
+                            v.auto_stash_and_pull(remote, w, cx);
+                        }
+                    });
+                });
+            }
+
             let mut discard_btn = Button::new("dirty-pull-discard")
                 .small()
                 .danger()
@@ -1169,7 +1397,9 @@ impl WorkspacePreview {
                     w.close_dialog(cx);
                     let remote = remote_for_pull.clone();
                     let _ = owner_discard.update(cx, |v, cx| {
-                        v.discard_all_and_pull(remote, w, cx);
+                        if v.ticket == ticket {
+                            v.discard_all_and_pull(remote, w, cx);
+                        }
                     });
                 });
             }
@@ -1337,10 +1567,13 @@ impl WorkspacePreview {
                                 .on_click(move |_, w, cx| {
                                     w.close_dialog(cx);
                                     let _ = owner_go.update(cx, |v, cx| {
-                                        v.switch_git_mode(GitMode::Changes, w, cx);
+                                        if v.ticket == ticket {
+                                            v.switch_git_mode(GitMode::Changes, w, cx);
+                                        }
                                     });
                                 }),
                         )
+                        .child(auto_stash_btn)
                         .child(discard_btn),
                 )
         });

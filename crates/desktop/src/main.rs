@@ -23,6 +23,15 @@ fn main() {
         }
         std::process::exit(1)
     }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--gitspace-commit-msg")) {
+        if let Some(path) = args.next()
+            && args.next().is_none()
+            && gitspace_workspace::commit_msg_editor(std::path::Path::new(&path)).is_ok()
+        {
+            return;
+        }
+        std::process::exit(1)
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp-workspace")) {
         if args.next().is_none() && gitspace_workspace::mcp::workspace_stdio().is_ok() {
             return;

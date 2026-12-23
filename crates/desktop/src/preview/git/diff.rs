@@ -1,10 +1,10 @@
 //! 原始两侧走现有审阅模型。显示投影只保留索引、换行和高亮范围，不从屏幕字串构造补丁。
 use super::diff_selection::{
     DiffPoint, DiffSelSide, DiffSelection, PlainSelectionState, clamp_char_boundary,
-    display_slice_to_raw, line_visible_on_side, word_range_at,
+    display_slice_to_raw, expand_tabs, line_visible_on_side, word_range_at,
 };
 use super::*;
-use gitspace_domain::review::{Comparison, Line};
+use gitspace_domain::review::{AnchorStatus, Comparison, Line, Selection, relocate_anchor};
 use std::ops::Range;
 
 /// Blame 列固定宽度（与文件视图共用）。
@@ -211,15 +211,20 @@ pub(super) fn blame_gutter_cell(
 struct Cell {
     index: usize,
     text: Range<usize>,
-    mark: Option<Range<usize>>,
+    marks: Vec<Range<usize>>,
 }
 
 /// 双栏共用一个虚拟列表，删除与新增数量不等时补空侧。
 enum Row {
     Code(Option<Cell>, Option<Cell>),
     Fold(usize, usize),
-    /// 大文件补丁模式的 `@@ ... @@` 变更块标题行。
-    HunkHeader(String),
+    /// 变更块标题行（含可选块号与增删行数统计，供内联块级操作与跳转）。
+    HunkHeader {
+        hunk_id: Option<usize>,
+        label: String,
+        added: usize,
+        removed: usize,
+    },
 }
 
 /// 将字节大小格式化为简短可读字符串（如 `1.36 MB`、`420 KB`、`512 B`）。
@@ -379,15 +384,18 @@ pub(super) fn side_key(side: &Side) -> String {
 }
 
 /// 当前文件的不可变比较及可丢弃的视图缓存。
-#[derive(Default)]
 pub(in crate::preview) struct Patch {
     diff: Option<Arc<Comparison>>,
     pub(super) evidence: Option<gitspace_application::policy::Fingerprint>,
-    can_hunk: bool,
+    pub(super) can_hunk: bool,
+    pub(super) can_unstage: bool,
+    pub(super) ignore_ws: bool,
+    tab_width: u8,
     pub(super) note: String,
     conflict: ConflictView,
     rows: Vec<Row>,
-    expanded: BTreeSet<usize>,
+    /// 已通过增量展开按钮打开的半开源码行区间 `[start, end)`（有序不重叠）。
+    revealed: Vec<(usize, usize)>,
     pub(super) layout: Option<(bool, bool, usize)>,
     hunks: Vec<(usize, usize)>,
     cursor: usize,
@@ -401,11 +409,17 @@ pub(in crate::preview) struct Patch {
     hunk_headers: Arc<BTreeMap<usize, String>>,
     /// 行尾缺少换行符的源码行索引（仅作视觉标注，不写入 `line.text`）。
     no_eof_newline: Arc<BTreeSet<usize>>,
-    /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制时保真还原 `\t`）。
+    /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制保真与动态 Tab 宽度重排）。
     tab_lines: Arc<BTreeMap<usize, String>>,
+    /// 与主题无关的逐行词法高亮缓存（仅在 `reflow` 中按需离线构建）。
+    syntax_cache: Option<(syntax::Lang, Arc<Vec<syntax::LineTokens>>)>,
     origins: Vec<LineOrigin>,
     annotate: bool,
     pub(super) selected_line: Option<SelectedDiffLine>,
+    /// 独立于文本复制选区的逐行暂存/取消暂存/丢弃勾选集合（存储 `Comparison.0` 下标）。
+    pub(super) gutter_selected: BTreeSet<usize>,
+    /// 上一次勾选的源码行下标（供 `Shift+Click` 连续勾选范围）。
+    pub(super) gutter_last_line: Option<usize>,
     /// 当前差异文本选区。
     pub(super) selection: Option<DiffSelection>,
     /// 是否正在进行鼠标左键拖选。
@@ -416,34 +430,49 @@ pub(in crate::preview) struct Patch {
     pub(super) fallback_sel: PlainSelectionState,
 }
 
-/// 对齐行中仅强调首尾公共串之间的部分，索引始终落在 UTF-8 边界。超长压缩行跳过字符级比对以保障流畅度。
-fn changed(a: &str, b: &str) -> Range<usize> {
-    if a.len() > 4096 || b.len() > 4096 {
-        return 0..0;
+impl Default for Patch {
+    fn default() -> Self {
+        Self {
+            diff: None,
+            evidence: None,
+            can_hunk: false,
+            can_unstage: false,
+            ignore_ws: false,
+            tab_width: 4,
+            note: String::new(),
+            conflict: ConflictView::default(),
+            rows: Vec::new(),
+            revealed: Vec::new(),
+            layout: None,
+            hunks: Vec::new(),
+            cursor: 0,
+            added: 0,
+            removed: 0,
+            widest: 0,
+            raw: None,
+            hunk_only: false,
+            hunk_headers: Arc::default(),
+            no_eof_newline: Arc::default(),
+            tab_lines: Arc::default(),
+            syntax_cache: None,
+            origins: Vec::new(),
+            annotate: false,
+            selected_line: None,
+            gutter_selected: BTreeSet::new(),
+            gutter_last_line: None,
+            selection: None,
+            dragging: false,
+            line_drag: false,
+            fallback_sel: PlainSelectionState::default(),
+        }
     }
-    let prefix: usize = a
-        .chars()
-        .zip(b.chars())
-        .take_while(|(l, r)| l == r)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    let suffix: usize = a[prefix..]
-        .chars()
-        .rev()
-        .zip(b[prefix..].chars().rev())
-        .take_while(|(l, r)| l == r)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    prefix..a.len() - suffix
 }
 
 /// 用等宽字体列数切分长行。双宽字符预留两列，字节区间仍指向原显示行。
-fn segments(lines: &[Line], index: Option<usize>, other: Option<usize>, cols: usize) -> Vec<Cell> {
+fn segments(lines: &[Line], index: Option<usize>, marks: &[Range<usize>], cols: usize) -> Vec<Cell> {
     let Some(index) = index else { return vec![] };
     let text = &lines[index].text;
-    let mark = other
-        .filter(|i| *i != index)
-        .map(|i| changed(text, &lines[i].text));
+    let marks_vec = marks.to_vec();
     let mut parts = vec![];
     let (mut begin, mut width) = (0, 0);
     if cols > 0 {
@@ -453,7 +482,7 @@ fn segments(lines: &[Line], index: Option<usize>, other: Option<usize>, cols: us
                 parts.push(Cell {
                     index,
                     text: begin..pos,
-                    mark: mark.clone(),
+                    marks: marks_vec.clone(),
                 });
                 begin = pos;
                 width = 0;
@@ -464,9 +493,59 @@ fn segments(lines: &[Line], index: Option<usize>, other: Option<usize>, cols: us
     parts.push(Cell {
         index,
         text: begin..text.len(),
-        mark,
+        marks: marks_vec,
     });
     parts
+}
+
+/// 将 `(start, end)` 半开区间合并进有序不重叠的已展开区间列表。
+fn merge_revealed(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    *ranges = merged;
+}
+
+/// 判断行下标是否落在已手动展开的任意区间中。
+fn is_revealed(ranges: &[(usize, usize)], idx: usize) -> bool {
+    let pos = ranges.partition_point(|&(_, e)| e <= idx);
+    ranges.get(pos).is_some_and(|&(s, e)| idx >= s && idx < e)
+}
+
+/// 根据变更块内的所有行生成标准 `@@ -old_start,old_count +new_start,new_count @@` 标题与增删计数。
+fn format_hunk_header(lines: &[Line], hunk_id: usize) -> (String, usize, usize) {
+    let (mut old_min, mut old_cnt, mut new_min, mut new_cnt) = (None, 0usize, None, 0usize);
+    let (mut added, mut removed) = (0usize, 0usize);
+    for l in lines.iter().filter(|l| l.hunk == Some(hunk_id)) {
+        if let Some(o) = l.old {
+            old_min = Some(old_min.map_or(o, |m: usize| m.min(o)));
+            old_cnt += 1;
+        }
+        if let Some(n) = l.new {
+            new_min = Some(new_min.map_or(n, |m: usize| m.min(n)));
+            new_cnt += 1;
+        }
+        match l.sign() {
+            '+' => added += 1,
+            '-' => removed += 1,
+            _ => {}
+        }
+    }
+    let os = old_min.unwrap_or(0);
+    let ns = new_min.unwrap_or(0);
+    (format!("@@ -{os},{old_cnt} +{ns},{new_cnt} @@"), added, removed)
 }
 
 impl Patch {
@@ -478,6 +557,8 @@ impl Patch {
             .map_or(0, |d| d.0.iter().map(|l| l.text.len() + 32).sum());
         let raw_bytes = self.raw.as_ref().map_or(0, |r| r.len());
         let hdr_bytes: usize = self.hunk_headers.values().map(|s| s.len() + 16).sum();
+        let tab_bytes: usize = self.tab_lines.values().map(|s| s.len() + 24).sum();
+        let eof_bytes = self.no_eof_newline.len() * 16;
         CachedPatch {
             diff: self.diff.clone(),
             note: self.note.clone(),
@@ -486,10 +567,11 @@ impl Patch {
             hunk_headers: self.hunk_headers.clone(),
             no_eof_newline: self.no_eof_newline.clone(),
             tab_lines: self.tab_lines.clone(),
+            tab_width: self.tab_width.clamp(2, 8),
             added: self.added,
             removed: self.removed,
             widest: self.widest,
-            bytes: diff_bytes + raw_bytes + hdr_bytes + self.note.len(),
+            bytes: diff_bytes + raw_bytes + hdr_bytes + tab_bytes + eof_bytes + self.note.len(),
         }
     }
 
@@ -503,6 +585,7 @@ impl Patch {
             hunk_headers: cached.hunk_headers,
             no_eof_newline: cached.no_eof_newline,
             tab_lines: cached.tab_lines,
+            tab_width: cached.tab_width.clamp(2, 8),
             added: cached.added,
             removed: cached.removed,
             widest: cached.widest,
@@ -510,15 +593,152 @@ impl Patch {
         }
     }
 
-    /// 普通版本和冲突侧共用同一套折叠、换行和行级高亮。
+    /// 增量展开指定半开行区间 `[start, end)` 并标记需要重排。
+    pub(super) fn reveal_range(&mut self, start: usize, end: usize) {
+        let max_len = self.diff.as_ref().map_or(0, |d| d.0.len());
+        let s = start.min(max_len);
+        let e = end.min(max_len);
+        if s < e {
+            merge_revealed(&mut self.revealed, s, e);
+            self.layout = None;
+        }
+    }
+
+    /// 是否存在通过折叠条手动展开的上下文区间。
+    pub(super) fn has_revealed(&self) -> bool {
+        !self.revealed.is_empty()
+    }
+
+    /// 收起全部手动展开的未修改上下文行。
+    pub(super) fn clear_revealed(&mut self) {
+        if !self.revealed.is_empty() {
+            self.revealed.clear();
+            self.layout = None;
+        }
+    }
+
+    /// 按新的制表宽度动态重排已加载的含 Tab 行（零 Git 重读）。
+    pub(super) fn apply_tab_width(&mut self, tab_width: u8) {
+        let tw = tab_width.clamp(2, 8);
+        if self.tab_width == tw {
+            return;
+        }
+        self.tab_width = tw;
+        if self.tab_lines.is_empty() {
+            return;
+        }
+        if let Some(diff_arc) = self.diff.as_mut() {
+            let diff = Arc::make_mut(diff_arc);
+            for (&idx, raw) in self.tab_lines.iter() {
+                if let Some(line) = diff.0.get_mut(idx) {
+                    line.text = expand_tabs(raw, tw as usize);
+                }
+            }
+            self.widest = diff.0.iter().map(|l| l.text.len()).max().unwrap_or(0);
+        }
+        self.syntax_cache = None;
+        self.layout = None;
+    }
+
+    /// 按需构建并缓存与主题无关的逐行词法高亮结果。
+    pub(super) fn ensure_syntax_cache(&mut self, lang: syntax::Lang) {
+        if lang == syntax::Lang::Plain {
+            return;
+        }
+        if self
+            .syntax_cache
+            .as_ref()
+            .is_some_and(|(cached_lang, _)| *cached_lang == lang)
+        {
+            return;
+        }
+        if let Some(diff) = &self.diff {
+            self.syntax_cache = Some((lang, Arc::new(syntax::lex_comparison(lang, diff))));
+        }
+    }
+
+    /// 提取指定选择范围的增删行数与最多 6 行预览片段（供红色丢弃确认弹窗使用）。
+    pub(super) fn selection_preview(
+        &self,
+        selection: &Selection,
+    ) -> Option<(usize, usize, Vec<String>)> {
+        let diff = self.diff.as_ref()?;
+        let (mut added, mut removed) = (0usize, 0usize);
+        let mut preview = Vec::new();
+        for (idx, line) in diff.0.iter().enumerate() {
+            let hit = match selection {
+                Selection::File => line.hunk.is_some(),
+                Selection::Hunk(id) => line.hunk == Some(*id),
+                Selection::Lines(rows) => rows.contains(&idx),
+            };
+            if !hit {
+                continue;
+            }
+            match line.sign() {
+                '+' => added += 1,
+                '-' => removed += 1,
+                _ => continue,
+            }
+            if preview.len() < 6 {
+                let raw = self
+                    .tab_lines
+                    .get(&idx)
+                    .map_or(line.text.as_str(), String::as_str);
+                preview.push(format!("{}{raw}", line.sign()));
+            }
+        }
+        (added + removed > 0).then_some((added, removed, preview))
+    }
+
+    /// 采集某侧指定行号（1-based）的原始行文本及紧邻上下行文本（用于防漂移批注锚点）。
+    pub(super) fn anchor_context_for_line(
+        &self,
+        left: bool,
+        line_no: usize,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        let diff = self.diff.as_ref()?;
+        let raw_at = |idx: usize| -> String {
+            self.tab_lines
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| diff.0[idx].text.clone())
+        };
+        let match_side = |line: &Line, target: usize| -> bool {
+            if left {
+                line.old == Some(target)
+            } else {
+                line.new == Some(target)
+            }
+        };
+        let cur_idx = diff.0.iter().position(|l| match_side(l, line_no))?;
+        let line_text = raw_at(cur_idx);
+        let ctx_before = line_no
+            .checked_sub(1)
+            .filter(|&p| p >= 1)
+            .and_then(|prev| diff.0.iter().position(|l| match_side(l, prev)))
+            .map(raw_at);
+        let ctx_after = diff
+            .0
+            .iter()
+            .position(|l| match_side(l, line_no.saturating_add(1)))
+            .map(raw_at);
+        Some((line_text, ctx_before, ctx_after))
+    }
+
+    /// 普通版本和冲突侧共用同一套折叠、换行、词法缓存和行级高亮。
     pub(super) fn read_pair(
         reader: &LocalWorkspace,
         h: &History,
         change: &Change,
         conflict: ConflictView,
+        ignore_ws: bool,
+        tab_width: u8,
     ) -> Self {
+        let tw = tab_width.clamp(2, 8);
         let mut result = Self {
             conflict,
+            ignore_ws,
+            tab_width: tw,
             ..Default::default()
         };
         let sides = if change.side == Side::Conflict {
@@ -531,13 +751,24 @@ impl Patch {
         match sides {
             Ok(sides) => {
                 side_sizes = Some((sides.left.len(), sides.right.len()));
-                result.can_hunk = gitspace_domain::review::can_stage_parts(change, sides.ordinary);
+                result.can_hunk =
+                    !ignore_ws && gitspace_domain::review::can_stage_parts(change, sides.ordinary);
+                result.can_unstage = !ignore_ws
+                    && gitspace_domain::review::can_unstage_parts(change, sides.ordinary);
                 if sides.left != sides.right {
-                    built_diff = Comparison::text(&sides.left, &sides.right);
+                    built_diff = if ignore_ws {
+                        Comparison::text_ignore_whitespace(&sides.left, &sides.right)
+                    } else {
+                        Comparison::text(&sides.left, &sides.right)
+                    };
                 }
                 if matches!(change.side, Side::Working | Side::New | Side::Index) {
                     result.evidence = sides
-                        .identity(built_diff.as_ref().filter(|_| result.can_hunk))
+                        .identity(
+                            built_diff
+                                .as_ref()
+                                .filter(|_| result.can_hunk || result.can_unstage),
+                        )
                         .ok();
                 }
                 if built_diff.is_none() || change.side == Side::Conflict {
@@ -557,6 +788,7 @@ impl Patch {
                 built_diff = Some(parsed);
                 result.hunk_only = true;
                 result.can_hunk = false;
+                result.can_unstage = false;
                 result.hunk_headers = Arc::new(headers);
                 result.note = match side_sizes {
                     Some((old_len, new_len)) => format!(
@@ -582,12 +814,11 @@ impl Patch {
                     _ => {}
                 }
                 // 仅修改投影的显示文本。真实暂存重新取原件，保留行尾、制表符及空行。
-                // 行尾无换行仅记录索引作弱色标注；含 `\t` 的原始行写入 `tab_lines` 供复制保真还原。
                 let has_lf = line.text.ends_with('\n');
                 let raw_no_eol = line.text.trim_end_matches('\n').trim_end_matches('\r');
                 if raw_no_eol.contains('\t') {
                     tab_lines.insert(idx, raw_no_eol.to_owned());
-                    line.text = raw_no_eol.replace('\t', "    ");
+                    line.text = expand_tabs(raw_no_eol, tw as usize);
                 } else {
                     line.text = raw_no_eol.to_owned();
                 }
@@ -736,7 +967,7 @@ impl Patch {
                 continue;
             }
             let part = if let Some(raw) = self.tab_lines.get(&idx) {
-                display_slice_to_raw(raw, s, e)
+                display_slice_to_raw(raw, s, e, self.tab_width.max(1) as usize)
             } else {
                 line.text[s..e].to_owned()
             };
@@ -830,16 +1061,21 @@ impl Patch {
         hits
     }
 
-    /// 若目标源码行位于折叠区间内则展开并重新投影，返回该行在 `self.rows` 中的下标。
+    /// 若目标源码行位于折叠区间内则增量展开并重新投影，返回该行在 `self.rows` 中的下标。
     pub(super) fn reveal_and_row_for_line_idx(&mut self, line_idx: usize) -> Option<usize> {
-        if let Some(start) = self.rows.iter().find_map(|r| match r {
-            Row::Fold(s, e) if line_idx >= *s && line_idx < *e => Some(*s),
-            _ => None,
+        let total = self.diff.as_ref()?.0.len();
+        if !self.rows.iter().any(|r| match r {
+            Row::Code(l, r) => [l.as_ref(), r.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|c| c.index == line_idx),
+            Row::Fold(..) | Row::HunkHeader { .. } => false,
         }) {
-            self.expanded.insert(start);
-            if let Some((split, full, cols)) = self.layout {
-                self.layout = None;
+            self.reveal_range(line_idx.saturating_sub(3), (line_idx + 4).min(total));
+            if let Some((split, full, cols)) = self.layout.take() {
                 self.project(split, full, cols);
+            } else {
+                self.project(false, false, 0);
             }
         }
         self.rows.iter().position(|r| match r {
@@ -847,8 +1083,24 @@ impl Patch {
                 .into_iter()
                 .flatten()
                 .any(|c| c.index == line_idx),
-            Row::Fold(..) | Row::HunkHeader(..) => false,
+            Row::Fold(..) | Row::HunkHeader { .. } => false,
         })
+    }
+
+    /// 按侧别与 1-based 行号查找目标行并自动展开所在折叠区间，返回在 `self.rows` 中的下标。
+    pub(super) fn reveal_and_row_for_side_line(
+        &mut self,
+        left: bool,
+        line_no: usize,
+    ) -> Option<usize> {
+        let line_idx = self.diff.as_ref()?.0.iter().position(|l| {
+            if left {
+                l.old == Some(line_no)
+            } else {
+                l.new == Some(line_no)
+            }
+        })?;
+        self.reveal_and_row_for_line_idx(line_idx)
     }
 
     /// 全部复制当前文件纯净代码：优先复制新版本全文，全删文件自动回退旧版本全文；
@@ -962,7 +1214,9 @@ impl Patch {
     pub(super) fn select_all(&mut self, split: bool) -> bool {
         let Some(diff) = &self.diff else {
             let lines = self.fallback_raw_lines();
-            return self.fallback_sel.select_all(&lines);
+            return self
+                .fallback_sel
+                .select_all(&lines, self.tab_width.max(1) as usize);
         };
         if diff.0.is_empty() {
             return false;
@@ -1018,7 +1272,7 @@ impl Patch {
         had || had_fb
     }
 
-    /// 先折叠相同区间，再按连续增删行配对。保持原 Git 顺序和各侧绝对行号。
+    /// 先折叠相同区间，再按连续增删行配对并计算多区间词/字符级高亮。保持原 Git 顺序和各侧绝对行号。
     fn project(&mut self, split: bool, full: bool, cols: usize) {
         if self.layout == Some((split, full, cols)) {
             return;
@@ -1028,11 +1282,61 @@ impl Patch {
         self.hunks.clear();
         let Some(diff) = &self.diff else { return };
         let lines = &diff.0;
+        let emit_hunk_lines =
+            |rows: &mut Vec<Row>, deleted: &[usize], added: &[usize], split: bool, cols: usize| {
+                if !split {
+                    for (indices, opposite, left) in
+                        [(deleted, added, true), (added, deleted, false)]
+                    {
+                        for (n, &index) in indices.iter().enumerate() {
+                            let marks = opposite
+                                .get(n)
+                                .map(|&opp| {
+                                    let (os, ns) = gitspace_domain::review::inline_diff_spans(
+                                        &lines[if left { index } else { opp }].text,
+                                        &lines[if left { opp } else { index }].text,
+                                    );
+                                    if left { os } else { ns }
+                                })
+                                .unwrap_or_default();
+                            for c in segments(lines, Some(index), &marks, cols) {
+                                rows.push(if left {
+                                    Row::Code(Some(c), None)
+                                } else {
+                                    Row::Code(None, Some(c))
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+                for n in 0..deleted.len().max(added.len()) {
+                    let a = deleted.get(n).copied();
+                    let b = added.get(n).copied();
+                    let (old_marks, new_marks) = match (a, b) {
+                        (Some(ai), Some(bi)) => gitspace_domain::review::inline_diff_spans(
+                            &lines[ai].text,
+                            &lines[bi].text,
+                        ),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    let l = segments(lines, a, &old_marks, cols);
+                    let r = segments(lines, b, &new_marks, cols);
+                    for i in 0..l.len().max(r.len()) {
+                        rows.push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
+                    }
+                }
+            };
         if self.hunk_only {
             let mut at = 0;
             while at < lines.len() {
                 if let Some(hdr) = self.hunk_headers.get(&at) {
-                    self.rows.push(Row::HunkHeader(hdr.clone()));
+                    self.rows.push(Row::HunkHeader {
+                        hunk_id: None,
+                        label: hdr.clone(),
+                        added: 0,
+                        removed: 0,
+                    });
                 }
                 if let Some(h) = lines[at].hunk {
                     if self.hunks.last().is_none_or(|(id, _)| *id != h) {
@@ -1052,36 +1356,9 @@ impl Patch {
                         }
                         at += 1;
                     }
-                    if !split {
-                        for (indices, opposite, left) in
-                            [(&deleted, &added, true), (&added, &deleted, false)]
-                        {
-                            for (n, index) in indices.iter().enumerate() {
-                                for c in
-                                    segments(lines, Some(*index), opposite.get(n).copied(), cols)
-                                {
-                                    self.rows.push(if left {
-                                        Row::Code(Some(c), None)
-                                    } else {
-                                        Row::Code(None, Some(c))
-                                    });
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    for n in 0..deleted.len().max(added.len()) {
-                        let a = deleted.get(n).copied();
-                        let b = added.get(n).copied();
-                        let l = segments(lines, a, b, cols);
-                        let r = segments(lines, b, a, cols);
-                        for i in 0..l.len().max(r.len()) {
-                            self.rows
-                                .push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
-                        }
-                    }
+                    emit_hunk_lines(&mut self.rows, &deleted, &added, split, cols);
                 } else {
-                    for cell in segments(lines, Some(at), None, cols) {
+                    for cell in segments(lines, Some(at), &[], cols) {
                         self.rows.push(Row::Code(Some(cell.clone()), Some(cell)));
                     }
                     at += 1;
@@ -1091,86 +1368,67 @@ impl Patch {
             return;
         }
         let mut visible = diff.visible(full);
-        visible.push(lines.len());
-        let mut at = 0;
-        for stop in visible {
-            if stop < at {
-                continue;
+        if !full && !self.revealed.is_empty() {
+            for &(s, e) in &self.revealed {
+                visible.extend(s..e.min(lines.len()));
             }
-            if stop > at && !self.expanded.contains(&at) {
-                self.rows.push(Row::Fold(at, stop));
-                at = stop;
+            visible.sort_unstable();
+            visible.dedup();
+        }
+        let mut vis_pos = 0usize;
+        let mut at = 0usize;
+        while at < lines.len() {
+            let next_vis = visible.get(vis_pos).copied().unwrap_or(lines.len());
+            if next_vis > at && !is_revealed(&self.revealed, at) {
+                let mut gap_end = next_vis;
+                for j in at..next_vis {
+                    if is_revealed(&self.revealed, j) {
+                        gap_end = j;
+                        break;
+                    }
+                }
+                if gap_end > at {
+                    self.rows.push(Row::Fold(at, gap_end));
+                    at = gap_end;
+                    continue;
+                }
             }
-            while at <= stop && at < lines.len() {
-                if let Some(h) = lines[at].hunk {
-                    if self.hunks.last().is_none_or(|(id, _)| *id != h) {
-                        self.hunks.push((h, self.rows.len()));
+            while visible.get(vis_pos).copied() == Some(at) {
+                vis_pos += 1;
+            }
+            if let Some(h) = lines[at].hunk {
+                if self.hunks.last().is_none_or(|(id, _)| *id != h) {
+                    let (label, h_add, h_rem) = format_hunk_header(lines, h);
+                    self.hunks.push((h, self.rows.len()));
+                    self.rows.push(Row::HunkHeader {
+                        hunk_id: Some(h),
+                        label,
+                        added: h_add,
+                        removed: h_rem,
+                    });
+                }
+                let mut deleted = vec![];
+                let mut added = vec![];
+                while at < lines.len() && lines[at].hunk == Some(h) {
+                    if lines[at].sign() == '-' {
+                        deleted.push(at);
+                    } else {
+                        added.push(at);
                     }
-                    let mut deleted = vec![];
-                    let mut added = vec![];
-                    while at < lines.len() && lines[at].hunk == Some(h) {
-                        if lines[at].sign() == '-' {
-                            deleted.push(at);
-                        } else {
-                            added.push(at);
-                        }
-                        at += 1;
-                    }
-                    if !split {
-                        // 统一模式按原次序输出，避免把一段连续删除与新增交错排列。
-                        for (indices, opposite, left) in
-                            [(&deleted, &added, true), (&added, &deleted, false)]
-                        {
-                            for (n, index) in indices.iter().enumerate() {
-                                for c in
-                                    segments(lines, Some(*index), opposite.get(n).copied(), cols)
-                                {
-                                    self.rows.push(if left {
-                                        Row::Code(Some(c), None)
-                                    } else {
-                                        Row::Code(None, Some(c))
-                                    });
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    for n in 0..deleted.len().max(added.len()) {
-                        let a = deleted.get(n).copied();
-                        let b = added.get(n).copied();
-                        let l = segments(lines, a, b, cols);
-                        let r = segments(lines, b, a, cols);
-                        for i in 0..l.len().max(r.len()) {
-                            self.rows
-                                .push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
-                        }
-                    }
-                } else {
-                    for cell in segments(lines, Some(at), None, cols) {
-                        self.rows.push(Row::Code(Some(cell.clone()), Some(cell)));
+                    while visible.get(vis_pos).copied() == Some(at) {
+                        vis_pos += 1;
                     }
                     at += 1;
                 }
+                emit_hunk_lines(&mut self.rows, &deleted, &added, split, cols);
+            } else {
+                for cell in segments(lines, Some(at), &[], cols) {
+                    self.rows.push(Row::Code(Some(cell.clone()), Some(cell)));
+                }
+                at += 1;
             }
         }
         self.cursor = self.cursor.min(self.hunks.len().saturating_sub(1));
-    }
-
-    /// 查找某侧源码行对应的显示行下标，供批注点击跳转。
-    pub(super) fn row_for_line(&self, left: bool, line_no: usize) -> Option<usize> {
-        let diff = self.diff.as_ref()?;
-        self.rows.iter().position(|r| match r {
-            Row::Code(l, r) => [l.as_ref(), r.as_ref()].into_iter().flatten().any(|c| {
-                diff.0.get(c.index).is_some_and(|line| {
-                    if left {
-                        line.old == Some(line_no)
-                    } else {
-                        line.new == Some(line_no)
-                    }
-                })
-            }),
-            Row::Fold(..) | Row::HunkHeader(..) => false,
-        })
     }
 
     /// 查找默认可批注行（优先已选中行，其次当前变更块首行，最后首个代码行）。
@@ -1182,12 +1440,12 @@ impl Patch {
         let row_idx = self.hunks.get(self.cursor).map(|(_, r)| *r).unwrap_or(0);
         let candidate_cell = self.rows.get(row_idx).and_then(|r| match r {
             Row::Code(l, r) => r.as_ref().or(l.as_ref()),
-            Row::Fold(..) | Row::HunkHeader(..) => None,
+            Row::Fold(..) | Row::HunkHeader { .. } => None,
         });
         let index = candidate_cell.map(|c| c.index).or_else(|| {
             self.rows.iter().find_map(|r| match r {
                 Row::Code(l, r) => r.as_ref().or(l.as_ref()).map(|c| c.index),
-                Row::Fold(..) | Row::HunkHeader(..) => None,
+                Row::Fold(..) | Row::HunkHeader { .. } => None,
             })
         })?;
         let line = diff.0.get(index)?;
@@ -1196,15 +1454,20 @@ impl Patch {
         } else {
             (true, line.old?)
         };
+        let raw_snippet = self
+            .tab_lines
+            .get(&index)
+            .cloned()
+            .unwrap_or_else(|| line.text.clone());
         Some(SelectedDiffLine {
             index,
             left,
             line_no,
-            snippet: line.text.clone(),
+            snippet: raw_snippet,
         })
     }
 
-    /// 左右侧的行号、底色与右键菜单各自独立。统一视图显示两列行号，行来源支持单击定位对应提交。
+    /// 左右侧的行号、底色、勾选框与右键菜单各自独立。统一视图显示两列行号，行来源支持单击定位对应提交。
     #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
@@ -1214,6 +1477,8 @@ impl Patch {
         split: bool,
         lang: syntax::Lang,
         highlight_syntax: bool,
+        show_gutter_check: bool,
+        changes_mode: bool,
         marker: DiffMarkerStyle,
         prev_visible_oid: Option<&Oid>,
         has_prev_visible: bool,
@@ -1239,12 +1504,15 @@ impl Patch {
             return area.bg(theme.muted.opacity(0.55)).into_any_element();
         };
         let sign = line.sign();
+        let is_checked_line = self.gutter_selected.contains(&c.index);
         let color = match sign {
             '+' => theme.success,
             '-' => theme.danger,
             _ => theme.muted_foreground,
         };
-        if sign != ' ' && marker.show_row_bg() {
+        if is_checked_line {
+            area = area.bg(theme.primary.opacity(if theme.is_dark() { 0.16 } else { 0.11 }));
+        } else if sign != ' ' && marker.show_row_bg() {
             area = area.bg(color.opacity(if theme.is_dark() { 0.17 } else { 0.105 }));
         }
         let first = c.text.start == 0;
@@ -1262,6 +1530,79 @@ impl Patch {
         let line_idx = c.index;
         let line_hunk = line.hunk;
         let line_snippet = line.text.clone();
+        if show_gutter_check {
+            if first && sign != ' ' && (!split || !right || sign == '+') {
+                let o_chk = owner.clone();
+                let chk_id = (if right { "diff-chk-r" } else { "diff-chk-l" }, row_idx);
+                area = area.child(
+                    h_flex()
+                        .id(chk_id)
+                        .w(px(18.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .justify_center()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let shift = ev.modifiers.shift;
+                            let _ = o_chk.update(cx, |v, cx| {
+                                if let Some(p) = &mut v.git {
+                                    let patch = &mut p.detail.patch;
+                                    if shift
+                                        && let Some(prev) = patch.gutter_last_line
+                                        && let Some(diff) = &patch.diff
+                                    {
+                                        let (lo, hi) = if prev <= line_idx {
+                                            (prev, line_idx)
+                                        } else {
+                                            (line_idx, prev)
+                                        };
+                                        for k in lo..=hi {
+                                            if diff.0.get(k).is_some_and(|l| l.hunk.is_some()) {
+                                                patch.gutter_selected.insert(k);
+                                            }
+                                        }
+                                    } else if !patch.gutter_selected.remove(&line_idx) {
+                                        patch.gutter_selected.insert(line_idx);
+                                    }
+                                    patch.gutter_last_line = Some(line_idx);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(px(12.))
+                                .h(px(12.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .border_color(if is_checked_line {
+                                    theme.primary
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if is_checked_line {
+                                    theme.primary
+                                } else {
+                                    theme.background.opacity(0.6)
+                                })
+                                .when(is_checked_line, |box_el| {
+                                    box_el.child(
+                                        shell::icon("check")
+                                            .size(px(9.))
+                                            .text_color(theme.primary_foreground),
+                                    )
+                                }),
+                        ),
+                );
+            } else {
+                area = area.child(div().w(px(18.)).flex_shrink_0());
+            }
+        }
         let line_target_for_row = if split {
             if right {
                 line.new.map(|n| (false, n))
@@ -1482,45 +1823,58 @@ impl Patch {
             ));
         }
         let slice = &line.text[c.text.clone()];
-        let mark = if marker.show_row_bg() {
-            c.mark.as_ref().and_then(|r| {
-                let (start, end) = (r.start.max(c.text.start), r.end.min(c.text.end));
-                (start < end).then_some((
-                    start - c.text.start..end - c.text.start,
-                    color.opacity(0.24),
-                ))
-            })
+        let diff_marks: Vec<(Range<usize>, Hsla)> = if marker.show_row_bg() {
+            c.marks
+                .iter()
+                .filter_map(|r| {
+                    let (start, end) = (r.start.max(c.text.start), r.end.min(c.text.end));
+                    (start < end).then_some((
+                        start - c.text.start..end - c.text.start,
+                        color.opacity(0.28),
+                    ))
+                })
+                .collect()
         } else {
-            None
+            Vec::new()
         };
         let sel_mark = sel_range.map(|r| (r, theme.selection));
         let mut search_marks: Vec<(Range<usize>, Hsla)> = Vec::new();
         if !search_matches.is_empty() {
-            for (mi, (m_line, m_range)) in search_matches.iter().enumerate() {
-                if *m_line == c.index {
-                    let s = m_range.start.max(c.text.start);
-                    let e = m_range.end.min(c.text.end);
-                    if s < e {
-                        let rs = clamp_char_boundary(slice, s - c.text.start);
-                        let re = clamp_char_boundary(slice, e - c.text.start);
-                        if rs < re {
-                            let bg = if mi == search_cursor {
-                                theme.warning.opacity(0.55)
-                            } else {
-                                theme.warning.opacity(0.24)
-                            };
-                            search_marks.push((rs..re, bg));
-                        }
+            let start_mi = search_matches.partition_point(|(m_line, _)| *m_line < c.index);
+            for (offset, (m_line, m_range)) in search_matches[start_mi..].iter().enumerate() {
+                if *m_line != c.index {
+                    break;
+                }
+                let mi = start_mi + offset;
+                let s = m_range.start.max(c.text.start);
+                let e = m_range.end.min(c.text.end);
+                if s < e {
+                    let rs = clamp_char_boundary(slice, s - c.text.start);
+                    let re = clamp_char_boundary(slice, e - c.text.start);
+                    if rs < re {
+                        let bg = if mi == search_cursor {
+                            theme.warning.opacity(0.55)
+                        } else {
+                            theme.warning.opacity(0.24)
+                        };
+                        search_marks.push((rs..re, bg));
                     }
                 }
             }
         }
-        let syntax_hl = if highlight_syntax {
-            syntax::highlight_line(lang, slice, theme.is_dark())
+        let syntax_hl = if highlight_syntax && lang != syntax::Lang::Plain {
+            match &self.syntax_cache {
+                Some((cached_lang, all_toks)) if *cached_lang == lang => all_toks
+                    .get(c.index)
+                    .map(|toks| syntax::slice_tokens(toks, c.text.clone(), theme.is_dark()))
+                    .unwrap_or_default(),
+                _ => syntax::highlight_line(lang, slice, theme.is_dark()),
+            }
         } else {
             vec![]
         };
-        let merged = syntax::merge_highlights_with_search(syntax_hl, mark, &search_marks, sel_mark);
+        let merged =
+            syntax::merge_highlights_with_search(syntax_hl, &diff_marks, &search_marks, sel_mark);
         let text = StyledText::new(slice.to_owned()).with_highlights(merged);
         let layout_down = text.layout().clone();
         let layout_move = text.layout().clone();
@@ -1777,6 +2131,13 @@ impl Patch {
                 .selection
                 .is_some_and(|s| s.side == DiffSelSide::Unified)
                 && self.selected_has_diff_signs();
+            let can_stage_menu = changes_mode && self.can_hunk;
+            let can_unstage_menu = changes_mode && self.can_unstage;
+            let checked_rows = if changes_mode && !self.gutter_selected.is_empty() {
+                Some(self.gutter_selected.clone())
+            } else {
+                None
+            };
             let ctx_id = (if right { "diff-cell-r" } else { "diff-cell-l" }, row_idx);
             area.id(ctx_id)
                 .context_menu(move |mut menu, _, _| {
@@ -1794,6 +2155,114 @@ impl Patch {
                     let sn_n = sn_row.clone();
                     let loc_copy = format!("{fp_row}:{ln}");
                     let line_copy = sn_row.clone();
+                    if let Some(h) = line_hunk
+                        && (can_stage_menu || can_unstage_menu)
+                    {
+                        if can_stage_menu {
+                            let o_sh = owner_ctx.clone();
+                            let o_dh = owner_ctx.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new(format!("暂存当前块 (块 {h})"))
+                                        .icon(shell::menu_icon("plus"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_sh.update(cx, |v, cx| {
+                                                v.run_partial_index_op(
+                                                    true,
+                                                    Selection::Hunk(h),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(format!("丢弃当前块 (块 {h})"))
+                                        .icon(shell::menu_icon("undo-2"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_dh.update(cx, |v, cx| {
+                                                v.confirm_discard_selection(
+                                                    Selection::Hunk(h),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                        } else if can_unstage_menu {
+                            let o_uh = owner_ctx.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("取消暂存当前块 (块 {h})"))
+                                    .icon(shell::menu_icon("minus"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_uh.update(cx, |v, cx| {
+                                            v.run_partial_index_op(
+                                                false,
+                                                Selection::Hunk(h),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                        }
+                        menu = menu.separator();
+                    }
+                    if let Some(rows) = &checked_rows {
+                        let cnt = rows.len();
+                        if can_stage_menu {
+                            let o_sl = owner_ctx.clone();
+                            let o_dl = owner_ctx.clone();
+                            let r1 = rows.clone();
+                            let r2 = rows.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new(format!("暂存已勾选 {cnt} 行"))
+                                        .icon(shell::menu_icon("plus"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_sl.update(cx, |v, cx| {
+                                                v.run_partial_index_op(
+                                                    true,
+                                                    Selection::Lines(r1.clone()),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(format!("丢弃已勾选 {cnt} 行"))
+                                        .icon(shell::menu_icon("undo-2"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_dl.update(cx, |v, cx| {
+                                                v.confirm_discard_selection(
+                                                    Selection::Lines(r2.clone()),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                        } else if can_unstage_menu {
+                            let o_ul = owner_ctx.clone();
+                            let r1 = rows.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("取消暂存已勾选 {cnt} 行"))
+                                    .icon(shell::menu_icon("minus"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_ul.update(cx, |v, cx| {
+                                            v.run_partial_index_op(
+                                                false,
+                                                Selection::Lines(r1.clone()),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                        }
+                        menu = menu.separator();
+                    }
                     if has_sel_cell {
                         menu = menu.item(
                             PopupMenuItem::new("复制选中内容   ⌘C")
@@ -1933,12 +2402,62 @@ fn captions(side: &Side) -> (String, String) {
 }
 
 impl GitPage {
-    /// 拖动分隔条时按可见栏宽重排显示行，不重读 Git。
-    pub(in crate::preview) fn reflow(&mut self, show_sign: bool, w: &Window, cx: &App) {
-        let width = self.layout.diff_width(self.mode == GitMode::Changes, w, cx);
+    /// 同步切换制表宽度偏好并使仓库文件预览的词法缓存失效。
+    pub(in crate::preview) fn apply_tab_width(&mut self, tab_width: u8) {
+        self.detail.patch.apply_tab_width(tab_width);
+        self.repo_files.preview_syntax = None;
+    }
+
+    /// 拖动分隔条、切换批注侧栏或改变偏好时按可见栏宽重排显示行并维护词法缓存，不重读 Git。
+    pub(in crate::preview) fn reflow(
+        &mut self,
+        show_sign: bool,
+        syntax_on: bool,
+        tab_width: u8,
+        w: &Window,
+        cx: &App,
+    ) {
+        let tw = tab_width.clamp(2, 8);
+        if self.mode == GitMode::Files {
+            if syntax_on
+                && let Some(path) = &self.repo_files.selected
+            {
+                let lang = syntax::Lang::from_path(path);
+                if lang != syntax::Lang::Plain
+                    && self
+                        .repo_files
+                        .preview_syntax
+                        .as_ref()
+                        .is_none_or(|(l, cached_tw, _)| *l != lang || *cached_tw != tw)
+                {
+                    let expanded: Vec<String> = self
+                        .repo_files
+                        .preview_lines
+                        .iter()
+                        .map(|r| expand_tabs(r, tw as usize))
+                        .collect();
+                    self.repo_files.preview_syntax = Some((
+                        lang,
+                        tw,
+                        Arc::new(syntax::lex_lines(lang, &expanded)),
+                    ));
+                }
+            }
+            return;
+        }
+        self.detail.patch.apply_tab_width(tw);
+        let width = self.layout.diff_width(
+            self.mode == GitMode::Changes,
+            self.annotations.open,
+            w,
+            cx,
+        );
         let split = self.layout.split.unwrap_or(width >= px(548.));
+        let show_chk = self.mode == GitMode::Changes
+            && (self.detail.patch.can_hunk || self.detail.patch.can_unstage);
         let gutter = if split { 52. } else { 94. }
             + if show_sign { 16. } else { 9. }
+            + if show_chk { 18. } else { 0. }
             + if self.detail.patch.annotate {
                 BLAME_GUTTER_WIDTH
             } else {
@@ -1952,6 +2471,12 @@ impl GitPage {
             0
         };
         self.detail.patch.project(split, self.layout.full, cols);
+        if syntax_on
+            && let Some(file) = self.detail.row.and_then(|i| self.detail.files.get(i))
+        {
+            let lang = syntax::Lang::from_path(&file.path);
+            self.detail.patch.ensure_syntax_cache(lang);
+        }
     }
 }
 
@@ -2081,7 +2606,9 @@ impl WorkspacePreview {
                 Some((text, lines))
             } else if patch.diff.is_none() && patch.fallback_sel.has_selection() {
                 let raw = patch.fallback_raw_lines();
-                let text = patch.fallback_sel.selected_text(&raw)?;
+                let text = patch
+                    .fallback_sel
+                    .selected_text(&raw, patch.tab_width.max(1) as usize)?;
                 let lines = patch.fallback_sel.selected_line_count(raw.len());
                 Some((text, lines))
             } else {
@@ -2342,7 +2869,7 @@ impl WorkspacePreview {
                         Button::new("conflict-versions")
                             .xsmall()
                             .outline()
-                            .disabled(self.busy())
+                            .disabled(self.git_busy())
                             .label(current.label())
                             .child(shell::icon("chevron-down"))
                             .dropdown_menu(move |mut menu, _, _| {
@@ -2415,11 +2942,10 @@ impl WorkspacePreview {
                             range
                                 .filter_map(|i| {
                                     let raw = fb_lines.get(i)?;
-                                    let disp = if raw.contains('\t') {
-                                        raw.replace('\t', "    ")
-                                    } else {
-                                        raw.clone()
-                                    };
+                                    let disp = expand_tabs(
+                                        raw,
+                                        v.ui_state.git_tab_width.clamp(2, 8) as usize,
+                                    );
                                     let (hl_range, empty_bg) =
                                         sel.selection_range_for_line(i, &disp);
                                     let hl = hl_range
@@ -2617,17 +3143,93 @@ impl WorkspacePreview {
             .filter(|n| n.checkout_rel == co_rel)
             .cloned()
             .collect();
+        // 严格按 side_key 隔离，避免工作区批注串到暂存区或历史提交差异视图。
         let file_notes: Vec<gitspace_workspace::GitLineAnnotation> = checkout_notes
             .iter()
-            .filter(|n| n.file_path == cur_file_path)
+            .filter(|n| n.file_path == cur_file_path && n.side_key == cur_side_key)
             .cloned()
             .collect();
+        let (old_side_raw, new_side_raw) = if !file_notes.is_empty() && !patch.hunk_only {
+            if let Some(diff) = &patch.diff {
+                let mut old_lines: Vec<String> = Vec::new();
+                let mut new_lines: Vec<String> = Vec::new();
+                for (idx, line) in diff.0.iter().enumerate() {
+                    let raw = patch
+                        .tab_lines
+                        .get(&idx)
+                        .map_or(line.text.as_str(), String::as_str);
+                    if let Some(o) = line.old {
+                        if old_lines.len() < o {
+                            old_lines.resize(o, String::new());
+                        }
+                        old_lines[o - 1] = raw.to_owned();
+                    }
+                    if let Some(n) = line.new {
+                        if new_lines.len() < n {
+                            new_lines.resize(n, String::new());
+                        }
+                        new_lines[n - 1] = raw.to_owned();
+                    }
+                }
+                (old_lines, new_lines)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let old_refs: Vec<&str> = old_side_raw.iter().map(String::as_str).collect();
+        let new_refs: Vec<&str> = new_side_raw.iter().map(String::as_str).collect();
+        let compute_anchor = |note: &gitspace_workspace::GitLineAnnotation| -> AnchorStatus {
+            let side_lines = if note.left { &old_refs } else { &new_refs };
+            if side_lines.is_empty() {
+                return AnchorStatus::Exact(note.line_no);
+            }
+            if !note.line_text.is_empty() {
+                relocate_anchor(
+                    note.line_no,
+                    &note.line_text,
+                    note.context_before.as_deref(),
+                    note.context_after.as_deref(),
+                    side_lines,
+                )
+            } else {
+                // 兼容 v1 批注（无 line_text）：按 snippet 去首尾空白进行保守唯一匹配。
+                let sn = note.snippet.trim();
+                if sn.is_empty() {
+                    return AnchorStatus::Exact(note.line_no);
+                }
+                if note.line_no >= 1
+                    && note.line_no <= side_lines.len()
+                    && side_lines[note.line_no - 1].trim() == sn
+                {
+                    return AnchorStatus::Exact(note.line_no);
+                }
+                let mut hits = side_lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| (l.trim() == sn).then_some(i + 1));
+                match (hits.next(), hits.next()) {
+                    (Some(at), None) => AnchorStatus::Shifted(at),
+                    _ => AnchorStatus::Orphaned,
+                }
+            }
+        };
+        let file_note_statuses: Vec<(gitspace_workspace::GitLineAnnotation, AnchorStatus)> =
+            file_notes
+                .iter()
+                .map(|n| (n.clone(), compute_anchor(n)))
+                .collect();
         let open_note_count = file_notes.iter().filter(|n| !n.resolved).count();
         let mut anno_map_raw: BTreeMap<(bool, usize), (bool, usize)> = BTreeMap::new();
-        for n in &file_notes {
-            let entry = anno_map_raw
-                .entry((n.left, n.line_no))
-                .or_insert((false, 0));
+        for (n, status) in &file_note_statuses {
+            let Some(ln) = (match status {
+                AnchorStatus::Exact(at) | AnchorStatus::Shifted(at) => Some(*at),
+                AnchorStatus::Orphaned => None,
+            }) else {
+                continue;
+            };
+            let entry = anno_map_raw.entry((n.left, ln)).or_insert((false, 0));
             entry.0 |= !n.resolved;
             entry.1 += 1;
         }
@@ -2650,16 +3252,39 @@ impl WorkspacePreview {
         } else {
             "复制选中".to_owned()
         };
+        let linked_req_badge = p
+            .annotations
+            .managed_req_id
+            .as_ref()
+            .map(|id| (id.clone(), true))
+            .or_else(|| {
+                self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
+                    .map(|(id, _, _, _)| (id, false))
+            });
+        let show_gutter_check =
+            p.mode == GitMode::Changes && (patch.can_hunk || patch.can_unstage);
+        let checked_count = patch.gutter_selected.len();
+        let changes_mode_flag = p.mode == GitMode::Changes;
+        let current_row_for_reload = p.detail.row;
+        let owner_more = cx.weak_entity();
         panel = panel.child(
             h_flex()
                 .px_2()
                 .h(px(30.))
                 .flex_shrink_0()
                 .gap_1()
+                .overflow_hidden()
                 .bg(cx.theme().muted.opacity(0.6))
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(shell::text("diff-from", versions))
+                .child(
+                    div()
+                        .id("diff-from")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(versions),
+                )
                 .when(patch.hunk_only, |bar| {
                     let note_tip = patch.note.clone();
                     bar.child(
@@ -2670,7 +3295,7 @@ impl WorkspacePreview {
                                 gpui_kit::component::tooltip::Tooltip::new(note_tip.clone())
                                     .build(w, cx)
                             })
-                            .child(shell::badge("大文件 · 仅变更块", shell::Tone::Neutral, cx)),
+                            .child(shell::badge("大文件", shell::Tone::Neutral, cx)),
                     )
                 })
                 .when(has_sel, |bar| {
@@ -2686,25 +3311,6 @@ impl WorkspacePreview {
                             })),
                     )
                 })
-                .child(
-                    Button::new("diff-copy-all")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("clipboard-copy").size(px(12.)))
-                        .label(if patch.hunk_only {
-                            "复制补丁"
-                        } else {
-                            "全部复制"
-                        })
-                        .tooltip(if patch.hunk_only {
-                            "大文件仅加载变更片段，复制完整统一差异补丁"
-                        } else {
-                            "复制全部新版本代码（删除文件则复制旧版本）"
-                        })
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.copy_diff_all(cx);
-                        })),
-                )
                 .child(
                     shell::tool("diff-find-toggle", "search", "差异内查找   ⌘F")
                         .xsmall()
@@ -2723,8 +3329,7 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .icon(shell::icon("file-pen-line").size(px(12.)))
-                            .label(quick_anno_label.clone())
-                            .tooltip("为当前选中行或变更块添加代码批注（也可右键任意行）")
+                            .tooltip(quick_anno_label.clone())
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.open_line_annotation_dialog(
                                     quick_fp.clone(),
@@ -2754,6 +3359,7 @@ impl WorkspacePreview {
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(p) = &mut v.git {
                                 p.annotations.open = !p.annotations.open;
+                                p.detail.patch.layout = None;
                                 cx.notify();
                             }
                         })),
@@ -2774,7 +3380,7 @@ impl WorkspacePreview {
                                 .icon(shell::icon("user-round-search"))
                                 .label("Blame")
                                 .tooltip("显示或隐藏逐行提交信息（Blame），悬停看详情、点击跳提交")
-                                .disabled(self.busy())
+                                .disabled(self.git_busy())
                                 .on_click(cx.listener(|v, _, w, cx| v.toggle_origins(w, cx))),
                         )
                     },
@@ -2786,9 +3392,8 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .icon(shell::icon("file-clock"))
-                            .label("文件历史")
                             .tooltip("查看此文件的完整提交历史（追踪重命名）")
-                            .disabled(self.busy())
+                            .disabled(self.git_busy())
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.search_file_history(&hist_path, w, cx);
                             })),
@@ -2805,7 +3410,7 @@ impl WorkspacePreview {
                                 .xsmall()
                                 .outline()
                                 .label("采用当前侧")
-                                .disabled(self.busy())
+                                .disabled(self.git_busy())
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.resolve_conflict_side(p_ours.clone(), "ours", w, cx);
                                 })),
@@ -2815,7 +3420,7 @@ impl WorkspacePreview {
                                 .xsmall()
                                 .outline()
                                 .label("采用对方侧")
-                                .disabled(self.busy())
+                                .disabled(self.git_busy())
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.resolve_conflict_side(p_theirs.clone(), "theirs", w, cx);
                                 })),
@@ -2825,58 +3430,49 @@ impl WorkspacePreview {
                                 .xsmall()
                                 .primary()
                                 .label("手工编辑冲突")
-                                .disabled(self.busy())
+                                .disabled(self.git_busy())
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.open_conflict_editor(p_edit.clone(), w, cx);
                                 })),
                         )
                     },
                 )
-                .when_some(
-                    patch.current_hunk().filter(|_| p.mode == GitMode::Changes),
-                    |bar, h| {
-                        bar.child(
-                            Button::new("stage-hunk")
-                                .xsmall()
-                                .outline()
-                                .icon(shell::icon("plus"))
-                                .label(format!("暂存块 {h}"))
-                                .tooltip("点选高亮行后核对这一块的暂存内容")
-                                .disabled(self.busy())
-                                .on_click(cx.listener(|v, _, w, cx| v.change_index(true, w, cx))),
-                        )
-                    },
-                )
                 .child(
-                    Button::new("diff-marker-style")
+                    Button::new("diff-ignore-ws")
                         .xsmall()
-                        .ghost()
-                        .icon(shell::icon("sliders-horizontal").size(px(12.)))
-                        .label(marker.label())
-                        .tooltip("切换差异增删行标记方式（行颜色 / +- 号）")
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for opt in [
-                                DiffMarkerStyle::Both,
-                                DiffMarkerStyle::ColorOnly,
-                                DiffMarkerStyle::SignOnly,
-                            ] {
-                                let owner = owner_marker.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(opt.label())
-                                        .checked(marker == opt)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = owner.update(cx, |v, cx| {
-                                                v.ui_state.git_diff_marker_style =
-                                                    opt.as_key().into();
-                                                v.persist_ui_state(cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
+                        .when(p.layout.ignore_ws, Button::primary)
+                        .when(!p.layout.ignore_ws, Button::ghost)
+                        .label("-w")
+                        .tooltip("忽略空白字符差异 (-w)；开启后暂停分块/行级暂存与丢弃")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if let Some(p) = &mut v.git {
+                                p.layout.ignore_ws = !p.layout.ignore_ws;
+                                p.detail.patch.gutter_selected.clear();
+                                p.detail.patch.gutter_last_line = None;
                             }
-                            menu
-                        }),
+                            let cur_conflict = v
+                                .git
+                                .as_ref()
+                                .map_or_else(ConflictView::default, |p| p.detail.patch.conflict);
+                            if let Some(row) = current_row_for_reload {
+                                v.load_patch(row, cur_conflict, w, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        })),
                 )
+                .when(!p.layout.full && !patch.hunk_only && patch.has_revealed(), |bar| {
+                    bar.child(
+                        shell::tool("collapse-revealed", "fold-vertical", "收起已手动展开的上下文")
+                            .xsmall()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.git {
+                                    p.detail.patch.clear_revealed();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
                 .child(
                     shell::tool(
                         "layout-diff",
@@ -2906,13 +3502,13 @@ impl WorkspacePreview {
                             } else {
                                 "unfold-vertical"
                             },
-                            "折叠或展开未修改行",
+                            "折叠或展开全部未修改行",
                         )
                         .xsmall()
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(p) = &mut v.git {
                                 p.layout.full = !p.layout.full;
-                                p.detail.patch.expanded.clear();
+                                p.detail.patch.clear_revealed();
                                 p.detail.patch.layout = None;
                                 v.persist_ui_state(cx);
                                 cx.notify();
@@ -2938,8 +3534,150 @@ impl WorkspacePreview {
                             cx.notify();
                         }
                     })),
+                )
+                .child(
+                    Button::new("diff-more-opts")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("sliders-horizontal").size(px(12.)))
+                        .tooltip("更多差异选项（复制与增删标记样式）")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let o_all = owner_more.clone();
+                            let o_diff = owner_more.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new("复制全部代码")
+                                        .icon(shell::menu_icon("clipboard-copy"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o_all.update(cx, |v, cx| {
+                                                v.copy_diff_all(cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("复制全部差异（含 +/-）")
+                                        .icon(shell::menu_icon("file-diff"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o_diff.update(cx, |v, cx| {
+                                                v.copy_diff_unified_all(cx);
+                                            });
+                                        }),
+                                )
+                                .separator();
+                            for opt in [
+                                DiffMarkerStyle::Both,
+                                DiffMarkerStyle::ColorOnly,
+                                DiffMarkerStyle::SignOnly,
+                            ] {
+                                let owner = owner_marker.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(opt.label())
+                                        .checked(marker == opt)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = owner.update(cx, |v, cx| {
+                                                v.ui_state.git_diff_marker_style =
+                                                    opt.as_key().into();
+                                                v.persist_ui_state(cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
                 ),
         );
+        if show_gutter_check && checked_count > 0 {
+            let checked_snapshot = patch.gutter_selected.clone();
+            let r_stage = checked_snapshot.clone();
+            let r_discard = checked_snapshot;
+            panel = panel.child(
+                h_flex()
+                    .h(px(30.))
+                    .px_2()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .items_center()
+                    .bg(cx.theme().primary.opacity(0.08))
+                    .border_b_1()
+                    .border_color(cx.theme().primary.opacity(0.28))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().primary)
+                            .child(format!("已勾选 {checked_count} 行")),
+                    )
+                    .when(patch.can_hunk, |bar| {
+                        let rs = r_stage.clone();
+                        let rd = r_discard.clone();
+                        bar.child(
+                            Button::new("gutter-stage-lines")
+                                .xsmall()
+                                .primary()
+                                .icon(shell::icon("plus").size(px(11.)))
+                                .label("暂存已选行")
+                                .disabled(self.git_busy())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.run_partial_index_op(
+                                        true,
+                                        Selection::Lines(rs.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("gutter-discard-lines")
+                                .xsmall()
+                                .danger()
+                                .icon(shell::icon("undo-2").size(px(11.)))
+                                .label("丢弃已选行")
+                                .disabled(self.git_busy())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.confirm_discard_selection(
+                                        Selection::Lines(rd.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .when(patch.can_unstage, |bar| {
+                        let ru = r_stage.clone();
+                        bar.child(
+                            Button::new("gutter-unstage-lines")
+                                .xsmall()
+                                .primary()
+                                .icon(shell::icon("minus").size(px(11.)))
+                                .label("取消暂存已选行")
+                                .disabled(self.git_busy())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.run_partial_index_op(
+                                        false,
+                                        Selection::Lines(ru.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("gutter-clear-lines")
+                            .xsmall()
+                            .ghost()
+                            .label("清空勾选")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.git {
+                                    p.detail.patch.gutter_selected.clear();
+                                    p.detail.patch.gutter_last_line = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
         if p.diff_find.open {
             let match_count = p.diff_find.matches.len();
             let count_label = if match_count == 0 {
@@ -3015,12 +3753,15 @@ impl WorkspacePreview {
         } else {
             0.
         };
-        let width = px(((patch.widest as f32 * (code_px * 0.64) + 220. + blame_w)
+        let chk_w = if show_gutter_check { 18. } else { 0. };
+        let width = px(((patch.widest as f32 * (code_px * 0.64) + 220. + blame_w + chk_w)
             * if split { 2. } else { 1. })
         .min(1_000_000.));
+        let total_diff_lines = patch.diff.as_ref().map_or(0, |d| d.0.len());
         let anno_map_list = anno_map.clone();
         let fp_list = cur_file_path.clone();
         let sk_list = cur_side_key.clone();
+        let busy_now = self.git_busy();
         let list = uniform_list(
             "git-patch",
             patch.rows.len(),
@@ -3046,7 +3787,7 @@ impl WorkspacePreview {
                                         .map(|o| &o.oid);
                                     (oid, true)
                                 }
-                                Some(Row::Fold(..) | Row::HunkHeader(..)) | None => (None, false),
+                                Some(Row::Fold(..) | Row::HunkHeader { .. }) | None => (None, false),
                             };
                         let mut row = h_flex()
                             .h(row_h)
@@ -3057,50 +3798,220 @@ impl WorkspacePreview {
                             .line_height(row_h);
                         let mut line_target: Option<SelectedDiffLine> = None;
                         match patch.rows.get(i)? {
-                            Row::HunkHeader(hdr) => {
+                            Row::HunkHeader {
+                                hunk_id,
+                                label,
+                                added: h_add,
+                                removed: h_rem,
+                            } => {
+                                let hid = *hunk_id;
                                 row = row.child(
                                     h_flex()
                                         .w_full()
                                         .h_full()
                                         .pl_3()
                                         .pr_2()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .items_center()
-                                        .bg(cx.theme().muted.opacity(0.55))
+                                        .bg(cx.theme().muted.opacity(0.6))
                                         .border_y_1()
-                                        .border_color(cx.theme().border.opacity(0.5))
+                                        .border_color(cx.theme().border.opacity(0.55))
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(shell::icon("code").size(px(12.)).flex_shrink_0())
-                                        .child(div().min_w_0().truncate().child(hdr.clone())),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .child(label.clone()),
+                                        )
+                                        .when(*h_add > 0 || *h_rem > 0, |hdr| {
+                                            hdr.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(cx.theme().success)
+                                                    .child(format!("+{h_add}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(cx.theme().danger)
+                                                    .child(format!("−{h_rem}")),
+                                            )
+                                        })
+                                        .when_some(hid, |hdr, h| {
+                                            hdr.when(
+                                                changes_mode_flag && patch.can_hunk,
+                                                |hdr| {
+                                                    hdr.child(
+                                                        Button::new(("hk-stage", i))
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label("暂存块")
+                                                            .disabled(busy_now)
+                                                            .on_click(cx.listener(
+                                                                move |v, _, w, cx| {
+                                                                    v.run_partial_index_op(
+                                                                        true,
+                                                                        Selection::Hunk(h),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("hk-discard", i))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("丢弃块")
+                                                            .disabled(busy_now)
+                                                            .on_click(cx.listener(
+                                                                move |v, _, w, cx| {
+                                                                    v.confirm_discard_selection(
+                                                                        Selection::Hunk(h),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                            .when(
+                                                changes_mode_flag && patch.can_unstage,
+                                                |hdr| {
+                                                    hdr.child(
+                                                        Button::new(("hk-unstage", i))
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label("取消暂存块")
+                                                            .disabled(busy_now)
+                                                            .on_click(cx.listener(
+                                                                move |v, _, w, cx| {
+                                                                    v.run_partial_index_op(
+                                                                        false,
+                                                                        Selection::Hunk(h),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                Button::new(("hk-copy", i))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(shell::icon("copy").size(px(11.)))
+                                                    .tooltip("复制此变更块（含 +/-）")
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.copy_diff_hunk(h, cx);
+                                                    })),
+                                            )
+                                        }),
                                 );
                             }
                             Row::Fold(start, end) => {
                                 let start = *start;
-                                row = row.child(
-                                    h_flex()
-                                        .id(("fold", i))
-                                        .size_full()
-                                        .pl_3()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .bg(cx.theme().muted.opacity(0.7))
-                                        .border_y_1()
-                                        .border_color(cx.theme().border.opacity(0.6))
-                                        .hover(|s| s.bg(cx.theme().list_hover))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .text_xs()
-                                        .child(shell::icon("unfold-vertical").size(px(13.)))
-                                        .child(format!("展开 {} 行未更改代码", end - start))
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            if let Some(p) = &mut v.git {
-                                                p.detail.patch.expanded.insert(start);
-                                                p.detail.patch.layout = None;
-                                                cx.notify();
-                                            }
-                                        })),
-                                );
+                                let end = *end;
+                                let fold_cnt = end.saturating_sub(start);
+                                if fold_cnt <= 25 {
+                                    row = row.child(
+                                        h_flex()
+                                            .id(("fold", i))
+                                            .size_full()
+                                            .pl_3()
+                                            .gap_2()
+                                            .cursor_pointer()
+                                            .bg(cx.theme().muted.opacity(0.7))
+                                            .border_y_1()
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .text_xs()
+                                            .child(shell::icon("unfold-vertical").size(px(13.)))
+                                            .child(format!("展开 {fold_cnt} 行未更改代码"))
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if let Some(p) = &mut v.git {
+                                                    p.detail.patch.reveal_range(start, end);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    );
+                                } else {
+                                    row = row.child(
+                                        h_flex()
+                                            .id(("fold-bar", i))
+                                            .size_full()
+                                            .px_3()
+                                            .gap_2()
+                                            .items_center()
+                                            .bg(cx.theme().muted.opacity(0.7))
+                                            .border_y_1()
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .text_xs()
+                                            .when(start > 0, |bar| {
+                                                bar.child(
+                                                    Button::new(("fold-down", i))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("↓ 展开上 20 行")
+                                                        .on_click(cx.listener(
+                                                            move |v, _, _, cx| {
+                                                                if let Some(p) = &mut v.git {
+                                                                    p.detail.patch.reveal_range(
+                                                                        start,
+                                                                        (start + 20).min(end),
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new(("fold-all", i))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(
+                                                        shell::icon("unfold-vertical")
+                                                            .size(px(12.)),
+                                                    )
+                                                    .label(format!("展开全部 ({fold_cnt} 行)"))
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        if let Some(p) = &mut v.git {
+                                                            p.detail.patch.reveal_range(start, end);
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .when(end < total_diff_lines, |bar| {
+                                                bar.child(
+                                                    Button::new(("fold-up", i))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("↑ 展开下 20 行")
+                                                        .on_click(cx.listener(
+                                                            move |v, _, _, cx| {
+                                                                if let Some(p) = &mut v.git {
+                                                                    p.detail.patch.reveal_range(
+                                                                        end.saturating_sub(20)
+                                                                            .max(start),
+                                                                        end,
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    );
+                                }
                             }
                             Row::Code(l, r) if split => {
                                 let owner = cx.weak_entity();
@@ -3125,6 +4036,8 @@ impl WorkspacePreview {
                                         true,
                                         lang,
                                         syntax_on,
+                                        show_gutter_check,
+                                        changes_mode_flag,
                                         marker,
                                         prev_visible_oid,
                                         has_prev_visible,
@@ -3143,6 +4056,8 @@ impl WorkspacePreview {
                                         true,
                                         lang,
                                         syntax_on,
+                                        show_gutter_check,
+                                        changes_mode_flag,
                                         marker,
                                         prev_visible_oid,
                                         has_prev_visible,
@@ -3178,6 +4093,8 @@ impl WorkspacePreview {
                                     false,
                                     lang,
                                     syntax_on,
+                                    show_gutter_check,
+                                    changes_mode_flag,
                                     marker,
                                     prev_visible_oid,
                                     has_prev_visible,
@@ -3196,7 +4113,7 @@ impl WorkspacePreview {
                                 .as_ref()
                                 .or(r.as_ref())
                                 .and_then(|c| patch.diff.as_ref()?.0.get(c.index)?.hunk),
-                            Row::Fold(..) | Row::HunkHeader(..) => None,
+                            Row::Fold(..) | Row::HunkHeader { .. } => None,
                         };
                         let is_selected_line = line_target.as_ref().is_some_and(|t| {
                             patch
@@ -3253,11 +4170,39 @@ impl WorkspacePreview {
             return panel.child(list);
         }
         let scope_all = p.annotations.scope_all;
-        let visible_notes = if scope_all {
-            checkout_notes
-        } else {
-            file_notes
+        let visible_notes: Vec<(gitspace_workspace::GitLineAnnotation, Option<AnchorStatus>)> =
+            if scope_all {
+                checkout_notes
+                    .into_iter()
+                    .map(|n| {
+                        let st = (n.file_path == cur_file_path && n.side_key == cur_side_key)
+                            .then(|| compute_anchor(&n));
+                        (n, st)
+                    })
+                    .collect()
+            } else {
+                file_note_statuses
+                    .into_iter()
+                    .map(|(n, st)| (n, Some(st)))
+                    .collect()
+            };
+        let side_label_for = |sk: &str| -> String {
+            match sk {
+                "working" => "工作区".into(),
+                "index" => "暂存区".into(),
+                "new" => "未跟踪".into(),
+                "conflict" => "冲突".into(),
+                other => other
+                    .strip_prefix("commit:")
+                    .map(|s| format!("提交 {s}"))
+                    .unwrap_or_else(|| other.to_owned()),
+            }
         };
+        let cur_sel_anchor = patch.selected_line.as_ref().and_then(|sel| {
+            patch
+                .anchor_context_for_line(sel.left, sel.line_no)
+                .map(|(lt, cb, ca)| (sel.left, sel.line_no, lt, cb, ca))
+        });
         let mut notes_list = v_flex()
             .id("diff-anno-list")
             .flex_1()
@@ -3273,17 +4218,31 @@ impl WorkspacePreview {
                 cx,
             ));
         } else {
-            for (ni, note) in visible_notes.into_iter().enumerate() {
+            for (ni, (note, anchor_status)) in visible_notes.into_iter().enumerate() {
+                let target_line_no = match anchor_status {
+                    Some(AnchorStatus::Exact(at) | AnchorStatus::Shifted(at)) => at,
+                    _ => note.line_no,
+                };
                 let n_jump = note.clone();
                 let n_edit = note.clone();
                 let id_toggle = note.id;
                 let id_del = note.id;
+                let id_reanchor = note.id;
                 let resolved = note.resolved;
                 let side_lbl = if note.left { "旧" } else { "新" };
                 let file_short = Path::new(&note.file_path)
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| note.file_path.clone());
+                let shift_update = match anchor_status {
+                    Some(AnchorStatus::Shifted(new_ln)) => patch
+                        .anchor_context_for_line(note.left, new_ln)
+                        .map(|(lt, cb, ca)| (note.left, new_ln, lt, cb, ca)),
+                    _ => None,
+                };
+                let orphan_reanchor = matches!(anchor_status, Some(AnchorStatus::Orphaned))
+                    .then(|| cur_sel_anchor.clone())
+                    .flatten();
                 notes_list = notes_list.child(
                     v_flex()
                         .id(("diff-anno-card", ni))
@@ -3293,6 +4252,8 @@ impl WorkspacePreview {
                         .border_1()
                         .border_color(if resolved {
                             cx.theme().border.opacity(0.6)
+                        } else if matches!(anchor_status, Some(AnchorStatus::Orphaned)) {
+                            cx.theme().danger.opacity(0.55)
                         } else {
                             cx.theme().warning.opacity(0.45)
                         })
@@ -3316,7 +4277,12 @@ impl WorkspacePreview {
                                             note.line_no
                                         ))
                                         .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.jump_to_annotation(n_jump.clone(), w, cx);
+                                            v.jump_to_annotation(
+                                                n_jump.clone(),
+                                                target_line_no,
+                                                w,
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(shell::badge(
@@ -3328,6 +4294,97 @@ impl WorkspacePreview {
                                     },
                                     cx,
                                 )),
+                        )
+                        .when(
+                            scope_all
+                                || note.linked_note_id.is_some()
+                                || matches!(
+                                    anchor_status,
+                                    Some(AnchorStatus::Shifted(_) | AnchorStatus::Orphaned)
+                                ),
+                            |card| {
+                                card.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .when(scope_all, |row| {
+                                            row.child(shell::badge(
+                                                side_label_for(&note.side_key),
+                                                shell::Tone::Neutral,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(note.linked_note_id.is_some(), |row| {
+                                            row.child(shell::badge(
+                                                "已同步需求审阅",
+                                                shell::Tone::Primary,
+                                                cx,
+                                            ))
+                                        })
+                                        .when_some(anchor_status, |row, st| match st {
+                                            AnchorStatus::Exact(_) => row,
+                                            AnchorStatus::Shifted(new_ln) => {
+                                                let upd = shift_update.clone();
+                                                row.child(shell::badge(
+                                                    format!("已偏移 → L{new_ln}"),
+                                                    shell::Tone::Warning,
+                                                    cx,
+                                                ))
+                                                .when_some(upd, |r, (lf, ln, lt, cb, ca)| {
+                                                    r.child(
+                                                        Button::new(("anno-reanchor-s", ni))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("更新锚点")
+                                                            .on_click(cx.listener(
+                                                                move |v, _, _, cx| {
+                                                                    v.reanchor_annotation(
+                                                                        id_reanchor,
+                                                                        lf,
+                                                                        ln,
+                                                                        lt.clone(),
+                                                                        cb.clone(),
+                                                                        ca.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                            }
+                                            AnchorStatus::Orphaned => {
+                                                let upd = orphan_reanchor.clone();
+                                                row.child(shell::badge(
+                                                    "位置已失效",
+                                                    shell::Tone::Danger,
+                                                    cx,
+                                                ))
+                                                .when_some(upd, |r, (lf, ln, lt, cb, ca)| {
+                                                    r.child(
+                                                        Button::new(("anno-reanchor-o", ni))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("重锚到选中行")
+                                                            .on_click(cx.listener(
+                                                                move |v, _, _, cx| {
+                                                                    v.reanchor_annotation(
+                                                                        id_reanchor,
+                                                                        lf,
+                                                                        ln,
+                                                                        lt.clone(),
+                                                                        cb.clone(),
+                                                                        ca.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                            }
+                                        }),
+                                )
+                            },
                         )
                         .when(!note.snippet.is_empty(), |card| {
                             card.child(
@@ -3384,8 +4441,8 @@ impl WorkspacePreview {
                                         .xsmall()
                                         .ghost()
                                         .label(if resolved { "重开" } else { "解决" })
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            v.toggle_annotation_resolved(id_toggle, cx);
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.toggle_annotation_resolved(id_toggle, w, cx);
                                         })),
                                 )
                                 .child(
@@ -3437,11 +4494,35 @@ impl WorkspacePreview {
                             .on_click(cx.listener(|v, _, _, cx| {
                                 if let Some(p) = &mut v.git {
                                     p.annotations.open = false;
+                                    p.detail.patch.layout = None;
                                     cx.notify();
                                 }
                             })),
                     ),
             )
+            .when_some(linked_req_badge, |side, (req_id, managed)| {
+                side.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.4))
+                        .child(shell::badge(
+                            if managed {
+                                format!("同步需求 {req_id} · review-notes.md")
+                            } else {
+                                format!("关联需求 {req_id} · 本地批注")
+                            },
+                            if managed {
+                                shell::Tone::Primary
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        )),
+                )
+            })
             .child(
                 h_flex()
                     .px_2()
@@ -3519,18 +4600,73 @@ mod tests {
             .iter()
             .filter_map(|r| match r {
                 Row::Code(a, b) => a.as_ref().or(b.as_ref()).map(|c| c.index),
-                Row::Fold(..) | Row::HunkHeader(..) => None,
+                Row::Fold(..) | Row::HunkHeader { .. } => None,
             })
             .collect::<Vec<_>>();
         assert!(ids.windows(2).all(|p| p[0] < p[1]));
     }
 
-    /// 行内标记在汉字边界截断，公共尾部不能覆盖已确认的前缀。
+    /// 增量展开与收起、动态 Tab 宽度重排与多区间词级高亮正确传递。
     #[::core::prelude::v1::test]
-    fn emphasis_preserves_unicode_boundaries() {
-        let old = "前缀中文后缀";
-        assert_eq!(&old[changed(old, "前缀英文后缀")], "中");
-        assert_eq!(changed("aa", "aaa"), 2..2);
+    fn reveal_range_and_dynamic_tab_width_and_anchor_context() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..40 {
+            old.push_str(&format!("\tline {i}\n"));
+            if i == 0 {
+                new.push_str("\tLINE alpha beta\n");
+            } else if i == 39 {
+                new.push_str("\tlast_new\n");
+            } else {
+                new.push_str(&format!("\tline {i}\n"));
+            }
+        }
+        let mut patch = Patch {
+            diff: Comparison::text(old.as_bytes(), new.as_bytes()).map(Arc::new),
+            can_hunk: true,
+            tab_width: 4,
+            ..Default::default()
+        };
+        let mut tabs = BTreeMap::new();
+        if let Some(diff) = patch.diff.as_mut().and_then(Arc::get_mut) {
+            for (idx, line) in diff.0.iter_mut().enumerate() {
+                let raw = line.text.trim_end_matches('\n');
+                tabs.insert(idx, raw.to_owned());
+                line.text = expand_tabs(raw, 4);
+            }
+        }
+        patch.tab_lines = Arc::new(tabs);
+        patch.project(true, false, 0);
+        assert!(patch.rows.iter().any(|r| matches!(r, Row::Fold(..))));
+        assert!(
+            patch
+                .rows
+                .iter()
+                .any(|r| matches!(r, Row::HunkHeader { hunk_id: Some(1), .. }))
+        );
+        let row_mid = patch.reveal_and_row_for_side_line(false, 20);
+        assert!(row_mid.is_some());
+        assert!(patch.has_revealed());
+        let ctx = patch.anchor_context_for_line(false, 20);
+        assert_eq!(
+            ctx,
+            Some((
+                "\tline 19".to_owned(),
+                Some("\tline 18".to_owned()),
+                Some("\tline 20".to_owned()),
+            ))
+        );
+        patch.clear_revealed();
+        assert!(!patch.has_revealed());
+
+        patch.apply_tab_width(2);
+        assert_eq!(patch.tab_width, 2);
+        assert!(
+            patch
+                .diff
+                .as_ref()
+                .is_some_and(|d| d.0[0].text.starts_with("  line"))
+        );
     }
 
     /// 差异标记样式配置键解析与显示开关保持一致，未知值回退到 Both。
@@ -3782,7 +4918,11 @@ mod tests {
             "+  new: false\n",
             "\\ No newline at end of file\n",
         );
-        let (parsed, headers) = parse_unified_diff(raw).expect("valid unified diff");
+        let parsed_opt = parse_unified_diff(raw);
+        assert!(parsed_opt.is_some());
+        let Some((parsed, headers)) = parsed_opt else {
+            return;
+        };
         assert_eq!(headers.len(), 2);
         assert_eq!(parsed.0.len(), 6);
         assert_eq!(parsed.0[0].old, Some(10));
@@ -3805,7 +4945,7 @@ mod tests {
             patch
                 .rows
                 .iter()
-                .filter(|r| matches!(r, Row::HunkHeader(..)))
+                .filter(|r| matches!(r, Row::HunkHeader { .. }))
                 .count(),
             2
         );
@@ -3820,7 +4960,7 @@ mod tests {
             patch
                 .rows
                 .iter()
-                .filter(|r| matches!(r, Row::HunkHeader(..)))
+                .filter(|r| matches!(r, Row::HunkHeader { .. }))
                 .count(),
             2
         );

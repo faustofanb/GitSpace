@@ -538,6 +538,7 @@ impl WorkspacePreview {
                         .child(format!("{mb} MB"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.ui_state.cache_budget_mb = mb;
+                            v.git_cache.set_budget_mb(mb);
                             v.persist_ui_state(cx);
                             cx.notify();
                         })),
@@ -563,6 +564,7 @@ impl WorkspacePreview {
                         .child(format!("{c} 路"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.ui_state.read_concurrency = c;
+                            v.limiter.set_max_concurrent(c);
                             v.persist_ui_state(cx);
                             cx.notify();
                         })),

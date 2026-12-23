@@ -192,7 +192,7 @@ impl WorkspacePreview {
     ) {
         use gpui_kit::component::command::{Command, CommandItem, CommandState};
         let Some(p) = &self.git else { return };
-        if self.busy() || w.has_active_dialog(cx) || (files && p.detail.files.is_empty()) {
+        if self.git_busy() || w.has_active_dialog(cx) || (files && p.detail.files.is_empty()) {
             return;
         }
         let mut choices = vec![];
@@ -360,11 +360,18 @@ impl WorkspacePreview {
         });
     }
 
-    /// 将点击时可见的文件版本和变更块交给原有预检与确认流程。
+    /// 将点击时可见的文件版本和变更块交给快速局部暂存路径或整文件核对流程。
     pub(super) fn change_index(&mut self, by_hunk: bool, w: &mut Window, cx: &mut Context<Self>) {
         use gitspace_domain::review::Selection;
         let Some(p) = &self.git else { return };
-        if p.mode != GitMode::Changes || self.busy() {
+        if p.mode != GitMode::Changes || self.git_busy() {
+            return;
+        }
+        if by_hunk {
+            let Some(id) = p.detail.patch.current_hunk() else {
+                return;
+            };
+            self.run_partial_index_op(true, Selection::Hunk(id), w, cx);
             return;
         }
         let Some(change) = p.detail.row.and_then(|i| p.detail.files.get(i)).cloned() else {
@@ -373,18 +380,12 @@ impl WorkspacePreview {
         let Some(evidence) = p.detail.patch.evidence.clone() else {
             return;
         };
-        let selection = if by_hunk {
-            let Some(id) = p.detail.patch.current_hunk() else {
-                return;
-            };
-            Selection::Hunk(id)
-        } else {
-            Selection::File
-        };
+        let selection = Selection::File;
         let h = p.snapshot.clone();
         let q = p.query.clone();
+        let co = q.checkout.clone();
         let catalog = self.session.catalog.clone();
-        self.run("核对暂存区", None, w, cx, move |db| {
+        self.run_repo_write(&co, "核对暂存区", w, cx, move |db| {
             let plan = LocalWorkspace::new(db, catalog).prepare_index(
                 h,
                 q.tips(),
@@ -397,10 +398,200 @@ impl WorkspacePreview {
         })
     }
 
+    /// 决策 3A：非破坏性 Hunk/行级暂存与取消暂存走轻量快速路径（无弹窗，保留 `Book::accepted` 与证据校验）。
+    pub(super) fn run_partial_index_op(
+        &mut self,
+        stage: bool,
+        selection: gitspace_domain::review::Selection,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gitspace_workspace::QuickIndexOp;
+        if self.git_busy() {
+            return;
+        }
+        let Some(p) = &self.git else { return };
+        if p.mode != GitMode::Changes {
+            return;
+        }
+        let Some(change) = p.detail.row.and_then(|i| p.detail.files.get(i)).cloned() else {
+            return;
+        };
+        let Some(evidence) = p.detail.patch.evidence.clone() else {
+            self.error = Some("当前差异缺少可核验指纹，请刷新后再试".into());
+            cx.notify();
+            return;
+        };
+        if (stage && !p.detail.patch.can_hunk) || (!stage && !p.detail.patch.can_unstage) {
+            return;
+        }
+        let checkout = p.query.checkout.clone();
+        let has_head = p.snapshot.oid.is_some();
+        let affected_path = change.path.clone();
+        let op = if stage {
+            QuickIndexOp::StageSelection {
+                change,
+                selection,
+                evidence,
+            }
+        } else {
+            QuickIndexOp::UnstageSelection {
+                change,
+                selection,
+                evidence,
+            }
+        };
+        let verb = if stage {
+            "正在局部暂存"
+        } else {
+            "正在局部取消暂存"
+        };
+        let catalog = self.session.catalog.clone();
+        let co_write = checkout.clone();
+        self.run_repo_write(&co_write, verb, w, cx, move |db| {
+            let res =
+                LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            Ok(Response::StatusRefreshed {
+                checkout,
+                status: res.status,
+                message: res.message,
+                affected_path: Some(affected_path),
+                was_staged: Some(stage),
+            }
+            .outcome())
+        });
+    }
+
+    /// 决策 3A：所有局部丢弃（Hunk/行级）均弹出红色 `.danger()` 影响确认弹窗并校验 `ticket`。
+    pub(super) fn confirm_discard_selection(
+        &mut self,
+        selection: gitspace_domain::review::Selection,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gitspace_domain::review::Selection;
+        if self.git_busy() {
+            return;
+        }
+        let Some(p) = &self.git else { return };
+        if p.mode != GitMode::Changes || !p.detail.patch.can_hunk {
+            return;
+        }
+        let Some(change) = p.detail.row.and_then(|i| p.detail.files.get(i)).cloned() else {
+            return;
+        };
+        let Some(evidence) = p.detail.patch.evidence.clone() else {
+            self.error = Some("当前差异缺少可核验指纹，请刷新后再试".into());
+            cx.notify();
+            return;
+        };
+        let Some((added, removed, preview)) = p.detail.patch.selection_preview(&selection) else {
+            return;
+        };
+        let scope_label = match &selection {
+            Selection::Hunk(id) => format!("变更块 {id}"),
+            Selection::Lines(rows) => format!("已勾选 {} 行", rows.len()),
+            Selection::File => "整个文件".to_owned(),
+        };
+        let file_label = change.path.display().to_string();
+        let checkout = p.query.checkout.clone();
+        let has_head = p.snapshot.oid.is_some();
+        let ticket = self.ticket;
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let o_ok = owner.clone();
+            let ch_ok = change.clone();
+            let sel_ok = selection.clone();
+            let ev_ok = evidence.clone();
+            let co_ok = checkout.clone();
+            let preview_text = preview.join("\n");
+            dialog
+                .w(px(520.))
+                .title("确认丢弃选定变更")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(format!(
+                                    "即将丢弃「{file_label}」中的{scope_label}（+{added} / −{removed}），此操作不可通过 Ctrl+Z 撤销。"
+                                )),
+                        )
+                        .when(!preview_text.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .p_2()
+                                    .rounded(px(6.))
+                                    .bg(cx.theme().muted.opacity(0.6))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(preview_text),
+                            )
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("discard-sel-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("discard-sel-confirm")
+                                .small()
+                                .danger()
+                                .label("丢弃变更")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let ch = ch_ok.clone();
+                                    let sel = sel_ok.clone();
+                                    let ev = ev_ok.clone();
+                                    let co = co_ok.clone();
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if v.ticket != ticket || v.git_busy() {
+                                            return;
+                                        }
+                                        let affected = ch.path.clone();
+                                        let catalog = v.session.catalog.clone();
+                                        let co_w = co.clone();
+                                        v.run_repo_write(&co_w, "正在丢弃选定变更", w, cx, move |db| {
+                                            let res = LocalWorkspace::new(db, catalog)
+                                                .quick_index_action(
+                                                    &co,
+                                                    has_head,
+                                                    gitspace_workspace::QuickIndexOp::DiscardSelection {
+                                                        change: ch,
+                                                        selection: sel,
+                                                        evidence: ev,
+                                                    },
+                                                )?;
+                                            Ok(Response::StatusRefreshed {
+                                                checkout: co,
+                                                status: res.status,
+                                                message: res.message,
+                                                affected_path: Some(affected),
+                                                was_staged: None,
+                                            }
+                                            .outcome())
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 通过轻量快速路径执行单文件暂存/取消暂存，并原地刷新工作区状态。
     pub(super) fn stage_file_row(&mut self, row: usize, w: &mut Window, cx: &mut Context<Self>) {
         use gitspace_workspace::QuickIndexOp;
-        if self.busy() {
+        if self.git_busy() {
             return;
         }
         let Some(p) = &self.git else { return };
@@ -428,7 +619,8 @@ impl WorkspacePreview {
         } else {
             "正在暂存"
         };
-        self.run(verb, None, w, cx, move |db| {
+        let co_write = checkout.clone();
+        self.run_repo_write(&co_write, verb, w, cx, move |db| {
             let res =
                 LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
             Ok(Response::StatusRefreshed {
@@ -450,7 +642,7 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         use gitspace_workspace::QuickIndexOp;
-        if self.busy() {
+        if self.git_busy() {
             return;
         }
         let Some(p) = &self.git else { return };
@@ -470,7 +662,8 @@ impl WorkspacePreview {
         } else {
             "正在全部取消暂存"
         };
-        self.run(verb, None, w, cx, move |db| {
+        let co_write = checkout.clone();
+        self.run_repo_write(&co_write, verb, w, cx, move |db| {
             let res =
                 LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
             Ok(Response::StatusRefreshed {
@@ -493,7 +686,7 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy() {
+        if self.git_busy() {
             return;
         }
         let Some(p) = &self.git else { return };
@@ -503,7 +696,8 @@ impl WorkspacePreview {
         let checkout = p.query.checkout.clone();
         let has_head = p.snapshot.oid.is_some();
         let catalog = self.session.catalog.clone();
-        self.run(verb, None, w, cx, move |db| {
+        let co_write = checkout.clone();
+        self.run_repo_write(&co_write, verb, w, cx, move |db| {
             let res =
                 LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
             Ok(Response::StatusRefreshed {
@@ -544,15 +738,23 @@ impl WorkspacePreview {
             change.path.display(),
             change.side
         ));
+        let tab_width = self.ui_state.git_tab_width;
         self.run_read(
-            Lane::GitFile,
+            Lane::GitCopy,
             "读取文件差异",
             dedup,
             w,
             cx,
             move |db, cancel| {
                 let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
-                let patch = Patch::read_pair(&reader, &snapshot, &change, ConflictView::default());
+                let patch = Patch::read_pair(
+                    &reader,
+                    &snapshot,
+                    &change,
+                    ConflictView::default(),
+                    false,
+                    tab_width,
+                );
                 let text = patch
                     .full_diff_text()
                     .ok_or_else(|| io::Error::other("该文件暂无可复制的文本差异"))?;
@@ -607,17 +809,26 @@ impl WorkspacePreview {
             rel_path.display()
         ));
         self.run_read(
-            Lane::GitFile,
+            Lane::GitCopy,
             "读取文件内容",
             dedup,
             w,
             cx,
             move |_, _| {
+                let root_canon = root
+                    .canonicalize()
+                    .map_err(|e| io::Error::other(format!("无法解析仓库根目录 · {e}")))?;
                 let full = root.join(&rel_path);
                 let meta = std::fs::symlink_metadata(&full)
                     .map_err(|e| io::Error::other(format!("无法访问文件 · {e}")))?;
                 if !meta.file_type().is_file() {
                     return Err(io::Error::other("目标不是普通文件，无法复制全文"));
+                }
+                let full_canon = full
+                    .canonicalize()
+                    .map_err(|e| io::Error::other(format!("无法解析文件路径 · {e}")))?;
+                if !full_canon.starts_with(&root_canon) {
+                    return Err(io::Error::other("目标文件路径超出仓库边界，已拒绝读取"));
                 }
                 if meta.len() > 2 * 1024 * 1024 {
                     return Err(io::Error::other("文件超过 2 MiB，请用外部编辑器打开复制"));
@@ -648,7 +859,7 @@ impl WorkspacePreview {
             while let Some(dir) = cur {
                 let s = dir.display().to_string();
                 if !s.is_empty() {
-                    p.repo_files.folded.remove(&s);
+                    p.repo_files.unfold_dir(&s);
                 }
                 cur = dir.parent();
             }
@@ -681,10 +892,11 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.busy() {
+        if paths.is_empty() || self.git_busy() {
             return;
         }
         let owner = cx.weak_entity();
+        let ticket = self.ticket;
         let count = paths.len();
         let title = if delete_untracked {
             format!("删除目录未跟踪文件 · {count} 个")
@@ -795,7 +1007,9 @@ impl WorkspacePreview {
                                         )
                                     };
                                     let _ = owner.update(cx, |v, cx| {
-                                        v.run_batch_index_op(op, verb, None, w, cx);
+                                        if v.ticket == ticket {
+                                            v.run_batch_index_op(op, verb, None, w, cx);
+                                        }
                                     });
                                 }),
                         ),
@@ -812,11 +1026,36 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy() {
+        if self.git_busy() {
             return;
+        }
+        if param.is_none() {
+            match action {
+                SaveStash => {
+                    self.open_stash_save_dialog(w, cx);
+                    return;
+                }
+                WorktreeAdd => {
+                    self.open_worktree_add_dialog(id, w, cx);
+                    return;
+                }
+                _ => {}
+            }
         }
         let Some(p) = &mut self.git else { return };
         p.action_modal.kind = action;
+        if !(action == Rebase && param.is_some()) {
+            p.action_modal.rebase_messages.clear();
+        }
+        if action != Push || param.is_none() {
+            p.action_modal.push_options = gitspace_domain::history::PushOptions::default();
+        }
+        if action == Push && param.is_none() && p.snapshot.status.upstream.is_none() {
+            p.action_modal.push_options.set_upstream = true;
+        }
+        if action != SaveStash {
+            p.action_modal.stash_options = gitspace_domain::history::StashOptions::default();
+        }
         p.action_modal.target = id.or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()));
         if matches!(action, CommitIndex | AmendCommit)
             && let Some(raw) = param
@@ -846,7 +1085,7 @@ impl WorkspacePreview {
 
     /// 按作用域分组，远端常用动作在同一条工具栏呈现。数量来自本机跟踪引用。
     pub(super) fn git_toolbar(&self, p: &GitPage, w: &Window, cx: &Context<Self>) -> Div {
-        let busy = self.busy();
+        let busy = self.git_busy();
         let (ahead, behind) = p.snapshot.status.ahead_behind.unwrap_or_default();
         let owner = cx.weak_entity();
         let ticket = self.ticket;
@@ -942,6 +1181,40 @@ impl WorkspacePreview {
                     .text_color(t.muted_foreground),
             );
 
+        let is_primary_checkout = p.primary();
+        let checkout_kind_badge = if is_primary_checkout {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(20.))
+                .px_1p5()
+                .gap_1()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(t.warning.opacity(0.4))
+                .bg(t.warning.opacity(0.12))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.warning)
+                .child(shell::icon("shield-alert").size(px(11.)))
+                .child("主检出")
+        } else {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(20.))
+                .px_1p5()
+                .gap_1()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(t.border.opacity(0.6))
+                .bg(t.muted.opacity(0.45))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.muted_foreground)
+                .child(shell::icon("git-fork").size(px(11.)))
+                .child("工作树")
+        };
         let mut bar = h_flex()
             .h(px(38.))
             .px_2p5()
@@ -969,15 +1242,28 @@ impl WorkspacePreview {
             })
             .child(mode_switch)
             .child(shell::divider_v(cx))
-            .child(branch_pill);
-        let worktree_items: Vec<(PathBuf, String, Option<String>, bool, bool)> = p
+            .child(branch_pill)
+            .child(checkout_kind_badge);
+        let primary_abs_path = self.session.profile.as_ref().and_then(|prof| {
+            prof.repositories
+                .iter()
+                .find(|co| co.repo == p.snapshot.checkout.repo)
+                .map(|co| prof.workspace.root.path.join(&co.relative_path))
+        });
+        let ws_root_for_term = self
+            .session
+            .profile
+            .as_ref()
+            .map(|prof| prof.workspace.root.path.clone());
+        let wt_repo_key = p.snapshot.checkout.repo.clone();
+        let worktree_items: Vec<(PathBuf, String, Option<String>, bool, bool, bool)> = p
             .snapshot
             .occupied
             .iter()
             .filter(|wt| !wt.prunable)
-            .enumerate()
-            .map(|(idx, wt)| {
-                let is_tpl = is_template_worktree_path(&wt.path);
+            .map(|wt| {
+                let is_primary_wt = primary_abs_path.as_ref().is_some_and(|abs| abs == &wt.path);
+                let is_tpl = !is_primary_wt && is_template_worktree_path(&wt.path);
                 let is_cur = self
                     .session
                     .profile
@@ -1019,7 +1305,7 @@ impl WorkspacePreview {
                         },
                     )
                 };
-                let label = if idx == 0 {
+                let label = if is_primary_wt {
                     format!("主检出 · {branch_label}")
                 } else if is_tpl {
                     format!("模板环境 · {branch_label}")
@@ -1033,13 +1319,13 @@ impl WorkspacePreview {
                         .unwrap_or("工作树");
                     format!("{dir} · {branch_label}")
                 };
-                (wt.path.clone(), label, req_tag, is_tpl, is_cur)
+                (wt.path.clone(), label, req_tag, is_tpl, is_cur, is_primary_wt)
             })
             .collect();
         let template_wt = worktree_items
             .iter()
-            .find(|(_, _, _, is_tpl, is_cur)| *is_tpl && !*is_cur)
-            .map(|(path, _, _, _, _)| path.clone());
+            .find(|(_, _, _, is_tpl, is_cur, _)| *is_tpl && !*is_cur)
+            .map(|(path, _, _, _, _, _)| path.clone());
         if !worktree_items.is_empty() {
             let owner_wt = cx.weak_entity();
             let wt_count = worktree_items.len();
@@ -1055,17 +1341,6 @@ impl WorkspacePreview {
                         .map(|co| co.relative_path.display().to_string())
                 })
                 .unwrap_or_else(|| p.snapshot.checkout.relative_path.display().to_string());
-            let wt_primary_co = self
-                .session
-                .profile
-                .as_ref()
-                .and_then(|prof| {
-                    prof.repositories
-                        .iter()
-                        .find(|co| co.repo == p.snapshot.checkout.repo)
-                        .cloned()
-                })
-                .unwrap_or_else(|| p.snapshot.checkout.clone());
             bar = bar.child(
                 Button::new("git-wt-dropdown")
                     .xsmall()
@@ -1076,23 +1351,22 @@ impl WorkspacePreview {
                     .child(shell::icon("chevron-down").size(px(10.)))
                     .tooltip("快速跳转主检出、本地模板环境或需求关联工作树")
                     .dropdown_menu(move |mut menu, _, _| {
-                        let primary_item = wt_menu_items.first();
+                        let primary_item = wt_menu_items
+                            .iter()
+                            .find(|(_, _, _, _, _, is_pri)| *is_pri);
                         let templates: Vec<_> = wt_menu_items
                             .iter()
-                            .skip(1)
-                            .filter(|(_, _, _, is_tpl, _)| *is_tpl)
+                            .filter(|(_, _, _, is_tpl, _, is_pri)| !*is_pri && *is_tpl)
                             .collect();
                         let req_wts: Vec<_> = wt_menu_items
                             .iter()
-                            .skip(1)
-                            .filter(|(_, _, req, is_tpl, _)| !*is_tpl && req.is_some())
+                            .filter(|(_, _, req, is_tpl, _, is_pri)| !*is_pri && !*is_tpl && req.is_some())
                             .collect();
                         let other_wts: Vec<_> = wt_menu_items
                             .iter()
-                            .skip(1)
-                            .filter(|(_, _, req, is_tpl, _)| !*is_tpl && req.is_none())
+                            .filter(|(_, _, req, is_tpl, _, is_pri)| !*is_pri && !*is_tpl && req.is_none())
                             .collect();
-                        if let Some((path, label, _, _, is_cur)) = primary_item {
+                        if let Some((path, label, _, _, is_cur, _)) = primary_item {
                             let o = owner_wt.clone();
                             let p_open = path.clone();
                             menu = menu.label("主检出").item(
@@ -1108,7 +1382,7 @@ impl WorkspacePreview {
                         }
                         if !templates.is_empty() {
                             menu = menu.separator().label("模板工作树（本地开发）");
-                            for (path, label, _, _, is_cur) in templates {
+                            for (path, label, _, _, is_cur, _) in templates {
                                 let o_git = owner_wt.clone();
                                 let p_git = path.clone();
                                 let o_ops = owner_wt.clone();
@@ -1116,7 +1390,8 @@ impl WorkspacePreview {
                                 let o_term = owner_wt.clone();
                                 let p_term = path.clone();
                                 let rel_ops = wt_primary_rel.clone();
-                                let co_term = wt_primary_co.clone();
+                                let ws_root_term = ws_root_for_term.clone();
+                                let repo_key_term = wt_repo_key.clone();
                                 menu = menu
                                     .item(
                                         PopupMenuItem::new(label.clone())
@@ -1147,13 +1422,35 @@ impl WorkspacePreview {
                                             .icon(shell::menu_icon("square-terminal"))
                                             .on_click(move |_, w, cx| {
                                                 let _ = o_term.update(cx, |v, cx| {
-                                                    let id = v.start_terminal_session(
-                                                        co_term.clone(),
-                                                        p_term.clone(),
-                                                        w,
-                                                        cx,
-                                                    );
-                                                    v.focus_bg_run(id, w, cx);
+                                                    let resolved_co = ws_root_term
+                                                        .as_ref()
+                                                        .and_then(|root| {
+                                                            let rel = p_term
+                                                                .strip_prefix(root)
+                                                                .ok()
+                                                                .map(PathBuf::from)?;
+                                                            let git_dir = gitspace_workspace::resolve_git_dir(&p_term).ok()?;
+                                                            Some(CheckoutIdentity {
+                                                                repo: repo_key_term.clone(),
+                                                                relative_path: rel,
+                                                                git_dir,
+                                                            })
+                                                        });
+                                                    match resolved_co {
+                                                        Some(co_term) => {
+                                                            let id = v.start_terminal_session(
+                                                                co_term,
+                                                                p_term.clone(),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                            v.focus_bg_run(id, w, cx);
+                                                        }
+                                                        None => {
+                                                            v.error = Some("无法解析模板工作树 Git 控制目录，已拒绝绑定错误检出。".into());
+                                                            cx.notify();
+                                                        }
+                                                    }
                                                 });
                                             }),
                                     );
@@ -1161,7 +1458,7 @@ impl WorkspacePreview {
                         }
                         if !req_wts.is_empty() {
                             menu = menu.separator().label("需求关联工作树");
-                            for (path, label, _, _, is_cur) in req_wts {
+                            for (path, label, _, _, is_cur, _) in req_wts {
                                 let o = owner_wt.clone();
                                 let p_open = path.clone();
                                 menu = menu.item(
@@ -1178,7 +1475,7 @@ impl WorkspacePreview {
                         }
                         if !other_wts.is_empty() {
                             menu = menu.separator().label("其他工作树");
-                            for (path, label, _, _, is_cur) in other_wts {
+                            for (path, label, _, _, is_cur, _) in other_wts {
                                 let o = owner_wt.clone();
                                 let p_open = path.clone();
                                 menu = menu.item(
@@ -1258,9 +1555,9 @@ impl WorkspacePreview {
                     .icon(shell::icon("folder-git-2").size(px(12.)))
                     .label("主仓")
                     .tooltip(if self.ui_state.git_reuse_tab {
-                        "切回该仓已打开的主检出页签（未打开则新建）"
+                        "切回该仓已打开的主检出页签并保留状态（未打开则新建）"
                     } else {
-                        "新开该仓主检出页签"
+                        "重置筛选与滚动重新打开该仓主检出页签"
                     })
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let q = v.query_for_checkout(primary.clone());
@@ -1348,7 +1645,7 @@ impl WorkspacePreview {
                 .changes
                 .iter()
                 .any(|c| c.side == Side::Conflict);
-            (op, has_conflict)
+            (op, has_conflict, p.snapshot.status.operation_external)
         });
         git_group = git_group.child(
             Button::new("git-actions")
@@ -1359,9 +1656,11 @@ impl WorkspacePreview {
                 .label("操作")
                 .child(shell::icon("chevron-down").size(px(11.)))
                 .dropdown_menu(move |mut menu, _, _| {
-                    if let Some((op, has_conflict)) = &active_op_menu {
+                    if let Some((op, has_conflict, op_external)) = &active_op_menu {
                         let caps = gitspace_workspace::operation_capabilities(op);
-                        if caps.can_continue || caps.can_skip || caps.can_abort || caps.can_quit {
+                        if *op_external {
+                            menu = menu.label(format!("外部占用 · {op}（仅提示不接管）"));
+                        } else if caps.can_continue || caps.can_skip || caps.can_abort || caps.can_quit {
                             menu = menu.label(format!("进行中 · {op}"));
                             if caps.can_continue {
                                 let o_c = owner.clone();
@@ -1604,7 +1903,7 @@ impl WorkspacePreview {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&p.action_modal.parameter).small().disabled(self.busy())),
+                    .child(Input::new(&p.action_modal.parameter).small().disabled(self.git_busy())),
             );
         }
         bar.child(
@@ -1612,7 +1911,7 @@ impl WorkspacePreview {
                 .small()
                 .outline()
                 .label("核对影响")
-                .disabled(self.busy())
+                .disabled(self.git_busy())
                 .on_click(cx.listener(|v, _, w, cx| v.preview_action(w, cx))),
         )
         .when(p.action_modal.kind == Rebase, |b| {
@@ -1621,7 +1920,7 @@ impl WorkspacePreview {
                     .small()
                     .primary()
                     .label("可视化编排")
-                    .disabled(self.busy())
+                    .disabled(self.git_busy())
                     .on_click(cx.listener(|v, _, w, cx| v.open_rebase_editor(w, cx))),
             )
         })
@@ -1637,34 +1936,80 @@ impl WorkspacePreview {
         )
     }
 
-    /// 打开可视化交互式变基编排弹窗：支持上/下移与逐笔切换 `保留/合并/压缩/丢弃`。
+    /// 异步读取指定基线至 HEAD 的线性单父链后打开可视化交互式变基编排弹窗。
     pub(super) fn open_rebase_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
+        let co = p.query.checkout.clone();
         let Some(base) = p
-            .action_modal.target
+            .action_modal
+            .target
             .clone()
             .or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()))
         else {
             return;
         };
-        let mut items: Vec<(String, Oid, String)> = vec![];
-        for c in &p.snapshot.commits {
-            if c.oid == base {
-                break;
-            }
-            if items.len() >= 32 {
-                break;
-            }
-            items.push(("pick".into(), c.oid.clone(), c.subject.clone()));
+        let catalog = self.session.catalog.clone();
+        let dedup = Some(format!("rebase-editor:{}:{}", co.git_dir.display(), base.as_str()));
+        self.run_read(
+            Lane::GitLocate,
+            "读取线性变基提交链",
+            dedup,
+            w,
+            cx,
+            move |db, _| {
+                let commits = LocalWorkspace::new(db, catalog)
+                    .first_parent_rebase_commits(&co, &base)?;
+                Ok(Response::RebaseEditorLoaded {
+                    checkout: co,
+                    base,
+                    commits,
+                }
+                .outcome())
+            },
+        );
+    }
+
+    /// 展示可视化交互式变基编排弹窗：支持上/下移与逐笔切换 `保留/改说明/合并/压缩/丢弃`。
+    pub(super) fn show_rebase_editor_dialog(
+        &mut self,
+        checkout: CheckoutIdentity,
+        base: Oid,
+        raw_commits: Vec<(Oid, String, bool)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .git
+            .as_ref()
+            .is_some_and(|p| Self::same_checkout(&p.query.checkout, &checkout))
+        {
+            return;
         }
-        items.reverse();
-        if items.is_empty() {
-            self.error = Some("基线与当前提交之间没有可编排的本地提交。".into());
+        if raw_commits.is_empty() {
+            self.error = Some("基线与当前提交之间没有可编排的线性本地提交。".into());
             cx.notify();
             return;
         }
+        let original_oids: Vec<Oid> = raw_commits.iter().map(|(oid, _, _)| oid.clone()).collect();
+        let items: Vec<RebaseRow> = raw_commits
+            .into_iter()
+            .map(|(oid, subject, shared)| {
+                let custom_msg = cx.new(|cx| {
+                    InputState::new(w, cx)
+                        .placeholder("输入新提交说明（reword 必填，squash 留空将沿用合并说明）")
+                });
+                RebaseRow {
+                    op: "pick".into(),
+                    oid,
+                    subject,
+                    shared,
+                    custom_msg,
+                }
+            })
+            .collect();
         let state = cx.new(|_| items);
         let owner = cx.weak_entity();
+        let ticket = self.ticket;
         w.open_dialog(cx, move |dialog, _, cx| {
             let st_view = state.clone();
             let st_ok = state.clone();
@@ -1674,8 +2019,25 @@ impl WorkspacePreview {
             let base_ok = base.clone();
             let rows = st_view.read_with(cx, |list, _| list.clone());
             let row_count = rows.len();
-            let counts = count_rebase_ops(&rows);
-            let plan_check = validate_rebase_plan(&rows);
+            let checks: Vec<(String, Oid, String)> = rows
+                .iter()
+                .map(|r| {
+                    let msg = if r.op == "reword" {
+                        r.custom_msg.read(cx).value().to_string()
+                    } else {
+                        String::new()
+                    };
+                    (r.op.clone(), r.oid.clone(), msg)
+                })
+                .collect();
+            let counts = count_rebase_ops(&checks);
+            let plan_check = validate_rebase_plan(&checks);
+            let has_shared = rows.iter().any(|r| r.shared);
+            let plan_unchanged = rows.len() == original_oids.len()
+                && rows
+                    .iter()
+                    .zip(original_oids.iter())
+                    .all(|(r, orig)| r.op == "pick" && &r.oid == orig);
             let summary = h_flex()
                 .w_full()
                 .pb_2()
@@ -1688,8 +2050,8 @@ impl WorkspacePreview {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "保留 {} · 合并 {} · 压缩 {} · 丢弃 {}",
-                            counts.0, counts.1, counts.2, counts.3
+                            "保留 {} · 改说明 {} · 合并 {} · 压缩 {} · 丢弃 {}",
+                            counts.0, counts.1, counts.2, counts.3, counts.4
                         )),
                 )
                 .child(
@@ -1697,13 +2059,14 @@ impl WorkspacePreview {
                         .xsmall()
                         .outline()
                         .label("重置为保留")
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, w, cx| {
                             st_reset.update(cx, |list, cx| {
                                 for entry in list.iter_mut() {
-                                    entry.0 = "pick".into();
+                                    entry.op = "pick".into();
                                 }
                                 cx.notify();
                             });
+                            w.refresh();
                         }),
                 )
                 .child(
@@ -1712,10 +2075,10 @@ impl WorkspacePreview {
                         .outline()
                         .label("全部压缩至首笔")
                         .disabled(row_count <= 1)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, w, cx| {
                             st_fixup.update(cx, |list, cx| {
                                 for (i, entry) in list.iter_mut().enumerate() {
-                                    entry.0 = if i == 0 {
+                                    entry.op = if i == 0 {
                                         "pick".into()
                                     } else {
                                         "fixup".into()
@@ -1723,6 +2086,7 @@ impl WorkspacePreview {
                                 }
                                 cx.notify();
                             });
+                            w.refresh();
                         }),
                 );
             let warning_banner = plan_check.err().map(|msg| {
@@ -1741,89 +2105,157 @@ impl WorkspacePreview {
             let mut body = v_flex()
                 .id("rebase-body")
                 .gap_1()
-                .max_h(px(360.))
+                .max_h(px(380.))
                 .overflow_y_scroll();
-            for (idx, (op, oid, subj)) in rows.into_iter().enumerate() {
+            for (idx, row) in rows.into_iter().enumerate() {
                 let st_up = state.clone();
                 let st_dn = state.clone();
                 let st_op = state.clone();
-                let op_label = match op.as_str() {
+                let op_label = match row.op.as_str() {
+                    "reword" => "改说明",
                     "squash" => "合并",
                     "fixup" => "压缩",
                     "drop" => "丢弃",
                     _ => "保留",
                 };
+                let show_msg_input = matches!(row.op.as_str(), "reword" | "squash");
                 body = body.child(
-                    h_flex()
+                    v_flex()
                         .px_2()
                         .py_1()
-                        .gap_2()
-                        .items_center()
+                        .gap_1()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(
-                            Button::new(SharedString::from(format!("rb-op-{idx}")))
-                                .xsmall()
-                                .outline()
-                                .label(op_label)
-                                .on_click(move |_, _, cx| {
-                                    st_op.update(cx, |list, cx| {
-                                        if let Some(entry) = list.get_mut(idx) {
-                                            entry.0 = match entry.0.as_str() {
-                                                "pick" => "squash".into(),
-                                                "squash" => "fixup".into(),
-                                                "fixup" => "drop".into(),
-                                                _ => "pick".into(),
-                                            };
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(SharedString::from(format!("rb-op-{idx}")))
+                                        .xsmall()
+                                        .outline()
+                                        .label(op_label)
+                                        .on_click(move |_, w, cx| {
+                                            st_op.update(cx, |list, cx| {
+                                                if let Some(entry) = list.get_mut(idx) {
+                                                    let next_op = match entry.op.as_str() {
+                                                        "pick" => "reword",
+                                                        "reword" => "squash",
+                                                        "squash" => "fixup",
+                                                        "fixup" => "drop",
+                                                        _ => "pick",
+                                                    };
+                                                    if next_op == "reword"
+                                                        && entry
+                                                            .custom_msg
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .is_empty()
+                                                    {
+                                                        let subj = entry.subject.clone();
+                                                        entry.custom_msg.update(cx, |inp, cx| {
+                                                            inp.set_value(subj, w, cx);
+                                                        });
+                                                    } else if entry.op == "reword"
+                                                        && next_op == "squash"
+                                                        && entry
+                                                            .custom_msg
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            == entry.subject.trim()
+                                                    {
+                                                        entry.custom_msg.update(cx, |inp, cx| {
+                                                            inp.set_value(String::new(), w, cx);
+                                                        });
+                                                    }
+                                                    entry.op = next_op.into();
+                                                }
+                                                cx.notify();
+                                            });
+                                            w.refresh();
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(row.oid.short().to_owned()),
+                                )
+                                .when(row.shared, |r| {
+                                    r.child(shell::badge("已共享", shell::Tone::Warning, cx))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .child(row.subject),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("rb-up-{idx}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(shell::icon("arrow-up").size(px(12.)))
+                                        .on_click(move |_, w, cx| {
+                                            st_up.update(cx, |list, cx| {
+                                                if idx > 0 {
+                                                    list.swap(idx, idx - 1);
+                                                    cx.notify();
+                                                }
+                                            });
+                                            w.refresh();
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("rb-dn-{idx}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(shell::icon("arrow-down").size(px(12.)))
+                                        .on_click(move |_, w, cx| {
+                                            st_dn.update(cx, |list, cx| {
+                                                if idx + 1 < list.len() {
+                                                    list.swap(idx, idx + 1);
+                                                    cx.notify();
+                                                }
+                                            });
+                                            w.refresh();
+                                        }),
+                                ),
                         )
-                        .child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(oid.short().to_owned()),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().text_xs().child(subj))
-                        .child(
-                            Button::new(SharedString::from(format!("rb-up-{idx}")))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("arrow-up").size(px(12.)))
-                                .on_click(move |_, _, cx| {
-                                    st_up.update(cx, |list, cx| {
-                                        if idx > 0 {
-                                            list.swap(idx, idx - 1);
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("rb-dn-{idx}")))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("arrow-down").size(px(12.)))
-                                .on_click(move |_, _, cx| {
-                                    st_dn.update(cx, |list, cx| {
-                                        if idx + 1 < list.len() {
-                                            list.swap(idx, idx + 1);
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        ),
+                        .when(show_msg_input, |col| {
+                            col.child(Input::new(&row.custom_msg).small())
+                        }),
                 );
             }
             dialog
-                .w(px(640.))
-                .title("可视化交互式变基（从旧到新）")
+                .w(px(680.))
+                .title("可视化交互式变基（线性单父链，从旧到新）")
                 .child(summary)
+                .when(has_shared, |d| {
+                    d.child(
+                        div().mb_2().child(shell::dialog_notice(
+                            "triangle-alert",
+                            "检测到列表包含已推送或被远端/标签引用的提交，预检阶段将被安全阻断。",
+                            shell::Tone::Warning,
+                            cx,
+                        )),
+                    )
+                })
                 .when_some(warning_banner, |d, b| d.child(b))
+                .when(plan_unchanged && plan_check.is_ok() && !has_shared, |d| {
+                    d.child(
+                        div()
+                            .mb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("请至少调整一笔提交的顺序或操作类型后再生成变基计划。"),
+                    )
+                })
                 .child(body)
                 .footer(
                     DialogFooter::new()
@@ -1839,18 +2271,32 @@ impl WorkspacePreview {
                                 .small()
                                 .primary()
                                 .label("生成变基预检计划")
-                                .disabled(plan_check.is_err())
+                                .disabled(plan_check.is_err() || has_shared || plan_unchanged)
                                 .on_click(move |_, w, cx| {
-                                    let plan_str = st_ok
-                                        .read(cx)
+                                    let snapshot = st_ok.read(cx).clone();
+                                    let plan_str = snapshot
                                         .iter()
-                                        .map(|(op, id, _)| format!("{op}:{}", id.as_str()))
+                                        .map(|r| format!("{}:{}", r.op, r.oid.as_str()))
                                         .collect::<Vec<_>>()
                                         .join(",");
+                                    let mut msgs = BTreeMap::new();
+                                    for r in &snapshot {
+                                        if matches!(r.op.as_str(), "reword" | "squash") {
+                                            let val = r.custom_msg.read(cx).value().trim().to_owned();
+                                            if !val.is_empty() {
+                                                msgs.insert(r.oid.clone(), val);
+                                            }
+                                        }
+                                    }
                                     w.close_dialog(cx);
                                     let b = base_ok.clone();
                                     let _ = o_ok.update(cx, |v, cx| {
-                                        v.choose_action(Rebase, Some(b), Some(&plan_str), w, cx);
+                                        if v.ticket == ticket {
+                                            if let Some(p) = &mut v.git {
+                                                p.action_modal.rebase_messages = msgs;
+                                            }
+                                            v.choose_action(Rebase, Some(b), Some(&plan_str), w, cx);
+                                        }
                                     });
                                 }),
                         ),
@@ -1859,35 +2305,53 @@ impl WorkspacePreview {
     }
 }
 
-/// 统计交互式变基编排中 `(pick, squash, fixup, drop)` 四类操作数量。
-fn count_rebase_ops(items: &[(String, Oid, String)]) -> (usize, usize, usize, usize) {
+/// 可视化交互式变基编排中的单笔第一父链提交状态。
+#[derive(Clone)]
+struct RebaseRow {
+    op: String,
+    oid: Oid,
+    subject: String,
+    shared: bool,
+    custom_msg: Entity<InputState>,
+}
+
+/// 统计交互式变基编排中 `(pick, reword, squash, fixup, drop)` 五类操作数量。
+fn count_rebase_ops(items: &[(String, Oid, String)]) -> (usize, usize, usize, usize, usize) {
     let mut pick = 0usize;
+    let mut reword = 0usize;
     let mut squash = 0usize;
     let mut fixup = 0usize;
     let mut drop_n = 0usize;
     for (op, _, _) in items {
         match op.as_str() {
+            "reword" => reword += 1,
             "squash" => squash += 1,
             "fixup" => fixup += 1,
             "drop" => drop_n += 1,
             _ => pick += 1,
         }
     }
-    (pick, squash, fixup, drop_n)
+    (pick, reword, squash, fixup, drop_n)
 }
 
-/// 校验变基编排计划是否合法：不能全部丢弃，且首笔未丢弃提交必须为 `pick`。
+/// 校验变基编排计划是否合法：不能全部丢弃、首笔未丢弃必须为 `pick`/`reword`，且 `reword` 说明不能为空。
 fn validate_rebase_plan(
     items: &[(String, Oid, String)],
-) -> Result<(usize, usize, usize, usize), &'static str> {
+) -> Result<(usize, usize, usize, usize, usize), &'static str> {
     let counts = count_rebase_ops(items);
-    if counts.0 + counts.1 + counts.2 == 0 {
+    if counts.0 + counts.1 + counts.2 + counts.3 == 0 {
         return Err("不能丢弃全部提交，至少保留 1 笔提交");
     }
     if let Some((first_op, _, _)) = items.iter().find(|(op, _, _)| op != "drop")
         && matches!(first_op.as_str(), "squash" | "fixup")
     {
-        return Err("首笔未丢弃的提交必须为「保留」，不能设为合并或压缩");
+        return Err("首笔未丢弃的提交必须为「保留」或「改说明」，不能设为合并或压缩");
+    }
+    if items
+        .iter()
+        .any(|(op, _, msg)| op == "reword" && msg.trim().is_empty())
+    {
+        return Err("「改说明」的提交必须填写新的提交说明");
     }
     Ok(counts)
 }
@@ -1896,23 +2360,30 @@ fn validate_rebase_plan(
 mod tests {
     use super::*;
 
-    /// 验证交互式变基计划统计与非法组合拦截规则。
+    /// 验证交互式变基计划统计与非法组合拦截规则（含 `reword`）。
     #[::core::prelude::v1::test]
     fn validates_rebase_plans_and_counts() {
         let Some(id) = Oid::parse(&"a".repeat(40)) else {
             return;
         };
-        let row = |op: &str| (op.to_owned(), id.clone(), "msg".to_owned());
+        let row = |op: &str, msg: &str| (op.to_owned(), id.clone(), msg.to_owned());
         assert_eq!(
-            validate_rebase_plan(&[row("pick"), row("squash"), row("fixup"), row("drop")]),
-            Ok((1, 1, 1, 1))
+            validate_rebase_plan(&[
+                row("pick", ""),
+                row("reword", "new title"),
+                row("squash", ""),
+                row("fixup", ""),
+                row("drop", "")
+            ]),
+            Ok((1, 1, 1, 1, 1))
         );
-        assert!(validate_rebase_plan(&[row("drop"), row("drop")]).is_err());
-        assert!(validate_rebase_plan(&[row("squash"), row("pick")]).is_err());
-        assert!(validate_rebase_plan(&[row("fixup"), row("pick")]).is_err());
+        assert!(validate_rebase_plan(&[row("drop", ""), row("drop", "")]).is_err());
+        assert!(validate_rebase_plan(&[row("squash", ""), row("pick", "")]).is_err());
+        assert!(validate_rebase_plan(&[row("fixup", ""), row("pick", "")]).is_err());
+        assert!(validate_rebase_plan(&[row("reword", "   ")]).is_err());
         assert_eq!(
-            validate_rebase_plan(&[row("drop"), row("pick"), row("fixup")]),
-            Ok((1, 0, 1, 1))
+            validate_rebase_plan(&[row("drop", ""), row("reword", "renamed"), row("fixup", "")]),
+            Ok((0, 1, 0, 1, 1))
         );
     }
 }

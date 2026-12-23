@@ -3,11 +3,12 @@
 //! 收敛在此处，降低表现层对 `LocalRegistry` / `LocalWorkspace` 内部组合细节的直接耦合。
 
 use crate::{
-    ActionRecord, CheckoutOption, CicdRunRecord, CicdWorkspaceConfig, GitLineAnnotation,
-    LocalRegistry, LocalWorkspace, ParsedBashScript, RepoCommand, apply_command_origins,
-    apply_repo_command_order, assemble_repo_commands, build_commit_prompt,
-    discover_bash_deploy_scripts, invoke_ai_agent, reconcile_cicd_targets, resolve_default_agent,
-    seed_cicd_targets,
+    ActionRecord, CancelToken, CheckoutOption, CicdRunRecord, CicdWorkspaceConfig,
+    CommitPromptOptions, DiffRiskReport, GitLineAnnotation, LocalRegistry, LocalWorkspace,
+    ParsedBashScript, RepoCommand, apply_command_origins, apply_repo_command_order,
+    assemble_repo_commands, build_commit_prompt_with_options, build_risk_check_prompt,
+    discover_bash_deploy_scripts, invoke_ai_agent_streaming, merge_available_agents,
+    parse_risk_report, reconcile_cicd_targets, resolve_default_agent, seed_cicd_targets,
 };
 use gitspace_application::{Catalog, Registry};
 use gitspace_domain::{CheckoutIdentity, WorkspaceKey};
@@ -34,19 +35,72 @@ pub struct RepoOpsSnapshotEntry {
     pub detected: Vec<String>,
 }
 
+/// 按显式 Agent ID 或默认配置解析目标 AI Agent。
+fn resolve_agent_by_id_or_default(
+    cfg: &crate::AiAgentsConfig,
+    override_id: Option<&str>,
+) -> Option<crate::AiAgentProfile> {
+    if let Some(id) = override_id.filter(|s| !s.trim().is_empty())
+        && let Some(hit) = merge_available_agents(cfg).into_iter().find(|a| a.id == id)
+    {
+        return Some(hit);
+    }
+    resolve_default_agent(cfg)
+}
+
 /// 统一执行「读取 AI 配置 → 解析默认 Agent → 构建提交提示词 → 调用生成」完整流程。
 pub fn generate_ai_commit_message(
     db: &LocalRegistry,
     repo_root: &Path,
     branch: &str,
 ) -> io::Result<(String, String)> {
+    let mut noop = |_chunk: &str| {};
+    generate_ai_commit_message_streaming(
+        db,
+        repo_root,
+        branch,
+        None,
+        &CommitPromptOptions::default(),
+        None,
+        &mut noop,
+    )
+}
+
+/// 支持 Agent 覆写、提交模板、微调指令、协作取消与流式增量预览的 AI 提交说明生成门面。
+pub fn generate_ai_commit_message_streaming(
+    db: &LocalRegistry,
+    repo_root: &Path,
+    branch: &str,
+    agent_id_override: Option<&str>,
+    opts: &CommitPromptOptions,
+    cancel: Option<&CancelToken>,
+    on_chunk: &mut dyn FnMut(&str),
+) -> io::Result<(String, String)> {
     let cfg = db.load_ai_agents()?;
-    let agent = resolve_default_agent(&cfg).ok_or_else(|| {
+    let agent = resolve_agent_by_id_or_default(&cfg, agent_id_override).ok_or_else(|| {
         io::Error::other("未配置可用的 AI Agent，请前往「设置 → 第三方 AI Agent」添加或选择")
     })?;
-    let prompt = build_commit_prompt(repo_root, branch, &cfg.commit_prompt)?;
-    let generated = invoke_ai_agent(&agent, &prompt, repo_root)?;
+    let prompt = build_commit_prompt_with_options(repo_root, branch, &cfg.commit_prompt, opts, cancel)?;
+    let generated = invoke_ai_agent_streaming(&agent, &prompt, repo_root, cancel, on_chunk)?;
     Ok((agent.name, generated))
+}
+
+/// 决策 4A：显式按需执行提交前已暂存 Diff 风险自检（仅读取已脱敏暂存 Diff，绝不自动提交或推送）。
+pub fn run_pre_commit_diff_risk_check(
+    db: &LocalRegistry,
+    repo_root: &Path,
+    branch: &str,
+    agent_id_override: Option<&str>,
+    cancel: Option<&CancelToken>,
+) -> io::Result<DiffRiskReport> {
+    let cfg = db.load_ai_agents()?;
+    let agent = resolve_agent_by_id_or_default(&cfg, agent_id_override).ok_or_else(|| {
+        io::Error::other("未配置可用的 AI Agent，请前往「设置 → 第三方 AI Agent」添加或选择")
+    })?;
+    let (prompt, checked_files) = build_risk_check_prompt(repo_root, branch, cancel)?;
+    let mut noop = |_chunk: &str| {};
+    let raw = invoke_ai_agent_streaming(&agent, &prompt, repo_root, cancel, &mut noop)?;
+    Ok(parse_risk_report(agent.name, &raw, checked_files))
 }
 
 /// 统一扫描工作区全部已登记仓库的检出目录、命令装配、来源标记与持久化排序。

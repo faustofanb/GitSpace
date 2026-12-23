@@ -8,11 +8,22 @@ pub mod history;
 pub mod review;
 pub mod trees;
 pub use cancel::CancelToken;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gitspace_domain::{Head, Occupancy};
+
+/// 只读 Git 子进程默认超时时长（15 秒）。
+pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// 本地写 Git 子进程默认超时时长（60 秒）。
+pub const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 远端网络 Git 子进程默认超时时长（120 秒）。
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
+/// 单个只读查询或错误流默认采集字节上限（16 MiB）。
+const DEFAULT_MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 
 /// 通过独立仓读取的本地事实，无需访问远端或执行项目脚本。
 pub struct GitSnapshot {
@@ -37,27 +48,71 @@ pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
 
 /// 核验已注册工作树的公共目录与独立控制目录，用于安全只读打开关联工作树。
 pub fn inspect_linked(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let snapshot = inspect_checkout(root, false)?;
-    let dir = query(root, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
-    if !dir.status.success() {
-        return Err(io::Error::other("无法核对工作树控制目录，请检查仓库权限"));
+    inspect_linked_cancellable(root, None)
+}
+
+/// 可协作取消的关联工作树探查（单次 `rev-parse` 完成公共目录、控制目录与仓顶核验）。
+pub fn inspect_linked_cancellable(
+    root: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let out = query_cancellable(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+            "--show-toplevel",
+        ],
+        cancel,
+    )?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            "无法核对工作树公共目录与控制目录，请检查仓库权限",
+        ));
     }
-    let git_dir = parse_path(dir.stdout.strip_suffix(b"\n").unwrap_or(&dir.stdout))?;
-    Ok((snapshot.common_dir, git_dir))
+    let mut lines = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let (Some(common_raw), Some(git_raw), Some(top_raw), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(io::Error::other("Git 返回的工作树目录信息不完整"));
+    };
+    let common_dir = parse_path(common_raw)?;
+    let git_dir = parse_path(git_raw)?;
+    let toplevel = parse_path(top_raw)?;
+    if toplevel.canonicalize()? != root.canonicalize()? {
+        return Err(io::Error::other("目标目录不是仓库或工作树根目录"));
+    }
+    Ok((common_dir, git_dir))
 }
 
 /// 已有可信绑定时才允许选择同一 common dir 下的其他检出位置。
 pub fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapshot> {
-    let common = query(
+    inspect_checkout_cancellable(root, primary_only, None)
+}
+
+/// 可协作取消的检出完整状态探查，拒绝探测过程中发生的引用错位。
+pub fn inspect_checkout_cancellable(
+    root: &Path,
+    primary_only: bool,
+    cancel: Option<&CancelToken>,
+) -> io::Result<GitSnapshot> {
+    let common = query_cancellable(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cancel,
     )?;
     if !common.status.success() {
         return Err(io::Error::other("无法核对 Git 公共目录，请检查仓库权限"));
     }
     let common_dir = parse_path(common.stdout.strip_suffix(b"\n").unwrap_or(&common.stdout))?;
-    let head = read_head(root)?;
-    let trees = query(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let head = read_head_cancellable(root, cancel)?;
+    let trees = query_cancellable(root, &["worktree", "list", "--porcelain", "-z"], cancel)?;
     if !trees.status.success() {
         return Err(io::Error::other(
             "无法列出 Git 工作树，请核对本机 Git 版本和访问权限",
@@ -75,7 +130,7 @@ pub fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapsh
     if primary.head.as_ref() != Some(&head) {
         return Err(io::Error::other("HEAD 与主检出注册不一致，请重新扫描"));
     }
-    let names = query(
+    let names = query_cancellable(
         root,
         &[
             "config",
@@ -86,6 +141,7 @@ pub fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapsh
             "--get-regexp",
             r"^remote\..+\.url$",
         ],
+        cancel,
     )?;
     let remotes = match names.status.code() {
         Some(0) => remote_names(&names.stdout)?,
@@ -100,6 +156,72 @@ pub fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapsh
         remotes,
         occupied: registrations.into_iter().map(|(tree, _)| tree).collect(),
     })
+}
+
+/// 轻量复核读取期间 `common_dir`、`HEAD` 与提交对象未变化，避免重复执行完整 `inspect_checkout`。
+pub(crate) fn verify_checkout_unchanged(
+    root: &Path,
+    before: &GitSnapshot,
+    cancel: Option<&CancelToken>,
+) -> io::Result<bool> {
+    let out = query_cancellable(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+        cancel,
+    )?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let mut lines = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let (Some(common_raw), Some(sym_raw), None) = (lines.next(), lines.next(), lines.next()) else {
+        return Ok(false);
+    };
+    let Ok(common_dir) = parse_path(common_raw) else {
+        return Ok(false);
+    };
+    if common_dir != before.common_dir {
+        return Ok(false);
+    }
+    let Ok(sym) = std::str::from_utf8(sym_raw) else {
+        return Ok(false);
+    };
+    let is_detached = sym == "HEAD";
+    match &before.head {
+        Head::Branch(name) => {
+            if is_detached || sym.strip_prefix("refs/heads/") != Some(name.as_str()) {
+                return Ok(false);
+            }
+        }
+        Head::Detached(_) => {
+            if !is_detached {
+                return Ok(false);
+            }
+        }
+    }
+    let oid_out = query_cancellable(
+        root,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        cancel,
+    )?;
+    let current_oid = match oid_out.status.code() {
+        Some(0) => Some(parse_detached(&oid_out.stdout)?).map(|h| match h {
+            Head::Detached(v) => v,
+            Head::Branch(v) => v,
+        }),
+        Some(1) => None,
+        _ => return Ok(false),
+    };
+    Ok(current_oid == before.oid)
 }
 
 /// 从配置键提取名称。只接受 NUL 分隔的键，拒绝控制字符。
@@ -190,12 +312,21 @@ fn parse_worktrees(bytes: &[u8]) -> io::Result<Vec<(Occupancy, Option<String>)>>
 
 /// 查询已确认存在 .git 目录的候选仓。未创建首个提交时也能取得符号引用。
 pub fn read_head(root: &Path) -> io::Result<Head> {
-    let symbolic = query(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+    read_head_cancellable(root, None)
+}
+
+/// 可协作取消的 `HEAD` 读取（同时兼容未提交空仓与游离提交）。
+pub fn read_head_cancellable(root: &Path, cancel: Option<&CancelToken>) -> io::Result<Head> {
+    let symbolic = query_cancellable(root, &["symbolic-ref", "--quiet", "HEAD"], cancel)?;
     match symbolic.status.code() {
         Some(0) => parse_branch(&symbolic.stdout),
         Some(1) => {
             // symbolic-ref 的退出码 1 只表示非符号引用，仍需确认对象实际可达。
-            let detached = query(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+            let detached = query_cancellable(
+                root,
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                cancel,
+            )?;
             if !detached.status.success() {
                 return Err(io::Error::other("无法核实游离 HEAD 对象"));
             }
@@ -450,9 +581,179 @@ fn command(root: &Path, args: &[&str]) -> Command {
     git
 }
 
+/// 统一受控子进程采集入口：支持协作取消、超时中止、可选 `stdin` 独立线程写入（防 >64 KiB 管道死锁）与输出字节硬上限。
+pub(crate) fn run_child_captured(
+    mut cmd: Command,
+    name: &str,
+    max_stdout: u64,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+    stdin_bytes: Option<&[u8]>,
+) -> io::Result<Output> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Git 缺少标准输出管道"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("Git 缺少标准错误管道"))?;
+    let stdin = if stdin_bytes.is_some() {
+        child.stdin.take()
+    } else {
+        None
+    };
+
+    let holder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
+    if let Some(token) = cancel {
+        token.register(&holder);
+    }
+
+    let stdin_handle = match (stdin, stdin_bytes) {
+        (Some(mut pipe), Some(bytes)) => {
+            let owned = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&owned);
+                let _ = pipe.flush();
+            }))
+        }
+        _ => None,
+    };
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout.take(max_stdout.saturating_add(1)).read_to_end(&mut buf);
+        res.map(|_| buf)
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(DEFAULT_MAX_OUTPUT).read_to_end(&mut buf);
+        buf
+    });
+
+    let started = Instant::now();
+    let mut polls = 0u32;
+    let kill_and_join = |holder: &Arc<Mutex<Option<Child>>>| {
+        if let Some(mut c) = holder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    };
+    let exit_status = loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            kill_and_join(&holder);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
+        }
+        if started.elapsed() >= timeout {
+            kill_and_join(&holder);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Git {name} 执行超时（超过 {} 秒），已中止子进程",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        let polled = {
+            let mut guard = holder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_mut() {
+                Some(child) => child.try_wait(),
+                None => return Err(io::Error::other("Git 子进程句柄已释放")),
+            }
+        };
+        match polled {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let sleep_ms = if polls < 10 { 5 } else { 20 };
+                polls = polls.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+            Err(e) => {
+                kill_and_join(&holder);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(e);
+            }
+        }
+    };
+
+    // 显式释放 holder 内的子进程句柄，防止取消线程再次引用已回收 PID。
+    let _ = holder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let out_res = stdout_handle
+        .join()
+        .map_err(|_| io::Error::other("读取 Git 标准输出线程异常终止"))?;
+    let err_buf = stderr_handle.join().unwrap_or_default();
+
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
+    }
+    let out_buf = out_res?;
+    if out_buf.len() as u64 > max_stdout {
+        return Err(io::Error::other(format!(
+            "单次 Git 输出超过 {} MiB，请缩小查询范围",
+            (max_stdout / (1024 * 1024)).max(1)
+        )));
+    }
+    Ok(Output {
+        status: exit_status,
+        stdout: out_buf,
+        stderr: err_buf,
+    })
+}
+
+/// 可协作取消且带默认只读超时的单一进程查询入口。
+pub(crate) fn query_cancellable(
+    root: &Path,
+    args: &[&str],
+    cancel: Option<&CancelToken>,
+) -> io::Result<Output> {
+    let name = args.first().copied().unwrap_or("query");
+    run_child_captured(
+        command(root, args),
+        name,
+        DEFAULT_MAX_OUTPUT,
+        READ_TIMEOUT,
+        cancel,
+        None,
+    )
+}
+
 /// 单一进程入口。错误只显示操作说明，不透传可能含地址或私密配置的 stderr。
 fn query(root: &Path, args: &[&str]) -> io::Result<Output> {
-    command(root, args).output()
+    query_cancellable(root, args, None)
 }
 
 /// 仅剥离 Git 的行尾，不损失有效的分支层级。
@@ -836,5 +1137,92 @@ summary: (done in 4.21 seconds)
         let empty = format_git_failure("操作", status, b"   \n", b"");
         assert_eq!(empty, "操作失败（退出码 128，无附加输出）");
         assert!(!empty.contains("exit status:"));
+    }
+
+    #[test]
+    fn inspect_linked_cancellable_and_runner_timeout_cancel() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-runner-linked-{}-{nanos}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&repo)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |cwd: &Path, args: &[&str]| -> io::Result<()> {
+                let ok = Command::new("git")
+                    .current_dir(cwd)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "Tester")
+                    .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Tester")
+                    .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                    .status()?
+                    .success();
+                if !ok {
+                    return Err(io::Error::other(format!("git {args:?} failed")));
+                }
+                Ok(())
+            };
+            run_git(&repo, &["init", "-b", "main"])?;
+            let sub = repo.join("sub");
+            std::fs::create_dir_all(&sub)?;
+            std::fs::write(sub.join("a.txt"), "hi\n")?;
+            run_git(&repo, &["add", "."])?;
+            run_git(&repo, &["commit", "-m", "init"])?;
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "topic",
+                    &wt.display().to_string(),
+                    "main",
+                ],
+            )?;
+            let repo_c = repo.canonicalize()?;
+            let wt_c = wt.canonicalize()?;
+            let (p_common, p_git) = inspect_linked_cancellable(&repo_c, None)?;
+            assert_eq!(p_common.canonicalize()?, repo_c.join(".git"));
+            assert_eq!(p_git.canonicalize()?, repo_c.join(".git"));
+            let (w_common, w_git) = inspect_linked_cancellable(&wt_c, None)?;
+            assert_eq!(w_common.canonicalize()?, repo_c.join(".git"));
+            assert_ne!(w_git.canonicalize()?, repo_c.join(".git"));
+            // 子目录必须被拒绝
+            assert!(inspect_linked_cancellable(&sub.canonicalize()?, None).is_err());
+            // 已取消令牌立即返回 Interrupted
+            let cancelled = CancelToken::new();
+            cancelled.cancel();
+            assert_eq!(
+                inspect_linked_cancellable(&repo_c, Some(&cancelled))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
+            // 超时中止返回 TimedOut
+            #[cfg(unix)]
+            {
+                let mut sleep_cmd = Command::new("sleep");
+                sleep_cmd.arg("2").stdin(Stdio::null());
+                let err = run_child_captured(
+                    sleep_cmd,
+                    "sleep",
+                    1024,
+                    Duration::from_millis(50),
+                    None,
+                    None,
+                )
+                .err();
+                assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
     }
 }

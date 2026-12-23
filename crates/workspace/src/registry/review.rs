@@ -3,8 +3,9 @@
 mod notes;
 mod stage;
 use super::{LocalRegistry, read_json, read_regular, write_json};
-use crate::{LocalVault, LocalWorkspace, VaultStatus};
+use crate::{LocalVault, LocalWorkspace, VaultStatus, identity};
 use gitspace_application::{
+    Registry,
     documents::{DocumentStore, Page},
     history::HistoryReader,
     policy::Fingerprint,
@@ -12,6 +13,7 @@ use gitspace_application::{
     trees::TreePort,
 };
 use gitspace_domain::{
+    CheckoutIdentity,
     history::{Change, ConflictView, History, Oid, Side, work_path},
     trees::{Binding, Task},
 };
@@ -111,83 +113,146 @@ pub(super) fn work_stamp(root: &Path, changes: &[Change]) -> io::Result<Fingerpr
     Fingerprint::of(&stamps)
 }
 
+/// 受管需求任务树与官方文档库页面的匹配上下文。
+struct ManagedReviewContext {
+    primary_name: String,
+    binding: Binding,
+    task: Task,
+    page: Arc<Page>,
+}
+
 impl LocalWorkspace {
     /// 任务审阅和单仓差异共用原始两侧、索引及工作文件检查，行号不会依赖补丁头。
     pub fn checkout_sides(
         &self,
-        checkout: &gitspace_domain::CheckoutIdentity,
+        checkout: &CheckoutIdentity,
         head: Option<&Oid>,
         c: &Change,
     ) -> io::Result<Sides> {
         self.check_cancelled()?;
         let root = self.checkout_root(checkout)?;
         Self::check_preview_path(&root, c)?;
-        self.read_sides(checkout, head, c)
+        self.read_sides_at(&root, checkout, head, c)
     }
 
-    /// 任务审阅保留既有文件上限，单仓预览须先核对自己的未跟踪路径约束。
-    fn read_sides(
+    /// 在已核验的 `root` 上批量读取两侧内容（`cat-file --batch` 跳过 >2 MiB 大对象），尾部使用零子进程身份复核。
+    fn read_sides_at(
         &self,
+        root: &Path,
         checkout: &gitspace_domain::CheckoutIdentity,
         head: Option<&Oid>,
         c: &Change,
     ) -> io::Result<Sides> {
-        let root = self.checkout_root(checkout)?;
+        const MAX_COMPARE_BLOB: u64 = 2 * 1024 * 1024;
+        let before_git_dir = identity(&checkout.git_dir)?;
         let old = c.previous.as_ref().unwrap_or(&c.path);
-        let from = |file: &Path, oid: Option<&Oid>| -> io::Result<(Vec<u8>, bool)> {
-            match git::blob(&root, file, oid)? {
-                Some(entry) => Ok((
-                    git::content(&root, &entry)?,
-                    matches!(entry.mode.as_str(), "100644" | "100755"),
-                )),
-                None => Ok((vec![], false)),
+        let cancel = Some(&self.cancel);
+        let meta_for = |file: &Path, oid: Option<&Oid>| -> io::Result<Option<git::Blob>> {
+            git::blob_cancellable(root, file, oid, cancel)
+        };
+        let mut left_meta: Option<git::Blob> = None;
+        let mut right_meta: Option<git::Blob> = None;
+        let mut left_work: Option<(Vec<u8>, bool)> = None;
+        let mut right_work: Option<(Vec<u8>, bool)> = None;
+        match &c.side {
+            Side::New => {
+                left_work = Some((vec![], false));
+                right_work = Some(working(root, &c.path)?);
+            }
+            Side::Working => {
+                left_meta = meta_for(old, None)?;
+                right_work = Some(working(root, &c.path)?);
+            }
+            Side::Index => {
+                left_meta = match head {
+                    Some(id) => meta_for(old, Some(id))?,
+                    None => None,
+                };
+                right_meta = meta_for(&c.path, None)?;
+            }
+            Side::Commit { parent, oid } => {
+                left_meta = match parent {
+                    Some(parent) => meta_for(old, Some(parent))?,
+                    None => None,
+                };
+                right_meta = meta_for(&c.path, Some(oid))?;
+            }
+            Side::Conflict => {
+                left_work = Some((vec![], false));
+                right_work = Some(working(root, &c.path)?);
+            }
+        }
+        let mut batch_oids: Vec<&Oid> = Vec::new();
+        let left_slot = left_meta.as_ref().map(|b| {
+            let idx = batch_oids.len();
+            batch_oids.push(&b.oid);
+            idx
+        });
+        let right_slot = right_meta.as_ref().map(|b| {
+            let idx = batch_oids.len();
+            batch_oids.push(&b.oid);
+            idx
+        });
+        let batch_data = if batch_oids.is_empty() {
+            Vec::new()
+        } else {
+            git::read_blobs_batch(root, &batch_oids, MAX_COMPARE_BLOB, cancel)?
+        };
+        let unpack = |meta: Option<git::Blob>,
+                      slot: Option<usize>,
+                      work: Option<(Vec<u8>, bool)>|
+         -> (Vec<u8>, bool, bool) {
+            if let Some((bytes, normal)) = work {
+                return (bytes, normal, false);
+            }
+            match (meta, slot) {
+                (Some(b), Some(idx)) => {
+                    let normal = matches!(b.mode.as_str(), "100644" | "100755");
+                    match batch_data.get(idx).and_then(|v| v.clone()) {
+                        Some(bytes) => (bytes, normal, false),
+                        None => (vec![], false, true),
+                    }
+                }
+                _ => (vec![], false, false),
             }
         };
-        let empty = || (vec![], false);
-        let (left, right) = match &c.side {
-            Side::New => (empty(), working(&root, &c.path)?),
-            Side::Working => (from(old, None)?, working(&root, &c.path)?),
-            Side::Index => (
-                match head {
-                    Some(id) => from(old, Some(id))?,
-                    None => empty(),
-                },
-                from(&c.path, None)?,
-            ),
-            Side::Commit { parent, oid } => (
-                if let Some(parent) = parent {
-                    from(old, Some(parent))?
-                } else {
-                    empty()
-                },
-                from(&c.path, Some(oid))?,
-            ),
-            Side::Conflict => (empty(), working(&root, &c.path)?),
-        };
+        let (left_bytes, left_normal, left_oversize) = unpack(left_meta, left_slot, left_work);
+        let (right_bytes, right_normal, right_oversize) = unpack(right_meta, right_slot, right_work);
         let fallback = if c.side == Side::Conflict
-            || left.0 == right.0
-            || left.0.contains(&0)
-            || right.0.contains(&0)
+            || (!left_oversize && !right_oversize && left_bytes == right_bytes)
+            || left_bytes.contains(&0)
+            || right_bytes.contains(&0)
         {
             String::from_utf8_lossy(&self.diff(checkout, c)?)
                 .chars()
                 .take(4096)
                 .collect()
+        } else if left_oversize || right_oversize {
+            "对象超过 2 MiB · 请基于 Git 统一补丁核对".to_owned()
         } else {
             format!(
                 "原始字节 {} → {} · 文件不可安全切分时只核对整项",
-                left.0.len(),
-                right.0.len()
+                left_bytes.len(),
+                right_bytes.len()
             )
         };
-        let ordinary =
-            c.side == Side::Working && left.1 && right.1 && git::unconverted(&root, &c.path)?;
-        if self.checkout_root(checkout)? != root {
+        let ordinary = match c.side {
+            Side::Working => {
+                left_normal
+                    && right_normal
+                    && !left_oversize
+                    && !right_oversize
+                    && git::unconverted_cancellable(root, &c.path, cancel)?
+            }
+            Side::Index => left_normal && right_normal && !left_oversize && !right_oversize,
+            _ => false,
+        };
+        if root.canonicalize()? != root || identity(&checkout.git_dir)? != before_git_dir {
             return Err(io::Error::other("检出位置已变化"));
         }
         Ok(Sides {
-            left: left.0,
-            right: right.0,
+            left: left_bytes,
+            right: right_bytes,
             ordinary,
             fallback,
         })
@@ -195,23 +260,53 @@ impl LocalWorkspace {
 
     /// 只读未合并索引。切换比较侧时前后复核版本，选择任一侧都不会改写冲突文件。
     pub fn conflict_sides(&self, h: &History, c: &Change, view: ConflictView) -> io::Result<Sides> {
+        const MAX_COMPARE_BLOB: u64 = 2 * 1024 * 1024;
         self.check_cancelled()?;
         if c.side != Side::Conflict || !h.status.changes.contains(c) {
             return Err(io::Error::other("冲突文件与当前检出不符"));
         }
         let root = self.checkout_root(&h.checkout)?;
-        let entries = git::unmerged(&root, &c.path)?;
-        let read = |stage: usize| match &entries[stage - 1] {
-            Some(blob) => git::content(&root, blob),
-            None => Ok(vec![]),
-        };
+        let before_git_dir = identity(&h.checkout.git_dir)?;
+        let cancel = Some(&self.cancel);
+        let entries = git::unmerged_cancellable(&root, &c.path, cancel)?;
         let (a, b) = view.stages();
-        let left = read(a)?;
+        let mut batch_oids: Vec<&Oid> = Vec::new();
+        let slot_a = entries[a - 1].as_ref().map(|blob| {
+            let idx = batch_oids.len();
+            batch_oids.push(&blob.oid);
+            idx
+        });
+        let slot_b = b.and_then(|stage| entries[stage - 1].as_ref()).map(|blob| {
+            let idx = batch_oids.len();
+            batch_oids.push(&blob.oid);
+            idx
+        });
+        let batch_data = if batch_oids.is_empty() {
+            Vec::new()
+        } else {
+            git::read_blobs_batch(&root, &batch_oids, MAX_COMPARE_BLOB, cancel)?
+        };
+        let left = match slot_a {
+            Some(idx) => batch_data
+                .get(idx)
+                .and_then(|v| v.clone())
+                .unwrap_or_default(),
+            None => vec![],
+        };
         let right = match b {
-            Some(i) => read(i)?,
+            Some(_) => match slot_b {
+                Some(idx) => batch_data
+                    .get(idx)
+                    .and_then(|v| v.clone())
+                    .unwrap_or_default(),
+                None => vec![],
+            },
             None => working(&root, &c.path)?.0,
         };
-        if self.checkout_root(&h.checkout)? != root || git::unmerged(&root, &c.path)? != entries {
+        if root.canonicalize()? != root
+            || identity(&h.checkout.git_dir)? != before_git_dir
+            || git::unmerged_cancellable(&root, &c.path, cancel)? != entries
+        {
             return Err(io::Error::other("冲突版本已改变，请刷新"));
         }
         let describe = |stage: usize| {
@@ -233,6 +328,145 @@ impl LocalWorkspace {
             ordinary: false,
             fallback,
         })
+    }
+
+    /// 在受管需求任务树下查找当前检出对应的需求文档与主仓上下文（独立检出返回 `Ok(None)`）。
+    fn resolve_managed_review_context(
+        &self,
+        checkout: &CheckoutIdentity,
+    ) -> io::Result<Option<ManagedReviewContext>> {
+        if self.catalog.active != Some(checkout.repo.workspace) {
+            return Ok(None);
+        }
+        let entry = self.catalog.find(checkout.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let Some(primary_co) = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == checkout.repo)
+        else {
+            return Ok(None);
+        };
+        let Some(primary_name) = primary_co.relative_path.to_str().map(ToOwned::to_owned) else {
+            return Ok(None);
+        };
+        let journal = self.journal(&primary_co)?;
+        let co_git_canon = super::actions::canonical_git_dir(&checkout.git_dir);
+        let Some(binding) = journal
+            .bindings
+            .into_iter()
+            .find(|b| super::actions::canonical_git_dir(&b.checkout.git_dir) == co_git_canon)
+        else {
+            return Ok(None);
+        };
+        let Some(task) = binding.owner.clone() else {
+            return Ok(None);
+        };
+        let VaultStatus::Ready(vault) = self.registry.inspect_vault(entry)? else {
+            return Ok(None);
+        };
+        let shelf = vault.refresh(None, false)?;
+        let Some(page) = shelf.library.pages.get(&task.key.id).cloned() else {
+            return Ok(None);
+        };
+        if page.document.key != task.key {
+            return Ok(None);
+        }
+        Ok(Some(ManagedReviewContext {
+            primary_name,
+            binding,
+            task,
+            page,
+        }))
+    }
+
+    /// 若当前检出为受管需求任务树，返回需求 ID 及本轮官方 `review-notes.md` 批注列表。
+    pub fn list_checkout_review_notes(
+        &self,
+        checkout: &CheckoutIdentity,
+    ) -> io::Result<Option<(String, Vec<Note>)>> {
+        let Some(ctx) = self.resolve_managed_review_context(checkout)? else {
+            return Ok(None);
+        };
+        let all = <Self as ReviewPort>::notes(self, &ctx.page)?;
+        let scoped = all
+            .into_iter()
+            .filter(|n| n.binding == ctx.binding.receipt && n.round == ctx.task.round)
+            .collect();
+        Ok(Some((ctx.task.key.id, scoped)))
+    }
+
+    /// 在受管需求任务树内将行级批注同步写入官方 `review-notes.md`（非受管树返回 `Ok(None)`）。
+    pub fn sync_checkout_review_note(
+        &self,
+        checkout: &CheckoutIdentity,
+        change: &Change,
+        left: bool,
+        line_no: usize,
+        body: String,
+    ) -> io::Result<Option<(String, Uuid)>> {
+        let Some(ctx) = self.resolve_managed_review_context(checkout)? else {
+            return Ok(None);
+        };
+        let review = gitspace_application::review::open(
+            self,
+            ctx.page.clone(),
+            &ctx.primary_name,
+            Some(change),
+            None,
+        )?;
+        let line_idx = review
+            .lines
+            .as_ref()
+            .and_then(|cmp| {
+                cmp.0.iter().position(|line| {
+                    if left {
+                        line.old == Some(line_no)
+                    } else {
+                        line.new == Some(line_no)
+                    }
+                })
+            })
+            .ok_or_else(|| io::Error::other("目标行在当前需求审阅差异中不可定位，未同步"))?;
+        let before_ids: BTreeSet<Uuid> = <Self as ReviewPort>::notes(self, &ctx.page)?
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        gitspace_application::review::confirm(
+            self,
+            &review,
+            gitspace_application::review::Edit::Reject(line_idx, body),
+        )?;
+        let new_id = <Self as ReviewPort>::notes(self, &ctx.page)?
+            .into_iter()
+            .find(|n| !before_ids.contains(&n.id))
+            .map(|n| n.id)
+            .ok_or_else(|| io::Error::other("同步需求批注后未找到新建条目"))?;
+        Ok(Some((ctx.task.key.id, new_id)))
+    }
+
+    /// 在受管需求任务树内将关联批注标记为已核销（非受管树返回 `Ok(false)`）。
+    pub fn resolve_checkout_review_note(
+        &self,
+        checkout: &CheckoutIdentity,
+        note_id: Uuid,
+    ) -> io::Result<bool> {
+        let Some(ctx) = self.resolve_managed_review_context(checkout)? else {
+            return Ok(false);
+        };
+        let review = gitspace_application::review::open(
+            self,
+            ctx.page,
+            &ctx.primary_name,
+            None,
+            Some(note_id),
+        )?;
+        gitspace_application::review::confirm(
+            self,
+            &review,
+            gitspace_application::review::Edit::Resolve(note_id),
+        )?;
+        Ok(true)
     }
 
     /// 只对已核实的检出订阅工作目录和独立管理目录。
@@ -384,7 +618,7 @@ impl ReviewPort for LocalWorkspace {
         } else {
             None
         };
-        self.read_sides(&tree.checkout, head.as_ref(), c)
+        self.read_sides_at(&root, &tree.checkout, head.as_ref(), c)
     }
 
     /// 记录属于本仓本轮，不随索引重建删除。

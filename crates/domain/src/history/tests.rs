@@ -36,6 +36,8 @@ fn snapshot() -> Result<History, String> {
             commit: Some(id.clone()),
             upstream: None,
             symbolic: None,
+            ahead_behind: None,
+            upstream_gone: false,
         }],
         status: Status::default(),
         has_more: false,
@@ -311,5 +313,167 @@ fn lanes_preserve_distinct_branch_colors_across_merges() -> Result<(), String> {
     // 在 c_main_1 行，次分支泳道继续传递时保持 feat_color
     assert_eq!(graph[2].continuing, vec![(1, 1)]);
     assert_eq!(graph[2].continuing_colors, vec![feat_color]);
+    assert_eq!(graph[0].kind, NodeKind::Merge);
+    assert_eq!(graph[1].kind, NodeKind::Regular);
+    assert_eq!(graph[4].kind, NodeKind::Root);
+    Ok(())
+}
+
+/// 增量 `GraphState::push_commits` 分批计算应与全量 `lanes()` 完全一致。
+#[test]
+fn graph_state_incremental_matches_full_lanes() -> Result<(), String> {
+    let mk_oid = |ch: char| Oid::parse(&ch.to_string().repeat(40)).ok_or("对象");
+    let c0 = mk_oid('a')?;
+    let c1 = mk_oid('b')?;
+    let c2 = mk_oid('c')?;
+    let c3 = mk_oid('d')?;
+    let c4 = mk_oid('e')?;
+    let make = |oid: &Oid, parents: Vec<Oid>| Commit {
+        oid: oid.clone(),
+        parents,
+        subject: String::new(),
+        body: String::new(),
+        author: String::new(),
+        time: String::new(),
+    };
+    let all = vec![
+        make(&c0, vec![c1.clone(), c2.clone()]),
+        make(&c2, vec![c3.clone()]),
+        make(&c1, vec![c4.clone()]),
+        make(&c3, vec![c4.clone()]),
+        make(&c4, vec![]),
+    ];
+    let full = lanes(&all);
+    let mut state = GraphState::new();
+    let mut inc = state.push_commits(&all[..2]);
+    inc.extend(state.push_commits(&all[2..]));
+    assert_eq!(inc, full);
+    assert!(state.max_lane() >= 2);
+    Ok(())
+}
+
+/// 超过 64 条活跃并行泳道时不塌陷为空列表，超出硬上限后仅折叠新增远端泳道。
+#[test]
+fn graph_state_handles_wide_graphs_without_cliff() -> Result<(), String> {
+    let make_oid = |n: usize| -> Result<Oid, String> {
+        Oid::parse(&format!("{:040x}", n + 1)).ok_or_else(|| "对象".into())
+    };
+    let tip = make_oid(0)?;
+    let mut parents = Vec::new();
+    for i in 1..=70 {
+        parents.push(make_oid(i)?);
+    }
+    let commits = vec![
+        Commit {
+            oid: tip,
+            parents: parents.clone(),
+            subject: String::new(),
+            body: String::new(),
+            author: String::new(),
+            time: String::new(),
+        },
+        Commit {
+            oid: parents[0].clone(),
+            parents: vec![],
+            subject: String::new(),
+            body: String::new(),
+            author: String::new(),
+            time: String::new(),
+        },
+    ];
+    let graph = lanes(&commits);
+    assert_eq!(graph.len(), 2);
+    assert_eq!(graph[0].kind, NodeKind::Merge);
+    assert!(!graph[0].overflowed);
+    assert_eq!(graph[1].kind, NodeKind::Root);
+
+    // 超过 MAX_TRACKED_LANES (128) 时依然保留所有行并标记 overflowed
+    let mut huge_parents = Vec::new();
+    for i in 1..=140 {
+        huge_parents.push(make_oid(i)?);
+    }
+    let huge = vec![Commit {
+        oid: make_oid(0)?,
+        parents: huge_parents,
+        subject: String::new(),
+        body: String::new(),
+        author: String::new(),
+        time: String::new(),
+    }];
+    let huge_graph = lanes(&huge);
+    assert_eq!(huge_graph.len(), 1);
+    assert!(huge_graph[0].overflowed);
+    Ok(())
+}
+
+/// 过滤子图连接应区分直接父子（实线）与跨越隐藏提交（虚线）。
+#[test]
+fn filtered_lanes_distinguish_direct_and_skipped_links() -> Result<(), String> {
+    let mk_oid = |ch: char| Oid::parse(&ch.to_string().repeat(40)).ok_or("对象");
+    let a = mk_oid('a')?;
+    let b = mk_oid('b')?;
+    let c = mk_oid('c')?;
+    let make = |oid: &Oid, parents: Vec<Oid>| Commit {
+        oid: oid.clone(),
+        parents,
+        subject: String::new(),
+        body: String::new(),
+        author: String::new(),
+        time: String::new(),
+    };
+    let commits = vec![
+        make(&a, vec![b.clone()]),
+        make(&b, vec![c.clone()]),
+        make(&c, vec![]),
+    ];
+    let graph = lanes(&commits);
+    let skipped = filtered_lanes(&commits, &[0, 2], &graph);
+    assert_eq!(skipped.len(), 2);
+    assert!(!skipped[0].down_direct);
+    assert!(skipped[0].down_dashed);
+    assert!(skipped[1].up_dashed);
+    assert!(!skipped[1].down_dashed);
+    assert_eq!(skipped[1].kind, NodeKind::Root);
+
+    let direct = filtered_lanes(&commits, &[0, 1], &graph);
+    assert!(direct[0].down_direct);
+    assert!(!direct[0].down_dashed);
+    assert!(!direct[1].up_dashed);
+    Ok(())
+}
+
+/// 工作树路径须先去空白再校验相对路径，且泳道最大宽度须覆盖续连与新建父泳道。
+#[test]
+fn worktree_add_trims_leading_whitespace_and_max_lane_tracks_active_width() -> Result<(), String> {
+    let mk_oid = |ch: char| Oid::parse(&ch.to_string().repeat(40)).ok_or("对象");
+    let c0 = mk_oid('a')?;
+    let c1 = mk_oid('b')?;
+    let c2 = mk_oid('c')?;
+    let mut state = GraphState::new();
+    let rows = state.push_commits(&[Commit {
+        oid: c0,
+        parents: vec![c1, c2],
+        subject: String::new(),
+        body: String::new(),
+        author: String::new(),
+        time: String::new(),
+    }]);
+    assert_eq!(rows.len(), 1);
+    assert!(state.max_lane() >= 2);
+
+    let history = snapshot()?;
+    let intent = Intent {
+        action: GitAction::WorktreeAdd,
+        parameter: " /tmp/escape|feat/x".into(),
+        commit: None,
+    };
+    let reasons = blockers(&history, &intent);
+    assert!(!reasons.is_empty());
+    let dot_git = Intent {
+        action: GitAction::WorktreeAdd,
+        parameter: " .git/escape|feat/y".into(),
+        commit: None,
+    };
+    assert!(!blockers(&history, &dot_git).is_empty());
     Ok(())
 }

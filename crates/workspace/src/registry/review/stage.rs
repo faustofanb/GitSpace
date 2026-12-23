@@ -108,6 +108,32 @@ impl LocalWorkspace {
         restore: Option<Option<&Oid>>,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<Fingerprint> {
+        self.publish_index_with(checkout, check, |root, candidate| match restore {
+            Some(head) => git::unstage(root, candidate, selected, head),
+            None => git::stage(root, candidate, selected, content),
+        })
+    }
+
+    /// 在 Git 索引锁下将已暂存修改文件替换为指定的部分取消暂存字节。
+    pub(in crate::registry) fn publish_index_unstage_partial(
+        &self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+        selected: &Change,
+        partial: &[u8],
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Fingerprint> {
+        self.publish_index_with(checkout, check, |root, candidate| {
+            git::unstage_partial(root, candidate, selected, partial)
+        })
+    }
+
+    /// 持锁复制当前索引到候选临时文件、应用变更并原子交换发布。
+    fn publish_index_with(
+        &self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+        check: impl Fn() -> io::Result<()>,
+        apply: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<Fingerprint> {
         let root = self.checkout_root(checkout)?;
         let dir = &checkout.git_dir;
         let original = dir.join("index");
@@ -126,10 +152,7 @@ impl LocalWorkspace {
             git::empty_index(&root, candidate.path())?;
         }
         // Git 原子替换的是候选路径。随后按路径重开，不能读回替换前的文件描述符。
-        match restore {
-            Some(head) => git::unstage(&root, candidate.path(), selected, head)?,
-            None => git::stage(&root, candidate.path(), selected, content)?,
-        }
+        apply(&root, candidate.path())?;
         let proposed = read_regular(candidate.path(), 64 * 1024 * 1024)?;
         let entries = git::entries(&root, Some(candidate.path()))?;
         let expected =

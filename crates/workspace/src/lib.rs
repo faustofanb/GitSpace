@@ -10,9 +10,12 @@ mod registry;
 pub mod repo_ops;
 pub mod watcher;
 pub use ai_agent::{
-    AiAgentKind, AiAgentProfile, AiAgentsConfig, build_commit_prompt, default_commit_prompt,
+    AiAgentKind, AiAgentProfile, AiAgentsConfig, CommitPromptOptions, CommitTemplate,
+    DiffRiskFinding, DiffRiskReport, RiskSeverity, build_commit_prompt,
+    build_commit_prompt_with_options, build_risk_check_prompt, default_commit_prompt,
     detect_installed_cli_agents, import_agents_from_local_cli_configs, infer_cli_agent_from_path,
-    invoke_ai_agent, make_agent_id, merge_available_agents, resolve_default_agent,
+    invoke_ai_agent, invoke_ai_agent_streaming, make_agent_id, merge_available_agents,
+    parse_risk_report, resolve_default_agent,
 };
 pub use cicd::{
     BashScriptConfigSuggestion, BashScriptFlag, BashScriptRole, BashScriptRunResult,
@@ -55,7 +58,8 @@ use gitspace_domain::{
 };
 pub use gitspace_git::CancelToken;
 pub use gitspace_git::actions::{
-    OperationAction, OperationCapabilities, operation_capabilities, sequence_editor,
+    OperationAction, OperationCapabilities, commit_msg_editor, operation_capabilities,
+    resolve_git_dir, sequence_editor,
 };
 pub use gitspace_git::cicd::{
     BranchCompareReport, CommitBrief, CommitCompareItem, CommitDeployStatus,
@@ -63,7 +67,10 @@ pub use gitspace_git::cicd::{
 pub use gitspace_git::history::RepoFilePreview;
 pub use history::{CheckoutOption, ref_matches_exclusion};
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
-pub use registry::actions::{ActionPlan, ActionRecord, QuickIndexOp, QuickIndexResult};
+pub use registry::actions::{
+    ActionPlan, ActionRecord, ConflictThreeWay, MigrateWorktreeResult, QuickIndexOp,
+    QuickIndexResult,
+};
 pub use registry::documents::{
     DocumentWatch, HandoffDigest, LocalVault, RequirementArtifacts, Shelf, VaultPlan, VaultStatus,
     format_handoff_markdown, inspect_requirement_dir_artifacts,
