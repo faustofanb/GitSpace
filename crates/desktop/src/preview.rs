@@ -1023,6 +1023,9 @@ impl WorkspacePreview {
         {
             self.open_ops(window, cx);
         }
+        if reactions.refresh_ops && self.git.as_ref().is_some_and(git::GitPage::is_changes_mode) {
+            self.reload_git_quick_commands();
+        }
         if reactions.notify_view {
             cx.notify();
         }
