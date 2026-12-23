@@ -482,6 +482,7 @@ struct CachedRepo {
     repo_files_loaded: bool,
     repo_files_preview: Option<gitspace_workspace::RepoFilePreview>,
     repo_files_preview_lines: Arc<Vec<String>>,
+    quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
 }
 
 /// 仅在同一工作区的 Git 页面存活。重回页签时立即恢复完整工作与审阅上下文并异步静默核验。
@@ -1210,6 +1211,7 @@ struct GitPageInit {
     term: TermDrawerState,
     selected_req_id: Option<String>,
     annotations: AnnotationPaneState,
+    quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
 }
 
 /// 前台视图。筛选不修改图的拓扑关系。
@@ -1270,6 +1272,11 @@ pub(super) struct GitPage {
 }
 
 impl GitPage {
+    /// 判断当前是否处于「工作区变更」模式。
+    pub(super) fn is_changes_mode(&self) -> bool {
+        self.mode == GitMode::Changes
+    }
+
     /// 返回当前详情区正在展示的提交（优先快照提交，其次全仓检索或文件历史选中提交）。
     pub(super) fn active_commit(&self) -> Option<&Commit> {
         self.detail
@@ -1397,6 +1404,7 @@ impl GitPage {
             repo_files_loaded: self.repo_files.loaded,
             repo_files_preview: self.repo_files.preview,
             repo_files_preview_lines: self.repo_files.preview_lines,
+            quick_cmds: self.quick_cmds,
         });
         SavedTab {
             location,
@@ -1853,6 +1861,9 @@ impl WorkspacePreview {
             }
             PrimaryView::Git => {
                 if self.git.is_some() {
+                    if self.git.as_ref().is_some_and(|p| p.mode == GitMode::Changes) {
+                        self.refresh_changes_context(w, cx);
+                    }
                     self.focus_if_active(w, cx);
                 } else {
                     self.restore_or_pick_git(w, cx);
@@ -2505,7 +2516,7 @@ impl WorkspacePreview {
             commit_msg: init.commit_msg,
             commit_amend: init.commit_amend,
             file_history: init.file_history,
-            quick_cmds: vec![],
+            quick_cmds: init.quick_cmds,
             selected_req_id: init.selected_req_id,
             action_modal: ActionModalState::new(action_kind, parameter),
             changes,
@@ -2669,10 +2680,9 @@ impl WorkspacePreview {
     /// 切到已有缓存的仓库页签时零延迟显示，并在后台静默核验最新引用与状态。
     fn switch_git_tab(&mut self, query: Query, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = &mut self.git
-            && let Some(pos) = page
-                .inactive
-                .iter()
-                .position(|t| t.query.checkout == query.checkout && t.cached.is_some())
+            && let Some(pos) = page.inactive.iter().position(|t| {
+                Self::same_checkout(&t.query.checkout, &query.checkout) && t.cached.is_some()
+            })
         {
             let target = page.inactive.remove(pos);
             if let Some(cached) = target.cached {
@@ -2711,7 +2721,10 @@ impl WorkspacePreview {
                 if let Some(req_id) = req_of(&query.checkout) {
                     collapsed_tab_groups.remove(&req_id);
                 }
-                if !tabs.contains(&query.checkout) {
+                if !tabs
+                    .iter()
+                    .any(|co| Self::same_checkout(co, &query.checkout))
+                {
                     insert_tab_grouped(&mut tabs, query.checkout.clone(), req_of);
                 }
                 let badges = cached.badges;
@@ -2783,6 +2796,7 @@ impl WorkspacePreview {
                         },
                         selected_req_id: target.selected_req_id,
                         annotations: target.annotations,
+                        quick_cmds: cached.quick_cmds,
                     },
                     w,
                     cx,
@@ -2811,6 +2825,11 @@ impl WorkspacePreview {
                 };
                 if let Some(mode) = pending_mode {
                     self.switch_git_mode(mode, w, cx);
+                }
+                if pending_mode != Some(GitMode::Changes)
+                    && self.git.as_ref().is_some_and(|p| p.mode == GitMode::Changes)
+                {
+                    self.refresh_changes_context(w, cx);
                 }
                 cx.notify();
                 self.open_git_with_silence(restored_query.for_refresh(), true, w, cx);
@@ -3072,6 +3091,11 @@ impl WorkspacePreview {
                 };
                 if let Some(mode) = pending_mode {
                     self.switch_git_mode(mode, w, cx);
+                }
+                if pending_mode != Some(GitMode::Changes)
+                    && self.git.as_ref().is_some_and(|p| p.mode == GitMode::Changes)
+                {
+                    self.refresh_changes_context(w, cx);
                 }
                 if let Some(bg_id) = self.pending_bg_run.take() {
                     let focus = self
@@ -3335,6 +3359,9 @@ impl WorkspacePreview {
                         let snap_for_bus = p.snapshot.clone();
                         self.publish_git_projection(&snap_for_bus);
                     }
+                    if self.git.as_ref().is_some_and(|p| p.mode == GitMode::Changes) {
+                        self.reload_git_quick_commands();
+                    }
                     cx.notify();
                     return;
                 }
@@ -3367,6 +3394,7 @@ impl WorkspacePreview {
                     selected_req_id: Option<String>,
                     annotations_open: bool,
                     annotations_scope_all: bool,
+                    quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
                 }
                 let (mut tabs, mut inactive, mut collapsed_tab_groups) =
                     (vec![], vec![], BTreeSet::new());
@@ -3443,6 +3471,7 @@ impl WorkspacePreview {
                             selected_req_id: page.selected_req_id.clone(),
                             annotations_open: page.annotations.open,
                             annotations_scope_all: page.annotations.scope_all,
+                            quick_cmds: std::mem::take(&mut page.quick_cmds),
                         });
                     } else {
                         self.save_commit_draft(
@@ -3494,31 +3523,42 @@ impl WorkspacePreview {
                     .position(|t| Self::same_checkout(&t.query.checkout, &query.checkout))
                     .map(|i| inactive.remove(i));
                 let ui = self.ui_state.clone();
-                let (search, scroll, mut nav, layout, author, compare_base) = if let Some(p) = old {
-                    let scroll = if p.query.filter_identity() == query.filter_identity() {
-                        p.scroll
+                let (search, scroll, mut nav, layout, author, compare_base, old_quick_cmds) =
+                    if let Some(p) = old {
+                        let scroll = if p.query.filter_identity() == query.filter_identity() {
+                            p.scroll
+                        } else {
+                            UniformListScrollHandle::new()
+                        };
+                        let old_quick_cmds = p.cached.map(|c| c.quick_cmds).unwrap_or_default();
+                        (
+                            p.search,
+                            scroll,
+                            p.nav,
+                            p.layout,
+                            p.author,
+                            p.compare_base,
+                            old_quick_cmds,
+                        )
                     } else {
-                        UniformListScrollHandle::new()
+                        let mut layout = Layout::new(cx);
+                        layout.refs = ui.git_refs_visible;
+                        layout.split = ui.git_split;
+                        layout.wrap = ui.git_wrap.unwrap_or(true);
+                        layout.full = ui.git_full.unwrap_or(false);
+                        layout.bottom = ui.git_detail_bottom;
+                        (
+                            cx.new(|cx| {
+                                InputState::new(w, cx).placeholder("搜索提交、作者、分支或提交号")
+                            }),
+                            UniformListScrollHandle::new(),
+                            Navigator::new(&tree, w, cx),
+                            layout,
+                            None,
+                            None,
+                            vec![],
+                        )
                     };
-                    (p.search, scroll, p.nav, p.layout, p.author, p.compare_base)
-                } else {
-                    let mut layout = Layout::new(cx);
-                    layout.refs = ui.git_refs_visible;
-                    layout.split = ui.git_split;
-                    layout.wrap = ui.git_wrap.unwrap_or(true);
-                    layout.full = ui.git_full.unwrap_or(false);
-                    layout.bottom = ui.git_detail_bottom;
-                    (
-                        cx.new(|cx| {
-                            InputState::new(w, cx).placeholder("搜索提交、作者、分支或提交号")
-                        }),
-                        UniformListScrollHandle::new(),
-                        Navigator::new(&tree, w, cx),
-                        layout,
-                        None,
-                        None,
-                    )
-                };
                 nav.filter(&tree, cx);
                 let badges = GitPage::build_badges(&snapshot, &query.anchors);
                 let (
@@ -3550,6 +3590,7 @@ impl WorkspacePreview {
                     selected_req_id,
                     annotations_open,
                     annotations_scope_all,
+                    quick_cmds,
                 ) = if let Some(keep) = prev_live {
                     (
                         Some(keep.mode),
@@ -3580,6 +3621,7 @@ impl WorkspacePreview {
                         keep.selected_req_id,
                         keep.annotations_open,
                         keep.annotations_scope_all,
+                        keep.quick_cmds,
                     )
                 } else {
                     (
@@ -3615,6 +3657,7 @@ impl WorkspacePreview {
                         None,
                         false,
                         false,
+                        old_quick_cmds,
                     )
                 };
                 let effective_loc = if silent {
@@ -3742,6 +3785,7 @@ impl WorkspacePreview {
                             }
                             st
                         },
+                        quick_cmds,
                     },
                     w,
                     cx,
@@ -6860,12 +6904,7 @@ impl WorkspacePreview {
         self.session
             .profile
             .as_ref()
-            .and_then(|prof| {
-                prof.repositories
-                    .iter()
-                    .find(|r| r.repo.common.path == co.repo.common.path)
-                    .map(|r| r.relative_path.display().to_string())
-            })
+            .map(|prof| resolve_primary_repo_rel(&prof.repositories, co))
             .unwrap_or_else(|| co.relative_path.display().to_string())
     }
 
@@ -6901,14 +6940,19 @@ impl WorkspacePreview {
             .collect()
     }
 
-    /// 刷新工作区变更页快捷栏所需的命令列表，并在尚未加载需求库时静默读取。
-    pub(super) fn refresh_changes_context(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// 仅重新读取当前检出的快捷命令列表，不触发需求板加载（供静默刷新与外部事件反应复用）。
+    pub(super) fn reload_git_quick_commands(&mut self) {
         if let Some(co) = self.git.as_ref().map(|p| p.snapshot.checkout.clone()) {
             let cmds = self.load_git_quick_commands(&co);
             if let Some(p) = &mut self.git {
                 p.quick_cmds = cmds;
             }
         }
+    }
+
+    /// 刷新工作区变更页快捷栏所需的命令列表，并在尚未加载需求库时静默读取。
+    pub(super) fn refresh_changes_context(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload_git_quick_commands();
         if self.board.is_none() {
             self.read_work(false, w, cx);
         }
@@ -8393,6 +8437,21 @@ fn extract_repo_location(line: &str) -> Option<(PathBuf, Option<usize>)> {
     None
 }
 
+/// 解析检出在已登记主仓集合中对应的配置键（优先完整物理仓键，其次同工作区内公共目录路径或非零文件号匹配）。
+fn resolve_primary_repo_rel(repositories: &[CheckoutIdentity], co: &CheckoutIdentity) -> String {
+    repositories
+        .iter()
+        .find(|r| {
+            r.repo == co.repo
+                || (r.repo.workspace == co.repo.workspace
+                    && (r.repo.common.path == co.repo.common.path
+                        || (r.repo.common.inode != 0
+                            && r.repo.common.inode == co.repo.common.inode)))
+        })
+        .map(|r| r.relative_path.display().to_string())
+        .unwrap_or_else(|| co.relative_path.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8665,5 +8724,65 @@ mod tests {
         assert!(!refs::ref_included_in_query("refs/heads/main", &q_white));
         assert!(refs::ref_included_in_query("stash@{0}", &q_white));
         assert!(!refs::ref_included_in_query("stash@{1}", &q_white));
+    }
+
+    /// 验证主仓键解析支持直匹配、工作树公共目录路径、同工作区非零 inode 及跨工作区隔离。
+    #[::core::prelude::v1::test]
+    fn resolve_primary_repo_rel_matches_path_inode_and_workspace_boundary() {
+        let ws = gitspace_domain::WorkspaceKey::fresh();
+        let other_ws = gitspace_domain::WorkspaceKey::fresh();
+        let primary = CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: ws,
+                common: gitspace_domain::DirectoryIdentity {
+                    path: PathBuf::from("/tmp/ws-demo/repo-a/.git"),
+                    inode: 42,
+                    created: None,
+                },
+            },
+            git_dir: PathBuf::from("/tmp/ws-demo/repo-a/.git"),
+            relative_path: PathBuf::from("repo-a"),
+        };
+        let repos = [primary.clone()];
+
+        // 主仓直匹配
+        assert_eq!(resolve_primary_repo_rel(&repos, &primary), "repo-a");
+
+        // 工作树按公共目录路径匹配（即便 inode 为 0）
+        let mut wt_by_path = primary.clone();
+        wt_by_path.git_dir = PathBuf::from("/tmp/ws-demo/repo-a/.git/worktrees/wt-a");
+        wt_by_path.relative_path = PathBuf::from(".worktrees/REQ-001/wt-a");
+        wt_by_path.repo.common.inode = 0;
+        assert_eq!(resolve_primary_repo_rel(&repos, &wt_by_path), "repo-a");
+
+        // 符号链接导致公共目录路径不同但同工作区非零 inode 一致
+        let mut wt_by_inode = primary.clone();
+        wt_by_inode.git_dir = PathBuf::from("/tmp/ws-link/repo-a/.git/worktrees/wt-b");
+        wt_by_inode.relative_path = PathBuf::from(".worktrees/REQ-001/wt-b");
+        wt_by_inode.repo.common.path = PathBuf::from("/tmp/ws-link/repo-a/.git");
+        assert_eq!(resolve_primary_repo_rel(&repos, &wt_by_inode), "repo-a");
+
+        // 跨工作区相同 inode 严禁串配，回退到自身相对路径
+        let mut other_ws_co = wt_by_inode;
+        other_ws_co.repo.workspace = other_ws;
+        assert_eq!(
+            resolve_primary_repo_rel(&repos, &other_ws_co),
+            ".worktrees/REQ-001/wt-b"
+        );
+
+        // 未登记且路径与 inode 均不匹配时回退自身相对路径
+        let unknown = CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: ws,
+                common: gitspace_domain::DirectoryIdentity {
+                    path: PathBuf::from("/tmp/ws-demo/repo-b/.git"),
+                    inode: 99,
+                    created: None,
+                },
+            },
+            git_dir: PathBuf::from("/tmp/ws-demo/repo-b/.git"),
+            relative_path: PathBuf::from("repo-b"),
+        };
+        assert_eq!(resolve_primary_repo_rel(&repos, &unknown), "repo-b");
     }
 }
