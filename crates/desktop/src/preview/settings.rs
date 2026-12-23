@@ -16,7 +16,7 @@ use gitspace_domain::{
     history::GitAction,
     policy::{Operation, Pack, Policy},
 };
-use gitspace_workspace::DocSettingsDraft;
+use gitspace_workspace::{DocSettingsDraft, IndexStats, VaultStatus};
 use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
@@ -37,6 +37,7 @@ pub(super) enum SettingsSection {
     Workspace,
     Worktrees,
     Documents,
+    Delivery,
     Mcp,
     Automation,
 }
@@ -56,7 +57,8 @@ impl SettingsSection {
         &[
             (Self::Workspace, "发现与提供方", "folder-git-2"),
             (Self::Worktrees, "分支与工作树", "git-branch"),
-            (Self::Documents, "需求文档与交付", "book-open"),
+            (Self::Documents, "文档与知识库", "book-open"),
+            (Self::Delivery, "工作流与交付", "git-pull-request"),
             (Self::Mcp, "MCP 与权限", "shield-check"),
             (Self::Automation, "运维与 CI/CD", "cpu"),
         ]
@@ -71,7 +73,8 @@ impl SettingsSection {
             Self::Shortcuts => "快捷键",
             Self::Workspace => "发现与提供方",
             Self::Worktrees => "分支与工作树",
-            Self::Documents => "需求文档与交付",
+            Self::Documents => "文档与知识库",
+            Self::Delivery => "工作流与交付",
             Self::Mcp => "MCP 与权限",
             Self::Automation => "运维与 CI/CD",
         }
@@ -90,7 +93,8 @@ impl SettingsSection {
             Self::Shortcuts => "窗口、工作区标签与 Git 操作常用快捷键。",
             Self::Workspace => "仓库扫描排除目录与自定义自动装配提供方。",
             Self::Worktrees => "预设包、模板挂载方式、任务分支与工作树命名规则。",
-            Self::Documents => "文档库位置、需求编号与目录模板、分轨交付规则。",
+            Self::Documents => "文档库位置、目录结构、挂载目录、脚本支持与本地索引维护。",
+            Self::Delivery => "研发工作流模式、分轨提交消息模板、验收门禁与结案清理规则。",
             Self::Mcp => "MCP 可用工具、会话参数、能力权限上限与单仓 Git 动作白名单。",
             Self::Automation => "构建检查任务、本地服务、终端与 CI/CD 流水线适配器。",
         }
@@ -99,7 +103,12 @@ impl SettingsSection {
     fn has_raw(self) -> bool {
         matches!(
             self,
-            Self::Workspace | Self::Worktrees | Self::Documents | Self::Mcp | Self::Automation
+            Self::Workspace
+                | Self::Worktrees
+                | Self::Documents
+                | Self::Delivery
+                | Self::Mcp
+                | Self::Automation
         )
     }
 
@@ -273,6 +282,7 @@ pub(super) struct SettingsPage {
     policy: Policy,
     policy_baseline: Option<Policy>,
     docs: DocSettingsDraft,
+    doc_index_stats: Option<IndexStats>,
     external_apps: gitspace_workspace::ExternalAppsConfig,
     ai_agents: gitspace_workspace::AiAgentsConfig,
     appearance: gitspace_workspace::AppearanceConfig,
@@ -539,7 +549,8 @@ fn section_override_count(page: &SettingsPage, section: SettingsSection) -> usiz
                 })
                 .count()
         }),
-        SettingsSection::Documents => layer.map_or(0, |l| {
+        SettingsSection::Documents => 0,
+        SettingsSection::Delivery => layer.map_or(0, |l| {
             l.keys()
                 .filter(|k| k.starts_with("delivery.") || k.starts_with("workflow."))
                 .count()
@@ -758,6 +769,7 @@ impl WorkspacePreview {
                 policy: Policy::default(),
                 policy_baseline: None,
                 docs: DocSettingsDraft::default(),
+                doc_index_stats: None,
                 external_apps: self
                     .workspace_db()
                     .ok()
@@ -871,25 +883,92 @@ impl WorkspacePreview {
         true
     }
 
+    /// 异步更新设置页中缓存的 SQLite 索引统计摘要。
+    pub(super) fn set_doc_index_stats(&mut self, stats: IndexStats, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.settings {
+            page.doc_index_stats = Some(stats);
+            cx.notify();
+        }
+    }
+
+    /// 将「文档与知识库」表单输入框同步并校验到 `page.docs` 模型。
+    fn flush_doc_inputs_to_model(page: &mut SettingsPage, cx: &App) -> Result<(), String> {
+        let root = page.inputs.doc_root.read(cx).value().trim().to_owned();
+        page.docs.root = (!root.is_empty()).then_some(root);
+        page.docs.layout.requirements = page.inputs.doc_req.read(cx).value().trim().to_owned();
+        page.docs.layout.knowledge = page.inputs.doc_know.read(cx).value().trim().to_owned();
+        page.docs.layout.primary = page.inputs.doc_primary.read(cx).value().trim().to_owned();
+        page.docs.layout.review = page.inputs.doc_review.read(cx).value().trim().to_owned();
+        page.docs.layout.id_prefix = page.inputs.doc_prefix.read(cx).value().trim().to_owned();
+        page.docs.layout.folder_pattern = page.inputs.doc_folder.read(cx).value().trim().to_owned();
+        page.docs.layout.archive_dir = page.inputs.doc_archive.read(cx).value().trim().to_owned();
+        let split_csv = |s: &str| -> Vec<String> {
+            s.split([',', '，'])
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let width_raw = page.inputs.doc_session_width.read(cx).value();
+        let width = width_raw
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| "编号位数须为有效整数".to_owned())?;
+        page.docs.layout.session_docs.number_width = width;
+        let start_raw = page.inputs.doc_session_start.read(cx).value();
+        let start = start_raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "起始序号须为有效整数".to_owned())?;
+        page.docs.layout.session_docs.start_index = start;
+        page.docs.layout.session_docs.separator =
+            page.inputs.doc_session_sep.read(cx).value().to_string();
+        page.docs.layout.project_dirs = split_csv(&page.inputs.doc_project_dirs.read(cx).value());
+        page.docs.layout.exclude_dirs = split_csv(&page.inputs.doc_exclude_dirs.read(cx).value());
+        page.docs.layout.hidden_dirs = split_csv(&page.inputs.doc_hidden_dirs.read(cx).value());
+        page.docs.layout.script_extensions =
+            split_csv(&page.inputs.doc_script_exts.read(cx).value())
+                .into_iter()
+                .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+        page.docs
+            .layout
+            .validate()
+            .map_err(|e| format!("文档布局校验失败 · {e}"))
+    }
+
     /// 异步读取本区 `discovery.json`、`policy.json`、`documents.json` 并解析为表单对象。
     fn load_settings_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.workspace_key() else {
             return;
         };
+        let entry = self.session.profile.as_ref().map(|p| p.workspace.clone());
         let Ok(db) = self.workspace_db() else { return };
         let task = cx.background_spawn(async move {
             let discovery = db.read_discovery_text(key)?;
             let policy = db.read_policy_draft_text(key)?;
             let documents = db.read_documents_settings_text(key)?;
-            Ok::<_, io::Error>((discovery, policy, documents))
+            let idx_stats = match entry {
+                Some(entry) => match db.inspect_vault(&entry) {
+                    Ok(VaultStatus::Ready(v)) => Some(v.index_stats()),
+                    _ => None,
+                },
+                None => None,
+            };
+            Ok::<_, io::Error>((discovery, policy, documents, idx_stats))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let result = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(key) {
+                        return;
+                    }
                     if let Some(page) = &mut v.settings {
                         match result {
-                            Ok((d, p, doc)) => {
+                            Ok((d, p, doc, idx_stats)) => {
+                                page.doc_index_stats = idx_stats;
                                 page.discovery_editor
                                     .update(cx, |s, cx| s.set_value(d.clone(), w, cx));
                                 page.policy_editor
@@ -952,71 +1031,16 @@ impl WorkspacePreview {
             return;
         };
         let Ok(db) = self.workspace_db() else { return };
+        let was_raw = self.settings.as_ref().is_some_and(|p| p.raw_mode);
         if let Some(page) = &mut self.settings
             && !page.raw_mode
         {
-            if target == "documents" {
-                let root = page.inputs.doc_root.read(cx).value().trim().to_owned();
-                page.docs.root = (!root.is_empty()).then_some(root);
-                page.docs.layout.requirements =
-                    page.inputs.doc_req.read(cx).value().trim().to_owned();
-                page.docs.layout.knowledge =
-                    page.inputs.doc_know.read(cx).value().trim().to_owned();
-                page.docs.layout.primary =
-                    page.inputs.doc_primary.read(cx).value().trim().to_owned();
-                page.docs.layout.review = page.inputs.doc_review.read(cx).value().trim().to_owned();
-                page.docs.layout.id_prefix =
-                    page.inputs.doc_prefix.read(cx).value().trim().to_owned();
-                page.docs.layout.folder_pattern =
-                    page.inputs.doc_folder.read(cx).value().trim().to_owned();
-                page.docs.layout.archive_dir =
-                    page.inputs.doc_archive.read(cx).value().trim().to_owned();
-                let split_csv = |s: &str| -> Vec<String> {
-                    s.split([',', '，'])
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                };
-                if let Ok(width) = page
-                    .inputs
-                    .doc_session_width
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse::<u8>()
-                {
-                    page.docs.layout.session_docs.number_width = width;
-                }
-                if let Ok(start) = page
-                    .inputs
-                    .doc_session_start
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse::<u16>()
-                {
-                    page.docs.layout.session_docs.start_index = start;
-                }
-                page.docs.layout.session_docs.separator =
-                    page.inputs.doc_session_sep.read(cx).value().to_string();
-                page.docs.layout.project_dirs =
-                    split_csv(&page.inputs.doc_project_dirs.read(cx).value());
-                page.docs.layout.exclude_dirs =
-                    split_csv(&page.inputs.doc_exclude_dirs.read(cx).value());
-                page.docs.layout.hidden_dirs =
-                    split_csv(&page.inputs.doc_hidden_dirs.read(cx).value());
-                page.docs.layout.script_extensions =
-                    split_csv(&page.inputs.doc_script_exts.read(cx).value())
-                        .into_iter()
-                        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
-                        .filter(|e| !e.is_empty())
-                        .collect();
-                if let Err(e) = page.docs.layout.validate() {
-                    page.notice = Some((format!("文档布局校验失败 · {e}"), true));
-                    cx.notify();
-                    return;
-                }
+            if target == "documents"
+                && let Err(msg) = Self::flush_doc_inputs_to_model(page, cx)
+            {
+                page.notice = Some((msg, true));
+                cx.notify();
+                return;
             }
             Self::sync_editors_from_models(page, w, cx);
         }
@@ -1027,18 +1051,20 @@ impl WorkspacePreview {
             "documents" => page.documents_editor.read(cx).value().to_string(),
             _ => return,
         };
+        let raw_for_sync = raw.clone();
+        let db_save = db.clone();
         let task = cx.background_spawn(async move {
             match target {
                 "discovery" => {
-                    db.save_discovery_text(key, &raw)?;
+                    db_save.save_discovery_text(key, &raw)?;
                     Ok::<_, io::Error>("发现配置已保存，重新扫描仓库后生效。")
                 }
                 "policy" => {
-                    db.save_policy_draft_text(key, &raw)?;
+                    db_save.save_policy_draft_text(key, &raw)?;
                     Ok("策略草稿已保存，请核对生效来源后确认启用。")
                 }
                 "documents" => {
-                    db.save_documents_settings_text(key, &raw)?;
+                    db_save.save_documents_settings_text(key, &raw)?;
                     Ok("文档库设置已保存。")
                 }
                 _ => Ok(""),
@@ -1048,11 +1074,120 @@ impl WorkspacePreview {
             let result = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(key) {
+                        return;
+                    }
                     match result {
                         Ok(msg) => {
+                            if was_raw && let Some(page) = &mut v.settings {
+                                match target {
+                                    "discovery" => {
+                                        if let Ok(cfg) =
+                                            LocalRegistry::parse_discovery(&raw_for_sync)
+                                        {
+                                            page.discovery = cfg;
+                                        }
+                                    }
+                                    "policy" => {
+                                        if let Ok(pol) = LocalRegistry::parse_policy(&raw_for_sync)
+                                        {
+                                            page.policy_baseline = Some(pol.clone());
+                                            page.policy = pol;
+                                        }
+                                    }
+                                    "documents" => {
+                                        if let Ok(ds) =
+                                            LocalRegistry::parse_documents_settings(&raw_for_sync)
+                                        {
+                                            page.docs = ds;
+                                            page.inputs.sync_docs(&page.docs, w, cx);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if target == "documents" {
-                                v.desk = None;
                                 v.board = None;
+                                if let Some(entry) =
+                                    v.session.profile.as_ref().map(|p| p.workspace.clone())
+                                {
+                                    let db_bg = db.clone();
+                                    let need_desk = v.desk.is_some();
+                                    let reload_task = cx.background_spawn(async move {
+                                        match db_bg.inspect_vault(&entry)? {
+                                            VaultStatus::Ready(vault) => {
+                                                let (watcher, warning) = if need_desk {
+                                                    match vault.watch() {
+                                                        Ok(watch) => (Some(Arc::new(watch)), None),
+                                                        Err(e) => (
+                                                            None,
+                                                            Some(format!(
+                                                                "监听不可用，定时校对 · {e}"
+                                                            )),
+                                                        ),
+                                                    }
+                                                } else {
+                                                    (None, None)
+                                                };
+                                                let shelf = if need_desk {
+                                                    Some(Arc::new(vault.refresh(None, false)?))
+                                                } else {
+                                                    None
+                                                };
+                                                let stats = vault.index_stats();
+                                                Ok::<_, io::Error>(Some((
+                                                    vault, watcher, warning, shelf, stats,
+                                                )))
+                                            }
+                                            VaultStatus::Proposed(_) => Ok(None),
+                                        }
+                                    });
+                                    cx.spawn(async move |owner_bg, cx| {
+                                        let reload_res = reload_task.await;
+                                        let _ = owner_bg.update(cx, |v, cx| {
+                                            if v.workspace_key() != Some(key) {
+                                                return;
+                                            }
+                                            match reload_res {
+                                                Ok(Some((
+                                                    vault,
+                                                    watcher,
+                                                    warning,
+                                                    shelf,
+                                                    stats,
+                                                ))) => {
+                                                    if let Some(page) = &mut v.settings {
+                                                        page.doc_index_stats = Some(stats);
+                                                    }
+                                                    if let Some(shelf) = shelf
+                                                        && v.desk.is_some()
+                                                    {
+                                                        v.hot_reload_desk_vault(
+                                                            vault, watcher, warning, shelf, cx,
+                                                        );
+                                                    }
+                                                }
+                                                Ok(None) => {
+                                                    if let Some(page) = &mut v.settings {
+                                                        page.doc_index_stats = None;
+                                                    }
+                                                    v.desk = None;
+                                                }
+                                                Err(e) => {
+                                                    let err_msg = format!("重载文档库失败 · {e}");
+                                                    if let Some(d) = &mut v.desk {
+                                                        d.frozen = Some(err_msg.clone());
+                                                    }
+                                                    if let Some(page) = &mut v.settings {
+                                                        page.notice = Some((err_msg, true));
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }
                             }
                             if let Some(page) = &mut v.settings {
                                 page.notice = Some((msg.to_owned(), false));
@@ -1300,6 +1435,13 @@ impl WorkspacePreview {
                                     s.raw_mode = false;
                                 }
                             } else if let Some(s) = &mut v.settings {
+                                if s.section == SettingsSection::Documents
+                                    && let Err(msg) = Self::flush_doc_inputs_to_model(s, cx)
+                                {
+                                    s.notice = Some((msg, true));
+                                    cx.notify();
+                                    return;
+                                }
                                 Self::sync_editors_from_models(s, w, cx);
                                 s.raw_mode = true;
                             }
@@ -1373,6 +1515,7 @@ impl WorkspacePreview {
                 SettingsSection::Workspace => self.settings_workspace(page, cx).into_any_element(),
                 SettingsSection::Worktrees => self.settings_worktrees(page, cx).into_any_element(),
                 SettingsSection::Documents => self.settings_documents(page, cx).into_any_element(),
+                SettingsSection::Delivery => self.settings_delivery(page, cx).into_any_element(),
                 SettingsSection::Mcp => self.settings_mcp(page, cx).into_any_element(),
                 SettingsSection::Automation => {
                     self.settings_automation(page, cx).into_any_element()
@@ -1513,14 +1656,15 @@ impl WorkspacePreview {
         };
 
         let mut warnings: Vec<&'static str> = vec![];
-        if task_path_tpl.starts_with('/') || task_path_tpl.contains("..") {
+        if page.section == SettingsSection::Documents {
+            if !doc_folder.contains("{id}") {
+                warnings.push("文档目录模板缺少 `{id}` 占位符，无法唯一定位需求。");
+            }
+            if !doc_primary.ends_with(".md") {
+                warnings.push("需求主文件名必须以 `.md` 结尾。");
+            }
+        } else if task_path_tpl.starts_with('/') || task_path_tpl.contains("..") {
             warnings.push("任务工作树路径含绝对路径或 `..`，保存时将被拒绝。");
-        }
-        if !doc_folder.contains("{id}") {
-            warnings.push("文档目录模板缺少 `{id}` 占位符，无法唯一定位需求。");
-        }
-        if !doc_primary.ends_with(".md") {
-            warnings.push("需求主文件名必须以 `.md` 结尾。");
         }
 
         let kv_item = |label: &'static str, val: String, mono: bool| {
@@ -1547,6 +1691,110 @@ impl WorkspacePreview {
                         .child(val),
                 )
         };
+
+        if page.section == SettingsSection::Documents {
+            let root_label = {
+                let raw_root = page.inputs.doc_root.read(cx).value().trim().to_owned();
+                if raw_root.is_empty() {
+                    page.docs
+                        .root
+                        .clone()
+                        .unwrap_or_else(|| "<工作区>/.gitspace-vault（默认）".into())
+                } else {
+                    raw_root
+                }
+            };
+            let know_dir = {
+                let raw_k = page.inputs.doc_know.read(cx).value().trim().to_owned();
+                if raw_k.is_empty() {
+                    page.docs.layout.knowledge.clone()
+                } else {
+                    raw_k
+                }
+            };
+            let doc_preview = card(
+                "文档库路径与结构试算",
+                Some("仅反映 document-settings.json，独立于 policy.json 策略草稿"),
+                None,
+                cx,
+            )
+            .child(
+                v_flex()
+                    .py_1p5()
+                    .child(kv_item("文档库根路径", root_label, true))
+                    .child(kv_item(
+                        "需求主文档",
+                        format!("{doc_req}/2026/{}/{doc_primary}", sub_tpl(&doc_folder)),
+                        true,
+                    ))
+                    .child(kv_item("知识库目录", format!("{know_dir}/"), true))
+                    .child(kv_item(
+                        "额外挂载目录",
+                        format!("{} 个", page.docs.layout.extra_dirs.len()),
+                        false,
+                    )),
+            );
+            let idx_preview = card("SQLite FTS5 v2 索引概览", None, None, cx).child(
+                if let Some(st) = page.doc_index_stats.as_ref() {
+                    v_flex()
+                        .py_1p5()
+                        .child(kv_item(
+                            "索引 Schema",
+                            format!("v{}", st.schema_version),
+                            false,
+                        ))
+                        .child(kv_item(
+                            "覆盖规模",
+                            format!(
+                                "{} 篇文档 · {} 个章节 · {} 条引用边",
+                                st.doc_count, st.section_count, st.edge_count
+                            ),
+                            false,
+                        ))
+                        .child(kv_item(
+                            "磁盘占用",
+                            format!("{} KB", st.bytes / 1024),
+                            false,
+                        ))
+                } else {
+                    v_flex().p_3().child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("打开「文档」视图后可读取实时索引统计。"),
+                    )
+                },
+            );
+            let mut body = v_flex()
+                .id("settings-doc-inspector-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .gap_3()
+                .child(doc_preview)
+                .child(idx_preview);
+            for w in warnings {
+                body = body.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .items_start()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(cx.theme().danger.opacity(0.35))
+                        .bg(cx.theme().danger.opacity(0.08))
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(shell::icon("circle-alert").size(px(13.)).mt(px(1.)))
+                        .child(div().flex_1().whitespace_normal().child(w)),
+                );
+            }
+            return shell::pane(cx)
+                .bg(cx.theme().sidebar.opacity(0.65))
+                .child(shell::toolbar(cx).child(shell::title("文档库实时预览")))
+                .child(body);
+        }
 
         let chain_card = card("继承链与来源", None, None, cx).child(
             v_flex()

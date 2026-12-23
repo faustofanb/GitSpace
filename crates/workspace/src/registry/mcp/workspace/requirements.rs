@@ -888,6 +888,9 @@ impl WorkspaceMcpHandler<'_> {
             title_arg,
             subdir,
             link_from_primary,
+            None,
+            None,
+            None,
         );
         let _ = record_workspace_event(
             self.db,
@@ -912,6 +915,9 @@ impl WorkspaceMcpHandler<'_> {
         title_arg: Option<&str>,
         subdir: Option<&str>,
         link_from_primary: bool,
+        expected_version: Option<&str>,
+        tags: Option<&[String]>,
+        aliases: Option<&[String]>,
     ) -> Result<Value, String> {
         let (vault, library) = self.open_vault_and_library(entry)?;
         let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
@@ -938,6 +944,9 @@ impl WorkspaceMcpHandler<'_> {
             .filter(|p| p.document.kind == Kind::Requirement)
             .cloned()
             .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+        if !req_page.document.write_policy.is_writable() {
+            return Err(req_page.document.write_policy.reason_text().into());
+        }
         let req_dir = req_page
             .path
             .parent()
@@ -983,7 +992,7 @@ impl WorkspaceMcpHandler<'_> {
                     && parse_numeric_prefix(fname).map(|n| n as u16) == explicit_seq
                     && strip_leading_seq(f_stem) == name_no_prefix)
         });
-        let final_body = if is_md {
+        let mut final_body = if is_md {
             if content.trim_start().starts_with("---\n")
                 || content.trim_start().starts_with("---\r\n")
             {
@@ -999,11 +1008,31 @@ impl WorkspaceMcpHandler<'_> {
         } else {
             content.to_owned()
         };
+        if is_md && (tags.is_some() || aliases.is_some()) {
+            let patch = gitspace_domain::documents::FrontmatterPatch {
+                tags: tags.map(|s| s.to_vec()),
+                aliases: aliases.map(|s| s.to_vec()),
+                ..gitspace_domain::documents::FrontmatterPatch::default()
+            };
+            final_body = gitspace_domain::documents::Document::patch_frontmatter(
+                &final_body,
+                &layout,
+                &patch,
+            )?;
+        }
         let (action, saved_page) = if let Some(existing) = matched {
+            if let Some(want_ver) = expected_version
+                && existing.version.0 != want_ver
+            {
+                return Err("expected_version 与当前磁盘版本不一致，已拒绝覆盖".into());
+            }
             let updated =
                 save_raw(&vault, existing.clone(), final_body).map_err(format_save_error)?;
             ("updated", updated)
         } else {
+            if expected_version.is_some() {
+                return Err("目标需求子文档不存在，传入 expected_version 时拒绝静默新建".into());
+            }
             let seq = explicit_seq.unwrap_or_else(|| library.next_session_seq(req_id, &layout));
             let filename = layout.session_docs.format_filename(seq, name, ext)?;
             let rel_path = target_dir.join(&filename);
@@ -1051,6 +1080,7 @@ impl WorkspaceMcpHandler<'_> {
             "format": format_name(&saved_page.document.format),
             "path": saved_page.path.display().to_string(),
             "disk_path": vault.disk_path(&saved_page).display().to_string(),
+            "version": saved_page.version.0,
             "wiki_link": saved_page.wiki(),
             "linked_from_primary": linked,
             "next_seq": next_seq,

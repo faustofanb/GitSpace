@@ -441,6 +441,19 @@ impl WorkspacePreview {
                     ("Space", "预览暂存或取消暂存当前文件"),
                 ],
             ),
+            (
+                "文档与知识库",
+                &[
+                    ("⌘P", "打开文档快速切换器（支持 @ 标题 / # 标签）"),
+                    ("⌘B", "显示或收起文档侧栏目录"),
+                    ("⌘⇧D", "显示或收起右侧信息面板（大纲/属性/关联/体检）"),
+                    ("⌘E", "切换阅读与分屏模式"),
+                    ("⌘⇧E", "循环切换阅读 / 分屏 / 源码三态"),
+                    ("⌘S", "显式保存当前文档到磁盘"),
+                    ("⌘N", "新建知识文档"),
+                    ("⌘[ / ⌘]", "文档阅读历史后退 / 前进"),
+                ],
+            ),
         ];
         let mut cards = Vec::new();
         for &(group, rows) in groups {
@@ -497,18 +510,36 @@ impl WorkspacePreview {
                             let vault =
                                 db.bind_existing_vault(&prof.workspace, path, layout_seed)?;
                             let doc_text = db.read_documents_settings_text(key).ok();
+                            let stats = vault.index_stats();
+                            let req_count = vault.refresh(None, false).ok().map(|shelf| {
+                                shelf
+                                    .library
+                                    .pages
+                                    .values()
+                                    .filter(|p| {
+                                        p.document.kind
+                                            == gitspace_domain::documents::Kind::Requirement
+                                    })
+                                    .count()
+                            });
                             Ok::<_, io::Error>((
                                 vault.root().to_path_buf(),
                                 vault.layout().clone(),
                                 doc_text,
+                                stats,
+                                req_count,
                             ))
                         });
                         cx.spawn_in(w, async move |owner, cx| {
                             let res = task.await;
                             let _ = cx.update(|w, cx| {
                                 let _ = owner.update(cx, |v, cx| {
+                                    if v.workspace_key() != Some(key) {
+                                        return;
+                                    }
                                     match res {
-                                        Ok((bound_path, layout, doc_text)) => {
+                                        Ok((bound_path, layout, doc_text, stats, req_count)) => {
+                                            let doc_count = stats.doc_count;
                                             v.board = None;
                                             v.desk = None;
                                             let path_str = bound_path.display().to_string();
@@ -518,6 +549,7 @@ impl WorkspacePreview {
                                                     root: Some(path_str.clone()),
                                                     layout,
                                                 };
+                                                page.doc_index_stats = Some(stats);
                                                 page.inputs.sync_docs(&page.docs, w, cx);
                                                 if let Some(raw) = doc_text {
                                                     page.documents_editor.update(cx, |s, cx| {
@@ -528,6 +560,14 @@ impl WorkspacePreview {
                                                     format!("已绑定文档库 · {path_str}"),
                                                     false,
                                                 ));
+                                            }
+                                            if let Some(rc) = req_count {
+                                                v.runtime.publish(
+                                                    runtime::DomainEvent::DocVaultUpdated {
+                                                        doc_count,
+                                                        req_count: rc,
+                                                    },
+                                                );
                                             }
                                             v.receipt = Some(format!("已绑定文档库 · {display}"));
                                         }
@@ -610,7 +650,7 @@ impl WorkspacePreview {
                             });
                             Self::sync_editors_from_models(page, w, cx);
                             page.notice = Some((
-                                format!("已加入额外目录「{label}」（{rel_or_abs}），请点击「保存文档设置」生效。"),
+                                format!("已加入额外目录「{label}」（{rel_or_abs}），请点击「保存文档库设置」生效。"),
                                 false,
                             ));
                         }

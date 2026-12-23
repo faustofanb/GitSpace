@@ -11,6 +11,11 @@ pub use lifecycle::{
     GovernanceMode, HumanAcceptanceState, LifecycleInput, MachineVerdict, RepoExecutionState,
     StageKind, StageLedger, StageNode, StageStatus, project_lifecycle, requirement_state_label,
 };
+mod markdown_ast;
+pub use markdown_ast::{
+    CalloutTone, InlineLink, InlineStyle, InlineText, ListItemBlock, MarkdownBlock, MarkdownDoc,
+    TableAlign, parse_markdown_doc,
+};
 mod query;
 pub use query::{
     WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter, WorkViewMode, WorktreeActivityFilter,
@@ -18,6 +23,11 @@ pub use query::{
 };
 mod rounds;
 pub use rounds::{Frozen, Origin};
+mod structure;
+pub use structure::{
+    EmbeddedImage, HeadingAnchor, ParsedStructure, RichLink, SectionChunk, extract_script_links,
+    extract_structure, normalize_heading_slug, preview_quick_fix,
+};
 mod work;
 pub use work::{Assignment, Closure, Project, Workflow};
 #[cfg(test)]
@@ -332,14 +342,252 @@ pub fn strip_project_prefix(path: &Path) -> Option<&Path> {
     path.strip_prefix(PROJECT_PREFIX).ok()
 }
 
+/// 文档物理来源域（决定目录树分组与只读边界，不与 `Kind` 混用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DocOrigin {
+    /// 文档库内可写知识正文（默认 `knowledge/知识/` 及文档库根下普通笔记）。
+    VaultKnowledge,
+    /// 需求主记录（`knowledge/需求/<YYYY>/[MM/]<id>__<slug>/需求.md`）。
+    VaultRequirement,
+    /// 需求会话目录内的子文档、脚本、`原始需求.md` 或 `handoff.md`。
+    VaultSessionArtifact {
+        /// 所属需求 ID。
+        req_id: String,
+    },
+    /// 用户显式挂载的额外文档目录（保留独立读写开关）。
+    ExtraDir {
+        /// 额外目录稳定配置 ID。
+        id: String,
+        /// 是否允许经文档库或 MCP 写入。
+        writable: bool,
+    },
+    /// 自动识别的工作区根或仓库内项目/架构文档（强制只读）。
+    ProjectReadOnly {
+        /// 相对于工作区根的仓库路径（根仓为 `.`）。
+        repo_rel: PathBuf,
+        /// 文档通用角色（架构 / 规范 / 常规）。
+        #[serde(skip)]
+        role: ProjectRole,
+    },
+}
+
+impl DocOrigin {
+    /// 返回稳定的分类键名，供索引与 MCP 过滤使用。
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::VaultKnowledge => "knowledge",
+            Self::VaultRequirement => "requirement",
+            Self::VaultSessionArtifact { .. } => "session",
+            Self::ExtraDir { .. } => "extra",
+            Self::ProjectReadOnly { .. } => "project",
+        }
+    }
+
+    /// 返回面向界面的简短中文来源标签。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::VaultKnowledge => "知识库",
+            Self::VaultRequirement => "需求文档",
+            Self::VaultSessionArtifact { .. } => "会话产物",
+            Self::ExtraDir { writable: true, .. } => "挂载目录 · 可写",
+            Self::ExtraDir {
+                writable: false, ..
+            } => "挂载目录 · 只读",
+            Self::ProjectReadOnly { .. } => "项目与架构 · 只读",
+        }
+    }
+}
+
+/// 文档处于只读状态的具体原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOnlyReason {
+    /// 工作区/仓库自动发现的项目与架构文档，禁止静默修改。
+    ProjectDiscovery,
+    /// 额外挂载目录配置为只读。
+    ExtraDirReadOnly,
+    /// 非 Markdown 脚本文档不支持 YAML Frontmatter 属性写入。
+    NonMarkdownMetadata,
+}
+
+/// 受管需求文档处于冻结状态的具体原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrozenReason {
+    /// 受管研发需求已完成交付。
+    ManagedRequirementDone,
+    /// 受管调查需求已确认结案。
+    ManagedRequirementClosed,
+}
+
+/// 统一写权限真相源（领域、应用、MCP 与桌面 UI 共享同一判定）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", content = "reason", rename_all = "snake_case")]
+pub enum WritePolicy {
+    /// 允许经 CAS 与受管字段守卫条件写回。
+    Writable,
+    /// 强制只读，拒绝写入。
+    ReadOnly(ReadOnlyReason),
+    /// 受管轮次已冻结，拒绝通用编辑。
+    Frozen(FrozenReason),
+}
+
+impl WritePolicy {
+    /// 是否允许通过文档库/MCP 写入正文。
+    pub fn is_writable(self) -> bool {
+        matches!(self, Self::Writable)
+    }
+
+    /// 是否处于只读或冻结状态。
+    pub fn is_readonly(self) -> bool {
+        !self.is_writable()
+    }
+
+    /// 返回面向用户或 AI 的可读原因说明。
+    pub fn reason_text(self) -> &'static str {
+        match self {
+            Self::Writable => "可编辑",
+            Self::ReadOnly(ReadOnlyReason::ProjectDiscovery) => {
+                "项目文档为只读自动识别，请通过源码仓库或外部编辑器修改"
+            }
+            Self::ReadOnly(ReadOnlyReason::ExtraDirReadOnly) => {
+                "该额外挂载目录已设为只读，禁止写入"
+            }
+            Self::ReadOnly(ReadOnlyReason::NonMarkdownMetadata) => {
+                "非 Markdown 脚本文档不支持写入 Frontmatter 属性"
+            }
+            Self::Frozen(FrozenReason::ManagedRequirementDone) => {
+                "已完成轮次已冻结，不能用通用文档编辑覆盖"
+            }
+            Self::Frozen(FrozenReason::ManagedRequirementClosed) => "已结案的受管需求不可直接修改",
+        }
+    }
+}
+
+/// 健康诊断严重级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthSeverity {
+    /// 提示性信息（如跳过超大文件或孤立笔记）。
+    Info,
+    /// 规范或引用告警（不阻断全库索引）。
+    Warning,
+    /// 严重错误（需人工核对）。
+    Error,
+}
+
+/// 健康诊断类型码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCode {
+    /// 正文缺少一级标题。
+    MissingH1,
+    /// 正文存在多个一级标题。
+    MultipleH1,
+    /// 存在无法解析或语法异常的内部引用。
+    BrokenLink,
+    /// 知识文档既无出链也无反链。
+    OrphanDocument,
+    /// 文档缺少显式标题。
+    MissingTitle,
+    /// 需求目录名与 `id__slug` 不一致。
+    FolderSlugMismatch,
+    /// 扫描时安全跳过了符号链接。
+    SymlinkSkipped,
+    /// 扫描时跳过了超大或二进制文件。
+    SkippedLargeOrBinary,
+}
+
+/// 面向诊断面板与一键修复建议的修复动作。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum QuickFixKind {
+    /// 在正文起始处补齐 `# 标题`。
+    InsertH1,
+    /// 将多余的一级标题降级为二级标题。
+    DemoteExtraH1,
+    /// 将失效双链目标替换为候选目标。
+    ReplaceWikiTarget {
+        /// 原失效目标文本。
+        from: String,
+        /// 建议替换的目标文本。
+        to: String,
+    },
+    /// 基于断链目标新建知识文档。
+    CreateMissingDoc {
+        /// 目标文档名或路径。
+        target: String,
+    },
+}
+
+/// 单条非阻断文档健康诊断项。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthDiagnostic {
+    /// 严重级别。
+    pub severity: HealthSeverity,
+    /// 诊断类型码。
+    pub code: HealthCode,
+    /// 面向用户的说明文案。
+    pub message: String,
+    /// 可选关联行号（1-based，相对全文）。
+    pub line: Option<usize>,
+    /// 可选关联目标（如断链原文本）。
+    pub target: Option<String>,
+    /// 可选一键修复建议（预览确认后才写盘）。
+    pub fixes: Vec<QuickFixKind>,
+}
+
+/// 结构化 Frontmatter 属性补丁（仅允许安全字段与自定义属性，拒绝改写受管字段）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontmatterPatch {
+    /// 可选修改文档标题。
+    pub title: Option<String>,
+    /// 可选替换业务标签列表（空数组清除）。
+    pub tags: Option<Vec<String>>,
+    /// 可选替换别名列表（空数组清除）。
+    pub aliases: Option<Vec<String>>,
+    /// 可选新增或更新的自定义顶层属性（标量或字符串列表）。
+    pub set_custom: BTreeMap<String, serde_json::Value>,
+    /// 可选移除的自定义顶层属性键名。
+    pub remove_custom: Vec<String>,
+}
+
+impl FrontmatterPatch {
+    /// 从用户输入文本解析自定义属性值（支持布尔、整数、浮点、`[a, b]` 列表或普通字符串），
+    /// 避免上层视图直接依赖 `serde_json`。
+    pub fn set_custom_text(&mut self, key: String, raw: &str) {
+        let trimmed = raw.trim();
+        let value = if trimmed.eq_ignore_ascii_case("true") {
+            serde_json::Value::Bool(true)
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            serde_json::Value::Bool(false)
+        } else if let Ok(n) = trimmed.parse::<i64>() {
+            serde_json::Value::Number(n.into())
+        } else if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let items: Vec<serde_json::Value> = inner
+                .split([',', '，'])
+                .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::Value::String(s.to_owned()))
+                .collect();
+            serde_json::Value::Array(items)
+        } else {
+            serde_json::Value::String(trimmed.to_owned())
+        };
+        self.set_custom.insert(key, value);
+    }
+}
+
 /// 项目文档在导航与徽章中的通用角色分类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectRole {
     /// 架构、设计、ADR、RFC 类文档。
     Architecture,
     /// 需求规格、工程规范、协作约定类文档。
     Spec,
     /// 其余项目入口、实施与说明文档。
+    #[default]
     General,
 }
 
@@ -703,6 +951,8 @@ impl Layout {
             || !safe_name(&self.knowledge)
             || self.requirements == PROJECT_PREFIX
             || self.knowledge == PROJECT_PREFIX
+            || self.requirements == EXTRA_PREFIX
+            || self.knowledge == EXTRA_PREFIX
             || !safe_name(&self.primary)
             || !safe_name(&self.review)
             || !self.review.ends_with(".md")
@@ -882,6 +1132,71 @@ impl Layout {
         // 其余位于文档根或子目录下的 Markdown 与脚本统一作为知识文档。
         Some(Kind::Knowledge)
     }
+
+    /// 精确计算文档来源域（区分知识库、需求主档、会话产物、额外挂载目录与只读项目文档）。
+    pub fn origin(&self, path: &Path, title: &str) -> Option<DocOrigin> {
+        let kind = self.kind(path)?;
+        if let Some(rel) = strip_project_prefix(path) {
+            let repo_rel = rel
+                .parent()
+                .filter(|p| {
+                    !p.as_os_str().is_empty()
+                        && !p
+                            .components()
+                            .next()
+                            .and_then(|c| c.as_os_str().to_str())
+                            .is_some_and(|n| self.is_project_doc_dir(n))
+                })
+                .and_then(|p| p.components().next())
+                .map(|c| PathBuf::from(c.as_os_str()))
+                .unwrap_or_else(|| PathBuf::from("."));
+            return Some(DocOrigin::ProjectReadOnly {
+                repo_rel,
+                role: project_role(path, title),
+            });
+        }
+        if let Some((extra_id, _)) = parse_extra_path(path) {
+            let dir = self.extra_dir(extra_id)?;
+            return Some(DocOrigin::ExtraDir {
+                id: extra_id.to_owned(),
+                writable: dir.writable,
+            });
+        }
+        if kind == Kind::Requirement {
+            return Some(DocOrigin::VaultRequirement);
+        }
+        if let Some(req_id) = self.owner_requirement_id(path) {
+            return Some(DocOrigin::VaultSessionArtifact { req_id });
+        }
+        Some(DocOrigin::VaultKnowledge)
+    }
+
+    /// 根据路径、受管项目与状态计算统一写权限策略。
+    pub fn write_policy(
+        &self,
+        path: &Path,
+        project: Option<&Project>,
+        state: Option<&str>,
+    ) -> WritePolicy {
+        if is_project_path(path) {
+            return WritePolicy::ReadOnly(ReadOnlyReason::ProjectDiscovery);
+        }
+        if let Some((extra_id, _)) = parse_extra_path(path) {
+            return match self.extra_dir(extra_id) {
+                Some(dir) if dir.writable => WritePolicy::Writable,
+                _ => WritePolicy::ReadOnly(ReadOnlyReason::ExtraDirReadOnly),
+            };
+        }
+        if let Some(proj) = project {
+            if proj.closure.is_some() {
+                return WritePolicy::Frozen(FrozenReason::ManagedRequirementClosed);
+            }
+            if state == Some("done") {
+                return WritePolicy::Frozen(FrozenReason::ManagedRequirementDone);
+            }
+        }
+        WritePolicy::Writable
+    }
 }
 
 /// 业务键跨工作区永不相等，路径和标题不是身份。
@@ -947,6 +1262,20 @@ pub struct Document {
     pub aliases: Vec<String>,
     /// Frontmatter 中声明的业务标签列表（归一化、去重，用于检索与业务关联）。
     pub tags: Vec<String>,
+    /// 精确来源域（区分知识库、需求主档、会话产物、额外目录与只读项目文档）。
+    pub origin: DocOrigin,
+    /// 统一写权限策略（GUI / 应用 / MCP 共享）。
+    pub write_policy: WritePolicy,
+    /// 基于 GFM AST 提取的文档标题大纲。
+    pub outline: Vec<HeadingAnchor>,
+    /// 按标题切分的段落切片。
+    pub sections: Vec<SectionChunk>,
+    /// 正文/脚本中提取的富链接（含锚点、行号与上下文摘录）。
+    pub rich_links: Vec<RichLink>,
+    /// 正文引用的安全本地图片。
+    pub images: Vec<EmbeddedImage>,
+    /// 解析期间采集的非阻断规范告警。
+    pub health_warnings: Vec<HealthDiagnostic>,
 }
 
 /// 归一化业务标签列表：按逗号/分号拆分、去除首尾空白与 `#`、过滤控制字符、忽略大小写去重并限制数量。
@@ -1101,7 +1430,16 @@ impl Draft {
         };
         text.push_str("---\n");
         text.push_str(&self.body);
-        Document::parse(workspace, layout, &path, &text)?;
+        let parsed = Document::parse(workspace, layout, &path, &text)?;
+        // 新建草稿严格要求正文有且仅有一个一级标题，以及不含非法/畸形双链。
+        for warn in &parsed.health_warnings {
+            if matches!(
+                warn.code,
+                HealthCode::MissingH1 | HealthCode::MultipleH1 | HealthCode::BrokenLink
+            ) {
+                return Err(warn.message.clone());
+            }
+        }
         Ok((path, text))
     }
 }
@@ -1125,57 +1463,248 @@ pub enum Property {
 }
 
 impl Document {
+    /// 受管字段全集（禁止经普通表单、YAML 原文或属性补丁改写）。
+    pub const MANAGED_FIELDS: &[&str] = &[
+        "schema_version",
+        "workspace",
+        "id",
+        "slug",
+        "state",
+        "round",
+        "acceptance",
+        "relations",
+        "workflow",
+        "repositories",
+        "opened_by",
+        "closure",
+        "delivery",
+        "history",
+        "review",
+    ];
+
+    /// 提取非受管顶层自定义 Frontmatter 属性的可编辑展示键值对（排除标题、标签、别名与受管字段）。
+    pub fn custom_properties_display(source: &str, layout: &Layout) -> Vec<(String, String)> {
+        let Ok((head, _)) = frontmatter::split(source) else {
+            return Vec::new();
+        };
+        let Ok(map) = frontmatter::properties(head) else {
+            return Vec::new();
+        };
+        let managed: BTreeSet<&str> = Self::MANAGED_FIELDS
+            .iter()
+            .map(|f| layout.field(f))
+            .chain(Self::MANAGED_FIELDS.iter().copied())
+            .chain([
+                layout.field("title"),
+                layout.field("tags"),
+                "title",
+                "tags",
+                "tag",
+                "aliases",
+                "alias",
+                "status",
+                "需求状态",
+                "需求简称",
+                "需求编号",
+            ])
+            .collect();
+        map.into_iter()
+            .filter(|(k, _)| !managed.contains(k.as_str()))
+            .map(|(k, v)| {
+                let text = match v {
+                    serde_json::Value::Null => String::new(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::String(s) => s,
+                    serde_json::Value::Array(arr) => {
+                        let parts: Vec<String> = arr
+                            .into_iter()
+                            .filter_map(|x| match x {
+                                serde_json::Value::String(s) => Some(s),
+                                serde_json::Value::Number(n) => Some(n.to_string()),
+                                serde_json::Value::Bool(b) => Some(b.to_string()),
+                                _ => None,
+                            })
+                            .collect();
+                        format!("[{}]", parts.join(", "))
+                    }
+                    serde_json::Value::Object(_) => "(复合对象，请在 YAML 模式编辑)".into(),
+                };
+                (k, text)
+            })
+            .collect()
+    }
+
     /// YAML 允许直接编辑标题、正文及自定义属性，禁止绕过应用改写受管工作流或身份。
-    /// 普通 Obsidian/Markdown 文档无 YAML 头时允许直接编辑正文，但禁止伪造受管字段。
+    /// 普通 Obsidian/Markdown 文档无 YAML 头时允许直接编辑正文，但禁止伪造任何受管字段。
     pub fn check_edit(original: &str, local: &str, layout: &Layout) -> Result<(), String> {
-        const MANAGED: &[&str] = &[
-            "schema_version",
-            "workspace",
-            "id",
-            "slug",
-            "state",
-            "round",
-            "acceptance",
-            "relations",
-            "workflow",
-            "repositories",
-            "opened_by",
-            "closure",
-            "delivery",
-            "history",
-            "review",
-        ];
         if crate::editor::unresolved(local) {
             return Err("尚有未处理的合并标记".into());
         }
+        const COMPAT_MANAGED_KEYS: &[&str] = &["status", "需求状态", "需求简称", "需求编号"];
+        let is_managed_key = |k: &str| {
+            Self::MANAGED_FIELDS
+                .iter()
+                .any(|m| layout.field(m) == k || *m == k)
+                || COMPAT_MANAGED_KEYS.contains(&k)
+        };
         let props = |raw: &str| frontmatter::properties(frontmatter::split(raw)?.0);
+        let starts_with_fm = |raw: &str| {
+            raw.trim_start_matches('\u{feff}')
+                .lines()
+                .next()
+                .is_some_and(|l| l.trim_end_matches('\r') == "---")
+        };
         let Ok(a) = props(original) else {
-            // 原文无 YAML frontmatter：若编辑后新增了 YAML，禁止写入受管字段。
-            if let Ok(b) = props(local) {
-                for field in [
-                    "schema_version",
-                    "workspace",
-                    "opened_by",
-                    "workflow",
-                    "delivery",
-                    "closure",
-                ] {
-                    let k = layout.field(field);
-                    if b.contains_key(k) {
-                        return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
+            // 原文无 YAML frontmatter：若编辑后新增了 YAML，必须合法且禁止写入任何受管字段。
+            if starts_with_fm(local) {
+                let b = props(local)?;
+                if let Some(v) = b
+                    .get(layout.field("schema_version"))
+                    .or_else(|| b.get("schema_version"))
+                    && v.as_u64() != Some(1)
+                {
+                    return Err("不支持此文档 schema_version".into());
+                }
+                for key in b.keys() {
+                    if is_managed_key(key) {
+                        return Err(format!("属性 {key} 由应用管理，请用对应业务入口"));
                     }
                 }
             }
             return Ok(());
         };
         let b = props(local)?;
-        for field in MANAGED {
-            let k = layout.field(field);
-            if a.get(k) != b.get(k) {
+        if let Some(v) = b
+            .get(layout.field("schema_version"))
+            .or_else(|| b.get("schema_version"))
+            && v.as_u64() != Some(1)
+        {
+            return Err("不支持此文档 schema_version".into());
+        }
+        for field in Self::MANAGED_FIELDS {
+            for k in [layout.field(field), field] {
+                if a.get(k) != b.get(k) {
+                    return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
+                }
+            }
+        }
+        for k in COMPAT_MANAGED_KEYS {
+            if a.get(*k) != b.get(*k) {
                 return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
             }
         }
         Ok(())
+    }
+
+    /// 结构化无损更新安全 Frontmatter 属性（`title`、`tags`、`aliases` 及自定义键），
+    /// 始终拦截全部受管字段、高版本 `schema_version` 及未闭合 YAML，保留未拥有字节与正文。
+    pub fn patch_frontmatter(
+        source: &str,
+        layout: &Layout,
+        patch: &FrontmatterPatch,
+    ) -> Result<String, String> {
+        let starts_with_fm = source
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_end_matches('\r') == "---");
+        if starts_with_fm {
+            let (yaml, _) = frontmatter::split(source)?;
+            let props = frontmatter::properties(yaml)?;
+            if let Some(v) = props
+                .get(layout.field("schema_version"))
+                .or_else(|| props.get("schema_version"))
+                && v.as_u64() != Some(1)
+            {
+                return Err("不支持此文档 schema_version，拒绝修改属性".into());
+            }
+        }
+        let mut out = source.to_owned();
+        if let Some(title) = &patch.title {
+            let clean = title.trim();
+            if clean.is_empty() || clean.chars().any(char::is_control) {
+                return Err("标题不能为空或包含控制字符".into());
+            }
+            let key = layout.field("title");
+            if frontmatter::split(&out).is_ok()
+                && frontmatter::properties(frontmatter::split(&out)?.0)?.contains_key(key)
+            {
+                out = frontmatter::replace(&out, key, clean)?;
+            } else {
+                out = frontmatter::upsert_scalar_or_remove(
+                    &out,
+                    key,
+                    Some(serde_json::Value::String(clean.to_owned())),
+                )?;
+            }
+        }
+        if let Some(tags) = &patch.tags {
+            out = Self::upsert_tags(&out, layout, tags)?;
+        }
+        if let Some(aliases) = &patch.aliases {
+            let cleaned: Vec<String> = aliases
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(str::to_owned)
+                .take(32)
+                .collect();
+            out = frontmatter::upsert_string_list(&out, "aliases", &cleaned)?;
+            // 同步清除遗留单数 `alias:`，避免清空 `aliases` 后旧别名复活。
+            if let Ok((yaml, _)) = frontmatter::split(&out)
+                && let Ok(props) = frontmatter::properties(yaml)
+                && props.contains_key("alias")
+            {
+                out = frontmatter::upsert_string_list(&out, "alias", &[])?;
+            }
+        }
+        const BLOCKED_CUSTOM_ALIASES: &[&str] = &[
+            "status",
+            "需求状态",
+            "需求简称",
+            "需求编号",
+            "title",
+            "tags",
+            "tag",
+            "aliases",
+            "alias",
+        ];
+        let is_blocked = |k: &str| {
+            Self::MANAGED_FIELDS
+                .iter()
+                .any(|m| layout.field(m) == k || *m == k)
+                || BLOCKED_CUSTOM_ALIASES.contains(&k)
+                || k == layout.field("title")
+                || k == layout.field("tags")
+        };
+        for (key, value) in &patch.set_custom {
+            let trimmed = key.trim();
+            if !valid_id(trimmed) || is_blocked(trimmed) {
+                return Err(format!("属性 {trimmed} 非法或由应用受管，拒绝修改"));
+            }
+            if let Some(arr) = value.as_array()
+                && !arr.is_empty()
+                && arr.iter().all(|v| v.is_string())
+            {
+                let items: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                out = frontmatter::upsert_string_list(&out, trimmed, &items)?;
+            } else {
+                out = frontmatter::upsert_scalar_or_remove(&out, trimmed, Some(value.clone()))?;
+            }
+        }
+        for key in &patch.remove_custom {
+            let trimmed = key.trim();
+            if !valid_id(trimmed) || is_blocked(trimmed) {
+                return Err(format!("属性 {trimmed} 非法或由应用受管，拒绝移除"));
+            }
+            out = frontmatter::upsert_scalar_or_remove(&out, trimmed, None)?;
+        }
+        Self::check_edit(source, &out, layout)?;
+        Ok(out)
     }
 
     /// 在原有格式上仅替换标题或状态标量。复杂 YAML 不做推测性更新。

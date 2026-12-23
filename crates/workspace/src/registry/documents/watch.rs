@@ -1,6 +1,7 @@
 //! 文件事件只标记本区路径。后台合并刷新，不在通知回调中读写文件或索引。
 
 use super::{Arc, BTreeSet, Kind, LocalVault, PROJECT_PREFIX, PathBuf, Shelf, fs, io};
+use gitspace_application::Registry;
 use gitspace_application::documents::DocumentStore;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::sync::Mutex;
@@ -99,9 +100,25 @@ impl LocalVault {
                 }
                 if let Ok(relative) = path.strip_prefix(&root) {
                     if relative
-                        .file_name()
-                        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
+                        .components()
+                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
                     {
+                        continue;
+                    }
+                    // 粘贴图片落盘 `assets/` 不影响文档索引，跳过避免无谓全库重扫。
+                    let is_asset_img = relative
+                        .components()
+                        .any(|c| c.as_os_str() == std::ffi::OsStr::new("assets"))
+                        && relative
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|e| {
+                                matches!(
+                                    e.to_ascii_lowercase().as_str(),
+                                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"
+                                )
+                            });
+                    if is_asset_img {
                         continue;
                     }
                     if layout.kind(relative).is_some() && changes.paths.len() < 1024 {
@@ -135,12 +152,25 @@ impl LocalVault {
                     if ws_rel
                         .components()
                         .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                        || layout.is_excluded_path(ws_rel)
+                        || ws_rel.components().any(|c| {
+                            c.as_os_str().to_str().is_some_and(|n| {
+                                super::PROJECT_SKIP_DIRS
+                                    .iter()
+                                    .any(|s| s.eq_ignore_ascii_case(n))
+                            })
+                        })
                     {
                         continue;
                     }
                     let virt = PathBuf::from(PROJECT_PREFIX).join(ws_rel);
                     if layout.kind(&virt) == Some(Kind::Project) && changes.paths.len() < 1024 {
                         changes.paths.insert(virt);
+                    } else if path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(true)
+                        || changes.paths.len() >= 1024
+                    {
+                        // 目录创建/改名/删除或批事件超限触发全量重扫，避免残留幽灵项目文档。
+                        changes.rescan = true;
                     }
                 } else {
                     changes.rescan = true;
@@ -155,24 +185,41 @@ impl LocalVault {
             .watch(self.root(), RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         if show_project_docs {
-            let _ = watcher.watch(&ws_root, RecursiveMode::NonRecursive);
-            if let Ok(rd) = fs::read_dir(&ws_root) {
-                for entry in rd.flatten() {
-                    let os_name = entry.file_name();
-                    if os_name.as_encoded_bytes().starts_with(b".") {
-                        continue;
+            // 收集工作区根与已登记子仓根，补齐子仓 README.md / AGENTS.md 与子仓 docs/ 实时监听。
+            let mut project_bases: Vec<PathBuf> = vec![ws_root.clone()];
+            if let Ok(profile) = self.registry.read(&self.entry) {
+                for repo in profile.repositories {
+                    let rel = repo.relative_path;
+                    if rel != std::path::Path::new(".") && !rel.as_os_str().is_empty() {
+                        let abs = ws_root.join(rel);
+                        if abs.symlink_metadata().is_ok_and(|m| m.is_dir())
+                            && !abs.starts_with(self.root())
+                        {
+                            project_bases.push(abs);
+                        }
                     }
-                    let Some(name) = os_name.to_str() else {
-                        continue;
-                    };
-                    if let Ok(ty) = entry.file_type()
-                        && !ty.is_symlink()
-                        && ty.is_dir()
-                        && self.layout().is_project_doc_dir(name)
-                    {
-                        let dir = entry.path();
-                        if !dir.starts_with(self.root()) {
-                            let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+                }
+            }
+            for base in project_bases {
+                let _ = watcher.watch(&base, RecursiveMode::NonRecursive);
+                if let Ok(rd) = fs::read_dir(&base) {
+                    for entry in rd.flatten() {
+                        let os_name = entry.file_name();
+                        if os_name.as_encoded_bytes().starts_with(b".") {
+                            continue;
+                        }
+                        let Some(name) = os_name.to_str() else {
+                            continue;
+                        };
+                        if let Ok(ty) = entry.file_type()
+                            && !ty.is_symlink()
+                            && ty.is_dir()
+                            && self.layout().is_project_doc_dir(name)
+                        {
+                            let dir = entry.path();
+                            if !dir.starts_with(self.root()) {
+                                let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+                            }
                         }
                     }
                 }

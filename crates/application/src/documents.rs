@@ -4,8 +4,9 @@ use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::{
     WorkspaceKey,
     documents::{
-        Changes, DocKey, Document, Draft, Kind, Layout, Relation, is_extra_path,
-        is_sensitive_doc_name, parse_extra_path, parse_numeric_prefix, strip_project_prefix,
+        Changes, DocKey, DocOrigin, Document, Draft, FrontmatterPatch, HealthDiagnostic, Kind,
+        Layout, QuickFixKind, Relation, is_extra_path, is_sensitive_doc_name, parse_extra_path,
+        parse_numeric_prefix, preview_quick_fix, strip_project_prefix,
     },
 };
 use serde::Serialize;
@@ -87,6 +88,193 @@ pub struct Edge {
     pub kind: Relation,
 }
 
+/// 一条带正文引用语境的反向链接记录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BacklinkMention {
+    /// 引用来源文档 ID。
+    pub from: String,
+    /// 关系类型。
+    pub kind: Relation,
+    /// 可选目标标题锚点。
+    pub anchor: Option<String>,
+    /// 引用所在行号（1-based，YAML 关系为 `None`）。
+    pub line: Option<usize>,
+    /// 引用行上下文摘录。
+    pub context: String,
+}
+
+/// 单条无法在本区唯一解析的内部引用（附模糊修复候选）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnresolvedLink {
+    /// 原始目标文本。
+    pub target: String,
+    /// 所在行号（1-based）。
+    pub line: Option<usize>,
+    /// 所在行上下文摘录。
+    pub context: String,
+    /// 根据文件名/标题/ID 相似度推荐的候选目标文档 ID。
+    pub candidates: Vec<String>,
+}
+
+/// 全库文档健康体检汇总报告（非阻断）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VaultHealthReport {
+    /// 按来源文档 ID 分组的断链列表。
+    pub broken_links: BTreeMap<String, Vec<UnresolvedLink>>,
+    /// 既无出链也无反链的孤立知识文档 ID。
+    pub orphans: Vec<String>,
+    /// 按文档 ID 分组的规范告警（含 H1、畸形双链等）。
+    pub warnings: BTreeMap<String, Vec<HealthDiagnostic>>,
+}
+
+impl VaultHealthReport {
+    /// 返回全库健康告警总数（断链 + 孤立 + 规范告警）。
+    pub fn total_issues(&self) -> usize {
+        let broken: usize = self.broken_links.values().map(Vec::len).sum();
+        let warns: usize = self.warnings.values().map(Vec::len).sum();
+        broken + self.orphans.len() + warns
+    }
+
+    /// 返回单篇文档的健康问题数。
+    pub fn doc_issue_count(&self, doc_id: &str) -> usize {
+        let broken = self.broken_links.get(doc_id).map_or(0, Vec::len);
+        let warns = self.warnings.get(doc_id).map_or(0, Vec::len);
+        let orphan = usize::from(self.orphans.iter().any(|id| id == doc_id));
+        broken + warns + orphan
+    }
+}
+
+/// 局部知识关联图节点。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalGraphNode {
+    /// 文档稳定 ID（断链占位节点以 `missing:<target>` 表示）。
+    pub id: String,
+    /// 展示标题。
+    pub title: String,
+    /// 来源分类键（`knowledge` / `requirement` / `session` / `extra` / `project` / `missing`）。
+    pub origin_key: &'static str,
+    /// 是否只读。
+    pub readonly: bool,
+    /// 距离中心节点的跳数（0 / 1 / 2）。
+    pub hop: usize,
+    /// 是否为未解析的断链节点。
+    pub missing: bool,
+}
+
+/// 局部知识关联图有向边。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LocalGraphEdge {
+    /// 起点 ID。
+    pub from: String,
+    /// 终点 ID。
+    pub to: String,
+    /// 边关系类型。
+    pub kind: Relation,
+}
+
+/// 以单篇文档为中心的局部关联图谱。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalGraph {
+    /// 中心文档 ID。
+    pub center: String,
+    /// 图内节点清单。
+    pub nodes: Vec<LocalGraphNode>,
+    /// 图内有向边清单。
+    pub edges: Vec<LocalGraphEdge>,
+}
+
+/// 统一文档检索请求（桌面端与 MCP 共用）。
+#[derive(Clone, Debug, Default)]
+pub struct SearchQuery {
+    /// 检索关键词。
+    pub text: String,
+    /// 可选来源域过滤（`knowledge` / `requirement` / `session` / `extra` / `project`）。
+    pub origin: Option<String>,
+    /// 可选文档类型过滤。
+    pub kind: Option<Kind>,
+    /// 可选格式过滤（`markdown` / `script`）。
+    pub format: Option<String>,
+    /// 可选标签过滤（忽略大小写）。
+    pub tag: Option<String>,
+    /// 可选限定所属需求 ID。
+    pub req_id: Option<String>,
+    /// 仅返回可写文档。
+    pub writable_only: bool,
+    /// 是否按标题段落级切片返回结果。
+    pub section_mode: bool,
+    /// 返回条数上限（1..=100）。
+    pub limit: usize,
+}
+
+impl SearchQuery {
+    /// 判断文档是否符合当前结构化过滤条件。
+    pub fn matches_page(&self, page: &Page) -> bool {
+        if let Some(ref want_origin) = self.origin {
+            let trimmed = want_origin.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && page.document.origin.key() != trimmed {
+                return false;
+            }
+        }
+        if let Some(want_kind) = self.kind
+            && page.document.kind != want_kind
+        {
+            return false;
+        }
+        if let Some(ref want_fmt) = self.format {
+            let trimmed = want_fmt.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                let actual = if page.document.format.is_markdown() {
+                    "markdown"
+                } else {
+                    "script"
+                };
+                if actual != trimmed {
+                    return false;
+                }
+            }
+        }
+        if let Some(ref want_tag) = self.tag {
+            let needle = want_tag.trim().trim_start_matches('#').to_lowercase();
+            if !needle.is_empty()
+                && !page
+                    .document
+                    .tags
+                    .iter()
+                    .any(|t| t.to_lowercase() == needle)
+            {
+                return false;
+            }
+        }
+        if let Some(ref want_req) = self.req_id {
+            let trimmed = want_req.trim();
+            if !trimmed.is_empty()
+                && page.document.key.id != trimmed
+                && page.document.owner_requirement.as_deref() != Some(trimmed)
+            {
+                return false;
+            }
+        }
+        !(self.writable_only && !page.document.write_policy.is_writable())
+    }
+}
+
+/// 统一文档检索命中项（附 BM25 分数、命中章节路径与摘要片段）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    /// 命中文档 ID。
+    pub doc_id: String,
+    /// 相关性得分（越大越相关）。
+    pub score: f64,
+    /// 命中章节面包屑路径。
+    pub heading_path: String,
+    /// 命中章节标题 slug 锚点。
+    pub anchor: String,
+    /// 命中起始行号（1-based）。
+    pub line: usize,
+    /// 可读命中摘要片段。
+    pub snippet: String,
+}
+
 /// 当前视图只接收一个工作区的不可变集合。无法登记的文件仅暴露路径和阻因。
 #[derive(Clone, Debug)]
 pub struct Library {
@@ -98,6 +286,18 @@ pub struct Library {
     pub edges: BTreeSet<Edge>,
     /// 重复 ID、无效链接及不可编辑源。
     pub issues: BTreeMap<PathBuf, String>,
+    /// 一次性预构建的链接索引（消除 UI 每帧重建开销）。
+    link_index: Arc<LinkIndex>,
+    /// 预计算正链邻接表。
+    outgoing: BTreeMap<String, BTreeSet<String>>,
+    /// 预计算反链邻接表。
+    incoming: BTreeMap<String, BTreeSet<String>>,
+    /// 预计算的带上下文反链明细。
+    backlink_mentions: BTreeMap<String, Vec<BacklinkMention>>,
+    /// 预计算的断链明细（含模糊候选）。
+    unresolved_by_doc: BTreeMap<String, Vec<UnresolvedLink>>,
+    /// 全库非阻断健康体检报告。
+    health: VaultHealthReport,
 }
 
 /// 扫描适配器按路径提供原文，解析错误不影响其他记录的阅读。
@@ -111,6 +311,12 @@ impl Library {
             pages: BTreeMap::new(),
             edges: BTreeSet::new(),
             issues: BTreeMap::new(),
+            link_index: Arc::new(LinkIndex::default()),
+            outgoing: BTreeMap::new(),
+            incoming: BTreeMap::new(),
+            backlink_mentions: BTreeMap::new(),
+            unresolved_by_doc: BTreeMap::new(),
+            health: VaultHealthReport::default(),
         };
         let mut duplicates = BTreeSet::new();
         for (path, source) in sources {
@@ -142,35 +348,147 @@ impl Library {
                 result.pages.insert(id.clone(), page.clone());
             }
         }
-        let index = LinkIndex::build(&result.pages);
+        let index = Arc::new(LinkIndex::build(&result.pages));
         for (id, page) in &result.pages {
+            // 先处理 YAML 严格关系与未包含在 rich_links 中的引用。
+            let mut rich_by_norm: BTreeMap<&str, Vec<&gitspace_domain::documents::RichLink>> =
+                BTreeMap::new();
+            for rl in &page.document.rich_links {
+                rich_by_norm
+                    .entry(rl.normalized_target.as_str())
+                    .or_default()
+                    .push(rl);
+            }
+            let mut seen_broken: BTreeSet<String> = BTreeSet::new();
             for reference in &page.document.references {
                 let target = if reference.kind == Relation::Wiki {
                     index.resolve(&result.pages, Some(&page.path), &reference.target)
                 } else {
                     index.resolve_strict(&result.pages, &reference.target)
                 };
-                let Some(to) = target.filter(|to| to != id) else {
+                let Some(to) = target.as_ref().filter(|to| *to != id).cloned() else {
+                    // 仅当全部引用均含锚点（同文档锚点跳转如 `[[SelfTitle#h2]]`）时才跳过自身断链提示。
+                    if target.as_deref() == Some(id.as_str())
+                        && reference.kind == Relation::Wiki
+                        && rich_by_norm
+                            .get(reference.target.as_str())
+                            .is_some_and(|v| !v.is_empty() && v.iter().all(|r| r.anchor.is_some()))
+                    {
+                        continue;
+                    }
                     if reference.kind != Relation::Wiki {
                         result.issues.insert(
                             page.path.clone(),
                             format!("目标未在本区唯一登记或为自身 · {}", reference.target),
                         );
                     }
+                    if seen_broken.insert(reference.target.clone()) {
+                        let first_rl = rich_by_norm
+                            .get(reference.target.as_str())
+                            .and_then(|v| v.first().copied());
+                        let candidates = suggest_link_candidates(&result.pages, &reference.target);
+                        result
+                            .unresolved_by_doc
+                            .entry(id.clone())
+                            .or_default()
+                            .push(UnresolvedLink {
+                                target: reference.target.clone(),
+                                line: first_rl.map(|r| r.line),
+                                context: first_rl.map(|r| r.context.clone()).unwrap_or_default(),
+                                candidates,
+                            });
+                    }
                     continue;
                 };
                 result.edges.insert(Edge {
                     from: id.clone(),
-                    to,
+                    to: to.clone(),
                     kind: reference.kind,
                 });
+                if reference.kind != Relation::Wiki {
+                    result
+                        .backlink_mentions
+                        .entry(to)
+                        .or_default()
+                        .push(BacklinkMention {
+                            from: id.clone(),
+                            kind: reference.kind,
+                            anchor: None,
+                            line: None,
+                            context: format!("Frontmatter {:?} 关系声明", reference.kind),
+                        });
+                }
+            }
+            // 正文富链接保留全部锚点、行号与上下文摘录。
+            for rl in &page.document.rich_links {
+                if let Some(to) = index
+                    .resolve(&result.pages, Some(&page.path), &rl.normalized_target)
+                    .filter(|to| to != id)
+                {
+                    result
+                        .backlink_mentions
+                        .entry(to)
+                        .or_default()
+                        .push(BacklinkMention {
+                            from: id.clone(),
+                            kind: rl.kind,
+                            anchor: rl.anchor.clone(),
+                            line: Some(rl.line),
+                            context: rl.context.clone(),
+                        });
+                }
+            }
+            // 收集文档自身解析阶段产生的非阻断规范告警。
+            if !page.document.health_warnings.is_empty() {
+                result
+                    .health
+                    .warnings
+                    .insert(id.clone(), page.document.health_warnings.clone());
             }
         }
         result.remove_cycles();
+        // 基于消环后的最终边集合一次性构建正反邻接表与孤立知识文档体检。
+        for edge in &result.edges {
+            result
+                .outgoing
+                .entry(edge.from.clone())
+                .or_default()
+                .insert(edge.to.clone());
+            result
+                .incoming
+                .entry(edge.to.clone())
+                .or_default()
+                .insert(edge.from.clone());
+        }
+        let mut orphans = Vec::new();
+        for (id, page) in &result.pages {
+            if matches!(page.document.origin, DocOrigin::VaultKnowledge)
+                && page.document.format.is_markdown()
+                && !result.outgoing.contains_key(id)
+                && !result.incoming.contains_key(id)
+            {
+                orphans.push(id.clone());
+            }
+        }
+        result.health.broken_links = result.unresolved_by_doc.clone();
+        result.health.orphans = orphans;
+        // 清理已成环/删除节点的无效反链摘录并稳定排序。
+        let valid_edges = &result.edges;
+        for (to, mentions) in &mut result.backlink_mentions {
+            mentions.retain(|m| {
+                valid_edges.contains(&Edge {
+                    from: m.from.clone(),
+                    to: to.clone(),
+                    kind: m.kind,
+                })
+            });
+            mentions.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.line.cmp(&b.line)));
+        }
+        result.link_index = index;
         result
     }
 
-    /// 统一解析双链或相对 Markdown 链接目标，供正文跳转与关系图谱共用。
+    /// 统一解析双链或相对 Markdown 链接目标，供正文跳转与关系图谱共用（O(1) 复用预建索引）。
     pub fn resolve_link(&self, from_path: Option<&Path>, raw_target: &str) -> Option<String> {
         let trimmed = raw_target.trim();
         if trimmed.is_empty() {
@@ -193,27 +511,251 @@ impl Library {
             return None;
         }
         let decoded = decode_percent_utf8(without_frag).replace('\\', "/");
-        LinkIndex::build(&self.pages).resolve(&self.pages, from_path, &decoded)
+        self.link_index.resolve(&self.pages, from_path, &decoded)
     }
 
-    /// 返回当前文档中未能在本区解析的双链/相对链接目标（用于右栏诊断提示）。
+    /// 返回当前文档中未能在本区解析的双链/相对链接目标（O(1) 复用预计算结果）。
     pub fn unresolved_links(&self, key: &DocKey) -> Vec<String> {
-        let Some(page) = self.find(key) else {
+        if self.find(key).is_none() {
             return Vec::new();
-        };
-        let index = LinkIndex::build(&self.pages);
-        let mut missing = Vec::new();
-        for reference in &page.document.references {
-            let resolved = if reference.kind == Relation::Wiki {
-                index.resolve(&self.pages, Some(&page.path), &reference.target)
-            } else {
-                index.resolve_strict(&self.pages, &reference.target)
-            };
-            if resolved.is_none() || resolved.as_deref() == Some(key.id.as_str()) {
-                missing.push(reference.target.clone());
+        }
+        self.unresolved_by_doc
+            .get(&key.id)
+            .map(|items| items.iter().map(|u| u.target.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// 返回当前文档断链明细（包含行号、上下文与候选修复目标）。
+    pub fn unresolved_details(&self, key: &DocKey) -> &[UnresolvedLink] {
+        if self.find(key).is_none() {
+            return &[];
+        }
+        self.unresolved_by_doc
+            .get(&key.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 返回指向指定文档的全部反向链接语境摘录。
+    pub fn backlink_mentions(&self, key: &DocKey) -> &[BacklinkMention] {
+        if self.find(key).is_none() {
+            return &[];
+        }
+        self.backlink_mentions
+            .get(&key.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 返回全库健康体检汇总报告。
+    pub fn health_report(&self) -> &VaultHealthReport {
+        &self.health
+    }
+
+    /// 计算以 `center_id` 为中心的局部关联图谱（支持 1-hop / 2-hop，含断链节点与真实边拓扑）。
+    pub fn local_graph(&self, center_id: &str, hops: usize) -> LocalGraph {
+        if !self.pages.contains_key(center_id) {
+            return LocalGraph::default();
+        }
+        let max_hops = hops.clamp(1, 2);
+        let mut visited: BTreeMap<String, usize> = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(center_id.to_owned(), 0);
+        queue.push_back((center_id.to_owned(), 0usize));
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_hops {
+                continue;
+            }
+            let next_depth = depth + 1;
+            if let Some(outs) = self.outgoing.get(&cur) {
+                for to in outs {
+                    if visited.len() < 40 && !visited.contains_key(to) {
+                        visited.insert(to.clone(), next_depth);
+                        queue.push_back((to.clone(), next_depth));
+                    }
+                }
+            }
+            if let Some(ins) = self.incoming.get(&cur) {
+                for from in ins {
+                    if visited.len() < 40 && !visited.contains_key(from) {
+                        visited.insert(from.clone(), next_depth);
+                        queue.push_back((from.clone(), next_depth));
+                    }
+                }
             }
         }
-        missing
+        let mut nodes: Vec<LocalGraphNode> = visited
+            .iter()
+            .filter_map(|(id, hop)| {
+                let page = self.pages.get(id)?;
+                Some(LocalGraphNode {
+                    id: id.clone(),
+                    title: page.document.title.clone(),
+                    origin_key: page.document.origin.key(),
+                    readonly: page.document.write_policy.is_readonly(),
+                    hop: *hop,
+                    missing: false,
+                })
+            })
+            .collect();
+        let mut edges: BTreeSet<LocalGraphEdge> = self
+            .edges
+            .iter()
+            .filter(|e| visited.contains_key(&e.from) && visited.contains_key(&e.to))
+            .map(|e| LocalGraphEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                kind: e.kind,
+            })
+            .collect();
+        // 附带中心文档直连的断链占位节点（最多 6 个）。
+        if let Some(broken) = self.unresolved_by_doc.get(center_id) {
+            for u in broken.iter().take(6) {
+                let ghost_id = format!("missing:{}", u.target);
+                nodes.push(LocalGraphNode {
+                    id: ghost_id.clone(),
+                    title: u.target.clone(),
+                    origin_key: "missing",
+                    readonly: false,
+                    hop: 1,
+                    missing: true,
+                });
+                edges.insert(LocalGraphEdge {
+                    from: center_id.to_owned(),
+                    to: ghost_id,
+                    kind: Relation::Wiki,
+                });
+            }
+        }
+        LocalGraph {
+            center: center_id.to_owned(),
+            nodes,
+            edges: edges.into_iter().collect(),
+        }
+    }
+
+    /// 缓存不可用时的统一内存检索回退（支持过滤条件、简单加权排序与章节切片摘录）。
+    pub fn search_hits(&self, query: &SearchQuery) -> Vec<SearchHit> {
+        let needle = query.text.trim().to_lowercase();
+        let limit = if query.limit == 0 {
+            20
+        } else {
+            query.limit.clamp(1, 100)
+        };
+        let mut hits = Vec::new();
+        for (id, page) in &self.pages {
+            if !query.matches_page(page) {
+                continue;
+            }
+            if needle.is_empty() {
+                hits.push(SearchHit {
+                    doc_id: id.clone(),
+                    score: 1.0,
+                    heading_path: String::new(),
+                    anchor: String::new(),
+                    line: 1,
+                    snippet: first_body_snippet(page.body()),
+                });
+                continue;
+            }
+            let title_hit = page.document.title.to_lowercase().contains(&needle);
+            let alias_hit = page
+                .document
+                .aliases
+                .iter()
+                .any(|a| a.to_lowercase().contains(&needle));
+            let tag_hit = page
+                .document
+                .tags
+                .iter()
+                .any(|t| t.to_lowercase().contains(&needle));
+            let id_hit = id.to_lowercase().contains(&needle);
+            let raw_hit = page.raw.to_lowercase().contains(&needle);
+            if !(title_hit || alias_hit || tag_hit || id_hit || raw_hit) {
+                continue;
+            }
+            let base_score = (if title_hit { 10.0 } else { 0.0 })
+                + (if id_hit { 8.0 } else { 0.0 })
+                + (if alias_hit { 6.0 } else { 0.0 })
+                + (if tag_hit { 5.0 } else { 0.0 })
+                + (if raw_hit { 1.0 } else { 0.0 });
+            if query.section_mode && !page.document.sections.is_empty() {
+                let mut matched_section = false;
+                for sec in &page.document.sections {
+                    if sec.heading_path.to_lowercase().contains(&needle)
+                        || sec.text.to_lowercase().contains(&needle)
+                    {
+                        matched_section = true;
+                        let sec_score = base_score
+                            + if sec.heading_path.to_lowercase().contains(&needle) {
+                                4.0
+                            } else {
+                                0.0
+                            };
+                        hits.push(SearchHit {
+                            doc_id: id.clone(),
+                            score: sec_score,
+                            heading_path: sec.heading_path.clone(),
+                            anchor: sec.anchor.clone(),
+                            line: sec.start_line,
+                            snippet: snippet_around(&sec.text, &needle),
+                        });
+                    }
+                }
+                if !matched_section {
+                    hits.push(SearchHit {
+                        doc_id: id.clone(),
+                        score: base_score,
+                        heading_path: String::new(),
+                        anchor: String::new(),
+                        line: 1,
+                        snippet: snippet_around(page.body(), &needle),
+                    });
+                }
+            } else {
+                let (heading_path, anchor, line, snippet) = page
+                    .document
+                    .sections
+                    .iter()
+                    .find(|sec| {
+                        sec.heading_path.to_lowercase().contains(&needle)
+                            || sec.text.to_lowercase().contains(&needle)
+                    })
+                    .map(|sec| {
+                        (
+                            sec.heading_path.clone(),
+                            sec.anchor.clone(),
+                            sec.start_line,
+                            snippet_around(&sec.text, &needle),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            String::new(),
+                            String::new(),
+                            1,
+                            snippet_around(page.body(), &needle),
+                        )
+                    });
+                hits.push(SearchHit {
+                    doc_id: id.clone(),
+                    score: base_score,
+                    heading_path,
+                    anchor,
+                    line,
+                    snippet,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        hits.truncate(limit);
+        hits
     }
 
     /// 返回指定需求目录下的全部主文档、编号子文档与脚本文档（主文档置顶，其余按数字前缀升序）。
@@ -331,23 +873,16 @@ impl Library {
         self.pages.get(&key.id)
     }
 
-    /// 相关链接双向去重，实际方向由各自源文件保持。
+    /// 相关链接双向去重，实际方向由各自源文件保持（O(1) 复用预计算邻接表）。
     pub fn links(&self, key: &DocKey, back: bool) -> BTreeSet<String> {
         if self.find(key).is_none() {
             return BTreeSet::new();
         }
-        self.edges
-            .iter()
-            .filter_map(|e| {
-                if back && e.to == key.id {
-                    Some(e.from.clone())
-                } else if !back && e.from == key.id {
-                    Some(e.to.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
+        if back {
+            self.incoming.get(&key.id).cloned().unwrap_or_default()
+        } else {
+            self.outgoing.get(&key.id).cloned().unwrap_or_default()
+        }
     }
 
     /// 以同区路径、ID、内容摘要、关系及格式版核对查询缓存。
@@ -489,8 +1024,8 @@ pub fn create_file_document(
     let key = store.workspace();
     let layout = store.layout();
     let after = Arc::new(Page::parse(key, layout, relative_path, raw.into()).map_err(invalid)?);
-    if after.document.kind == Kind::Project {
-        return Err(invalid("目标目录为只读文档源，禁止创建或覆盖").into());
+    if !after.document.write_policy.is_writable() {
+        return Err(invalid(after.document.write_policy.reason_text()).into());
     }
     store.publish_document(WritePlan {
         decision: None,
@@ -509,13 +1044,20 @@ pub fn save_document(
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
-    if before.document.kind == Kind::Project {
-        return Err(invalid("项目文档为只读发现，请通过外部编辑器或源码仓库修改").into());
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
     }
-    if before.document.project.is_some() && before.document.state.as_deref() == Some("done") {
+    if let Some(project) = &before.document.project
+        && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
+    {
         return Err(invalid("完成轮次已冻结，不能用通用文档编辑覆盖").into());
     }
-    let layout = store.layout();
     let text = Document::edit_for(&before.path, &before.raw, layout, changes).map_err(invalid)?;
     save_raw(store, before, text)
 }
@@ -526,15 +1068,23 @@ pub fn save_raw(
     before: Arc<Page>,
     text: String,
 ) -> Result<Arc<Page>, SaveError> {
-    if store.workspace() != before.document.key.workspace
-        || before.document.project.is_some() && before.document.state.as_deref() == Some("done")
+    if store.workspace() != before.document.key.workspace {
+        return Err(invalid("文档已冻结或当前工作区已变化").into());
+    }
+    if let Some(project) = &before.document.project
+        && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
     {
         return Err(invalid("文档已冻结或当前工作区已变化").into());
     }
-    if before.document.kind == Kind::Project {
-        return Err(invalid("项目文档为只读发现，请通过外部编辑器或源码仓库修改").into());
-    }
     let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
+    }
     Document::check_edit_for(&before.path, &before.raw, &text, layout).map_err(invalid)?;
     let after = Arc::new(
         Page::parse(store.workspace(), layout, before.path.clone(), text.into())
@@ -543,12 +1093,80 @@ pub fn save_raw(
     if after.document.key != before.document.key {
         return Err(invalid("文档身份已变更").into());
     }
+    if !after.document.write_policy.is_writable() {
+        return Err(invalid(after.document.write_policy.reason_text()).into());
+    }
     store.publish_document(WritePlan {
         decision: None,
         before: Some(before),
         after: after.clone(),
     })?;
     Ok(after)
+}
+
+/// 结构化无损更新安全 Frontmatter 属性（标题、标签、别名及自定义属性），始终走 CAS 与写权限守卫。
+pub fn update_document_properties(
+    store: &impl DocumentStore,
+    before: Arc<Page>,
+    patch: &FrontmatterPatch,
+) -> Result<Arc<Page>, SaveError> {
+    if store.workspace() != before.document.key.workspace {
+        return Err(invalid("工作区已切换，拒绝跨区写入").into());
+    }
+    if !before.document.format.is_markdown() {
+        return Err(invalid("仅 Markdown 文档支持写入 Frontmatter 属性").into());
+    }
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
+    }
+    if let Some(project) = &before.document.project
+        && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
+    {
+        return Err(invalid("已完成或已结案的受管需求不可直接修改元数据").into());
+    }
+    let text = Document::patch_frontmatter(&before.raw, layout, patch).map_err(invalid)?;
+    if text == before.raw.as_ref() {
+        return Ok(before);
+    }
+    save_raw(store, before, text)
+}
+
+/// 经预览确认后对单篇文档应用健康诊断一键修复（CAS 条件写回，绝不静默修改）。
+pub fn apply_quick_fix(
+    store: &impl DocumentStore,
+    before: Arc<Page>,
+    fix: &QuickFixKind,
+) -> Result<Arc<Page>, SaveError> {
+    if matches!(fix, QuickFixKind::CreateMissingDoc { .. }) {
+        return Err(invalid("新建缺失文档请使用新建文档入口，禁止覆盖当前文档").into());
+    }
+    if store.workspace() != before.document.key.workspace {
+        return Err(invalid("工作区已切换，拒绝跨区写入").into());
+    }
+    if !before.document.format.is_markdown() {
+        return Err(invalid("仅 Markdown 文档支持一键规范修复").into());
+    }
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
+    }
+    let next =
+        preview_quick_fix(&before.raw, layout, &before.document.title, fix).map_err(invalid)?;
+    if next == before.raw.as_ref() {
+        return Ok(before);
+    }
+    save_raw(store, before, next)
 }
 
 /// 更新轻量需求文档的状态属性（仅限非受管项目需求，受管项目须经交付/结案流转）。
@@ -599,8 +1217,14 @@ pub fn set_document_tags(
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
-    if before.document.kind == Kind::Project {
-        return Err(invalid("项目只读文档不支持写入业务标签").into());
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
     }
     if !before.document.format.is_markdown() {
         return Err(invalid("仅 Markdown 文档支持写入 Frontmatter 业务标签").into());
@@ -733,53 +1357,49 @@ fn resolve_relative_path(from: &Path, target: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// 单区无歧义链接索引，统一服务图谱建边与正文点击跳转。
-struct LinkIndex<'a> {
-    exact_full: BTreeMap<PathBuf, &'a String>,
-    exact_no_ext: BTreeMap<PathBuf, &'a String>,
-    stripped_paths: BTreeMap<PathBuf, Option<&'a String>>,
-    req_dirs: BTreeMap<PathBuf, Option<&'a String>>,
-    req_dir_names: BTreeMap<String, Option<&'a String>>,
-    unique_filenames: BTreeMap<String, Option<&'a String>>,
-    unique_stems: BTreeMap<String, Option<&'a String>>,
-    unique_titles: BTreeMap<String, Option<&'a String>>,
-    unique_titles_ci: BTreeMap<String, Option<&'a String>>,
-    unique_aliases: BTreeMap<String, Option<&'a String>>,
+/// 单区无歧义链接索引（拥有所有权，随 `Library` 预构建复用），统一服务图谱建边与正文点击跳转。
+#[derive(Clone, Debug, Default)]
+struct LinkIndex {
+    exact_full: BTreeMap<PathBuf, String>,
+    exact_no_ext: BTreeMap<PathBuf, Option<String>>,
+    stripped_paths: BTreeMap<PathBuf, Option<String>>,
+    req_dirs: BTreeMap<PathBuf, Option<String>>,
+    req_dir_names: BTreeMap<String, Option<String>>,
+    unique_filenames: BTreeMap<String, Option<String>>,
+    unique_stems: BTreeMap<String, Option<String>>,
+    unique_titles: BTreeMap<String, Option<String>>,
+    unique_titles_ci: BTreeMap<String, Option<String>>,
+    unique_aliases: BTreeMap<String, Option<String>>,
 }
 
-impl<'a> LinkIndex<'a> {
-    fn insert_unique<K: Ord>(map: &mut BTreeMap<K, Option<&'a String>>, key: K, id: &'a String) {
+impl LinkIndex {
+    fn insert_unique<K: Ord>(map: &mut BTreeMap<K, Option<String>>, key: K, id: &str) {
         map.entry(key)
             .and_modify(|slot| {
-                if *slot != Some(id) {
+                if slot.as_deref() != Some(id) {
                     *slot = None;
                 }
             })
-            .or_insert(Some(id));
+            .or_insert_with(|| Some(id.to_owned()));
     }
 
-    fn build(pages: &'a BTreeMap<String, Arc<Page>>) -> Self {
-        let mut idx = Self {
-            exact_full: BTreeMap::new(),
-            exact_no_ext: BTreeMap::new(),
-            stripped_paths: BTreeMap::new(),
-            req_dirs: BTreeMap::new(),
-            req_dir_names: BTreeMap::new(),
-            unique_filenames: BTreeMap::new(),
-            unique_stems: BTreeMap::new(),
-            unique_titles: BTreeMap::new(),
-            unique_titles_ci: BTreeMap::new(),
-            unique_aliases: BTreeMap::new(),
-        };
+    fn build(pages: &BTreeMap<String, Arc<Page>>) -> Self {
+        let mut idx = Self::default();
         for (id, p) in pages {
-            idx.exact_full.insert(p.path.clone(), id);
-            idx.exact_no_ext.insert(p.path.with_extension(""), id);
+            idx.exact_full.insert(p.path.clone(), id.clone());
+            if p.document.format.is_markdown() {
+                Self::insert_unique(&mut idx.exact_no_ext, p.path.with_extension(""), id);
+            }
             if let Some(rel) = strip_project_prefix(&p.path) {
                 Self::insert_unique(&mut idx.stripped_paths, rel.to_path_buf(), id);
-                Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                if p.document.format.is_markdown() {
+                    Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                }
             } else if let Some((_, rel)) = parse_extra_path(&p.path) {
                 Self::insert_unique(&mut idx.stripped_paths, rel.to_path_buf(), id);
-                Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                if p.document.format.is_markdown() {
+                    Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                }
             }
             if p.document.kind == Kind::Requirement
                 && let Some(parent) = p.path.parent()
@@ -817,8 +1437,7 @@ impl<'a> LinkIndex<'a> {
         let p = Path::new(target);
         self.exact_full
             .get(p)
-            .or_else(|| self.exact_no_ext.get(p))
-            .copied()
+            .or_else(|| self.exact_no_ext.get(p).and_then(Option::as_ref))
             .cloned()
             .or_else(|| pages.contains_key(target).then(|| target.to_owned()))
     }
@@ -834,6 +1453,10 @@ impl<'a> LinkIndex<'a> {
         if clean.is_empty() {
             return None;
         }
+        let is_md_ext = {
+            let lower = clean.to_ascii_lowercase();
+            lower.ends_with(".md") || lower.ends_with(".markdown")
+        };
         // 1. 相对来源路径归一化精确命中
         if let Some(from) = from_path
             && let Some(rel) = resolve_relative_path(from, clean)
@@ -841,53 +1464,68 @@ impl<'a> LinkIndex<'a> {
             if let Some(id) = self
                 .exact_full
                 .get(&rel)
-                .or_else(|| self.exact_no_ext.get(&rel))
-                .or_else(|| self.exact_no_ext.get(&rel.with_extension("")))
+                .or_else(|| self.exact_no_ext.get(&rel).and_then(Option::as_ref))
+                .or_else(|| {
+                    is_md_ext
+                        .then(|| {
+                            self.exact_no_ext
+                                .get(&rel.with_extension(""))
+                                .and_then(Option::as_ref)
+                        })
+                        .flatten()
+                })
             {
-                return Some((*id).clone());
+                return Some(id.clone());
             }
-            if let Some(id) = self.req_dirs.get(&rel).and_then(|v| *v) {
+            if let Some(id) = self.req_dirs.get(&rel).and_then(Option::as_ref) {
                 return Some(id.clone());
             }
         }
-        // 2. 文档库精确路径（含扩展名 / 去 .md）
+        // 2. 文档库精确路径（含扩展名 / 去 .md 或 .markdown）
         let tp = Path::new(clean);
         if let Some(id) = self
             .exact_full
             .get(tp)
-            .or_else(|| self.exact_no_ext.get(tp))
+            .or_else(|| self.exact_no_ext.get(tp).and_then(Option::as_ref))
             .or_else(|| {
-                clean
-                    .ends_with(".md")
-                    .then(|| self.exact_no_ext.get(&tp.with_extension("")))
+                is_md_ext
+                    .then(|| {
+                        self.exact_no_ext
+                            .get(&tp.with_extension(""))
+                            .and_then(Option::as_ref)
+                    })
                     .flatten()
             })
         {
-            return Some((*id).clone());
+            return Some(id.clone());
         }
         // 3. 精确文档 ID
         if pages.contains_key(clean) {
             return Some(clean.to_owned());
         }
         // 4. 剥离 `@project/` 或 `@extra/<id>/` 后的相对路径（无歧义）
-        if let Some(id) = self.stripped_paths.get(tp).and_then(|v| *v).or_else(|| {
-            clean
-                .ends_with(".md")
-                .then(|| {
-                    self.stripped_paths
-                        .get(&tp.with_extension(""))
-                        .and_then(|v| *v)
-                })
-                .flatten()
-        }) {
+        if let Some(id) = self
+            .stripped_paths
+            .get(tp)
+            .and_then(Option::as_ref)
+            .or_else(|| {
+                is_md_ext
+                    .then(|| {
+                        self.stripped_paths
+                            .get(&tp.with_extension(""))
+                            .and_then(Option::as_ref)
+                    })
+                    .flatten()
+            })
+        {
             return Some(id.clone());
         }
         // 5. 需求目录路径或目录名（如 `REQ-xxx__slug`）
         if let Some(id) = self
             .req_dirs
             .get(tp)
-            .and_then(|v| *v)
-            .or_else(|| self.req_dir_names.get(clean).and_then(|v| *v))
+            .and_then(Option::as_ref)
+            .or_else(|| self.req_dir_names.get(clean).and_then(Option::as_ref))
         {
             return Some(id.clone());
         }
@@ -895,11 +1533,11 @@ impl<'a> LinkIndex<'a> {
         if let Some(id) = self
             .unique_filenames
             .get(clean)
-            .and_then(|v| *v)
+            .and_then(Option::as_ref)
             .or_else(|| {
                 self.unique_stems
                     .get(clean.strip_suffix(".md").unwrap_or(clean))
-                    .and_then(|v| *v)
+                    .and_then(Option::as_ref)
             })
         {
             return Some(id.clone());
@@ -908,11 +1546,93 @@ impl<'a> LinkIndex<'a> {
         let lower = clean.to_lowercase();
         self.unique_titles
             .get(clean)
-            .and_then(|v| *v)
-            .or_else(|| self.unique_titles_ci.get(&lower).and_then(|v| *v))
-            .or_else(|| self.unique_aliases.get(&lower).and_then(|v| *v))
+            .and_then(Option::as_ref)
+            .or_else(|| self.unique_titles_ci.get(&lower).and_then(Option::as_ref))
+            .or_else(|| self.unique_aliases.get(&lower).and_then(Option::as_ref))
             .cloned()
     }
+}
+
+/// 按子串/前缀匹配为断链推荐最多 3 个候选文档 ID。
+fn suggest_link_candidates(pages: &BTreeMap<String, Arc<Page>>, raw_target: &str) -> Vec<String> {
+    let needle = raw_target
+        .trim()
+        .trim_end_matches(".md")
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_target)
+        .to_lowercase();
+    if needle.chars().count() < 2 {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    for (id, p) in pages {
+        let title_l = p.document.title.to_lowercase();
+        let id_l = id.to_lowercase();
+        let stem_l = p
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let score = if title_l == needle || id_l == needle || stem_l == needle {
+            100
+        } else if title_l.contains(&needle) || stem_l.contains(&needle) || id_l.contains(&needle) {
+            60
+        } else if needle.contains(&title_l) && title_l.chars().count() >= 2 {
+            40
+        } else if p
+            .document
+            .aliases
+            .iter()
+            .any(|a| a.to_lowercase().contains(&needle))
+        {
+            50
+        } else {
+            0
+        };
+        if score > 0 {
+            scored.push((score, id.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, id)| id).collect()
+}
+
+/// 提取正文首段摘要（最多约 120 字符，跳过标题行与空行）。
+fn first_body_snippet(body: &str) -> String {
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("```") || t.starts_with("~~~") {
+            continue;
+        }
+        return truncate_chars(t, 120);
+    }
+    truncate_chars(body.trim(), 120)
+}
+
+/// 在文本中截取包含关键词的首行摘要。
+fn snippet_around(text: &str, needle_lower: &str) -> String {
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.is_empty() && t.to_lowercase().contains(needle_lower) {
+            return truncate_chars(t, 140);
+        }
+    }
+    truncate_chars(text.trim(), 140)
+}
+
+/// 按 Unicode 标量数安全截断文本。
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_owned();
+    }
+    let mut out = String::new();
+    for ch in input.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]

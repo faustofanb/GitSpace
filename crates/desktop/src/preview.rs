@@ -103,7 +103,19 @@ gpui_kit::actions!(
         /// 切换至第 9 个工作区标签页。
         SelectTab9,
         /// 打开应用与工作区设置页面。
-        OpenSettings
+        OpenSettings,
+        /// 文档视图：切换阅读/分屏（`⌘E`）。
+        DocToggleSplit,
+        /// 文档视图：循环切换三态（`⌘⇧E`）。
+        DocCycleMode,
+        /// 文档视图：显式保存当前编辑文档（`⌘S`）。
+        DocSave,
+        /// 文档视图：新建知识文档（`⌘N`）。
+        DocNew,
+        /// 文档视图：阅读历史后退（`⌘[`）。
+        DocNavBack,
+        /// 文档视图：阅读历史前进（`⌘]`）。
+        DocNavForward
     ]
 );
 
@@ -136,6 +148,12 @@ pub(super) fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab8, Some("GitSpace")),
         KeyBinding::new("cmd-9", SelectTab9, Some("GitSpace")),
         KeyBinding::new("cmd-,", OpenSettings, Some("GitSpace")),
+        KeyBinding::new("cmd-e", DocToggleSplit, Some("GitSpace")),
+        KeyBinding::new("cmd-shift-e", DocCycleMode, Some("GitSpace")),
+        KeyBinding::new("cmd-s", DocSave, Some("GitSpace")),
+        KeyBinding::new("cmd-n", DocNew, Some("GitSpace")),
+        KeyBinding::new("cmd-[", DocNavBack, Some("GitSpace")),
+        KeyBinding::new("cmd-]", DocNavForward, Some("GitSpace")),
     ]);
 }
 
@@ -215,6 +233,8 @@ pub(super) enum WorkspaceEvent {
         /// 为 `true` 时关闭整个原生窗口，否则仅关闭该工作区标签。
         close_window: bool,
     },
+    /// 关窗保存草稿弹窗被用户取消，通知壳层重置关窗状态。
+    DraftCloseCancelled,
     /// 标题栏徽标或状态发生变化，需要刷新窗口顶栏。
     ChromeChanged,
     /// 打开或切换壳层原生右侧抽屉（活动中心、CI/CD 历史、服务器详情、远端运维工作台）。
@@ -379,6 +399,7 @@ pub(super) struct WorkspacePreview {
     pending_work_jump: Option<WorkJump>,
     pending_work_triage: bool,
     pending_doc_id: Option<String>,
+    pending_doc_anchor: Option<String>,
     pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
     pending_cicd_view: Option<(
         ops::cicd::CicdViewMode,
@@ -549,6 +570,7 @@ impl WorkspacePreview {
             pending_work_jump: None,
             pending_work_triage: false,
             pending_doc_id: None,
+            pending_doc_anchor: None,
             pending_new_doc: None,
             pending_cicd_view: None,
             ops: None,
@@ -632,6 +654,7 @@ impl WorkspacePreview {
             pending_work_jump: None,
             pending_work_triage: false,
             pending_doc_id: None,
+            pending_doc_anchor: None,
             pending_new_doc: None,
             pending_cicd_view: None,
             ops: None,
@@ -871,6 +894,13 @@ impl WorkspacePreview {
             return false;
         }
         self.watch.last_refresh_seq = sig.seq;
+        let touches_docs = sig.scopes.iter().any(|s| s == "all" || s == "documents");
+        if touches_docs
+            && let Some(desk) = &mut self.desk
+            && desk.flag_disk_changed_for_paths(&sig.paths)
+        {
+            cx.notify();
+        }
         self.dispatch_domain_event(
             runtime::DomainEvent::ExternalRefreshSignaled {
                 seq: sig.seq,
@@ -1113,6 +1143,12 @@ impl WorkspacePreview {
         } else {
             self.focus_if_active(window, cx);
         }
+    }
+
+    /// 用户取消关窗保存确认窗时清除待关闭标记并通知壳层复位。
+    pub(super) fn notify_window_close_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_window = false;
+        cx.emit(WorkspaceEvent::DraftCloseCancelled);
     }
 
     /// 更新当前一级视图并持久化至本区 `ui-state.json`。
@@ -1870,6 +1906,8 @@ impl WorkspacePreview {
     ) {
         if self.active_view == PrimaryView::Git {
             self.git_palette(files, window, cx);
+        } else if files && self.active_view == PrimaryView::Documents {
+            self.open_doc_switcher(window, cx);
         }
     }
 
@@ -1895,6 +1933,9 @@ impl WorkspacePreview {
                     self.persist_ui_state(cx);
                     cx.notify();
                 }
+            }
+            PrimaryView::Documents => {
+                self.toggle_doc_sidebar(cx);
             }
             PrimaryView::Ops => {
                 if let Some(o) = &mut self.ops
@@ -2609,6 +2650,23 @@ impl Render for WorkspacePreview {
                 git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
                     .show_sign();
             p.reflow(show_sign, window, cx);
+        }
+        if self.active_view == PrimaryView::Documents
+            && let Some(desk) = &mut self.desk
+        {
+            let dark = cx.theme().is_dark();
+            if desk.last_dark != Some(dark) {
+                desk.last_dark = Some(dark);
+                desk.warm_selected(dark);
+            }
+        }
+        if self.active_view == PrimaryView::Documents
+            && self
+                .desk
+                .as_ref()
+                .is_some_and(documents::Desk::needs_selected_assets)
+        {
+            self.ensure_selected_assets(window, cx);
         }
         let body = if self.selection.is_some() {
             self.repositories(window, cx)

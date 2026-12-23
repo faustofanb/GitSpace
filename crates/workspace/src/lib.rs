@@ -71,8 +71,8 @@ pub use history::{CheckoutOption, ref_matches_exclusion};
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
 pub use registry::actions::{ActionPlan, ActionRecord, QuickIndexOp, QuickIndexResult};
 pub use registry::documents::{
-    DocumentWatch, HandoffDigest, LocalVault, RequirementArtifacts, Shelf, VaultPlan, VaultStatus,
-    format_handoff_markdown, inspect_requirement_dir_artifacts,
+    DocumentWatch, FileStamp, HandoffDigest, IndexStats, LocalVault, RequirementArtifacts, Shelf,
+    VaultPlan, VaultStatus, format_handoff_markdown, inspect_requirement_dir_artifacts,
 };
 pub use registry::mcp;
 pub use registry::remote::Invocation;

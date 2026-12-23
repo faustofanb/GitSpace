@@ -887,7 +887,7 @@ use std::{
         run_git(&app, &["add", "."])?;
         run_git(&app, &["commit", "-m", "init"])?;
 
-        let db = LocalRegistry::at(temp.path().join("native"));
+        let db = LocalRegistry::at(temp.path().canonicalize()?.join("native"));
         let ws_key = WorkspaceKey(Uuid::new_v4());
         let entry = WorkspaceRef {
             key: ws_key,
@@ -993,6 +993,150 @@ use std::{
         assert_eq!(refreshed["scopes"], json!(["git"]));
         assert_eq!(refreshed["repo"], "app");
         assert_eq!(replies4[2]["result"]["isError"], true);
+        Ok(())
+    }
+
+    /// 验证 SQLite FTS5 段落检索、章节/行号切片读取、CAS 冲突拦截、只读挂载目录写拒绝、
+    /// `refresh-signal` 相对路径及 `doc_config_get` 索引与健康统计。
+    #[test]
+    fn mcp_v2_section_search_slice_read_cas_readonly_and_stats() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("ws");
+        let ro_extra = temp.path().join("ro_notes");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&ro_extra)?;
+        fs::write(ro_extra.join("ref.sql"), "SELECT 42;\n")?;
+        let root = root.canonicalize()?;
+        let app = root.join("app");
+        fs::create_dir_all(&app)?;
+        run_git(&app, &["init", "-b", "main"])?;
+        run_git(&app, &["config", "user.email", "t@example.com"])?;
+        run_git(&app, &["config", "user.name", "Tester"])?;
+        fs::write(app.join("README.md"), "# 应用\n")?;
+        run_git(&app, &["add", "."])?;
+        run_git(&app, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(temp.path().canonicalize()?.join("native"));
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&root)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: ws_key,
+                    common: crate::identity(&app.join(".git"))?,
+                },
+                git_dir: app.join(".git"),
+                relative_path: "app".into(),
+            }],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let _vault = db.enable_vault(plan)?;
+        db.mutate_document_layout(ws_key, |layout| {
+            layout
+                .extra_dirs
+                .push(gitspace_domain::documents::ExtraDocDir {
+                    id: "readonly_sql".into(),
+                    label: "只读参考".into(),
+                    path: ro_extra.display().to_string(),
+                    writable: false,
+                    visible: true,
+                    extensions: vec!["sql".into()],
+                });
+            Ok(())
+        })?;
+
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies = send(
+            &db,
+            &[
+                init.clone(),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_upsert","arguments":{
+                    "id":"DOC-V2-001",
+                    "title":"架构手册",
+                    "tags":["架构","检索"],
+                    "aliases":["手册甲"],
+                    "body":"# 架构手册\n\n## 索引模型\n\n采用三元组倒排索引支撑毫秒检索。\n\n## 同步策略\n\n采用乐观锁与文件指纹校验。\n"
+                }}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"三元组倒排","mode":"section","writable_only":true}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"DOC-V2-001","section":"索引模型"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"DOC-V2-001","line_start":1,"line_end":3}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-V2-001","title":"架构手册","body":"# 架构手册\n\n覆盖尝试","expected_version":"stale-ver"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"ref","title":"越权","body":"SELECT 0;","extension":"sql","dir":"@extra/readonly_sql"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"doc_config_get","arguments":{}}}),
+            ],
+        )?;
+        let created = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(created["tags"], json!(["架构", "检索"]));
+        assert_eq!(created["aliases"], json!(["手册甲"]));
+        assert!(created["version"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let sig = db.load_refresh_signal(ws_key)?;
+        assert!(sig.as_ref().is_some_and(|s| !s.paths.is_empty()));
+
+        let searched = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(searched["mode"], "section");
+        assert_eq!(searched["results"][0]["id"], "DOC-V2-001");
+        assert_eq!(searched["results"][0]["readonly"], false);
+
+        let sec_read = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert!(
+            sec_read["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("三元组倒排")
+        );
+        assert!(!sec_read["body"].as_str().unwrap_or("").contains("乐观锁"));
+
+        let line_read = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert!(line_read["body"].as_str().unwrap_or("").lines().count() <= 3);
+
+        // CAS 错误版本与只读 @extra 写入必须被拒绝。
+        assert_eq!(replies[5]["result"]["isError"], true);
+        assert_eq!(replies[6]["result"]["isError"], true);
+
+        let cfg = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(cfg["index_status"]["schema_version"], 2, "cfg={cfg}");
+        assert!(cfg["health_summary"]["total"].is_u64());
+
+        // 回归：@project Frontmatter 含敏感凭据时，line_start/line_end 切片读取也必须拒绝；
+        // 新建传入 expected_version 必须拒绝；脚本分支同 ID 禁止覆盖 Markdown；tags/aliases 支持 [] 清空。
+        fs::write(
+            app.join("README.md"),
+            "---\napi_key: sk-secret-value-123456789012\n---\n# 应用\n",
+        )?;
+        let reg_replies = send(
+            &db,
+            &[
+                init,
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"@project/app/README.md","line_start":1,"line_end":5}}}),
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-NOEXIST","title":"不存在","body":"# 不存在\n","expected_version":"v1"}}}),
+                json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-V2-001","title":"SQL","body":"SELECT 0;","extension":"sql"}}}),
+                json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-V2-001","title":"架构手册","body":"# 架构手册\n\n更新正文\n","tags":[],"aliases":[]}}}),
+            ],
+        )?;
+        assert_eq!(reg_replies[1]["result"]["isError"], true);
+        assert_eq!(reg_replies[2]["result"]["isError"], true);
+        // 脚本创建不得覆盖已有 Markdown DOC-V2-001，后续仍可读取 DOC-V2-001 并清空 tags/aliases。
+        let cleared = call_payload(&reg_replies[4]).map_err(io::Error::other)?;
+        assert_eq!(cleared["tags"], json!([]));
+        assert_eq!(cleared["aliases"], json!([]));
         Ok(())
     }
 
@@ -1468,5 +1612,95 @@ fn mcp_audit_fixes_governance_fixed_template_and_handoff_conflict() -> io::Resul
     vault.compact_requirement_handoff_checked("REQ-20261222-401", &digest, None)?;
     let err = vault.compact_requirement_handoff_checked("REQ-20261222-401", &digest, None);
     assert!(err.is_err());
+    Ok(())
+}
+
+/// 回归测试：MCP `doc_search` 过滤含敏感串的项目/脚本文档，且纯 `\0` 查询返回 0 条命中。
+#[test]
+fn doc_search_filters_sensitive_project_snippets_and_nul_query() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws_dir = dir.path().join("SecWS");
+    let api_dir = ws_dir.join("api");
+    fs::create_dir_all(ws_dir.join("docs"))?;
+    fs::create_dir_all(&api_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let api_canon = ws_canon.join("api");
+    run_git(&api_canon, &["init", "-b", "main"])?;
+    fs::write(api_canon.join("lib.rs"), "pub fn v1() {}\n")?;
+    run_git(&api_canon, &["add", "lib.rs"])?;
+    run_git(&api_canon, &["commit", "-m", "init"])?;
+    let db = LocalRegistry::at(dir.path().join("data"));
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: identity(&api_canon.join(".git"))?,
+        },
+        git_dir: api_canon.join(".git"),
+        relative_path: PathBuf::from("api"),
+    };
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let before = db.load()?;
+    let mut next = before.clone();
+    next.active = Some(ws_key);
+    next.workspaces.push(entry.clone());
+    db.publish(
+        &before,
+        &next,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        }),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let _vault = db.enable_vault(vplan)?;
+    fs::write(
+        ws_canon.join("docs/deploy.md"),
+        "# 部署说明\n\n使用 api_key=sk-live-secret1234567890 连接服务\n",
+    )?;
+    let replies = send(
+        &db,
+        &[
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "doc_search",
+                    "arguments": { "query": "api_key", "mode": "section" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "doc_search",
+                    "arguments": { "query": "\0\0\0" }
+                }
+            }),
+        ],
+    )?;
+    let secret_body: Value = serde_json::from_str(
+        replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )
+    .map_err(io::Error::other)?;
+    assert_eq!(secret_body["total"], 0, "{secret_body}");
+
+    let nul_body: Value = serde_json::from_str(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )
+    .map_err(io::Error::other)?;
+    assert_eq!(nul_body["total"], 0, "{nul_body}");
     Ok(())
 }

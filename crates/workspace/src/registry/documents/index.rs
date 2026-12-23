@@ -1,9 +1,32 @@
-//! 可丢弃的单区 SQLite 查询投影。缓存只接收已校验过的本区记录。
+//! 可丢弃的单区 SQLite FTS5 v2 查询投影。缓存只接收已校验过的本区记录，
+//! 支持 BM25 多字段加权排序、标题段落级切片检索与跨进程 `FileStamp` 复用。
 
-use super::{CancelToken, DocumentStore, File, LocalVault, Path, PathBuf, Shelf, io};
-use gitspace_application::documents::Library;
+use super::{CancelToken, DocumentStore, File, FileStamp, LocalVault, Path, PathBuf, Shelf, io};
+use gitspace_application::documents::{Library, SearchHit, SearchQuery};
 use rusqlite::{Connection, OpenFlags, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 当前 SQLite 索引结构版本（v1 旧库会自动经临时新库平滑重建为 v2）。
+pub(super) const SCOPE_VERSION: i64 = 2;
+
+/// SQLite 派生索引的只读状态摘要（供设置页与 MCP `doc_config_get` 独立展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexStats {
+    /// 索引文件绝对路径。
+    pub path: PathBuf,
+    /// 索引文件是否存在。
+    pub exists: bool,
+    /// 索引文件大小（字节）。
+    pub bytes: u64,
+    /// 实际结构版本号（不存在或损坏时为 `0`）。
+    pub schema_version: u32,
+    /// 已索引文档总数。
+    pub doc_count: usize,
+    /// 已索引章节切片总数。
+    pub section_count: usize,
+    /// 已索引引用边总数。
+    pub edge_count: usize,
+}
 
 /// 索引故障只影响投影。禁止把正文或 SQL 参数写入诊断。
 fn sql<T>(value: rusqlite::Result<T>) -> io::Result<T> {
@@ -33,42 +56,95 @@ fn open(path: &Path, read: bool) -> io::Result<Connection> {
         mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ))?;
     sql(conn.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000;",
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000;",
     ))?;
     Ok(conn)
 }
 
-/// 在空临时库中创建全部派生表，FTS5 的 trigram 分词适用于没有空格的中文。
+/// 在空临时库中创建全部 v2 派生表，FTS5 的 trigram 分词适用于没有空格的中文。
 fn initialize(db: &Connection, key: &str) -> io::Result<()> {
-    sql(db.execute_batch("
+    sql(db.execute_batch(
+        "
         CREATE TABLE scope (workspace TEXT PRIMARY KEY, version INTEGER NOT NULL, digest TEXT NOT NULL);
-        CREATE TABLE docs (id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, digest TEXT NOT NULL, title TEXT NOT NULL);
-        CREATE VIRTUAL TABLE contents USING fts5(id UNINDEXED, text, tokenize='trigram');
-        CREATE TABLE edges (src TEXT, dst TEXT, kind TEXT, PRIMARY KEY(src,dst,kind));
+        CREATE TABLE docs (
+            id TEXT PRIMARY KEY,
+            path TEXT UNIQUE NOT NULL,
+            origin TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            format TEXT NOT NULL,
+            readonly INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            aliases_text TEXT NOT NULL,
+            tags_text TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_ns TEXT NOT NULL,
+            inode INTEGER NOT NULL,
+            has_health_warn INTEGER NOT NULL
+        );
+        CREATE TABLE sections (
+            section_id INTEGER PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            heading_path TEXT NOT NULL,
+            anchor TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            body_text TEXT NOT NULL
+        );
+        CREATE INDEX sections_doc_idx ON sections(doc_id);
+        CREATE VIRTUAL TABLE docs_fts USING fts5(
+            id UNINDEXED,
+            title,
+            aliases_text,
+            tags_text,
+            headings_text,
+            body_text,
+            tokenize='trigram'
+        );
+        CREATE VIRTUAL TABLE sections_fts USING fts5(
+            section_id UNINDEXED,
+            doc_id UNINDEXED,
+            heading_path,
+            body_text,
+            tokenize='trigram'
+        );
+        CREATE TABLE edges (
+            src TEXT NOT NULL,
+            dst TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            anchor TEXT NOT NULL,
+            snippet TEXT NOT NULL,
+            line INTEGER NOT NULL,
+            PRIMARY KEY(src, dst, kind, line)
+        );
         CREATE INDEX backlinks ON edges(dst);
         CREATE TABLE tombstones (path TEXT PRIMARY KEY, id TEXT NOT NULL, digest TEXT NOT NULL);
-    "))?;
-    sql(db.execute("INSERT INTO scope VALUES (?1,1,'')", [key]))?;
+        ",
+    ))?;
+    sql(db.execute(
+        "INSERT INTO scope VALUES (?1, ?2, '')",
+        params![key, SCOPE_VERSION],
+    ))?;
     Ok(())
 }
 
 /// 缓存版本或工作区不符时，旧表不能被当作当前记录。
 fn revision(db: &Connection, key: &str) -> io::Result<String> {
     sql(db.query_row(
-        "SELECT digest FROM scope WHERE workspace=?1 AND version=1",
-        [key],
+        "SELECT digest FROM scope WHERE workspace=?1 AND version=?2",
+        params![key, SCOPE_VERSION],
         |row| row.get(0),
     ))
 }
 
 /// 返回 ID、相对路径、原文字节摘要，供改名和删除对账。
 fn records(db: &Connection) -> io::Result<BTreeMap<String, (String, String)>> {
-    let mut stmt = sql(db.prepare("SELECT id,path,digest FROM docs"))?;
+    let mut stmt = sql(db.prepare("SELECT id, path, digest FROM docs"))?;
     let rows = sql(stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))))?;
     sql(rows.collect())
 }
 
-/// 提交前核对每个 ID、路径、摘要、链接和 FTS 行。出错放弃整次事务。
+/// 提交前核对每个 ID、路径、摘要、边集和 FTS 行数。出错放弃整次事务。
 fn verify(db: &Connection, library: &Library) -> io::Result<()> {
     let actual = records(db)?;
     if actual.len() != library.pages.len()
@@ -80,7 +156,8 @@ fn verify(db: &Connection, library: &Library) -> io::Result<()> {
     {
         return Err(io::Error::other("索引与原文清单不一致"));
     }
-    let mut stmt = sql(db.prepare("SELECT src,dst,kind FROM edges ORDER BY src,dst,kind"))?;
+    let mut stmt =
+        sql(db.prepare("SELECT DISTINCT src, dst, kind FROM edges ORDER BY src, dst, kind"))?;
     let stored: Vec<(String, String, String)> =
         sql(sql(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?.collect())?;
     let mut expected = library
@@ -89,19 +166,62 @@ fn verify(db: &Connection, library: &Library) -> io::Result<()> {
         .map(|e| (e.from.clone(), e.to.clone(), format!("{:?}", e.kind)))
         .collect::<Vec<_>>();
     expected.sort();
+    expected.dedup();
     if stored != expected {
         return Err(io::Error::other("索引与原文关系不一致"));
     }
-    let count: i64 = sql(db.query_row("SELECT count(*) FROM contents", [], |r| r.get(0)))?;
-    let matches: i64 = sql(db.query_row(
-        "SELECT count(*) FROM docs JOIN contents ON docs.rowid=contents.rowid AND docs.id=contents.id",
-        [],
-        |r| r.get(0),
-    ))?;
-    if usize::try_from(count).ok() != Some(actual.len()) || matches != count {
+    let fts_count: i64 = sql(db.query_row("SELECT count(*) FROM docs_fts", [], |r| r.get(0)))?;
+    if usize::try_from(fts_count).ok() != Some(actual.len()) {
         return Err(io::Error::other("全文索引缺少记录"));
     }
     Ok(())
+}
+
+/// 将 `Kind` 映射为稳定索引键。
+fn kind_key(kind: gitspace_domain::documents::Kind) -> &'static str {
+    match kind {
+        gitspace_domain::documents::Kind::Requirement => "requirement",
+        gitspace_domain::documents::Kind::Knowledge => "knowledge",
+        gitspace_domain::documents::Kind::Project => "project",
+    }
+}
+
+/// 将 `DocFormat` 映射为稳定索引键。
+fn format_key(format: &gitspace_domain::documents::DocFormat) -> &'static str {
+    if format.is_markdown() {
+        "markdown"
+    } else {
+        "script"
+    }
+}
+
+/// 转义 FTS5 字面短语，防止用户输入被解释为查询语法或因 `\0` 触发解析失败。
+fn fts_literal(needle: &str) -> String {
+    format!("\"{}\"", needle.replace('\0', "").replace('"', "\"\""))
+}
+
+/// 从匹配文本中提取包含关键词的首行摘要。
+fn make_snippet(text: &str, needle_lower: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed.to_lowercase().contains(needle_lower) {
+            return truncate_chars(trimmed, 140);
+        }
+    }
+    truncate_chars(text.trim(), 140)
+}
+
+/// 按 Unicode 标量数安全截断摘要。
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_owned();
+    }
+    let mut out = String::new();
+    for ch in input.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 impl LocalVault {
@@ -110,7 +230,121 @@ impl LocalVault {
         self.data().join("documents-index.sqlite3")
     }
 
-    /// 增量对账先删除旧路径，再插入新路径。支持取消令牌与预编译语句缓存，取消时事务自动回滚。
+    /// 读取当前派生索引文件状态（零扫描，独立于桌面 `Desk` 是否打开）。
+    pub fn index_stats(&self) -> IndexStats {
+        let path = self.cache_path();
+        let Ok(meta) = path.symlink_metadata() else {
+            return IndexStats {
+                path,
+                exists: false,
+                bytes: 0,
+                schema_version: 0,
+                doc_count: 0,
+                section_count: 0,
+                edge_count: 0,
+            };
+        };
+        if !meta.is_file() {
+            return IndexStats {
+                path,
+                exists: false,
+                bytes: 0,
+                schema_version: 0,
+                doc_count: 0,
+                section_count: 0,
+                edge_count: 0,
+            };
+        }
+        let Ok(db) = open(&path, true) else {
+            return IndexStats {
+                path,
+                exists: true,
+                bytes: meta.len(),
+                schema_version: 0,
+                doc_count: 0,
+                section_count: 0,
+                edge_count: 0,
+            };
+        };
+        let key = self.workspace().0.to_string();
+        let schema_version: u32 = db
+            .query_row(
+                "SELECT version FROM scope WHERE workspace=?1",
+                [&key],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let doc_count: usize = db
+            .query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let section_count: usize = db
+            .query_row("SELECT count(*) FROM sections", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let edge_count: usize = db
+            .query_row("SELECT count(*) FROM edges", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        IndexStats {
+            path,
+            exists: true,
+            bytes: meta.len(),
+            schema_version,
+            doc_count,
+            section_count,
+            edge_count,
+        }
+    }
+
+    /// 从 v2 索引读取 `(path -> (id, digest, FileStamp))` 供 MCP 与保存前校验快速比对。
+    pub(crate) fn load_index_entries(
+        &self,
+    ) -> Option<BTreeMap<PathBuf, (String, String, FileStamp)>> {
+        let db = open(&self.cache_path(), true).ok()?;
+        let _ = revision(&db, &self.workspace().0.to_string()).ok()?;
+        let mut stmt = db
+            .prepare("SELECT path, id, digest, size, mtime_ns, inode FROM docs")
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                let path: String = r.get(0)?;
+                let id: String = r.get(1)?;
+                let digest: String = r.get(2)?;
+                let size: i64 = r.get(3)?;
+                let mtime_s: String = r.get(4)?;
+                let inode: i64 = r.get(5)?;
+                Ok((path, id, digest, size, mtime_s, inode))
+            })
+            .ok()?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let Ok((path, id, digest, size, mtime_s, inode)) = row else {
+                return None;
+            };
+            let modified_ns = mtime_s.parse::<i128>().unwrap_or(0);
+            map.insert(
+                PathBuf::from(path),
+                (
+                    id,
+                    digest,
+                    FileStamp {
+                        size: size.max(0) as u64,
+                        modified_ns,
+                        inode: inode.max(0) as u64,
+                    },
+                ),
+            );
+        }
+        Some(map)
+    }
+
+    /// 增量对账先删除旧路径与对应切片，再插入新记录与段落切片。
     fn sync_index_cancellable(
         &self,
         db: &mut Connection,
@@ -121,18 +355,34 @@ impl LocalVault {
         let tx = sql(db.transaction())?;
         let current = revision(&tx, &key)?;
         if current == shelf.revision.0 {
-            return verify(&tx, &shelf.library);
+            // 摘要未变时仍检查并回写因 `git checkout` / `touch` 变更的 `FileStamp`，避免快速路径失效。
+            let mut upd_stamp = sql(tx.prepare_cached(
+                "UPDATE docs SET size=?1, mtime_ns=?2, inode=?3 WHERE id=?4 AND (size!=?1 OR mtime_ns!=?2 OR inode!=?3)",
+            ))?;
+            for (id, page) in &shelf.library.pages {
+                if let Some(stamp) = shelf.stamps.get(&page.path) {
+                    sql(upd_stamp.execute(params![
+                        stamp.size.min(i64::MAX as u64) as i64,
+                        stamp.modified_ns.to_string(),
+                        stamp.inode.min(i64::MAX as u64) as i64,
+                        id,
+                    ]))?;
+                }
+            }
+            drop(upd_stamp);
+            verify(&tx, &shelf.library)?;
+            return sql(tx.commit());
         }
         let old = records(&tx)?;
         let pages = &shelf.library.pages;
-        let mut unchanged = std::collections::BTreeSet::new();
+        let mut unchanged = BTreeSet::new();
         {
-            let mut ins_tomb = sql(tx.prepare_cached(
-                "INSERT OR REPLACE INTO tombstones VALUES (?1,?2,?3)",
-            ))?;
-            let mut del_fts = sql(tx.prepare_cached(
-                "DELETE FROM contents WHERE rowid=(SELECT rowid FROM docs WHERE id=?1)",
-            ))?;
+            let mut ins_tomb =
+                sql(tx.prepare_cached("INSERT OR REPLACE INTO tombstones VALUES (?1, ?2, ?3)"))?;
+            let mut del_docs_fts = sql(tx.prepare_cached("DELETE FROM docs_fts WHERE id=?1"))?;
+            let mut del_sec_fts =
+                sql(tx.prepare_cached("DELETE FROM sections_fts WHERE doc_id=?1"))?;
+            let mut del_sec = sql(tx.prepare_cached("DELETE FROM sections WHERE doc_id=?1"))?;
             let mut del_doc = sql(tx.prepare_cached("DELETE FROM docs WHERE id=?1"))?;
             for (idx, (id, (path, digest))) in old.iter().enumerate() {
                 if idx.is_multiple_of(256) && cancel.is_cancelled() {
@@ -146,15 +396,25 @@ impl LocalVault {
                     continue;
                 }
                 sql(ins_tomb.execute(params![path, id, digest]))?;
-                sql(del_fts.execute([id]))?;
+                sql(del_docs_fts.execute([id]))?;
+                sql(del_sec_fts.execute([id]))?;
+                sql(del_sec.execute([id]))?;
                 sql(del_doc.execute([id]))?;
             }
         }
         {
-            let mut ins_doc = sql(tx.prepare_cached("INSERT INTO docs VALUES (?1,?2,?3,?4)"))?;
-            let mut ins_fts = sql(
-                tx.prepare_cached("INSERT INTO contents(rowid,id,text) VALUES (?1,?2,?3)"),
-            )?;
+            let mut ins_doc = sql(tx.prepare_cached(
+                "INSERT INTO docs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            ))?;
+            let mut ins_docs_fts = sql(tx.prepare_cached(
+                "INSERT INTO docs_fts(id, title, aliases_text, tags_text, headings_text, body_text) VALUES (?1,?2,?3,?4,?5,?6)",
+            ))?;
+            let mut ins_sec = sql(tx.prepare_cached(
+                "INSERT INTO sections(doc_id, heading_path, anchor, start_line, end_line, body_text) VALUES (?1,?2,?3,?4,?5,?6)",
+            ))?;
+            let mut ins_sec_fts = sql(tx.prepare_cached(
+                "INSERT INTO sections_fts(section_id, doc_id, heading_path, body_text) VALUES (?1,?2,?3,?4)",
+            ))?;
             let mut del_tomb = sql(tx.prepare_cached("DELETE FROM tombstones WHERE path=?1"))?;
             for (idx, (id, page)) in pages.iter().enumerate() {
                 if idx.is_multiple_of(256) && cancel.is_cancelled() {
@@ -167,33 +427,113 @@ impl LocalVault {
                     .path
                     .to_str()
                     .ok_or_else(|| io::Error::other("路径无法表示"))?;
-                sql(ins_doc.execute(params![id, path, page.version.0, page.document.title]))?;
-                sql(ins_fts.execute(params![
-                    tx.last_insert_rowid(),
+                let aliases_text = page.document.aliases.join(" ");
+                let tags_text = page.document.tags.join(" ");
+                let headings_text = page
+                    .document
+                    .outline
+                    .iter()
+                    .map(|h| h.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let stamp = shelf.stamps.get(&page.path).copied().unwrap_or(FileStamp {
+                    size: page.raw.len() as u64,
+                    modified_ns: 0,
+                    inode: 0,
+                });
+                let has_warn = i64::from(!page.document.health_warnings.is_empty());
+                sql(ins_doc.execute(params![
                     id,
-                    page.raw.to_lowercase()
+                    path,
+                    page.document.origin.key(),
+                    kind_key(page.document.kind),
+                    format_key(&page.document.format),
+                    i64::from(page.document.write_policy.is_readonly()),
+                    page.document.title,
+                    aliases_text,
+                    tags_text,
+                    page.version.0,
+                    stamp.size.min(i64::MAX as u64) as i64,
+                    stamp.modified_ns.to_string(),
+                    stamp.inode.min(i64::MAX as u64) as i64,
+                    has_warn,
                 ]))?;
+                sql(ins_docs_fts.execute(params![
+                    id,
+                    page.document.title.to_lowercase(),
+                    aliases_text.to_lowercase(),
+                    tags_text.to_lowercase(),
+                    headings_text.to_lowercase(),
+                    page.raw.to_lowercase(),
+                ]))?;
+                for sec in &page.document.sections {
+                    sql(ins_sec.execute(params![
+                        id,
+                        sec.heading_path,
+                        sec.anchor,
+                        sec.start_line as i64,
+                        sec.end_line as i64,
+                        sec.text,
+                    ]))?;
+                    let sec_id = tx.last_insert_rowid();
+                    sql(ins_sec_fts.execute(params![
+                        sec_id,
+                        id,
+                        sec.heading_path.to_lowercase(),
+                        sec.text.to_lowercase(),
+                    ]))?;
+                }
                 sql(del_tomb.execute([path]))?;
             }
         }
-        // 标题或路径的修改会改变其他文档双链的解析，始终以新关系集合为准。
+        // 标题或路径变更会改变其他文档双链的解析，始终以新关系集合为准。
         sql(tx.execute("DELETE FROM edges", []))?;
         {
-            let mut ins_edge = sql(tx.prepare_cached("INSERT INTO edges VALUES (?1,?2,?3)"))?;
-            for (idx, e) in shelf.library.edges.iter().enumerate() {
-                if idx.is_multiple_of(256) && cancel.is_cancelled() {
+            let mut ins_edge =
+                sql(tx.prepare_cached("INSERT OR REPLACE INTO edges VALUES (?1,?2,?3,?4,?5,?6)"))?;
+            let mut inserted = 0usize;
+            for e in &shelf.library.edges {
+                if inserted.is_multiple_of(256) && cancel.is_cancelled() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
                 }
-                sql(ins_edge.execute(params![e.from, e.to, format!("{:?}", e.kind)]))?;
+                let kind_str = format!("{:?}", e.kind);
+                let mut wrote_detail = false;
+                for m in shelf
+                    .library
+                    .backlink_mentions(&gitspace_domain::documents::DocKey {
+                        workspace: self.workspace(),
+                        id: e.to.clone(),
+                    })
+                {
+                    if m.from == e.from && m.kind == e.kind {
+                        sql(ins_edge.execute(params![
+                            e.from,
+                            e.to,
+                            kind_str,
+                            m.anchor.as_deref().unwrap_or(""),
+                            m.context,
+                            m.line.unwrap_or(0) as i64,
+                        ]))?;
+                        wrote_detail = true;
+                        inserted += 1;
+                    }
+                }
+                if !wrote_detail {
+                    sql(ins_edge.execute(params![e.from, e.to, kind_str, "", "", 0i64]))?;
+                    inserted += 1;
+                }
             }
         }
-        sql(tx.execute("UPDATE scope SET digest=?1", [&shelf.revision.0]))?;
+        sql(tx.execute(
+            "UPDATE scope SET digest=?1 WHERE workspace=?2 AND version=?3",
+            params![shelf.revision.0, key, SCOPE_VERSION],
+        ))?;
         verify(&tx, &shelf.library)?;
         self.check()?;
         sql(tx.commit())
     }
 
-    /// 全量重建使用同目录临时新库。支持取消令牌，只有再次核实磁盘记录及绑定后才切换。
+    /// 全量重建使用同目录临时新库；若磁盘存在旧版 v1 索引则自动平滑升级至 v2。
     pub(super) fn project_cancellable(
         &self,
         shelf: &Shelf,
@@ -201,15 +541,37 @@ impl LocalVault {
         cancel: &CancelToken,
     ) -> io::Result<()> {
         let path = self.cache_path();
-        match path.symlink_metadata() {
+        let needs_fresh = match path.symlink_metadata() {
             Ok(meta) if !meta.is_file() => {
                 return Err(io::Error::other("请核对索引路径，不能替换链接或目录"));
             }
             Ok(_) if !rebuild => {
-                return self.sync_index_cancellable(&mut open(&path, false)?, shelf, cancel);
+                // 损坏/截断库或旧版 v1 索引自动落入临时新库重建自愈；仍保持拒绝软链/硬链与取消信号传播。
+                match open(&path, false) {
+                    Ok(mut existing) => {
+                        if revision(&existing, &self.workspace().0.to_string()).is_ok() {
+                            match self.sync_index_cancellable(&mut existing, shelf, cancel) {
+                                Ok(()) => return Ok(()),
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(e)
+                        if e.to_string().contains("普通文件")
+                            || e.to_string().contains("硬链接") =>
+                    {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+                true
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+            _ => true,
+        };
+        if !needs_fresh {
+            return Ok(());
         }
         let pending = tempfile::NamedTempFile::new_in(self.data())?;
         {
@@ -217,14 +579,18 @@ impl LocalVault {
             initialize(&db, &self.workspace().0.to_string())?;
             self.sync_index_cancellable(&mut db, shelf, cancel)?;
             sql(db.execute(
-                "INSERT INTO contents(contents) VALUES('integrity-check')",
+                "INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')",
+                [],
+            ))?;
+            sql(db.execute(
+                "INSERT INTO sections_fts(sections_fts) VALUES('integrity-check')",
                 [],
             ))?;
         }
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
         }
-        let (sources, _, _, _) = self.collect_cancellable(Some(shelf), None, cancel)?;
+        let (sources, _, _, _, _) = self.collect_cancellable(Some(shelf), None, cancel)?;
         let verified = Library::assemble(self.workspace(), &sources);
         if !verified.issues.is_empty() || verified.fingerprint()? != shelf.revision {
             return Err(io::Error::other("重建期间原文已变化，请重新核对"));
@@ -237,31 +603,402 @@ impl LocalVault {
         Ok(())
     }
 
-    /// 使用参数绑定和 FTS 字面短语，不把查询解释为 SQL 或 FTS 表达式。
-    fn query(&self, shelf: &Shelf, text: &str) -> io::Result<Vec<String>> {
+    /// 执行 SQLite FTS5 v2 加权检索（BM25 多字段权重 + 章节切片 + 1–2 字短词元数据优先）。
+    fn query_ranked(&self, shelf: &Shelf, query: &SearchQuery) -> io::Result<Vec<SearchHit>> {
         let db = open(&self.cache_path(), true)?;
         if revision(&db, &self.workspace().0.to_string())? != shelf.revision.0 {
             return Err(io::Error::other("索引版本已变化"));
         }
-        let needle = text.trim().to_lowercase();
-        let (query, param) = if needle.chars().count() < 3 {
-            (
-                "SELECT id FROM contents WHERE instr(text,?1)>0 ORDER BY id",
-                needle,
-            )
+        let needle = query.text.trim().replace('\0', "").to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = if query.limit == 0 {
+            50
         } else {
-            (
-                "SELECT id FROM contents WHERE contents MATCH ?1 ORDER BY id",
-                format!("\"{}\"", needle.replace('"', "\"\"")),
-            )
+            query.limit.clamp(1, 100)
         };
-        let mut stmt = sql(db.prepare(query))?;
-        let ids: Vec<String> = sql(sql(stmt.query_map([param], |row| row.get(0)))?.collect())?;
-        if ids.iter().any(|id| !shelf.library.pages.contains_key(id)) {
-            return Err(io::Error::other("索引记录已过期"));
+        let char_len = needle.chars().count();
+        let origin_sql = query
+            .origin
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let kind_sql = query.kind.map(kind_key);
+        let format_sql = query
+            .format
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let ro_sql = i64::from(query.writable_only);
+        let mut hits: Vec<SearchHit> = Vec::new();
+        if query.section_mode && char_len >= 3 {
+            let mut stmt = sql(db.prepare(
+                "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
+                        -bm25(sections_fts, 0.0, 0.0, 6.0, 1.0) AS score
+                 FROM sections_fts
+                 JOIN sections s ON s.section_id = sections_fts.section_id
+                 JOIN docs d ON d.id = s.doc_id
+                 WHERE sections_fts MATCH ?1
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, s.doc_id, s.start_line",
+            ))?;
+            let rows = sql(stmt.query_map(
+                params![
+                    fts_literal(&needle),
+                    origin_sql,
+                    kind_sql,
+                    format_sql,
+                    ro_sql
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, f64>(5)?,
+                    ))
+                },
+            ))?;
+            let mut seen_docs = BTreeSet::new();
+            for row in rows {
+                let (doc_id, heading_path, anchor, start_line, body_text, score) = sql(row)?;
+                let Some(page) = shelf.library.pages.get(&doc_id) else {
+                    return Err(io::Error::other("索引记录已过期"));
+                };
+                if !query.matches_page(page) {
+                    continue;
+                }
+                seen_docs.insert(doc_id.clone());
+                hits.push(SearchHit {
+                    doc_id,
+                    score,
+                    heading_path,
+                    anchor,
+                    line: start_line.max(1) as usize,
+                    snippet: make_snippet(&body_text, &needle),
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            // 无章节切片文档（如脚本文档）与仅命中元数据的文档补充文档级检索结果。
+            if hits.len() < limit {
+                let mut fb_stmt = sql(db.prepare(
+                    "SELECT d.id, -bm25(docs_fts, 0.0, 10.0, 6.0, 5.0, 4.0, 1.0) AS score
+                     FROM docs_fts
+                     JOIN docs d ON d.id = docs_fts.id
+                     WHERE docs_fts MATCH ?1
+                       AND NOT EXISTS (SELECT 1 FROM sections s WHERE s.doc_id = d.id)
+                       AND (?2 IS NULL OR d.origin = ?2)
+                       AND (?3 IS NULL OR d.kind = ?3)
+                       AND (?4 IS NULL OR d.format = ?4)
+                       AND (?5 = 0 OR d.readonly = 0)
+                     ORDER BY score DESC, d.id",
+                ))?;
+                let fb_rows = sql(fb_stmt.query_map(
+                    params![
+                        fts_literal(&needle),
+                        origin_sql,
+                        kind_sql,
+                        format_sql,
+                        ro_sql
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                ))?;
+                for row in fb_rows {
+                    let (doc_id, score) = sql(row)?;
+                    if seen_docs.contains(&doc_id) {
+                        continue;
+                    }
+                    let Some(page) = shelf.library.pages.get(&doc_id) else {
+                        continue;
+                    };
+                    if !query.matches_page(page) {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        doc_id,
+                        score,
+                        heading_path: String::new(),
+                        anchor: String::new(),
+                        line: 1,
+                        snippet: make_snippet(page.body(), &needle),
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else if query.section_mode {
+            // 1–2 字符短词章节切片检索：直接匹配预小写的 `sections_fts` 列，并回退无章节脚本文档。
+            let mut stmt = sql(db.prepare(
+                "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
+                        (CASE WHEN instr(sf.heading_path, ?1)>0 THEN 8.0 ELSE 0.0 END + 1.0) AS score
+                 FROM sections_fts sf
+                 JOIN sections s ON s.section_id = sf.section_id
+                 JOIN docs d ON d.id = s.doc_id
+                 WHERE (instr(sf.heading_path, ?1)>0 OR instr(sf.body_text, ?1)>0)
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, s.doc_id, s.start_line",
+            ))?;
+            let rows = sql(stmt.query_map(
+                params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, f64>(5)?,
+                    ))
+                },
+            ))?;
+            let mut seen_docs = BTreeSet::new();
+            for row in rows {
+                let (doc_id, heading_path, anchor, start_line, body_text, score) = sql(row)?;
+                let Some(page) = shelf.library.pages.get(&doc_id) else {
+                    return Err(io::Error::other("索引记录已过期"));
+                };
+                if !query.matches_page(page) {
+                    continue;
+                }
+                seen_docs.insert(doc_id.clone());
+                hits.push(SearchHit {
+                    doc_id,
+                    score,
+                    heading_path,
+                    anchor,
+                    line: start_line.max(1) as usize,
+                    snippet: make_snippet(&body_text, &needle),
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            if hits.len() < limit {
+                let mut fb_stmt = sql(db.prepare(
+                    "SELECT d.id,
+                            (CASE WHEN instr(f.title, ?1)>0 THEN 10.0 ELSE 0.0 END
+                           + CASE WHEN instr(lower(d.id), ?1)>0 THEN 8.0 ELSE 0.0 END
+                           + 1.0) AS score
+                     FROM docs_fts f
+                     JOIN docs d ON d.id = f.id
+                     WHERE NOT EXISTS (SELECT 1 FROM sections s WHERE s.doc_id = d.id)
+                       AND (instr(f.title, ?1)>0 OR instr(f.aliases_text, ?1)>0
+                            OR instr(f.tags_text, ?1)>0 OR instr(lower(d.id), ?1)>0
+                            OR instr(lower(d.path), ?1)>0 OR instr(f.body_text, ?1)>0)
+                       AND (?2 IS NULL OR d.origin = ?2)
+                       AND (?3 IS NULL OR d.kind = ?3)
+                       AND (?4 IS NULL OR d.format = ?4)
+                       AND (?5 = 0 OR d.readonly = 0)
+                     ORDER BY score DESC, d.id",
+                ))?;
+                let fb_rows = sql(fb_stmt.query_map(
+                    params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                ))?;
+                for row in fb_rows {
+                    let (doc_id, score) = sql(row)?;
+                    if seen_docs.contains(&doc_id) {
+                        continue;
+                    }
+                    let Some(page) = shelf.library.pages.get(&doc_id) else {
+                        continue;
+                    };
+                    if !query.matches_page(page) {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        doc_id,
+                        score,
+                        heading_path: String::new(),
+                        anchor: String::new(),
+                        line: 1,
+                        snippet: make_snippet(page.body(), &needle),
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else if char_len >= 3 {
+            let mut stmt = sql(db.prepare(
+                "SELECT d.id, -bm25(docs_fts, 0.0, 10.0, 6.0, 5.0, 4.0, 1.0) AS score
+                 FROM docs_fts
+                 JOIN docs d ON d.id = docs_fts.id
+                 WHERE docs_fts MATCH ?1
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, d.id",
+            ))?;
+            let rows = sql(stmt.query_map(
+                params![
+                    fts_literal(&needle),
+                    origin_sql,
+                    kind_sql,
+                    format_sql,
+                    ro_sql
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            ))?;
+            let mut sec_stmt = sql(db.prepare(
+                "SELECT s.heading_path, s.anchor, s.start_line, s.body_text
+                 FROM sections s
+                 JOIN sections_fts sf ON sf.section_id = s.section_id
+                 WHERE s.doc_id=?1 AND (instr(sf.heading_path, ?2)>0 OR instr(sf.body_text, ?2)>0)
+                 ORDER BY s.start_line LIMIT 1",
+            ))?;
+            for row in rows {
+                let (doc_id, score) = sql(row)?;
+                let Some(page) = shelf.library.pages.get(&doc_id) else {
+                    return Err(io::Error::other("索引记录已过期"));
+                };
+                if !query.matches_page(page) {
+                    continue;
+                }
+                let (heading_path, anchor, line, snippet) = sec_stmt
+                    .query_row(params![&doc_id, &needle], |r| {
+                        let hp: String = r.get(0)?;
+                        let anc: String = r.get(1)?;
+                        let ln: i64 = r.get(2)?;
+                        let bt: String = r.get(3)?;
+                        Ok((hp, anc, ln.max(1) as usize, make_snippet(&bt, &needle)))
+                    })
+                    .unwrap_or_else(|_| {
+                        (
+                            String::new(),
+                            String::new(),
+                            1,
+                            make_snippet(page.body(), &needle),
+                        )
+                    });
+                hits.push(SearchHit {
+                    doc_id,
+                    score,
+                    heading_path,
+                    anchor,
+                    line,
+                    snippet,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        } else {
+            // 1–2 字符短词：元数据列优先置顶（含 ID 与路径），全部使用预小写 FTS 列避免 SQLite `lower()` 仅折叠 ASCII。
+            let mut stmt = sql(db.prepare(
+                "SELECT f.id,
+                        (CASE WHEN instr(f.title, ?1)>0 THEN 10.0 ELSE 0.0 END
+                       + CASE WHEN instr(lower(d.id), ?1)>0 THEN 8.0 ELSE 0.0 END
+                       + CASE WHEN instr(f.aliases_text, ?1)>0 THEN 6.0 ELSE 0.0 END
+                       + CASE WHEN instr(f.tags_text, ?1)>0 THEN 5.0 ELSE 0.0 END
+                       + CASE WHEN instr(lower(d.path), ?1)>0 THEN 4.0 ELSE 0.0 END
+                       + 1.0) AS score
+                 FROM docs_fts f
+                 JOIN docs d ON d.id = f.id
+                 WHERE (instr(f.title, ?1)>0
+                    OR instr(f.aliases_text, ?1)>0
+                    OR instr(f.tags_text, ?1)>0
+                    OR instr(lower(d.id), ?1)>0
+                    OR instr(lower(d.path), ?1)>0
+                    OR instr(f.body_text, ?1)>0)
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, f.id",
+            ))?;
+            let rows = sql(stmt.query_map(
+                params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            ))?;
+            for row in rows {
+                let (doc_id, score) = sql(row)?;
+                let Some(page) = shelf.library.pages.get(&doc_id) else {
+                    return Err(io::Error::other("索引记录已过期"));
+                };
+                if !query.matches_page(page) {
+                    continue;
+                }
+                let (heading_path, anchor, line, snippet) = page
+                    .document
+                    .sections
+                    .iter()
+                    .find(|s| {
+                        s.heading_path.to_lowercase().contains(&needle)
+                            || s.text.to_lowercase().contains(&needle)
+                    })
+                    .map(|s| {
+                        (
+                            s.heading_path.clone(),
+                            s.anchor.clone(),
+                            s.start_line,
+                            make_snippet(&s.text, &needle),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            String::new(),
+                            String::new(),
+                            1,
+                            make_snippet(page.body(), &needle),
+                        )
+                    });
+                hits.push(SearchHit {
+                    doc_id,
+                    score,
+                    heading_path,
+                    anchor,
+                    line,
+                    snippet,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
         }
         self.check()?;
-        Ok(ids)
+        Ok(hits)
+    }
+
+    /// 统一加权检索入口（支持 BM25、过滤条件与段落切片；索引失效时无感回退原文检索）。
+    pub fn search_ranked(
+        &self,
+        shelf: &Shelf,
+        query: &SearchQuery,
+    ) -> io::Result<(Vec<SearchHit>, bool)> {
+        if shelf.library.workspace != self.workspace() {
+            return Err(io::Error::other("禁止跨区检索"));
+        }
+        self.check()?;
+        if query.text.trim().is_empty() {
+            let limit = if query.limit == 0 {
+                shelf.library.pages.len().max(1)
+            } else {
+                query.limit.clamp(1, 500)
+            };
+            let mut q = query.clone();
+            q.limit = limit;
+            return Ok((shelf.library.search_hits(&q), false));
+        }
+        if shelf.warning.is_none()
+            && let Ok(hits) = self.query_ranked(shelf, query)
+        {
+            return Ok((hits, false));
+        }
+        Ok((shelf.library.search_hits(query), true))
     }
 
     /// 索引丢失或损坏时使用打开版原文进行同区搜索。第二项表示使用了回退。
@@ -273,11 +1010,12 @@ impl LocalVault {
         if text.trim().is_empty() {
             return Ok((shelf.library.pages.keys().cloned().collect(), false));
         }
-        if shelf.warning.is_none()
-            && let Ok(ids) = self.query(shelf, text)
-        {
-            return Ok((ids, false));
-        }
-        Ok((shelf.library.search_raw(text), true))
+        let query = SearchQuery {
+            text: text.to_owned(),
+            limit: shelf.library.pages.len().max(50),
+            ..SearchQuery::default()
+        };
+        let (hits, fallback) = self.search_ranked(shelf, &query)?;
+        Ok((hits.into_iter().map(|h| h.doc_id).collect(), fallback))
     }
 }

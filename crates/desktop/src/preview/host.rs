@@ -323,6 +323,11 @@ impl AppShell {
                 } => {
                     this.handle_draft_saved(*workspace, *close_window, window, cx);
                 }
+                WorkspaceEvent::DraftCloseCancelled => {
+                    this.closing_window = false;
+                    this.pending_window_saves.clear();
+                    cx.notify();
+                }
                 WorkspaceEvent::ChromeChanged => {
                     cx.notify();
                 }
@@ -1094,7 +1099,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if toggle_if_same && matches!(self.active_overlay, ActiveOverlay::RightDrawer(k) if k == kind)
+        if toggle_if_same
+            && matches!(self.active_overlay, ActiveOverlay::RightDrawer(k) if k == kind)
         {
             self.close_overlay(window, cx);
             return;
@@ -2533,7 +2539,9 @@ impl Render for AppShell {
         let cmd_overlay = match &self.active_overlay {
             ActiveOverlay::CommandCenter(center) => {
                 let entries = self.collect_command_entries(center.workspace_first, cx);
-                Some(spatial::render_command_center_overlay(center, entries, window, cx))
+                Some(spatial::render_command_center_overlay(
+                    center, entries, window, cx,
+                ))
             }
             _ => None,
         };
@@ -2704,6 +2712,36 @@ impl Render for AppShell {
                     entity.update(cx, |v, cx| {
                         v.navigate_view(PrimaryView::Settings.index(), w, cx)
                     });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocToggleSplit, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_toggle_split(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocCycleMode, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_cycle_mode(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocSave, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_save_active(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocNew, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_new_knowledge(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocNavBack, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_nav_back(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocNavForward, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_nav_forward(w, cx));
                 }
             }))
             .on_action(|_: &ChangeTheme, window, cx| WorkspacePreview::theme(window, cx))
