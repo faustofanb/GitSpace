@@ -1114,6 +1114,29 @@ use std::{
         let cfg = call_payload(&replies[7]).map_err(io::Error::other)?;
         assert_eq!(cfg["index_status"]["schema_version"], 2, "cfg={cfg}");
         assert!(cfg["health_summary"]["total"].is_u64());
+
+        // 回归：@project Frontmatter 含敏感凭据时，line_start/line_end 切片读取也必须拒绝；
+        // 新建传入 expected_version 必须拒绝；脚本分支同 ID 禁止覆盖 Markdown；tags/aliases 支持 [] 清空。
+        fs::write(
+            app.join("README.md"),
+            "---\napi_key: sk-secret-value-123456789012\n---\n# 应用\n",
+        )?;
+        let reg_replies = send(
+            &db,
+            &[
+                init,
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"@project/app/README.md","line_start":1,"line_end":5}}}),
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-NOEXIST","title":"不存在","body":"# 不存在\n","expected_version":"v1"}}}),
+                json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-V2-001","title":"SQL","body":"SELECT 0;","extension":"sql"}}}),
+                json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-V2-001","title":"架构手册","body":"# 架构手册\n\n更新正文\n","tags":[],"aliases":[]}}}),
+            ],
+        )?;
+        assert_eq!(reg_replies[1]["result"]["isError"], true);
+        assert_eq!(reg_replies[2]["result"]["isError"], true);
+        // 脚本创建不得覆盖已有 Markdown DOC-V2-001，后续仍可读取 DOC-V2-001 并清空 tags/aliases。
+        let cleared = call_payload(&reg_replies[4]).map_err(io::Error::other)?;
+        assert_eq!(cleared["tags"], json!([]));
+        assert_eq!(cleared["aliases"], json!([]));
         Ok(())
     }
 

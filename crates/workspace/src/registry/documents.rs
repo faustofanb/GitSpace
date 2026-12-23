@@ -43,7 +43,7 @@ const MAX_PROJECT_DOCS: usize = 512;
 const MAX_PROJECT_DEPTH: usize = 10;
 const MAX_EXTRA_DOCS: usize = 2048;
 const MAX_EXTRA_DEPTH: usize = 12;
-const PROJECT_SKIP_DIRS: &[&str] = &[
+pub(super) const PROJECT_SKIP_DIRS: &[&str] = &[
     "target",
     "node_modules",
     "dist",
@@ -1188,30 +1188,65 @@ impl LocalVault {
                 "粘贴图片超过 16 MiB 上限",
             ));
         }
-        if !has_valid_image_magic(bytes) {
+        let Some(inferred_ext) = infer_image_ext(bytes) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "数据不是受支持的图片格式（仅支持 png/jpg/jpeg/webp/gif）",
             ));
-        }
-        let doc_write = self.layout().write_policy(doc_path, None, None);
-        if !doc_write.is_writable() {
+        };
+        let _lock = self.registry.lock_registry()?;
+        let base_write = self.layout().write_policy(doc_path, None, None);
+        if !base_write.is_writable() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                doc_write.reason_text(),
+                base_write.reason_text(),
             ));
         }
         let doc_abs = self.location(doc_path, false)?;
+        // 复核磁盘最新文档（及所属需求主文档）写权限，防止向已完成/已结案的冻结需求写入附件。
+        if let Ok(raw) = self.raw(doc_path)
+            && let Ok(parsed) = Document::parse(self.workspace(), self.layout(), doc_path, &raw)
+            && !parsed.write_policy.is_writable()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                parsed.write_policy.reason_text(),
+            ));
+        }
+        if let Some(req_id) = self.layout().owner_requirement_id(doc_path)
+            && let Ok(req_dir) = self.resolve_requirement_dir(&req_id)
+        {
+            let primary_abs = req_dir.join(&self.layout().primary);
+            if let Ok(rel) = primary_abs.strip_prefix(self.root())
+                && let Ok(raw) = self.raw(rel)
+                && let Ok(req_doc) = Document::parse(self.workspace(), self.layout(), rel, &raw)
+                && !req_doc.write_policy.is_writable()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    req_doc.write_policy.reason_text(),
+                ));
+            }
+        }
         let doc_parent = doc_abs
             .parent()
             .ok_or_else(|| io::Error::other("无法定位文档所在目录"))?;
+        let anchor_root = if let Some((extra_id, _)) = parse_extra_path(doc_path) {
+            self.resolve_extra_dir(extra_id)?.0
+        } else {
+            self.root().canonicalize()?
+        };
         let base_dir = if let Some(req_id) = self.layout().owner_requirement_id(doc_path) {
             self.resolve_requirement_dir(&req_id)
                 .unwrap_or_else(|_| doc_parent.to_path_buf())
         } else {
             doc_parent.to_path_buf()
         };
-        let assets_dir = base_dir.join("assets");
+        let base_canon = base_dir.canonicalize()?;
+        if !base_canon.starts_with(&anchor_root) {
+            return Err(io::Error::other("目标目录越出允许边界"));
+        }
+        let assets_dir = base_canon.join("assets");
         match assets_dir.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&assets_dir)?,
             Err(e) => return Err(e),
@@ -1220,54 +1255,60 @@ impl LocalVault {
             }
             Ok(_) => {}
         }
-        let vault_canon = self.root().canonicalize()?;
         let assets_canon = assets_dir.canonicalize()?;
-        if !assets_canon.starts_with(&vault_canon) {
-            return Err(io::Error::other("assets 目录越出文档库边界"));
+        if !assets_canon.starts_with(&anchor_root) {
+            return Err(io::Error::other("assets 目录越出允许边界"));
         }
-        let ext_ok = Path::new(filename_hint)
-            .extension()
+        // 始终以真实魔数扩展名为准，清洗仅针对 stem，避免纯中文名丢失 `.png`/`.jpg`。
+        let stem_hint = Path::new(filename_hint)
+            .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(is_allowed_image_ext);
-        let safe_name = if ext_ok {
-            sanitize_asset_filename(filename_hint)
-        } else {
-            let inferred = infer_image_ext(bytes).unwrap_or("png");
-            format!("image.{inferred}")
-        };
+            .unwrap_or("image");
+        let safe_name = sanitize_asset_filename(&format!("{stem_hint}.{inferred_ext}"));
         let ts_slug = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
         let mut fname = format!("{ts_slug}-{safe_name}");
         let mut dest = assets_canon.join(&fname);
         let mut seq = 1usize;
-        while dest.exists() {
+        while dest.symlink_metadata().is_ok() {
             fname = format!("{ts_slug}-{seq}-{safe_name}");
             dest = assets_canon.join(&fname);
             seq += 1;
         }
-        let _lock = self.registry.lock_registry()?;
-        atomic_write_regular(&dest, bytes)?;
-        let rel_md = format!("assets/{fname}");
+        let mut temp = tempfile::NamedTempFile::new_in(&assets_canon)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&dest).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&assets_canon)?.sync_all()?;
+        // 计算相对于文档所在目录的 Markdown 路径（如需求子目录 `notes/a.md` 返回 `../assets/...`）。
+        let doc_parent_canon = doc_parent.canonicalize()?;
+        let rel_md = if let Ok(sub) = assets_canon.strip_prefix(&doc_parent_canon) {
+            format!("{}/{fname}", sub.display().to_string().replace('\\', "/"))
+        } else if let Ok(up) = doc_parent_canon.strip_prefix(&base_canon) {
+            let prefix = "../".repeat(up.components().count());
+            format!("{prefix}assets/{fname}")
+        } else {
+            format!("assets/{fname}")
+        };
         Ok((dest, rel_md))
     }
 
-    /// 安全解析文档正文引用的本地相对图片路径（拦截 `..` 逃逸、符号链接与非图片扩展名）。
+    /// 安全解析文档正文引用的本地相对图片路径（先百分号解码，允许边界内 `..`，拦截符号链接、硬链接与超限文件）。
     pub fn resolve_local_image(&self, doc_path: &Path, raw_rel: &str) -> Option<PathBuf> {
         let trimmed = raw_rel.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('/')
-            || trimmed.contains('\\')
-            || trimmed.chars().any(char::is_control)
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+            return None;
+        }
+        let raw_clean = trimmed.split(['#', '?']).next()?.trim();
+        let decoded = decode_percent_utf8_ws(raw_clean)?;
+        if decoded.is_empty()
+            || decoded.starts_with('/')
+            || decoded.contains('\\')
+            || decoded.chars().any(char::is_control)
         {
             return None;
         }
-        let clean = trimmed.split(['#', '?']).next()?.trim();
-        let rel = Path::new(clean);
-        if rel
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-        {
-            return None;
-        }
+        let rel = Path::new(&decoded);
         let ext_ok = rel.extension().and_then(|s| s.to_str()).is_some_and(|e| {
             let lower = e.to_ascii_lowercase();
             ALLOWED_IMAGE_EXTS.contains(&lower.as_str()) || lower == "svg"
@@ -1286,13 +1327,32 @@ impl LocalVault {
         } else {
             (self.root().canonicalize().ok()?, self.root().join(doc_path))
         };
-        let parent = doc_abs.parent()?;
-        let candidate = parent.join(rel);
-        let meta = candidate.symlink_metadata().ok()?;
-        if !meta.is_file() {
+        let parent = doc_abs.parent()?.canonicalize().ok()?;
+        let mut normalized = parent;
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => normalized.push(seg),
+                Component::ParentDir => {
+                    if !normalized.pop() || !normalized.starts_with(&anchor_root) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let meta = normalized.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_ASSET_BYTES {
             return None;
         }
-        let canon = candidate.canonicalize().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return None;
+            }
+        }
+        let canon = normalized.canonicalize().ok()?;
         if !canon.starts_with(&anchor_root) {
             return None;
         }
@@ -1461,8 +1521,9 @@ impl LocalVault {
                     continue;
                 }
             };
-            // 元数据未变且上一版已成功解析时，直接复用 Arc<Page>，零磁盘内容读取。
-            if let Some(old) = previous
+            // 仅在全量扫描（非监听显式标记变更路径）时复用元数据未变的缓存页，避免粗粒度 mtime 漏读同秒等长修改。
+            if changed.is_none()
+                && let Some(old) = previous
                 && old.stamps.get(&path) == Some(&stamp)
                 && let Some(Ok(page)) = old.sources.get(&path)
             {
@@ -1644,7 +1705,16 @@ impl LocalVault {
                     idx_entries.get(p).is_some_and(|(_, _, stamp)| {
                         self.location(p, false)
                             .and_then(|f| f.symlink_metadata())
-                            .is_ok_and(|m| m.is_file() && FileStamp::from_meta(&m) == *stamp)
+                            .is_ok_and(|m| {
+                                #[cfg(unix)]
+                                let single_link = {
+                                    use std::os::unix::fs::MetadataExt;
+                                    m.nlink() == 1
+                                };
+                                #[cfg(not(unix))]
+                                let single_link = true;
+                                m.is_file() && single_link && FileStamp::from_meta(&m) == *stamp
+                            })
                     })
                 });
             if all_match {
@@ -1923,10 +1993,6 @@ pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
     out
 }
 
-fn has_valid_image_magic(bytes: &[u8]) -> bool {
-    infer_image_ext(bytes).is_some()
-}
-
 fn infer_image_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -1965,24 +2031,60 @@ fn is_allowed_image_ext(ext: &str) -> bool {
     ALLOWED_IMAGE_EXTS.iter().any(|e| *e == lower)
 }
 
+/// 安全 URL 百分号解码（仅返回合法 UTF-8）。
+fn decode_percent_utf8_ws(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Ok(hi), Ok(lo)) = (
+                std::str::from_utf8(&bytes[i + 1..i + 2]),
+                std::str::from_utf8(&bytes[i + 2..i + 3]),
+            )
+            && let (Ok(h), Ok(l)) = (u8::from_str_radix(hi, 16), u8::from_str_radix(lo, 16))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn sanitize_asset_filename(name: &str) -> String {
-    let cleaned: String = name
+    let path = Path::new(name.trim());
+    let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let raw_ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let stem_clean: String = raw_stem
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
                 c
             } else {
                 '_'
             }
         })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_' || c == '-');
-    if trimmed.is_empty() {
-        "attachment.png".into()
-    } else if trimmed.len() > 80 {
-        trimmed[trimmed.len() - 80..].to_owned()
+    let stem_trimmed = stem_clean.trim_matches(|c| c == '.' || c == '_' || c == '-');
+    let mut stem = if stem_trimmed.is_empty() {
+        "image".to_owned()
     } else {
-        trimmed.to_owned()
+        stem_trimmed.to_owned()
+    };
+    if stem.len() > 70 {
+        stem.truncate(70);
+    }
+    match raw_ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => format!("{stem}.png"),
     }
 }
 

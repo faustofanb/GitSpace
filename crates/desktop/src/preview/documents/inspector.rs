@@ -210,7 +210,7 @@ impl WorkspacePreview {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("可编辑属性"),
             );
-        if writable && desk.frozen.is_none() {
+        if writable && !self.editing() && !self.busy() && desk.frozen.is_none() {
             let p_edit = page.clone();
             let v_edit = desk.opened.vault.clone();
             head = head.child(
@@ -294,7 +294,11 @@ impl WorkspacePreview {
         }
 
         let wiki = page.wiki();
-        let disk = desk.opened.vault.disk_path(page);
+        let disk_display = desk
+            .selected_disk_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "加载中…".into());
         out = out
             .child(shell::section_header("文件信息", None, cx))
             .child(shell::field(
@@ -306,12 +310,7 @@ impl WorkspacePreview {
                     .to_string(),
                 cx,
             ))
-            .child(shell::field(
-                201,
-                "实际路径",
-                disk.display().to_string(),
-                cx,
-            ))
+            .child(shell::field(201, "实际路径", disk_display, cx))
             .child(
                 h_flex()
                     .w_full()
@@ -430,15 +429,18 @@ impl WorkspacePreview {
         ));
         for (i, m) in mentions.iter().enumerate() {
             let from_id = m.from.clone();
+            let jump_line = m.line;
             let src_title = library
                 .pages
                 .get(&from_id)
                 .map(|p| p.document.title.clone())
                 .unwrap_or_else(|| from_id.clone());
-            let loc = m
-                .line
-                .map(|l| format!("L{l}"))
-                .unwrap_or_else(|| "YAML".into());
+            let loc = match (m.line, m.anchor.as_deref()) {
+                (Some(l), Some(a)) if !a.trim().is_empty() => format!("L{l} · #{a}"),
+                (Some(l), _) => format!("L{l}"),
+                (None, Some(a)) if !a.trim().is_empty() => format!("YAML · #{a}"),
+                (None, _) => "YAML".into(),
+            };
             let excerpt = m.context.clone();
             out = out.child(
                 v_flex()
@@ -449,7 +451,22 @@ impl WorkspacePreview {
                     .gap_0p5()
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().muted.opacity(0.6)))
-                    .on_click(cx.listener(move |v, _, w, cx| v.select_page(&from_id, w, cx)))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.select_page(&from_id, w, cx);
+                        if let Some(line) = jump_line {
+                            let dark = cx.theme().is_dark();
+                            if let Some(d) = &mut v.desk
+                                && let Some(src_page) = d.page().cloned()
+                                && src_page.document.format.is_markdown()
+                            {
+                                let compiled = d.compiled_for_page(&src_page, dark);
+                                if let Some(idx) = compiled.block_for_line(line) {
+                                    d.body_scroll.scroll_to_top_of_item(idx);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }))
                     .child(
                         h_flex()
                             .w_full()
@@ -615,8 +632,12 @@ impl WorkspacePreview {
                                         )
                                     })
                                     .when_some(
-                                        fix_opt
-                                            .filter(|_| page.document.write_policy.is_writable()),
+                                        fix_opt.filter(|_| {
+                                            page.document.write_policy.is_writable()
+                                                && !self.editing()
+                                                && !self.busy()
+                                                && desk.frozen.is_none()
+                                        }),
                                         |bar, fix| {
                                             bar.child(
                                                 Button::new(("hl-fix", card_seq))
@@ -650,6 +671,18 @@ impl WorkspacePreview {
                     let p_fix = page.clone();
                     let v_fix = desk.opened.vault.clone();
                     let old_t = brk.target.clone();
+                    let brk_doc_id = doc_id.clone();
+                    let brk_header = if all_scope {
+                        match brk.line {
+                            Some(l) => format!("{} · 第 {l} 行", page.document.title),
+                            None => page.document.title.clone(),
+                        }
+                    } else {
+                        match brk.line {
+                            Some(l) => format!("第 {l} 行 · 断链：[[{target_name}]]"),
+                            None => format!("断链：[[{target_name}]]"),
+                        }
+                    };
                     out = out.child(
                         v_flex()
                             .mx_2()
@@ -672,13 +705,33 @@ impl WorkspacePreview {
                                             .min_w_0()
                                             .truncate()
                                             .text_xs()
-                                            .child(format!("断链：[[{target_name}]]")),
+                                            .child(brk_header),
                                     ),
                             )
+                            .when(all_scope, |card| {
+                                card.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.muted_foreground)
+                                        .truncate()
+                                        .child(format!("未解析引用：[[{target_name}]]")),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .gap_1()
                                     .flex_wrap()
+                                    .when(all_scope, |bar| {
+                                        bar.child(
+                                            Button::new(("brk-open", card_seq))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("定位")
+                                                .on_click(cx.listener(move |v, _, w, cx| {
+                                                    v.select_page(&brk_doc_id, w, cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new(("brk-create", card_seq))
                                             .xsmall()
@@ -693,8 +746,12 @@ impl WorkspacePreview {
                                             })),
                                     )
                                     .when_some(
-                                        cand_opt
-                                            .filter(|_| page.document.write_policy.is_writable()),
+                                        cand_opt.filter(|_| {
+                                            page.document.write_policy.is_writable()
+                                                && !self.editing()
+                                                && !self.busy()
+                                                && desk.frozen.is_none()
+                                        }),
                                         |bar, cand| {
                                             let fix = QuickFixKind::ReplaceWikiTarget {
                                                 from: old_t.clone(),
@@ -903,36 +960,35 @@ impl WorkspacePreview {
                                     w.close_dialog(cx);
                                     let v_bg = vault_save.clone();
                                     let p_bg = page_save.clone();
-                                    let o_bg = owner.clone();
-                                    let task = cx.background_spawn(async move {
-                                        update_document_properties(&v_bg, p_bg, &patch)
-                                    });
-                                    let win = w.window_handle();
-                                    cx.spawn(async move |cx| {
-                                        let res = task.await;
-                                        let _ = win.update(cx, |_, w, cx| {
-                                            let _ = o_bg.update(cx, |v, cx| {
-                                                match res {
-                                                    Ok(_) => {
-                                                        v.error = None;
-                                                        v.receipt = Some("文档属性已更新".into());
-                                                        v.refresh_documents(true, false, w, cx);
-                                                    }
-                                                    Err(SaveError::Conflict(_)) => {
-                                                        v.error = Some(
-                                                            "文档在外部已修改，请刷新后重试".into(),
-                                                        );
-                                                    }
-                                                    Err(SaveError::Refused(e)) => {
-                                                        v.error =
-                                                            Some(format!("更新属性被拒绝 · {e}"));
-                                                    }
+                                    let doc_id = page_save.document.key.id.clone();
+                                    let _ = owner.update(cx, |v, cx| {
+                                        v.run("更新文档属性", None, w, cx, move |_| {
+                                            match update_document_properties(&v_bg, p_bg, &patch) {
+                                                Ok(_) => {
+                                                    let current = v_bg
+                                                        .refresh(None, false)
+                                                        .map(Arc::new)
+                                                        .map_err(|e| {
+                                                            io::Error::other(format!(
+                                                                "属性已更新，刷新失败 · {e}"
+                                                            ))
+                                                        });
+                                                    Ok(Response::Updated(current, Some(doc_id))
+                                                        .outcome())
                                                 }
-                                                cx.notify();
-                                            });
+                                                Err(SaveError::Conflict(_)) => {
+                                                    Err(io::Error::other(
+                                                        "文档在外部已修改，请刷新后重试",
+                                                    ))
+                                                }
+                                                Err(SaveError::Refused(e)) => {
+                                                    Err(io::Error::other(format!(
+                                                        "更新属性被拒绝 · {e}"
+                                                    )))
+                                                }
+                                            }
                                         });
-                                    })
-                                    .detach();
+                                    });
                                 }),
                         ),
                 )
@@ -959,8 +1015,28 @@ impl WorkspacePreview {
                 return;
             }
         };
-        let before_snip: String = page.raw.lines().take(24).collect::<Vec<_>>().join("\n");
-        let after_snip: String = next_text.lines().take(24).collect::<Vec<_>>().join("\n");
+        let before_lines: Vec<&str> = page.raw.lines().collect();
+        let after_lines: Vec<&str> = next_text.lines().collect();
+        let first_diff = before_lines
+            .iter()
+            .zip(after_lines.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| before_lines.len().min(after_lines.len()));
+        let win_start = first_diff.saturating_sub(8);
+        let b_end = (win_start + 24).min(before_lines.len());
+        let a_end = (win_start + 24).min(after_lines.len());
+        let before_snip = before_lines.get(win_start..b_end).unwrap_or(&[]).join("\n");
+        let after_snip = after_lines.get(win_start..a_end).unwrap_or(&[]).join("\n");
+        let before_label = format!(
+            "修复前（第 {}–{} 行）",
+            win_start + 1,
+            b_end.max(win_start + 1)
+        );
+        let after_label = format!(
+            "修复后（第 {}–{} 行）",
+            win_start + 1,
+            a_end.max(win_start + 1)
+        );
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let t = cx.theme();
@@ -988,7 +1064,7 @@ impl WorkspacePreview {
                                     div()
                                         .text_size(px(10.))
                                         .text_color(t.muted_foreground)
-                                        .child("修复前（前 24 行）"),
+                                        .child(before_label.clone()),
                                 )
                                 .child(
                                     div()
@@ -1012,7 +1088,7 @@ impl WorkspacePreview {
                                     div()
                                         .text_size(px(10.))
                                         .text_color(t.primary)
-                                        .child("修复后（前 24 行）"),
+                                        .child(after_label.clone()),
                                 )
                                 .child(
                                     div()
@@ -1039,38 +1115,36 @@ impl WorkspacePreview {
                                 .label("应用修复")
                                 .on_click(move |_, w, cx| {
                                     w.close_dialog(cx);
-                                    let task = cx.background_spawn({
-                                        let v_bg = v_apply.clone();
-                                        let p_bg = p_apply.clone();
-                                        let f_bg = f_apply.clone();
-                                        async move { apply_quick_fix(&v_bg, p_bg, &f_bg) }
-                                    });
-                                    let win = w.window_handle();
-                                    let o_bg = o_apply.clone();
-                                    cx.spawn(async move |cx| {
-                                        let res = task.await;
-                                        let _ = win.update(cx, |_, w, cx| {
-                                            let _ = o_bg.update(cx, |v, cx| {
-                                                match res {
-                                                    Ok(_) => {
-                                                        v.error = None;
-                                                        v.receipt = Some("已应用文档修复".into());
-                                                        v.refresh_documents(true, false, w, cx);
-                                                    }
-                                                    Err(SaveError::Conflict(_)) => {
-                                                        v.error = Some(
-                                                            "文档在外部已修改，已取消修复".into(),
-                                                        );
-                                                    }
-                                                    Err(SaveError::Refused(e)) => {
-                                                        v.error = Some(format!("修复被拒绝 · {e}"));
-                                                    }
+                                    let v_bg = v_apply.clone();
+                                    let p_bg = p_apply.clone();
+                                    let f_bg = f_apply.clone();
+                                    let doc_id = p_apply.document.key.id.clone();
+                                    let _ = o_apply.update(cx, |v, cx| {
+                                        v.run("应用文档修复", None, w, cx, move |_| {
+                                            match apply_quick_fix(&v_bg, p_bg, &f_bg) {
+                                                Ok(_) => {
+                                                    let current = v_bg
+                                                        .refresh(None, false)
+                                                        .map(Arc::new)
+                                                        .map_err(|e| {
+                                                            io::Error::other(format!(
+                                                                "修复已写回，刷新失败 · {e}"
+                                                            ))
+                                                        });
+                                                    Ok(Response::Updated(current, Some(doc_id))
+                                                        .outcome())
                                                 }
-                                                cx.notify();
-                                            });
+                                                Err(SaveError::Conflict(_)) => {
+                                                    Err(io::Error::other(
+                                                        "文档在外部已修改，已取消修复",
+                                                    ))
+                                                }
+                                                Err(SaveError::Refused(e)) => Err(
+                                                    io::Error::other(format!("修复被拒绝 · {e}")),
+                                                ),
+                                            }
                                         });
-                                    })
-                                    .detach();
+                                    });
                                 }),
                         ),
                 )

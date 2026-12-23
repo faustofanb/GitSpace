@@ -1,12 +1,15 @@
 //! 基于 GFM Markdown AST 的纯领域块级与行内编译模型（零 GPUI、零 I/O）。
 //! 供桌面端渲染器、缓存层与大纲/分屏滚动同步复用，确保与 `structure.rs` 共享同一解析源。
 
-use super::structure::normalize_heading_slug;
+use super::structure::{heading_plain_text, next_unique_slug};
 use markdown::{
     ParseOptions,
     mdast::{AlignKind, Node},
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// GFM 表格列对齐方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,7 +214,8 @@ impl InlineBuilder {
         if style.is_plain() {
             return;
         }
-        if let Some((prev_range, prev_style)) = self.spans.last_mut()
+        if !style.link
+            && let Some((prev_range, prev_style)) = self.spans.last_mut()
             && prev_range.end == start
             && *prev_style == style
         {
@@ -522,6 +526,9 @@ fn parse_standalone_wiki_image(children: &[Node], line: usize) -> Option<Markdow
     };
     let trimmed = t.value.trim();
     let inner = trimmed.strip_prefix("![[")?.strip_suffix("]]")?;
+    if inner.contains("]]") || inner.contains("[[") || inner.contains('\n') {
+        return None;
+    }
     let (dest, alias) = inner
         .split_once('|')
         .map(|(d, a)| (d.trim(), a.trim()))
@@ -536,32 +543,67 @@ fn parse_standalone_wiki_image(children: &[Node], line: usize) -> Option<Markdow
     })
 }
 
+/// 从段落首行内联 AST 节点切分出 Callout 标题行与剩余内联节点（保留加粗、代码、超链与双链）。
+fn split_callout_first_paragraph(children: &[Node]) -> Option<(String, Vec<Node>)> {
+    let mut marker = String::new();
+    let mut rest = Vec::new();
+    let mut found_nl = false;
+    for child in children {
+        if found_nl {
+            rest.push(child.clone());
+            continue;
+        }
+        match child {
+            Node::Text(t) => {
+                if let Some((before, after)) = t.value.split_once('\n') {
+                    marker.push_str(before);
+                    found_nl = true;
+                    if !after.is_empty() {
+                        let mut cloned = t.clone();
+                        cloned.value = after.to_owned();
+                        rest.push(Node::Text(cloned));
+                    }
+                } else {
+                    marker.push_str(&t.value);
+                }
+            }
+            Node::Break(_) => {
+                found_nl = true;
+            }
+            other => {
+                marker.push_str(&heading_plain_text(std::slice::from_ref(other)));
+            }
+        }
+    }
+    Some((marker, rest))
+}
+
 /// 尝试将 `Blockquote` 的首段首行识别为 Obsidian Callout，并返回剩余内部块。
 fn try_parse_callout(
     children: &[Node],
     line: usize,
     line_offset: usize,
     callout_seq: &mut usize,
-    slug_counts: &mut BTreeMap<String, usize>,
+    used_slugs: &mut BTreeSet<String>,
 ) -> Option<MarkdownBlock> {
     let first = children.first()?;
     let Node::Paragraph(p) = first else {
         return None;
     };
-    let inline_all = compile_inline(&p.children);
-    let mut lines = inline_all.plain.splitn(2, '\n');
-    let first_line = lines.next()?;
-    let (tone, title, default_collapsed) = parse_callout_marker(first_line)?;
+    let (first_line, rest_inlines) = split_callout_first_paragraph(&p.children)?;
+    let (tone, title, default_collapsed) = parse_callout_marker(&first_line)?;
     let mut body_blocks = Vec::new();
-    if let Some(rest_text) = lines.next()
-        && !rest_text.trim().is_empty()
-    {
-        // Callout 标题行后紧接的正文仍按 GFM 重新解析以保留行内双链与格式。
-        let sub = parse_markdown_doc(rest_text, line);
-        body_blocks.extend(sub.blocks);
+    if !rest_inlines.is_empty() {
+        let inline = compile_inline(&rest_inlines);
+        if !inline.plain.trim().is_empty() {
+            body_blocks.push(MarkdownBlock::Paragraph {
+                line: line + 1,
+                inline,
+            });
+        }
     }
     for child in children.iter().skip(1) {
-        if let Some(b) = compile_block(child, line_offset, callout_seq, slug_counts) {
+        if let Some(b) = compile_block(child, line_offset, callout_seq, used_slugs) {
             body_blocks.push(b);
         }
     }
@@ -577,25 +619,44 @@ fn try_parse_callout(
     })
 }
 
+/// 收集块及其子块中出现的全部标题锚点 slug，并统一映射至外层顶层块索引。
+fn collect_block_heading_slugs(
+    block: &MarkdownBlock,
+    top_idx: usize,
+    out: &mut BTreeMap<String, usize>,
+) {
+    match block {
+        MarkdownBlock::Heading { slug, .. } => {
+            out.entry(slug.clone()).or_insert(top_idx);
+        }
+        MarkdownBlock::Callout { blocks, .. } | MarkdownBlock::Quote { blocks, .. } => {
+            for b in blocks {
+                collect_block_heading_slugs(b, top_idx, out);
+            }
+        }
+        MarkdownBlock::List { items, .. } => {
+            for item in items {
+                for b in &item.blocks {
+                    collect_block_heading_slugs(b, top_idx, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 将单个 mdast 块节点编译为 `MarkdownBlock`。
 fn compile_block(
     node: &Node,
     line_offset: usize,
     callout_seq: &mut usize,
-    slug_counts: &mut BTreeMap<String, usize>,
+    used_slugs: &mut BTreeSet<String>,
 ) -> Option<MarkdownBlock> {
     let line = node_line(node, line_offset);
     match node {
         Node::Heading(h) => {
             let inline = compile_inline(&h.children);
-            let base_slug = normalize_heading_slug(&inline.plain);
-            let count = slug_counts.entry(base_slug.clone()).or_insert(0);
-            *count += 1;
-            let slug = if *count == 1 {
-                base_slug
-            } else {
-                format!("{base_slug}-{count}")
-            };
+            let slug = next_unique_slug(&heading_plain_text(&h.children), used_slugs);
             Some(MarkdownBlock::Heading {
                 depth: h.depth,
                 slug,
@@ -687,14 +748,14 @@ fn compile_block(
         }
         Node::Blockquote(bq) => {
             if let Some(callout) =
-                try_parse_callout(&bq.children, line, line_offset, callout_seq, slug_counts)
+                try_parse_callout(&bq.children, line, line_offset, callout_seq, used_slugs)
             {
                 return Some(callout);
             }
             let blocks = bq
                 .children
                 .iter()
-                .filter_map(|child| compile_block(child, line_offset, callout_seq, slug_counts))
+                .filter_map(|child| compile_block(child, line_offset, callout_seq, used_slugs))
                 .collect();
             Some(MarkdownBlock::Quote { line, blocks })
         }
@@ -707,7 +768,7 @@ fn compile_block(
                         let blocks = item
                             .children
                             .iter()
-                            .filter_map(|b| compile_block(b, line_offset, callout_seq, slug_counts))
+                            .filter_map(|b| compile_block(b, line_offset, callout_seq, used_slugs))
                             .collect();
                         Some(ListItemBlock {
                             checked: item.checked,
@@ -755,19 +816,17 @@ pub fn parse_markdown_doc(body: &str, line_offset: usize) -> MarkdownDoc {
     let mut heading_blocks = BTreeMap::new();
     let mut line_to_block = Vec::new();
     let mut callout_seq = 0usize;
-    let mut slug_counts = BTreeMap::new();
+    let mut used_slugs = BTreeSet::new();
     if let Some(children) = tree.children() {
         for child in children {
             if let Some(block) =
-                compile_block(child, line_offset, &mut callout_seq, &mut slug_counts)
+                compile_block(child, line_offset, &mut callout_seq, &mut used_slugs)
             {
                 let idx = blocks.len();
+                collect_block_heading_slugs(&block, idx, &mut heading_blocks);
                 let line = match &block {
-                    MarkdownBlock::Heading { line, slug, .. } => {
-                        heading_blocks.insert(slug.clone(), idx);
-                        *line
-                    }
-                    MarkdownBlock::Paragraph { line, .. }
+                    MarkdownBlock::Heading { line, .. }
+                    | MarkdownBlock::Paragraph { line, .. }
                     | MarkdownBlock::Code { line, .. }
                     | MarkdownBlock::Table { line, .. }
                     | MarkdownBlock::Callout { line, .. }

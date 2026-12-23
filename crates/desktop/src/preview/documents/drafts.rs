@@ -97,28 +97,43 @@ impl Desk {
     pub(super) fn schedule_autosave(&mut self, cx: &mut Context<WorkspacePreview>) {
         self.autosave_task = None;
         self.autosave_status = Some("未保存修改（待自动暂存…）".into());
-        let vault = self.opened.vault.clone();
+        let expected_ws = self.opened.vault.workspace();
         self.autosave_task = Some(cx.spawn(async move |owner, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let draft_opt = owner
+            let payload = owner
                 .update(cx, |view, cx| {
-                    let desk = view.desk.as_ref()?;
+                    if view.workspace_key() != Some(expected_ws) {
+                        return None;
+                    }
+                    let desk = view.desk.as_mut()?;
+                    if desk.autosave_in_flight {
+                        return None;
+                    }
                     let drafts = desk.snapshot(cx);
-                    drafts.present().then_some(drafts)
+                    if !drafts.present() {
+                        return None;
+                    }
+                    desk.autosave_in_flight = true;
+                    Some((desk.opened.vault.clone(), drafts))
                 })
                 .ok()
                 .flatten();
-            let Some(drafts) = draft_opt else {
+            let Some((vault, drafts)) = payload else {
                 return;
             };
             let result = cx
                 .background_spawn(async move { vault.keep_editor(drafts) })
                 .await;
             let _ = owner.update(cx, |view, cx| {
+                if view.workspace_key() != Some(expected_ws) {
+                    return;
+                }
                 let Some(desk) = &mut view.desk else { return };
+                desk.autosave_in_flight = false;
                 match result {
                     Ok(saved) => {
                         *desk.opened.drafts = saved;
+                        desk.autosave_own_revision = true;
                         desk.autosave_status = Some("草稿已自动暂存".into());
                     }
                     Err(e) => {
@@ -163,11 +178,44 @@ impl WorkspacePreview {
             cx.notify();
             return;
         }
-        if d.opened.drafts.present() {
+        // 同会话自动暂存或关窗保存直接更新 `editor-drafts.json`，不再向自己弹覆盖确认窗。
+        if d.opened.drafts.present() && !close && !d.autosave_own_revision {
             self.confirm_backup(drafts, close, w, cx);
         } else {
             self.write_backup(drafts, close, w, cx);
         }
+    }
+
+    /// 显式保存/放弃后将最新草稿快照（无脏草稿则清空）同步回 `editor-drafts.json`。
+    pub(super) fn sync_drafts_to_disk_quiet(&mut self, cx: &mut Context<Self>) {
+        let Some(expected_ws) = self.workspace_key() else {
+            return;
+        };
+        let Some(d) = &mut self.desk else { return };
+        d.autosave_task = None;
+        let drafts = d.snapshot(cx);
+        let vault = d.opened.vault.clone();
+        let task = cx.background_spawn(async move { vault.keep_editor(drafts) });
+        cx.spawn(async move |owner, cx| {
+            let res = task.await;
+            let _ = owner.update(cx, |v, cx| {
+                if v.workspace_key() != Some(expected_ws) {
+                    return;
+                }
+                if let Some(d) = &mut v.desk
+                    && let Ok(saved) = res
+                {
+                    let has_any = saved.present();
+                    *d.opened.drafts = saved;
+                    d.autosave_own_revision = has_any;
+                    if !has_any {
+                        d.autosave_status = None;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 用户明确替换或清除。比较修订号仍是最终写入条件。
@@ -185,12 +233,17 @@ impl WorkspacePreview {
                 .description("原文和源码文件不受影响。旧暂存中的未保存内容将无法恢复。")
                 .footer(
                     DialogFooter::new()
-                        .child(
-                            Button::new("keep-backup")
-                                .small()
-                                .label("取消")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
+                        .child(Button::new("keep-backup").small().label("取消").on_click({
+                            let o_cancel = owner.clone();
+                            move |_, w, cx| {
+                                w.close_dialog(cx);
+                                if close {
+                                    let _ = o_cancel.update(cx, |v, cx| {
+                                        v.notify_window_close_cancelled(cx);
+                                    });
+                                }
+                            }
+                        }))
                         .child(
                             Button::new("confirm-backup")
                                 .small()
@@ -361,6 +414,32 @@ impl WorkspacePreview {
         });
         let body_watch = Self::subscribe_editor_body(&body, cx);
         let raw_watch = Self::subscribe_editor_raw(&raw, cx);
+        let filename = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("文件名")
+                .default_value(m.filename.clone())
+        });
+        let extension = cx.new(|cx| {
+            InputState::new(w, cx).default_value(if m.extension.is_empty() {
+                if is_script { "sql".into() } else { "md".into() }
+            } else {
+                m.extension.clone()
+            })
+        });
+        let id = cx.new(|cx| InputState::new(w, cx).default_value(m.id.clone()));
+        let title = cx.new(|cx| InputState::new(w, cx).default_value(m.title.clone()));
+        let slug = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("可选简短需求概述（留空按标题推导）")
+                .default_value(m.slug.clone())
+        });
+        let tags = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("逗号分隔，写入文档 Frontmatter tags")
+                .default_value(tags_default)
+        });
+        let meta_watches =
+            Self::subscribe_editor_meta(&[&filename, &extension, &id, &title, &slug, &tags], cx);
         Editor {
             draft_key,
             mode,
@@ -369,35 +448,17 @@ impl WorkspacePreview {
             kind: m.kind,
             target_dir: m.target_dir.clone(),
             owner_req: m.owner_req.clone(),
-            filename: cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder("文件名")
-                    .default_value(m.filename.clone())
-            }),
-            extension: cx.new(|cx| {
-                InputState::new(w, cx).default_value(if m.extension.is_empty() {
-                    if is_script { "sql".into() } else { "md".into() }
-                } else {
-                    m.extension.clone()
-                })
-            }),
+            filename,
+            extension,
             yaml: m.yaml || is_script,
             conflict,
             disk_changed: false,
             opened_stamp,
             dirty: true,
-            id: cx.new(|cx| InputState::new(w, cx).default_value(m.id.clone())),
-            title: cx.new(|cx| InputState::new(w, cx).default_value(m.title.clone())),
-            slug: cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder("可选简短需求概述（留空按标题推导）")
-                    .default_value(m.slug.clone())
-            }),
-            tags: cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder("逗号分隔，写入文档 Frontmatter tags")
-                    .default_value(tags_default)
-            }),
+            id,
+            title,
+            slug,
+            tags,
             body,
             raw,
             wiki_suggest: None,
@@ -405,6 +466,7 @@ impl WorkspacePreview {
             _preview_task: None,
             _body_watch: body_watch,
             _raw_watch: raw_watch,
+            _meta_watches: meta_watches,
         }
     }
 
@@ -536,7 +598,22 @@ impl WorkspacePreview {
                 .unwrap_or("草稿独立保存，不覆盖原文件");
             let buf_count =
                 d.draft_buffers.len() + usize::from(d.editor.as_ref().is_some_and(|e| e.dirty));
-            bar.child(
+            // 为被暂存的未保存新建草稿（`@new:*`）及缓冲草稿提供可点击恢复入口，防止不可达。
+            let stashed_new: Vec<(String, String)> = d
+                .draft_buffers
+                .iter()
+                .filter(|(k, _)| k.starts_with("@new:"))
+                .map(|(k, ed)| {
+                    let t = ed.title.read(cx).value().trim().to_owned();
+                    let label = if t.is_empty() {
+                        k.trim_start_matches("@new:").to_owned()
+                    } else {
+                        t
+                    };
+                    (k.clone(), label)
+                })
+                .collect();
+            let mut row = bar.child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -548,8 +625,20 @@ impl WorkspacePreview {
                     } else {
                         status_txt.to_owned()
                     }),
-            )
-            .child(
+            );
+            for (idx, (dk, label)) in stashed_new.into_iter().take(2).enumerate() {
+                row = row.child(
+                    Button::new(("resume-new-draft", idx))
+                        .xsmall()
+                        .ghost()
+                        .label(format!("续写 {label}"))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.resume_stashed_draft(&dk, w, cx);
+                        })),
+                );
+            }
+            row.child(
                 Button::new("save-backup")
                     .xsmall()
                     .outline()

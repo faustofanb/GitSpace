@@ -7,7 +7,7 @@ use super::{
 use crate::WorkspaceKey;
 use markdown::{ParseOptions, mdast::Node};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -121,6 +121,89 @@ pub fn normalize_heading_slug(raw: &str) -> String {
     }
 }
 
+/// 将 AST 节点中的文本压平为显示文本（解析 `[[target#anchor|alias]]` 为显示标签），供 `structure` 与 `markdown_ast` 共享标题 slug 计算。
+pub(super) fn heading_plain_text(children: &[Node]) -> String {
+    fn walk(node: &Node, out: &mut String) {
+        match node {
+            Node::Text(t) => push_wiki_display_text(&t.value, out),
+            Node::InlineCode(c) => out.push_str(&c.value),
+            Node::Code(c) => out.push_str(&c.value),
+            Node::Image(img) => out.push_str(&img.alt),
+            Node::Html(h) => out.push_str(&h.value),
+            _ => {
+                if let Some(ch) = node.children() {
+                    for c in ch {
+                        walk(c, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for c in children {
+        walk(c, &mut out);
+    }
+    out
+}
+
+/// 将含 `[[...]]` 的文本展开为显示标签（剔除 `![[` 嵌入前缀外均按 `alias` 或 `target` 输出）。
+fn push_wiki_display_text(text: &str, out: &mut String) {
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("[[") {
+        let open = pos + rel;
+        let is_embed = open > 0 && text.as_bytes().get(open - 1) == Some(&b'!');
+        let after = open + 2;
+        let Some(close_rel) = text[after..].find("]]") else {
+            break;
+        };
+        let inner = &text[after..after + close_rel];
+        if inner.contains('\n') || inner.contains("[[") || inner.len() > 240 {
+            out.push_str(&text[pos..after]);
+            pos = after;
+            continue;
+        }
+        let end = after + close_rel + 2;
+        if is_embed {
+            out.push_str(&text[pos..open - 1]);
+            let (_, alias) = inner
+                .split_once('|')
+                .map(|(d, a)| (d.trim_end_matches('\\').trim(), a.trim()))
+                .unwrap_or((inner.trim(), ""));
+            if !alias.is_empty() {
+                out.push_str(alias);
+            }
+        } else {
+            out.push_str(&text[pos..open]);
+            let (dest, alias) = inner
+                .split_once('|')
+                .map(|(d, a)| (d.trim_end_matches('\\').trim(), Some(a.trim())))
+                .unwrap_or((inner.trim(), None));
+            let label = alias
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| dest.split('#').next().unwrap_or(dest).trim());
+            out.push_str(label);
+        }
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+}
+
+/// 基于已占用集合分配唯一标题 slug，避免 `# Foo`、`# Foo`、`# Foo 2` 冲突覆盖。
+pub(super) fn next_unique_slug(heading_text: &str, used: &mut BTreeSet<String>) -> String {
+    let base = normalize_heading_slug(heading_text);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// 递归收集 AST 节点中的纯文本内容。
 fn collect_plain_text(node: &Node, out: &mut String) {
     match node {
@@ -216,8 +299,13 @@ fn extract_wiki_from_text(
         let inner = &text[after_open..after_open + close_rel];
         let line_offset = text[..open_pos].bytes().filter(|&b| b == b'\n').count();
         let line_no = base_line + line_offset;
-        search_from = after_open + close_rel + 2;
+        // 若 `inner` 内含嵌套 `[[` 或跨行换行，说明前方 `[[` 未闭合，只推进至后续起点以免吞并合法双链。
+        if let Some(nested) = inner.find("[[") {
+            search_from = after_open + nested;
+            continue;
+        }
         if inner.contains('\n') || inner.len() > 240 {
+            search_from = after_open;
             warnings.push(HealthDiagnostic {
                 severity: HealthSeverity::Warning,
                 code: HealthCode::BrokenLink,
@@ -228,6 +316,7 @@ fn extract_wiki_from_text(
             });
             continue;
         }
+        search_from = after_open + close_rel + 2;
         let (dest_part, alias_part) = inner
             .split_once('|')
             .map(|(d, a)| (d.trim_end_matches('\\').trim(), Some(a.trim())))
@@ -322,7 +411,7 @@ fn walk_node(
     path: &Path,
     workspace: WorkspaceKey,
     self_id: Option<&str>,
-    slug_counts: &mut BTreeMap<String, usize>,
+    used_slugs: &mut BTreeSet<String>,
     outline: &mut Vec<HeadingAnchor>,
     rich_links: &mut Vec<RichLink>,
     images: &mut Vec<EmbeddedImage>,
@@ -344,19 +433,8 @@ fn walk_node(
             if h.depth == 1 {
                 *h1_count += 1;
             }
-            let mut text = String::new();
-            for child in &h.children {
-                collect_plain_text(child, &mut text);
-            }
-            let clean = text.trim().to_owned();
-            let base_slug = normalize_heading_slug(&clean);
-            let count = slug_counts.entry(base_slug.clone()).or_insert(0);
-            *count += 1;
-            let slug = if *count == 1 {
-                base_slug
-            } else {
-                format!("{base_slug}-{count}")
-            };
+            let clean = heading_plain_text(&h.children).trim().to_owned();
+            let slug = next_unique_slug(&clean, used_slugs);
             outline.push(HeadingAnchor {
                 depth: h.depth,
                 text: clean,
@@ -373,7 +451,7 @@ fn walk_node(
                     path,
                     workspace,
                     self_id,
-                    slug_counts,
+                    used_slugs,
                     outline,
                     rich_links,
                     images,
@@ -438,7 +516,7 @@ fn walk_node(
                         path,
                         workspace,
                         self_id,
-                        slug_counts,
+                        used_slugs,
                         outline,
                         rich_links,
                         images,
@@ -529,7 +607,7 @@ pub fn extract_structure(
     let tree = markdown::to_mdast(body, &ParseOptions::gfm())
         .map_err(|_| "Markdown AST 解析失败".to_owned())?;
     let mut result = ParsedStructure::default();
-    let mut slug_counts = BTreeMap::new();
+    let mut used_slugs = BTreeSet::new();
     walk_node(
         &tree,
         body_start,
@@ -538,7 +616,7 @@ pub fn extract_structure(
         path,
         workspace,
         self_id,
-        &mut slug_counts,
+        &mut used_slugs,
         &mut result.outline,
         &mut result.rich_links,
         &mut result.images,
@@ -572,7 +650,9 @@ pub fn extract_structure(
             });
         }
     }
-    result.sections = build_sections(&all_lines, body_line_offset, &result.outline);
+    if !body.trim().is_empty() {
+        result.sections = build_sections(&all_lines, body_line_offset, &result.outline);
+    }
     Ok(result)
 }
 
@@ -647,25 +727,29 @@ pub fn preview_quick_fix(
         }
         QuickFixKind::DemoteExtraH1 => {
             let mut seen_h1 = false;
-            let mut in_fence = false;
+            let mut fence: Option<(u8, usize)> = None;
             let mut out = String::with_capacity(source.len() + 16);
             out.push_str(head);
             for line in body.split_inclusive('\n') {
                 let raw_no_eol = line.trim_end_matches(['\r', '\n']);
                 let line_eol = &line[raw_no_eol.len()..];
+                let lead_spaces = raw_no_eol.bytes().take_while(|&b| b == b' ').count();
                 let trimmed = raw_no_eol.trim_start();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    in_fence = !in_fence;
+                if update_fence_state(trimmed, &mut fence) {
                     out.push_str(line);
                     continue;
                 }
-                if !in_fence && raw_no_eol.starts_with("# ") {
+                let is_atx_h1 = fence.is_none()
+                    && lead_spaces <= 3
+                    && (trimmed.starts_with("# ") || trimmed.starts_with("#\t") || trimmed == "#");
+                if is_atx_h1 {
                     if !seen_h1 {
                         seen_h1 = true;
                         out.push_str(line);
                     } else {
+                        out.push_str(&raw_no_eol[..lead_spaces]);
                         out.push('#');
-                        out.push_str(raw_no_eol);
+                        out.push_str(&raw_no_eol[lead_spaces..]);
                         out.push_str(line_eol);
                     }
                 } else {
@@ -680,15 +764,14 @@ pub fn preview_quick_fix(
             }
             let mut out = String::with_capacity(source.len());
             out.push_str(head);
-            let mut in_fence = false;
+            let mut fence: Option<(u8, usize)> = None;
             for line in body.split_inclusive('\n') {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    in_fence = !in_fence;
+                let trimmed = line.trim_end_matches(['\r', '\n']).trim_start();
+                if update_fence_state(trimmed, &mut fence) {
                     out.push_str(line);
                     continue;
                 }
-                if in_fence {
+                if fence.is_some() {
                     out.push_str(line);
                     continue;
                 }
@@ -709,7 +792,31 @@ pub fn preview_quick_fix(
     }
 }
 
-/// 仅替换单行内不在反引号代码片段中的 `[[from...]]` 目标，保留 `#anchor` 与 `|alias`。
+/// 跟踪 Markdown 围栏代码块状态（匹配围栏字符与开围栏长度，闭围栏后仅允许空白）。
+fn update_fence_state(trimmed: &str, fence: &mut Option<(u8, usize)>) -> bool {
+    let Some(ch @ (b'`' | b'~')) = trimmed.as_bytes().first().copied() else {
+        return false;
+    };
+    let len = trimmed.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return false;
+    }
+    match *fence {
+        None => {
+            *fence = Some((ch, len));
+            true
+        }
+        Some((open_ch, open_len))
+            if ch == open_ch && len >= open_len && trimmed[len..].trim().is_empty() =>
+        {
+            *fence = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 仅替换单行内不在反引号代码片段中的 `[[from...]]` 目标，保留 `#anchor`、`\|` 转义与 `|alias`。
 fn replace_wiki_outside_code(line: &str, from: &str, to: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut pos = 0usize;
@@ -717,28 +824,55 @@ fn replace_wiki_outside_code(line: &str, from: &str, to: &str) -> String {
     while pos < line.len() {
         if bytes[pos] == b'`' {
             let ticks = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
-            let delim = &line[pos..pos + ticks];
-            if let Some(rel) = line[pos + ticks..].find(delim) {
-                let end = pos + ticks + rel + ticks;
+            let mut scan = pos + ticks;
+            let mut found_end = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
+                    if run == ticks {
+                        found_end = Some(scan + run);
+                        break;
+                    }
+                    scan += run;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end) = found_end {
                 out.push_str(&line[pos..end]);
                 pos = end;
                 continue;
             }
+            out.push_str(&line[pos..pos + ticks]);
+            pos += ticks;
+            continue;
         }
         if line[pos..].starts_with("[[")
             && let Some(close_rel) = line[pos + 2..].find("]]")
         {
             let inner = &line[pos + 2..pos + 2 + close_rel];
-            let (dest_part, rest_alias) = match inner.split_once('|') {
-                Some((d, a)) => (d, Some(a)),
-                None => (inner, None),
+            if let Some(nested) = inner.find("[[") {
+                out.push_str(&line[pos..pos + 2 + nested]);
+                pos = pos + 2 + nested;
+                continue;
+            }
+            let (dest_part, rest_alias, escaped_pipe) = match inner.split_once('|') {
+                Some((d, a)) => {
+                    let esc = d.ends_with('\\');
+                    (if esc { &d[..d.len() - 1] } else { d }, Some(a), esc)
+                }
+                None => (inner, None, false),
             };
             let (target, rest_anchor) = match dest_part.split_once('#') {
                 Some((t, a)) => (t, Some(a)),
                 None => (dest_part, None),
             };
             let target_trimmed = target.trim();
-            if target_trimmed == from || target_trimmed.strip_suffix(".md") == Some(from) {
+            let from_clean = from.trim_end_matches(".md");
+            if target_trimmed == from
+                || target_trimmed.strip_suffix(".md") == Some(from_clean)
+                || target_trimmed == from_clean
+            {
                 out.push_str("[[");
                 out.push_str(to);
                 if let Some(a) = rest_anchor {
@@ -746,6 +880,9 @@ fn replace_wiki_outside_code(line: &str, from: &str, to: &str) -> String {
                     out.push_str(a);
                 }
                 if let Some(al) = rest_alias {
+                    if escaped_pipe {
+                        out.push('\\');
+                    }
                     out.push('|');
                     out.push_str(al);
                 }

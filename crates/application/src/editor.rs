@@ -317,11 +317,41 @@ pub fn promote_knowledge_plan(
     {
         return Err(invalid("请选择同区需求，填写知识标题和正文"));
     }
-    let clean_text = text
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("# "))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut fence: Option<(u8, usize)> = None;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let fence_char = trimmed.as_bytes().first().copied();
+        if matches!(fence_char, Some(b'`' | b'~')) {
+            let ch = fence_char.unwrap_or(b'`');
+            let len = trimmed.bytes().take_while(|&b| b == ch).count();
+            if len >= 3 {
+                match fence {
+                    None => {
+                        fence = Some((ch, len));
+                    }
+                    Some((open_ch, open_len))
+                        if ch == open_ch && len >= open_len && trimmed[len..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    _ => {}
+                }
+                kept.push(line);
+                continue;
+            }
+        }
+        if fence.is_none()
+            && (trimmed.starts_with("# ") || trimmed.starts_with("#\t") || trimmed == "#")
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    let clean_text = kept.join("\n");
+    if clean_text.trim().is_empty() {
+        return Err(invalid("清理一级标题后知识正文为空，请补充内容"));
+    }
     let body = format!(
         "# {}\n\n{}\n\n来源 {}\n",
         title.trim(),

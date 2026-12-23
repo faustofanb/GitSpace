@@ -317,7 +317,11 @@ pub(super) fn upsert_string_list(
     };
     let Ok((yaml, body_start)) = split(source) else {
         let stripped = source.trim_start_matches('\u{feff}');
-        if stripped.starts_with("---\n") || stripped.starts_with("---\r\n") {
+        if stripped
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_end_matches('\r') == "---")
+        {
             return Err("文档 Frontmatter 未正确闭合，拒绝写入标签".into());
         }
         let Some(arr) = rendered else {
@@ -426,7 +430,11 @@ pub(super) fn upsert_scalar_or_remove(
     };
     let Ok((yaml, body_start)) = split(source) else {
         let stripped = source.trim_start_matches('\u{feff}');
-        if stripped.starts_with("---\n") || stripped.starts_with("---\r\n") {
+        if stripped
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_end_matches('\r') == "---")
+        {
             return Err("文档 Frontmatter 未正确闭合，拒绝写入属性".into());
         }
         let Some(val) = value else {
@@ -451,6 +459,17 @@ pub(super) fn upsert_scalar_or_remove(
             expected.remove(key);
         }
     }
+    // 更新现有单行字符串值时优先复用 `replace` 以保留原有单引号风格与行尾 `# 注释`。
+    if let Some(Value::String(ref s)) = value
+        && !s.contains(['\r', '\n'])
+        && matches!(expected.get(key), Some(Value::String(_)))
+        && let Ok(replaced) = replace(source, key, s)
+        && let Ok((new_yaml, new_body_start)) = split(&replaced)
+        && replaced[new_body_start..] == source[body_start..]
+        && properties(new_yaml).is_ok_and(|m| m == expected)
+    {
+        return Ok(replaced);
+    }
     let eol = if yaml.contains("\r\n") || (yaml.is_empty() && source.contains("\r\n")) {
         "\r\n"
     } else {
@@ -466,15 +485,24 @@ pub(super) fn upsert_scalar_or_remove(
         let line = lines[idx];
         let is_top_level = !line.starts_with([' ', '\t']);
         if is_top_level
-            && let Some((name, _)) = line.split_once(':')
+            && let Some((name, val_rest)) = line.split_once(':')
             && name.trim_end() == key
         {
             let start = off;
             let mut end = off + line.len();
+            let val_trimmed = val_rest.trim();
+            let is_block_scalar = val_trimmed.starts_with('|') || val_trimmed.starts_with('>');
             let mut j = idx + 1;
             while j < lines.len() {
                 let next = lines[j];
-                if next.starts_with(' ') || next.starts_with('\t') {
+                let indented = next.starts_with(' ') || next.starts_with('\t');
+                let zero_dash = next.starts_with("- ") || next.trim_end() == "-";
+                let blank_inside_block = next.trim().is_empty()
+                    && (is_block_scalar
+                        || lines
+                            .get(j + 1)
+                            .is_some_and(|n| n.starts_with(' ') || n.starts_with('\t')));
+                if indented || zero_dash || blank_inside_block {
                     end += next.len();
                     j += 1;
                 } else {
@@ -833,7 +861,7 @@ impl Document {
             });
         }
         let is_extra = super::is_extra_path(path);
-        let parsed_fm = if kind != Kind::Project && !is_extra {
+        let parsed_fm = if kind != Kind::Project {
             match split(source) {
                 Ok((yaml, body_start)) => Ok((properties(yaml)?, body_start)),
                 Err(e) => Err(e),
@@ -972,11 +1000,20 @@ impl Document {
                 },
             ),
         };
-        if let Some(p) = &props
-            && let Some(ws) = p.get(layout.field("workspace")).and_then(Value::as_str)
-            && Uuid::parse_str(ws).ok() != Some(workspace.0)
-        {
-            return Err("文档工作区不匹配，拒绝登记".into());
+        if let Some(p) = &props {
+            if kind != Kind::Project
+                && let Some(ver) = p
+                    .get(layout.field("schema_version"))
+                    .or_else(|| p.get("schema_version"))
+                && ver.as_u64() != Some(1)
+            {
+                return Err("不支持此文档版本".into());
+            }
+            if let Some(ws) = p.get(layout.field("workspace")).and_then(Value::as_str)
+                && Uuid::parse_str(ws).ok() != Some(workspace.0)
+            {
+                return Err("文档工作区不匹配，拒绝登记".into());
+            }
         }
         let str_prop = |keys: &[&str]| -> Option<String> {
             let p = props.as_ref()?;

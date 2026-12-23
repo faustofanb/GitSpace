@@ -4,10 +4,9 @@ use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::{
     WorkspaceKey,
     documents::{
-        Changes, DocKey, DocOrigin, Document, Draft, FrontmatterPatch, HealthCode,
-        HealthDiagnostic, HealthSeverity, Kind, Layout, QuickFixKind, Relation, is_extra_path,
-        is_sensitive_doc_name, parse_extra_path, parse_numeric_prefix, preview_quick_fix,
-        strip_project_prefix,
+        Changes, DocKey, DocOrigin, Document, Draft, FrontmatterPatch, HealthDiagnostic, Kind,
+        Layout, QuickFixKind, Relation, is_extra_path, is_sensitive_doc_name, parse_extra_path,
+        parse_numeric_prefix, preview_quick_fix, strip_project_prefix,
     },
 };
 use serde::Serialize;
@@ -210,10 +209,11 @@ pub struct SearchQuery {
 impl SearchQuery {
     /// 判断文档是否符合当前结构化过滤条件。
     pub fn matches_page(&self, page: &Page) -> bool {
-        if let Some(ref want_origin) = self.origin
-            && page.document.origin.key() != want_origin
-        {
-            return false;
+        if let Some(ref want_origin) = self.origin {
+            let trimmed = want_origin.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && page.document.origin.key() != trimmed {
+                return false;
+            }
         }
         if let Some(want_kind) = self.kind
             && page.document.kind != want_kind
@@ -221,13 +221,16 @@ impl SearchQuery {
             return false;
         }
         if let Some(ref want_fmt) = self.format {
-            let actual = if page.document.format.is_markdown() {
-                "markdown"
-            } else {
-                "script"
-            };
-            if actual != want_fmt {
-                return false;
+            let trimmed = want_fmt.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                let actual = if page.document.format.is_markdown() {
+                    "markdown"
+                } else {
+                    "script"
+                };
+                if actual != trimmed {
+                    return false;
+                }
             }
         }
         if let Some(ref want_tag) = self.tag {
@@ -242,11 +245,14 @@ impl SearchQuery {
                 return false;
             }
         }
-        if let Some(ref want_req) = self.req_id
-            && page.document.key.id != *want_req
-            && page.document.owner_requirement.as_deref() != Some(want_req.as_str())
-        {
-            return false;
+        if let Some(ref want_req) = self.req_id {
+            let trimmed = want_req.trim();
+            if !trimmed.is_empty()
+                && page.document.key.id != trimmed
+                && page.document.owner_requirement.as_deref() != Some(trimmed)
+            {
+                return false;
+            }
         }
         !(self.writable_only && !page.document.write_policy.is_writable())
     }
@@ -360,7 +366,16 @@ impl Library {
                 } else {
                     index.resolve_strict(&result.pages, &reference.target)
                 };
-                let Some(to) = target.filter(|to| to != id) else {
+                let Some(to) = target.as_ref().filter(|to| *to != id).cloned() else {
+                    // 同文档锚点跳转（如 `./SELF.md#h2` 或 `[[SelfTitle#h2]]`）不计为断链。
+                    if target.as_deref() == Some(id.as_str())
+                        && reference.kind == Relation::Wiki
+                        && rich_by_norm
+                            .get(reference.target.as_str())
+                            .is_some_and(|v| v.iter().any(|r| r.anchor.is_some()))
+                    {
+                        continue;
+                    }
                     if reference.kind != Relation::Wiki {
                         result.issues.insert(
                             page.path.clone(),
@@ -537,17 +552,16 @@ impl Library {
         &self.health
     }
 
-    /// 计算以 `center_id` 为中心的局部关联图谱（支持 1-hop / 2-hop，含断链节点）。
+    /// 计算以 `center_id` 为中心的局部关联图谱（支持 1-hop / 2-hop，含断链节点与真实边拓扑）。
     pub fn local_graph(&self, center_id: &str, hops: usize) -> LocalGraph {
-        let Some(center_page) = self.pages.get(center_id) else {
+        if !self.pages.contains_key(center_id) {
             return LocalGraph::default();
-        };
+        }
         let max_hops = hops.clamp(1, 2);
         let mut visited: BTreeMap<String, usize> = BTreeMap::new();
         let mut queue = std::collections::VecDeque::new();
         visited.insert(center_id.to_owned(), 0);
         queue.push_back((center_id.to_owned(), 0usize));
-        let mut edges = BTreeSet::new();
         while let Some((cur, depth)) = queue.pop_front() {
             if depth >= max_hops {
                 continue;
@@ -559,13 +573,6 @@ impl Library {
                         visited.insert(to.clone(), next_depth);
                         queue.push_back((to.clone(), next_depth));
                     }
-                    if visited.contains_key(to) {
-                        edges.insert(LocalGraphEdge {
-                            from: cur.clone(),
-                            to: to.clone(),
-                            kind: Relation::Wiki,
-                        });
-                    }
                 }
             }
             if let Some(ins) = self.incoming.get(&cur) {
@@ -574,28 +581,31 @@ impl Library {
                         visited.insert(from.clone(), next_depth);
                         queue.push_back((from.clone(), next_depth));
                     }
-                    if visited.contains_key(from) {
-                        edges.insert(LocalGraphEdge {
-                            from: from.clone(),
-                            to: cur.clone(),
-                            kind: Relation::Wiki,
-                        });
-                    }
                 }
             }
         }
         let mut nodes: Vec<LocalGraphNode> = visited
-            .into_iter()
+            .iter()
             .filter_map(|(id, hop)| {
-                let page = self.pages.get(&id)?;
+                let page = self.pages.get(id)?;
                 Some(LocalGraphNode {
-                    id,
+                    id: id.clone(),
                     title: page.document.title.clone(),
                     origin_key: page.document.origin.key(),
                     readonly: page.document.write_policy.is_readonly(),
-                    hop,
+                    hop: *hop,
                     missing: false,
                 })
+            })
+            .collect();
+        let mut edges: BTreeSet<LocalGraphEdge> = self
+            .edges
+            .iter()
+            .filter(|e| visited.contains_key(&e.from) && visited.contains_key(&e.to))
+            .map(|e| LocalGraphEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                kind: e.kind,
             })
             .collect();
         // 附带中心文档直连的断链占位节点（最多 6 个）。
@@ -617,25 +627,10 @@ impl Library {
                 });
             }
         }
-        // 补充真实边类型（若在 `self.edges` 中存在更精确的关系）。
-        let typed_edges: Vec<LocalGraphEdge> = edges
-            .into_iter()
-            .map(|mut e| {
-                if let Some(real) = self
-                    .edges
-                    .iter()
-                    .find(|re| re.from == e.from && re.to == e.to)
-                {
-                    e.kind = real.kind;
-                }
-                e
-            })
-            .collect();
-        let _ = center_page;
         LocalGraph {
             center: center_id.to_owned(),
             nodes,
-            edges: typed_edges,
+            edges: edges.into_iter().collect(),
         }
     }
 
@@ -685,10 +680,12 @@ impl Library {
                 + (if tag_hit { 5.0 } else { 0.0 })
                 + (if raw_hit { 1.0 } else { 0.0 });
             if query.section_mode && !page.document.sections.is_empty() {
+                let mut matched_section = false;
                 for sec in &page.document.sections {
                     if sec.heading_path.to_lowercase().contains(&needle)
                         || sec.text.to_lowercase().contains(&needle)
                     {
+                        matched_section = true;
                         let sec_score = base_score
                             + if sec.heading_path.to_lowercase().contains(&needle) {
                                 4.0
@@ -704,6 +701,16 @@ impl Library {
                             snippet: snippet_around(&sec.text, &needle),
                         });
                     }
+                }
+                if !matched_section {
+                    hits.push(SearchHit {
+                        doc_id: id.clone(),
+                        score: base_score,
+                        heading_path: String::new(),
+                        anchor: String::new(),
+                        line: 1,
+                        snippet: snippet_around(page.body(), &needle),
+                    });
                 }
             } else {
                 let (heading_path, anchor, line, snippet) = page
@@ -1017,8 +1024,8 @@ pub fn create_file_document(
     let key = store.workspace();
     let layout = store.layout();
     let after = Arc::new(Page::parse(key, layout, relative_path, raw.into()).map_err(invalid)?);
-    if after.document.kind == Kind::Project {
-        return Err(invalid("目标目录为只读文档源，禁止创建或覆盖").into());
+    if !after.document.write_policy.is_writable() {
+        return Err(invalid(after.document.write_policy.reason_text()).into());
     }
     store.publish_document(WritePlan {
         decision: None,
@@ -1037,13 +1044,20 @@ pub fn save_document(
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
-    if !before.document.write_policy.is_writable() {
-        return Err(invalid(before.document.write_policy.reason_text()).into());
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
     }
-    if before.document.project.is_some() && before.document.state.as_deref() == Some("done") {
+    if let Some(project) = &before.document.project
+        && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
+    {
         return Err(invalid("完成轮次已冻结，不能用通用文档编辑覆盖").into());
     }
-    let layout = store.layout();
     let text = Document::edit_for(&before.path, &before.raw, layout, changes).map_err(invalid)?;
     save_raw(store, before, text)
 }
@@ -1054,15 +1068,23 @@ pub fn save_raw(
     before: Arc<Page>,
     text: String,
 ) -> Result<Arc<Page>, SaveError> {
-    if store.workspace() != before.document.key.workspace
-        || before.document.project.is_some() && before.document.state.as_deref() == Some("done")
+    if store.workspace() != before.document.key.workspace {
+        return Err(invalid("文档已冻结或当前工作区已变化").into());
+    }
+    if let Some(project) = &before.document.project
+        && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
     {
         return Err(invalid("文档已冻结或当前工作区已变化").into());
     }
-    if !before.document.write_policy.is_writable() {
-        return Err(invalid(before.document.write_policy.reason_text()).into());
-    }
     let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
+    }
     Document::check_edit_for(&before.path, &before.raw, &text, layout).map_err(invalid)?;
     let after = Arc::new(
         Page::parse(store.workspace(), layout, before.path.clone(), text.into())
@@ -1070,6 +1092,9 @@ pub fn save_raw(
     );
     if after.document.key != before.document.key {
         return Err(invalid("文档身份已变更").into());
+    }
+    if !after.document.write_policy.is_writable() {
+        return Err(invalid(after.document.write_policy.reason_text()).into());
     }
     store.publish_document(WritePlan {
         decision: None,
@@ -1091,15 +1116,20 @@ pub fn update_document_properties(
     if !before.document.format.is_markdown() {
         return Err(invalid("仅 Markdown 文档支持写入 Frontmatter 属性").into());
     }
-    if !before.document.write_policy.is_writable() {
-        return Err(invalid(before.document.write_policy.reason_text()).into());
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
     }
     if let Some(project) = &before.document.project
         && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
     {
         return Err(invalid("已完成或已结案的受管需求不可直接修改元数据").into());
     }
-    let layout = store.layout();
     let text = Document::patch_frontmatter(&before.raw, layout, patch).map_err(invalid)?;
     if text == before.raw.as_ref() {
         return Ok(before);
@@ -1113,13 +1143,24 @@ pub fn apply_quick_fix(
     before: Arc<Page>,
     fix: &QuickFixKind,
 ) -> Result<Arc<Page>, SaveError> {
+    if matches!(fix, QuickFixKind::CreateMissingDoc { .. }) {
+        return Err(invalid("新建缺失文档请使用新建文档入口，禁止覆盖当前文档").into());
+    }
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
-    if !before.document.write_policy.is_writable() {
-        return Err(invalid(before.document.write_policy.reason_text()).into());
+    if !before.document.format.is_markdown() {
+        return Err(invalid("仅 Markdown 文档支持一键规范修复").into());
     }
     let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
+    }
     let next =
         preview_quick_fix(&before.raw, layout, &before.document.title, fix).map_err(invalid)?;
     if next == before.raw.as_ref() {
@@ -1176,8 +1217,14 @@ pub fn set_document_tags(
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
-    if !before.document.write_policy.is_writable() {
-        return Err(invalid(before.document.write_policy.reason_text()).into());
+    let layout = store.layout();
+    let live_policy = layout.write_policy(
+        &before.path,
+        before.document.project.as_ref(),
+        before.document.state.as_deref(),
+    );
+    if !before.document.write_policy.is_writable() || !live_policy.is_writable() {
+        return Err(invalid(live_policy.reason_text()).into());
     }
     if !before.document.format.is_markdown() {
         return Err(invalid("仅 Markdown 文档支持写入 Frontmatter 业务标签").into());
@@ -1314,7 +1361,7 @@ fn resolve_relative_path(from: &Path, target: &str) -> Option<PathBuf> {
 #[derive(Clone, Debug, Default)]
 struct LinkIndex {
     exact_full: BTreeMap<PathBuf, String>,
-    exact_no_ext: BTreeMap<PathBuf, String>,
+    exact_no_ext: BTreeMap<PathBuf, Option<String>>,
     stripped_paths: BTreeMap<PathBuf, Option<String>>,
     req_dirs: BTreeMap<PathBuf, Option<String>>,
     req_dir_names: BTreeMap<String, Option<String>>,
@@ -1340,8 +1387,9 @@ impl LinkIndex {
         let mut idx = Self::default();
         for (id, p) in pages {
             idx.exact_full.insert(p.path.clone(), id.clone());
-            idx.exact_no_ext
-                .insert(p.path.with_extension(""), id.clone());
+            if p.document.format.is_markdown() {
+                Self::insert_unique(&mut idx.exact_no_ext, p.path.with_extension(""), id);
+            }
             if let Some(rel) = strip_project_prefix(&p.path) {
                 Self::insert_unique(&mut idx.stripped_paths, rel.to_path_buf(), id);
                 Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
@@ -1385,7 +1433,7 @@ impl LinkIndex {
         let p = Path::new(target);
         self.exact_full
             .get(p)
-            .or_else(|| self.exact_no_ext.get(p))
+            .or_else(|| self.exact_no_ext.get(p).and_then(Option::as_ref))
             .cloned()
             .or_else(|| pages.contains_key(target).then(|| target.to_owned()))
     }
@@ -1401,6 +1449,10 @@ impl LinkIndex {
         if clean.is_empty() {
             return None;
         }
+        let is_md_ext = {
+            let lower = clean.to_ascii_lowercase();
+            lower.ends_with(".md") || lower.ends_with(".markdown")
+        };
         // 1. 相对来源路径归一化精确命中
         if let Some(from) = from_path
             && let Some(rel) = resolve_relative_path(from, clean)
@@ -1408,8 +1460,16 @@ impl LinkIndex {
             if let Some(id) = self
                 .exact_full
                 .get(&rel)
-                .or_else(|| self.exact_no_ext.get(&rel))
-                .or_else(|| self.exact_no_ext.get(&rel.with_extension("")))
+                .or_else(|| self.exact_no_ext.get(&rel).and_then(Option::as_ref))
+                .or_else(|| {
+                    is_md_ext
+                        .then(|| {
+                            self.exact_no_ext
+                                .get(&rel.with_extension(""))
+                                .and_then(Option::as_ref)
+                        })
+                        .flatten()
+                })
             {
                 return Some(id.clone());
             }
@@ -1417,16 +1477,19 @@ impl LinkIndex {
                 return Some(id.clone());
             }
         }
-        // 2. 文档库精确路径（含扩展名 / 去 .md）
+        // 2. 文档库精确路径（含扩展名 / 去 .md 或 .markdown）
         let tp = Path::new(clean);
         if let Some(id) = self
             .exact_full
             .get(tp)
-            .or_else(|| self.exact_no_ext.get(tp))
+            .or_else(|| self.exact_no_ext.get(tp).and_then(Option::as_ref))
             .or_else(|| {
-                clean
-                    .ends_with(".md")
-                    .then(|| self.exact_no_ext.get(&tp.with_extension("")))
+                is_md_ext
+                    .then(|| {
+                        self.exact_no_ext
+                            .get(&tp.with_extension(""))
+                            .and_then(Option::as_ref)
+                    })
                     .flatten()
             })
         {
@@ -1442,8 +1505,7 @@ impl LinkIndex {
             .get(tp)
             .and_then(Option::as_ref)
             .or_else(|| {
-                clean
-                    .ends_with(".md")
+                is_md_ext
                     .then(|| {
                         self.stripped_paths
                             .get(&tp.with_extension(""))
@@ -1568,10 +1630,6 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     out.push('…');
     out
 }
-
-/// 在不暴露内部字段的前提下供外部校验 `HealthCode` / `HealthSeverity` 使用。
-#[allow(dead_code)]
-fn _keep_health_types_used(_: HealthCode, _: HealthSeverity) {}
 
 #[cfg(test)]
 mod tests;

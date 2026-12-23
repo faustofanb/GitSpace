@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 29 项工具。
+//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 30 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -397,11 +397,13 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选 CAS 预期版本指纹（不匹配时拒绝覆盖，防止冲突）",
                 false,
             ),
-            p_str_array("tags", "可选业务标签列表（写入 Frontmatter tags）", false),
-            p_str_array(
+            p_opt_str_array(
+                "tags",
+                "可选业务标签列表（写入 Frontmatter tags；传 [] 清空）",
+            ),
+            p_opt_str_array(
                 "aliases",
-                "可选文档别名列表（写入 Frontmatter aliases）",
-                false,
+                "可选文档别名列表（写入 Frontmatter aliases；传 [] 清空）",
             ),
             p_str(
                 "workspace",

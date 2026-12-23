@@ -9,14 +9,13 @@ use super::{
 };
 use crate::registry::mcp::audit::record_workspace_event;
 use gitspace_application::documents::{
-    SearchQuery, create_document, create_file_document, save_document, save_raw,
-    update_document_properties,
+    SearchQuery, create_document, create_file_document, save_raw,
 };
 use gitspace_domain::{
     documents::{
-        Changes, DocKey, Draft, EXTRA_PREFIX, FrontmatterPatch, Kind, is_project_path,
-        is_sensitive_doc_name, normalize_heading_slug, normalize_tags, strip_project_prefix,
-        valid_extension,
+        Changes, DocKey, Document, Draft, EXTRA_PREFIX, FrontmatterPatch, Kind, is_extra_path,
+        is_project_path, is_sensitive_doc_name, normalize_heading_slug, normalize_tags,
+        strip_project_prefix, valid_extension,
     },
     review::snapshot_allowed,
     trees::safe_relative,
@@ -190,20 +189,25 @@ impl WorkspaceMcpHandler<'_> {
         let (vault, library) = self.open_vault_and_library(&entry)?;
         let page = find_doc_page(&library, entry.key, target)
             .ok_or_else(|| format!("未找到文档：{target}"))?;
-        let body_bytes = page.body().as_bytes();
-        if page.document.kind == Kind::Project || !page.document.format.is_markdown() {
+        if page.document.kind == Kind::Project
+            || is_extra_path(&page.path)
+            || !page.document.format.is_markdown()
+        {
             let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
-            if !snapshot_allowed(check_path, body_bytes, MAX_DOC_READ_BYTES) {
+            // 先对包含 Frontmatter 的完整原文做敏感信息检查（放宽整文扫描上限以支持大文件切片读取）。
+            if !snapshot_allowed(check_path, page.raw.as_bytes(), 4 * 1024 * 1024) {
                 return Err("目标文档包含受限敏感内容或超过大小上限，拒绝返回原文".into());
             }
         }
         let selected_text = if let Some(sec_want) = section_arg {
             let want_slug = normalize_heading_slug(sec_want);
             let want_l = sec_want.to_lowercase();
+            let has_word_char = sec_want.chars().any(|c| c.is_alphanumeric() || c == '_');
             let found = page.document.sections.iter().find(|s| {
-                s.anchor == want_slug
-                    || s.heading_path.to_lowercase().ends_with(&want_l)
-                    || s.heading_path.to_lowercase() == want_l
+                let hp_l = s.heading_path.to_lowercase();
+                hp_l == want_l
+                    || hp_l.rsplit(" > ").next().is_some_and(|last| last == want_l)
+                    || (has_word_char && s.anchor == want_slug)
             });
             let Some(chunk) = found else {
                 return Err(format!("未找到指定章节：{sec_want}"));
@@ -221,6 +225,15 @@ impl WorkspaceMcpHandler<'_> {
         } else {
             page.body().to_owned()
         };
+        if page.document.kind == Kind::Project
+            || is_extra_path(&page.path)
+            || !page.document.format.is_markdown()
+        {
+            let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
+            if !snapshot_allowed(check_path, selected_text.as_bytes(), 4 * 1024 * 1024) {
+                return Err("切片内容包含受限敏感信息，拒绝返回".into());
+            }
+        }
         let (body, truncated) = truncate_utf8(&selected_text, MAX_DOC_READ_BYTES);
         let ext = page
             .path
@@ -327,11 +340,14 @@ impl WorkspaceMcpHandler<'_> {
                     Some(title),
                     dir_arg,
                     false,
+                    expected_version,
+                    has_tags.then_some(tags_arg.as_slice()),
+                    has_aliases.then_some(aliases_arg.as_slice()),
                 )?;
                 if let Some(p) = out["path"].as_str() {
                     let _ = self.db.emit_refresh_signal_with_paths(
                         entry.key,
-                        &["documents"],
+                        &["work", "documents"],
                         None,
                         Some("mcp:doc_upsert"),
                         &[p],
@@ -344,34 +360,55 @@ impl WorkspaceMcpHandler<'_> {
             }
             let (vault, library) = self.open_vault_and_library(&entry)?;
             let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
-            if let Some(d) = dir_arg
-                && let Some(rest) = d.strip_prefix(&format!("{EXTRA_PREFIX}/"))
-            {
-                let extra_id = rest.split('/').next().unwrap_or("");
-                if layout.extra_dir(extra_id).is_some_and(|cfg| !cfg.writable) {
-                    return Err("目标额外目录为只读配置，禁止通过 MCP 写入".into());
+            let mut extra_cfg_exts: Option<Vec<String>> = None;
+            if let Some(d) = dir_arg {
+                let d_norm = d.trim_end_matches('/');
+                if is_project_path(Path::new(d_norm))
+                    || d_norm == gitspace_domain::documents::PROJECT_PREFIX
+                {
+                    return Err("目标目录为只读项目文档源，禁止通过 MCP 写入".into());
+                }
+                if d_norm == EXTRA_PREFIX {
+                    return Err("必须指定具体的 @extra/<id> 目录".into());
+                }
+                if let Some(rest) = d_norm.strip_prefix(&format!("{EXTRA_PREFIX}/")) {
+                    let extra_id = rest.split('/').next().unwrap_or("");
+                    let Some(cfg) = layout.extra_dir(extra_id) else {
+                        return Err(format!("未配置的额外挂载目录：{extra_id}"));
+                    };
+                    if !cfg.writable {
+                        return Err("目标额外目录为只读配置，禁止通过 MCP 写入".into());
+                    }
+                    if rest
+                        .split('/')
+                        .skip(1)
+                        .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('.'))
+                    {
+                        return Err(format!("目标子目录不合法：{d}"));
+                    }
+                    extra_cfg_exts = Some(cfg.extensions.clone());
+                } else if !safe_relative(d_norm) || d_norm.split('/').any(|s| s.starts_with('.')) {
+                    return Err(format!("目标目录不合法：{d}"));
                 }
             }
             let ext = ext_arg.as_deref().unwrap_or("md");
             let is_script = !matches!(ext, "md" | "markdown");
             if is_script {
+                let allowed_in_extra = extra_cfg_exts
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|e| e.eq_ignore_ascii_case(ext)));
                 if !valid_extension(ext)
-                    || !layout.enable_script_docs
-                    || !layout
-                        .effective_script_extensions()
-                        .iter()
-                        .any(|e| e == ext)
+                    || (!allowed_in_extra
+                        && (!layout.enable_script_docs
+                            || !layout
+                                .effective_script_extensions()
+                                .iter()
+                                .any(|e| e == ext)))
                 {
                     return Err(format!("扩展名 .{ext} 未在文档库脚本支持列表中启用"));
                 }
                 let base_dir = match dir_arg {
-                    Some(d) if d.starts_with(&format!("{EXTRA_PREFIX}/")) => PathBuf::from(d),
-                    Some(d) => {
-                        if !safe_relative(d) || d.split('/').any(|s| s.starts_with('.')) {
-                            return Err(format!("目标目录不合法：{d}"));
-                        }
-                        PathBuf::from(d)
-                    }
+                    Some(d) => PathBuf::from(d.trim_end_matches('/')),
                     None => PathBuf::from(&layout.knowledge),
                 };
                 let fname = if id.ends_with(&format!(".{ext}")) {
@@ -386,7 +423,10 @@ impl WorkspaceMcpHandler<'_> {
                 if let Some(existing) = library
                     .pages
                     .values()
-                    .find(|p| p.path == rel_path || p.document.key.id == id)
+                    .find(|p| {
+                        p.path == rel_path
+                            || (!p.document.format.is_markdown() && p.document.key.id == id)
+                    })
                     .cloned()
                 {
                     if !existing.document.write_policy.is_writable() {
@@ -419,6 +459,9 @@ impl WorkspaceMcpHandler<'_> {
                         "version": updated.version.0,
                         "path": path_str,
                     }));
+                }
+                if expected_version.is_some() {
+                    return Err("目标脚本不存在，传入 expected_version 时拒绝静默新建".into());
                 }
                 let created = create_file_document(&vault, rel_path, raw_body.to_owned())
                     .map_err(format_save_error)?;
@@ -459,24 +502,44 @@ impl WorkspaceMcpHandler<'_> {
                 {
                     return Err("expected_version 与当前磁盘版本不一致，已拒绝覆盖".into());
                 }
-                let mut updated = save_document(
-                    &vault,
-                    existing,
+                // 在内存中一次性合并正文、标题与 Frontmatter 补丁后单次原子落盘，避免两步提交半成功。
+                let mut next_raw = match Document::edit_for(
+                    &existing.path,
+                    &existing.raw,
+                    &layout,
                     &Changes {
                         title: Some(title.to_owned()),
-                        body: Some(body),
+                        body: Some(body.clone()),
                     },
-                )
-                .map_err(format_save_error)?;
+                ) {
+                    Ok(edited) => edited,
+                    Err(_)
+                        if !existing
+                            .raw
+                            .trim_start_matches('\u{feff}')
+                            .lines()
+                            .next()
+                            .is_some_and(|l| l.trim_end_matches('\r') == "---") =>
+                    {
+                        let patch = FrontmatterPatch {
+                            title: Some(title.to_owned()),
+                            tags: has_tags.then_some(tags_arg.clone()),
+                            aliases: has_aliases.then_some(aliases_arg.clone()),
+                            ..FrontmatterPatch::default()
+                        };
+                        Document::patch_frontmatter(&body, &layout, &patch)?
+                    }
+                    Err(e) => return Err(e),
+                };
                 if has_tags || has_aliases {
                     let patch = FrontmatterPatch {
                         tags: has_tags.then_some(tags_arg),
                         aliases: has_aliases.then_some(aliases_arg),
                         ..FrontmatterPatch::default()
                     };
-                    updated = update_document_properties(&vault, updated, &patch)
-                        .map_err(format_save_error)?;
+                    next_raw = Document::patch_frontmatter(&next_raw, &layout, &patch)?;
                 }
+                let updated = save_raw(&vault, existing, next_raw).map_err(format_save_error)?;
                 let path_str = updated.path.display().to_string();
                 let _ = self.db.emit_refresh_signal_with_paths(
                     entry.key,
@@ -499,6 +562,9 @@ impl WorkspaceMcpHandler<'_> {
                     "path": path_str,
                 }));
             }
+            if expected_version.is_some() {
+                return Err("目标文档不存在，传入 expected_version 时拒绝静默新建".into());
+            }
             let kind = match kind_arg {
                 None | Some("knowledge") => Kind::Knowledge,
                 Some("requirement") => Kind::Requirement,
@@ -512,15 +578,41 @@ impl WorkspaceMcpHandler<'_> {
                 tags: if has_tags { tags_arg } else { Vec::new() },
                 body,
             };
-            let mut created = create_document(&vault, &draft).map_err(format_save_error)?;
-            if has_aliases && !aliases_arg.is_empty() {
+            let created = if let Some(d) = dir_arg {
+                if kind == Kind::Requirement {
+                    return Err("新建需求文档由工作区目录布局统一管理，不支持自定义 dir".into());
+                }
+                let d_norm = d.trim_end_matches('/');
+                let (_, rendered) = draft.render(entry.key, &layout, 2026)?;
+                let raw_with_aliases = if has_aliases && !aliases_arg.is_empty() {
+                    let patch = FrontmatterPatch {
+                        aliases: Some(aliases_arg),
+                        ..FrontmatterPatch::default()
+                    };
+                    Document::patch_frontmatter(&rendered, &layout, &patch)?
+                } else {
+                    rendered
+                };
+                let fname = if id.ends_with(".md") || id.ends_with(".markdown") {
+                    id.to_owned()
+                } else {
+                    format!("{id}.{ext}")
+                };
+                let rel_path = PathBuf::from(d_norm).join(fname);
+                create_file_document(&vault, rel_path, raw_with_aliases)
+                    .map_err(format_save_error)?
+            } else if has_aliases && !aliases_arg.is_empty() {
+                let (rel_path, rendered) = draft.render(entry.key, &layout, 2026)?;
                 let patch = FrontmatterPatch {
                     aliases: Some(aliases_arg),
                     ..FrontmatterPatch::default()
                 };
-                created = update_document_properties(&vault, created, &patch)
-                    .map_err(format_save_error)?;
-            }
+                let raw_with_aliases = Document::patch_frontmatter(&rendered, &layout, &patch)?;
+                create_file_document(&vault, rel_path, raw_with_aliases)
+                    .map_err(format_save_error)?
+            } else {
+                create_document(&vault, &draft).map_err(format_save_error)?
+            };
             let path_str = created.path.display().to_string();
             let _ = self.db.emit_refresh_signal_with_paths(
                 entry.key,

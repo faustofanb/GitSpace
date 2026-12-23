@@ -147,6 +147,41 @@ impl CompiledMarkdown {
             Some(self.doc.line_to_block[pos - 1].1)
         }
     }
+
+    /// 收集文档中所有本地/相对图片引用（去重保序，供后台异步解析路径）。
+    pub(in crate::preview) fn image_refs(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        collect_image_refs(&self.doc.blocks, &mut seen, &mut out);
+        out
+    }
+}
+
+/// 递归收集 Markdown 块树中的全部图片引用路径。
+fn collect_image_refs(
+    blocks: &[MarkdownBlock],
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for block in blocks {
+        match block {
+            MarkdownBlock::Image { raw_path, .. } => {
+                if seen.insert(raw_path.clone()) {
+                    out.push(raw_path.clone());
+                }
+            }
+            MarkdownBlock::Callout { blocks: inner, .. }
+            | MarkdownBlock::Quote { blocks: inner, .. } => {
+                collect_image_refs(inner, seen, out);
+            }
+            MarkdownBlock::List { items, .. } => {
+                for item in items {
+                    collect_image_refs(&item.blocks, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 递归为所有代码块（含 Callout / 引用 / 列表内嵌代码块）预计算词法高亮。
@@ -551,7 +586,11 @@ fn render_code_block(
                             lang.to_owned()
                         }),
                 )
-                .child(crate::shell::CopyButton::new(copy_id).value(raw_code).tooltip("复制代码")),
+                .child(
+                    crate::shell::CopyButton::new(copy_id)
+                        .value(raw_code)
+                        .tooltip("复制代码"),
+                ),
         )
         .child(lines_el)
         .into_any_element()
@@ -684,11 +723,14 @@ fn render_block(block: &MarkdownBlock, rctx: &mut RenderCtx<'_>, cx: &App) -> An
                 CalloutTone::Warning => t.warning,
                 CalloutTone::Danger => t.danger,
             };
+            let scoped_key = format!("{}::{id_key}", rctx.id_prefix);
             let toggled = rctx
                 .hooks
                 .toggled_callouts
-                .is_some_and(|set| set.contains(id_key));
-            let collapsed = if toggled {
+                .is_some_and(|set| set.contains(&scoped_key));
+            let collapsed = if rctx.hooks.on_toggle_callout.is_none() {
+                false
+            } else if toggled {
                 !*default_collapsed
             } else {
                 *default_collapsed
@@ -710,7 +752,7 @@ fn render_block(block: &MarkdownBlock, rctx: &mut RenderCtx<'_>, cx: &App) -> An
                 );
             if let Some(toggle_cb) = rctx.hooks.on_toggle_callout {
                 let cb = Rc::clone(toggle_cb);
-                let key = id_key.clone();
+                let key = scoped_key;
                 header = header.cursor_pointer().on_click(move |_, w, cx| {
                     cb(key.clone(), w, cx);
                 });
@@ -816,19 +858,6 @@ pub(in crate::preview) fn render_compiled_blocks(
         .iter()
         .map(|block| render_block(block, &mut rctx, cx))
         .collect()
-}
-
-/// 静态只读 Markdown 块级渲染（用于无钩子快速预览）。
-#[allow(dead_code)]
-pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
-    let compiled = CompiledMarkdown::compile(text, 0, cx.theme().is_dark());
-    let hooks = MarkdownRenderHooks::default();
-    v_flex().w_full().gap_1p5().children(render_compiled_blocks(
-        "md-preview",
-        &compiled,
-        &hooks,
-        cx,
-    ))
 }
 
 /// 支持正文双链、相对链接与外部 URL 点击跳转的 Markdown 块级渲染（兼容需求详情页调用）。

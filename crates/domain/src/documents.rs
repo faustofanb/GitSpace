@@ -936,6 +936,8 @@ impl Layout {
             || !safe_name(&self.knowledge)
             || self.requirements == PROJECT_PREFIX
             || self.knowledge == PROJECT_PREFIX
+            || self.requirements == EXTRA_PREFIX
+            || self.knowledge == EXTRA_PREFIX
             || !safe_name(&self.primary)
             || !safe_name(&self.review)
             || !self.review.ends_with(".md")
@@ -1476,11 +1478,19 @@ impl Document {
         let managed: BTreeSet<&str> = Self::MANAGED_FIELDS
             .iter()
             .map(|f| layout.field(f))
+            .chain(Self::MANAGED_FIELDS.iter().copied())
             .chain([
                 layout.field("title"),
                 layout.field("tags"),
+                "title",
+                "tags",
                 "tag",
                 "aliases",
+                "alias",
+                "status",
+                "需求状态",
+                "需求简称",
+                "需求编号",
             ])
             .collect();
         map.into_iter()
@@ -1516,23 +1526,56 @@ impl Document {
         if crate::editor::unresolved(local) {
             return Err("尚有未处理的合并标记".into());
         }
+        const COMPAT_MANAGED_KEYS: &[&str] = &["status", "需求状态", "需求简称", "需求编号"];
+        let is_managed_key = |k: &str| {
+            Self::MANAGED_FIELDS
+                .iter()
+                .any(|m| layout.field(m) == k || *m == k)
+                || COMPAT_MANAGED_KEYS.contains(&k)
+        };
         let props = |raw: &str| frontmatter::properties(frontmatter::split(raw)?.0);
+        let starts_with_fm = |raw: &str| {
+            raw.trim_start_matches('\u{feff}')
+                .lines()
+                .next()
+                .is_some_and(|l| l.trim_end_matches('\r') == "---")
+        };
         let Ok(a) = props(original) else {
-            // 原文无 YAML frontmatter：若编辑后新增了 YAML，禁止写入任何受管字段。
-            if let Ok(b) = props(local) {
-                for field in Self::MANAGED_FIELDS {
-                    let k = layout.field(field);
-                    if b.contains_key(k) {
-                        return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
+            // 原文无 YAML frontmatter：若编辑后新增了 YAML，必须合法且禁止写入任何受管字段。
+            if starts_with_fm(local) {
+                let b = props(local)?;
+                if let Some(v) = b
+                    .get(layout.field("schema_version"))
+                    .or_else(|| b.get("schema_version"))
+                    && v.as_u64() != Some(1)
+                {
+                    return Err("不支持此文档 schema_version".into());
+                }
+                for key in b.keys() {
+                    if is_managed_key(key) {
+                        return Err(format!("属性 {key} 由应用管理，请用对应业务入口"));
                     }
                 }
             }
             return Ok(());
         };
         let b = props(local)?;
+        if let Some(v) = b
+            .get(layout.field("schema_version"))
+            .or_else(|| b.get("schema_version"))
+            && v.as_u64() != Some(1)
+        {
+            return Err("不支持此文档 schema_version".into());
+        }
         for field in Self::MANAGED_FIELDS {
-            let k = layout.field(field);
-            if a.get(k) != b.get(k) {
+            for k in [layout.field(field), field] {
+                if a.get(k) != b.get(k) {
+                    return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
+                }
+            }
+        }
+        for k in COMPAT_MANAGED_KEYS {
+            if a.get(*k) != b.get(*k) {
                 return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
             }
         }
@@ -1540,12 +1583,28 @@ impl Document {
     }
 
     /// 结构化无损更新安全 Frontmatter 属性（`title`、`tags`、`aliases` 及自定义键），
-    /// 始终拦截全部受管字段并保留未拥有字节与正文。
+    /// 始终拦截全部受管字段、高版本 `schema_version` 及未闭合 YAML，保留未拥有字节与正文。
     pub fn patch_frontmatter(
         source: &str,
         layout: &Layout,
         patch: &FrontmatterPatch,
     ) -> Result<String, String> {
+        let starts_with_fm = source
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_end_matches('\r') == "---");
+        if starts_with_fm {
+            let (yaml, _) = frontmatter::split(source)?;
+            let props = frontmatter::properties(yaml)?;
+            if let Some(v) = props
+                .get(layout.field("schema_version"))
+                .or_else(|| props.get("schema_version"))
+                && v.as_u64() != Some(1)
+            {
+                return Err("不支持此文档 schema_version，拒绝修改属性".into());
+            }
+        }
         let mut out = source.to_owned();
         if let Some(title) = &patch.title {
             let clean = title.trim();
@@ -1577,18 +1636,40 @@ impl Document {
                 .take(32)
                 .collect();
             out = frontmatter::upsert_string_list(&out, "aliases", &cleaned)?;
+            // 同步清除遗留单数 `alias:`，避免清空 `aliases` 后旧别名复活。
+            if let Ok((yaml, _)) = frontmatter::split(&out)
+                && let Ok(props) = frontmatter::properties(yaml)
+                && props.contains_key("alias")
+            {
+                out = frontmatter::upsert_string_list(&out, "alias", &[])?;
+            }
         }
-        let is_managed = |k: &str| {
+        const BLOCKED_CUSTOM_ALIASES: &[&str] = &[
+            "status",
+            "需求状态",
+            "需求简称",
+            "需求编号",
+            "title",
+            "tags",
+            "tag",
+            "aliases",
+            "alias",
+        ];
+        let is_blocked = |k: &str| {
             Self::MANAGED_FIELDS
                 .iter()
                 .any(|m| layout.field(m) == k || *m == k)
+                || BLOCKED_CUSTOM_ALIASES.contains(&k)
+                || k == layout.field("title")
+                || k == layout.field("tags")
         };
         for (key, value) in &patch.set_custom {
             let trimmed = key.trim();
-            if !valid_id(trimmed) || is_managed(trimmed) {
+            if !valid_id(trimmed) || is_blocked(trimmed) {
                 return Err(format!("属性 {trimmed} 非法或由应用受管，拒绝修改"));
             }
             if let Some(arr) = value.as_array()
+                && !arr.is_empty()
                 && arr.iter().all(|v| v.is_string())
             {
                 let items: Vec<String> = arr
@@ -1602,7 +1683,7 @@ impl Document {
         }
         for key in &patch.remove_custom {
             let trimmed = key.trim();
-            if !valid_id(trimmed) || is_managed(trimmed) {
+            if !valid_id(trimmed) || is_blocked(trimmed) {
                 return Err(format!("属性 {trimmed} 非法或由应用受管，拒绝移除"));
             }
             out = frontmatter::upsert_scalar_or_remove(&out, trimmed, None)?;

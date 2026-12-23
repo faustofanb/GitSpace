@@ -56,14 +56,14 @@ fn open(path: &Path, read: bool) -> io::Result<Connection> {
         mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ))?;
     sql(conn.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000;",
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000;",
     ))?;
     Ok(conn)
 }
 
 /// 在空临时库中创建全部 v2 派生表，FTS5 的 trigram 分词适用于没有空格的中文。
 fn initialize(db: &Connection, key: &str) -> io::Result<()> {
-    sql(db.execute_batch(&format!(
+    sql(db.execute_batch(
         "
         CREATE TABLE scope (workspace TEXT PRIMARY KEY, version INTEGER NOT NULL, digest TEXT NOT NULL);
         CREATE TABLE docs (
@@ -119,10 +119,8 @@ fn initialize(db: &Connection, key: &str) -> io::Result<()> {
         );
         CREATE INDEX backlinks ON edges(dst);
         CREATE TABLE tombstones (path TEXT PRIMARY KEY, id TEXT NOT NULL, digest TEXT NOT NULL);
-        INSERT INTO scope VALUES ('', {SCOPE_VERSION}, '');
-        "
-    )))?;
-    sql(db.execute("DELETE FROM scope", []))?;
+        ",
+    ))?;
     sql(db.execute(
         "INSERT INTO scope VALUES (?1, ?2, '')",
         params![key, SCOPE_VERSION],
@@ -197,9 +195,9 @@ fn format_key(format: &gitspace_domain::documents::DocFormat) -> &'static str {
     }
 }
 
-/// 转义 FTS5 字面短语，防止用户输入被解释为查询语法。
+/// 转义 FTS5 字面短语，防止用户输入被解释为查询语法或因 `\0` 触发解析失败。
 fn fts_literal(needle: &str) -> String {
-    format!("\"{}\"", needle.replace('"', "\"\""))
+    format!("\"{}\"", needle.replace('\0', "").replace('"', "\"\""))
 }
 
 /// 从匹配文本中提取包含关键词的首行摘要。
@@ -357,7 +355,23 @@ impl LocalVault {
         let tx = sql(db.transaction())?;
         let current = revision(&tx, &key)?;
         if current == shelf.revision.0 {
-            return verify(&tx, &shelf.library);
+            // 摘要未变时仍检查并回写因 `git checkout` / `touch` 变更的 `FileStamp`，避免快速路径失效。
+            let mut upd_stamp = sql(tx.prepare_cached(
+                "UPDATE docs SET size=?1, mtime_ns=?2, inode=?3 WHERE id=?4 AND (size!=?1 OR mtime_ns!=?2 OR inode!=?3)",
+            ))?;
+            for (id, page) in &shelf.library.pages {
+                if let Some(stamp) = shelf.stamps.get(&page.path) {
+                    sql(upd_stamp.execute(params![
+                        stamp.size.min(i64::MAX as u64) as i64,
+                        stamp.modified_ns.to_string(),
+                        stamp.inode.min(i64::MAX as u64) as i64,
+                        id,
+                    ]))?;
+                }
+            }
+            drop(upd_stamp);
+            verify(&tx, &shelf.library)?;
+            return sql(tx.commit());
         }
         let old = records(&tx)?;
         let pages = &shelf.library.pages;
@@ -532,9 +546,24 @@ impl LocalVault {
                 return Err(io::Error::other("请核对索引路径，不能替换链接或目录"));
             }
             Ok(_) if !rebuild => {
-                let mut existing = open(&path, false)?;
-                if revision(&existing, &self.workspace().0.to_string()).is_ok() {
-                    return self.sync_index_cancellable(&mut existing, shelf, cancel);
+                // 损坏/截断库或旧版 v1 索引自动落入临时新库重建自愈；仍保持拒绝软链/硬链与取消信号传播。
+                match open(&path, false) {
+                    Ok(mut existing) => {
+                        if revision(&existing, &self.workspace().0.to_string()).is_ok() {
+                            match self.sync_index_cancellable(&mut existing, shelf, cancel) {
+                                Ok(()) => return Ok(()),
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(e)
+                        if e.to_string().contains("普通文件")
+                            || e.to_string().contains("硬链接") =>
+                    {
+                        return Err(e);
+                    }
+                    Err(_) => {}
                 }
                 true
             }
@@ -580,13 +609,25 @@ impl LocalVault {
         if revision(&db, &self.workspace().0.to_string())? != shelf.revision.0 {
             return Err(io::Error::other("索引版本已变化"));
         }
-        let needle = query.text.trim().to_lowercase();
+        let needle = query.text.trim().replace('\0', "").to_lowercase();
         let limit = if query.limit == 0 {
             50
         } else {
             query.limit.clamp(1, 100)
         };
         let char_len = needle.chars().count();
+        let origin_sql = query
+            .origin
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let kind_sql = query.kind.map(kind_key);
+        let format_sql = query
+            .format
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let ro_sql = i64::from(query.writable_only);
         let mut hits: Vec<SearchHit> = Vec::new();
         if query.section_mode && char_len >= 3 {
             let mut stmt = sql(db.prepare(
@@ -594,12 +635,22 @@ impl LocalVault {
                         -bm25(sections_fts, 0.0, 0.0, 6.0, 1.0) AS score
                  FROM sections_fts
                  JOIN sections s ON s.section_id = sections_fts.section_id
+                 JOIN docs d ON d.id = s.doc_id
                  WHERE sections_fts MATCH ?1
-                 ORDER BY score DESC, s.doc_id, s.start_line
-                 LIMIT ?2",
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, s.doc_id, s.start_line",
             ))?;
             let rows = sql(stmt.query_map(
-                params![fts_literal(&needle), (limit * 3) as i64],
+                params![
+                    fts_literal(&needle),
+                    origin_sql,
+                    kind_sql,
+                    format_sql,
+                    ro_sql
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -611,6 +662,7 @@ impl LocalVault {
                     ))
                 },
             ))?;
+            let mut seen_docs = BTreeSet::new();
             for row in rows {
                 let (doc_id, heading_path, anchor, start_line, body_text, score) = sql(row)?;
                 let Some(page) = shelf.library.pages.get(&doc_id) else {
@@ -619,6 +671,7 @@ impl LocalVault {
                 if !query.matches_page(page) {
                     continue;
                 }
+                seen_docs.insert(doc_id.clone());
                 hits.push(SearchHit {
                     doc_id,
                     score,
@@ -631,24 +684,178 @@ impl LocalVault {
                     break;
                 }
             }
+            // 无章节切片文档（如脚本文档）与仅命中元数据的文档补充文档级检索结果。
+            if hits.len() < limit {
+                let mut fb_stmt = sql(db.prepare(
+                    "SELECT d.id, -bm25(docs_fts, 0.0, 10.0, 6.0, 5.0, 4.0, 1.0) AS score
+                     FROM docs_fts
+                     JOIN docs d ON d.id = docs_fts.id
+                     WHERE docs_fts MATCH ?1
+                       AND NOT EXISTS (SELECT 1 FROM sections s WHERE s.doc_id = d.id)
+                       AND (?2 IS NULL OR d.origin = ?2)
+                       AND (?3 IS NULL OR d.kind = ?3)
+                       AND (?4 IS NULL OR d.format = ?4)
+                       AND (?5 = 0 OR d.readonly = 0)
+                     ORDER BY score DESC, d.id",
+                ))?;
+                let fb_rows = sql(fb_stmt.query_map(
+                    params![
+                        fts_literal(&needle),
+                        origin_sql,
+                        kind_sql,
+                        format_sql,
+                        ro_sql
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                ))?;
+                for row in fb_rows {
+                    let (doc_id, score) = sql(row)?;
+                    if seen_docs.contains(&doc_id) {
+                        continue;
+                    }
+                    let Some(page) = shelf.library.pages.get(&doc_id) else {
+                        continue;
+                    };
+                    if !query.matches_page(page) {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        doc_id,
+                        score,
+                        heading_path: String::new(),
+                        anchor: String::new(),
+                        line: 1,
+                        snippet: make_snippet(page.body(), &needle),
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else if query.section_mode {
+            // 1–2 字符短词章节切片检索：直接匹配预小写的 `sections_fts` 列，并回退无章节脚本文档。
+            let mut stmt = sql(db.prepare(
+                "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
+                        (CASE WHEN instr(sf.heading_path, ?1)>0 THEN 8.0 ELSE 0.0 END + 1.0) AS score
+                 FROM sections_fts sf
+                 JOIN sections s ON s.section_id = sf.section_id
+                 JOIN docs d ON d.id = s.doc_id
+                 WHERE (instr(sf.heading_path, ?1)>0 OR instr(sf.body_text, ?1)>0)
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, s.doc_id, s.start_line",
+            ))?;
+            let rows = sql(stmt.query_map(
+                params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, f64>(5)?,
+                    ))
+                },
+            ))?;
+            let mut seen_docs = BTreeSet::new();
+            for row in rows {
+                let (doc_id, heading_path, anchor, start_line, body_text, score) = sql(row)?;
+                let Some(page) = shelf.library.pages.get(&doc_id) else {
+                    return Err(io::Error::other("索引记录已过期"));
+                };
+                if !query.matches_page(page) {
+                    continue;
+                }
+                seen_docs.insert(doc_id.clone());
+                hits.push(SearchHit {
+                    doc_id,
+                    score,
+                    heading_path,
+                    anchor,
+                    line: start_line.max(1) as usize,
+                    snippet: make_snippet(&body_text, &needle),
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            if hits.len() < limit {
+                let mut fb_stmt = sql(db.prepare(
+                    "SELECT d.id,
+                            (CASE WHEN instr(f.title, ?1)>0 THEN 10.0 ELSE 0.0 END
+                           + CASE WHEN instr(lower(d.id), ?1)>0 THEN 8.0 ELSE 0.0 END
+                           + 1.0) AS score
+                     FROM docs_fts f
+                     JOIN docs d ON d.id = f.id
+                     WHERE NOT EXISTS (SELECT 1 FROM sections s WHERE s.doc_id = d.id)
+                       AND (instr(f.title, ?1)>0 OR instr(f.aliases_text, ?1)>0
+                            OR instr(f.tags_text, ?1)>0 OR instr(lower(d.id), ?1)>0
+                            OR instr(lower(d.path), ?1)>0 OR instr(f.body_text, ?1)>0)
+                       AND (?2 IS NULL OR d.origin = ?2)
+                       AND (?3 IS NULL OR d.kind = ?3)
+                       AND (?4 IS NULL OR d.format = ?4)
+                       AND (?5 = 0 OR d.readonly = 0)
+                     ORDER BY score DESC, d.id",
+                ))?;
+                let fb_rows = sql(fb_stmt.query_map(
+                    params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                ))?;
+                for row in fb_rows {
+                    let (doc_id, score) = sql(row)?;
+                    if seen_docs.contains(&doc_id) {
+                        continue;
+                    }
+                    let Some(page) = shelf.library.pages.get(&doc_id) else {
+                        continue;
+                    };
+                    if !query.matches_page(page) {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        doc_id,
+                        score,
+                        heading_path: String::new(),
+                        anchor: String::new(),
+                        line: 1,
+                        snippet: make_snippet(page.body(), &needle),
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
         } else if char_len >= 3 {
             let mut stmt = sql(db.prepare(
                 "SELECT d.id, -bm25(docs_fts, 0.0, 10.0, 6.0, 5.0, 4.0, 1.0) AS score
                  FROM docs_fts
                  JOIN docs d ON d.id = docs_fts.id
                  WHERE docs_fts MATCH ?1
-                 ORDER BY score DESC, d.id
-                 LIMIT ?2",
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, d.id",
             ))?;
-            let rows = sql(stmt
-                .query_map(params![fts_literal(&needle), (limit * 4) as i64], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                }))?;
+            let rows = sql(stmt.query_map(
+                params![
+                    fts_literal(&needle),
+                    origin_sql,
+                    kind_sql,
+                    format_sql,
+                    ro_sql
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            ))?;
             let mut sec_stmt = sql(db.prepare(
-                "SELECT heading_path, anchor, start_line, body_text
-                 FROM sections
-                 WHERE doc_id=?1 AND (instr(lower(heading_path), ?2)>0 OR instr(lower(body_text), ?2)>0)
-                 ORDER BY start_line LIMIT 1",
+                "SELECT s.heading_path, s.anchor, s.start_line, s.body_text
+                 FROM sections s
+                 JOIN sections_fts sf ON sf.section_id = s.section_id
+                 WHERE s.doc_id=?1 AND (instr(sf.heading_path, ?2)>0 OR instr(sf.body_text, ?2)>0)
+                 ORDER BY s.start_line LIMIT 1",
             ))?;
             for row in rows {
                 let (doc_id, score) = sql(row)?;
@@ -687,26 +894,33 @@ impl LocalVault {
                 }
             }
         } else {
-            // 1–2 字符短词：元数据列优先置顶，再补充正文 `instr()` 命中并提前截断。
+            // 1–2 字符短词：元数据列优先置顶（含 ID 与路径），全部使用预小写 FTS 列避免 SQLite `lower()` 仅折叠 ASCII。
             let mut stmt = sql(db.prepare(
                 "SELECT f.id,
-                        (CASE WHEN instr(lower(d.title), ?1)>0 THEN 10.0 ELSE 0.0 END
-                       + CASE WHEN instr(lower(d.aliases_text), ?1)>0 THEN 6.0 ELSE 0.0 END
-                       + CASE WHEN instr(lower(d.tags_text), ?1)>0 THEN 5.0 ELSE 0.0 END
+                        (CASE WHEN instr(f.title, ?1)>0 THEN 10.0 ELSE 0.0 END
+                       + CASE WHEN instr(lower(d.id), ?1)>0 THEN 8.0 ELSE 0.0 END
+                       + CASE WHEN instr(f.aliases_text, ?1)>0 THEN 6.0 ELSE 0.0 END
+                       + CASE WHEN instr(f.tags_text, ?1)>0 THEN 5.0 ELSE 0.0 END
                        + CASE WHEN instr(lower(d.path), ?1)>0 THEN 4.0 ELSE 0.0 END
                        + 1.0) AS score
                  FROM docs_fts f
                  JOIN docs d ON d.id = f.id
-                 WHERE instr(lower(d.title), ?1)>0
-                    OR instr(lower(d.aliases_text), ?1)>0
-                    OR instr(lower(d.tags_text), ?1)>0
-                    OR instr(f.body_text, ?1)>0
-                 ORDER BY score DESC, f.id
-                 LIMIT ?2",
+                 WHERE (instr(f.title, ?1)>0
+                    OR instr(f.aliases_text, ?1)>0
+                    OR instr(f.tags_text, ?1)>0
+                    OR instr(lower(d.id), ?1)>0
+                    OR instr(lower(d.path), ?1)>0
+                    OR instr(f.body_text, ?1)>0)
+                   AND (?2 IS NULL OR d.origin = ?2)
+                   AND (?3 IS NULL OR d.kind = ?3)
+                   AND (?4 IS NULL OR d.format = ?4)
+                   AND (?5 = 0 OR d.readonly = 0)
+                 ORDER BY score DESC, f.id",
             ))?;
-            let rows = sql(stmt.query_map(params![&needle, (limit * 4) as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-            }))?;
+            let rows = sql(stmt.query_map(
+                params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            ))?;
             for row in rows {
                 let (doc_id, score) = sql(row)?;
                 let Some(page) = shelf.library.pages.get(&doc_id) else {

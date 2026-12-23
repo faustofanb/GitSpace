@@ -486,3 +486,85 @@ fn sets_document_tags_on_knowledge_and_plain_done_requirement() -> Result<(), St
     ));
     Ok(())
 }
+
+/// 回归：`apply_quick_fix` 拒绝 `CreateMissingDoc` 与脚本文档；
+/// `LinkIndex` 同名脚本不覆盖 Markdown 且错误扩展名不误解析断链。
+#[test]
+fn review_regressions_quick_fix_and_link_index() -> Result<(), String> {
+    struct MemStore {
+        key: WorkspaceKey,
+        layout: Layout,
+        saved: std::sync::Mutex<Option<WritePlan>>,
+    }
+    impl DocumentStore for MemStore {
+        fn workspace(&self) -> WorkspaceKey {
+            self.key
+        }
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn year(&self) -> i16 {
+            2026
+        }
+        fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError> {
+            *self
+                .saved
+                .lock()
+                .map_err(|_| SaveError::Refused(invalid("锁异常")))? = Some(plan);
+            Ok(())
+        }
+    }
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let store = MemStore {
+        key,
+        layout: layout.clone(),
+        saved: std::sync::Mutex::new(None),
+    };
+    let plain = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("知识/note.md"),
+        "# 笔记\n\n重要正文不可被清空。\n".into(),
+    )?);
+    assert!(matches!(
+        apply_quick_fix(
+            &store,
+            plain,
+            &QuickFixKind::CreateMissingDoc {
+                target: "MISSING".into()
+            }
+        ),
+        Err(SaveError::Refused(_))
+    ));
+    let script = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("知识/01-清理.sql"),
+        "SELECT 1;\n".into(),
+    )?);
+    assert!(matches!(
+        apply_quick_fix(&store, script.clone(), &QuickFixKind::InsertH1),
+        Err(SaveError::Refused(_))
+    ));
+    let md_same_stem = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("知识/01-清理.md"),
+        "# 清理说明\n\n见 [坏链接](./01-清理.sh)\n".into(),
+    )?);
+    let sources = Sources::from([
+        (md_same_stem.path.clone(), Ok(md_same_stem.clone())),
+        (script.path.clone(), Ok(script)),
+    ]);
+    let lib = Library::assemble(key, &sources);
+    assert_eq!(
+        lib.resolve_link(Some(&md_same_stem.path), "知识/01-清理"),
+        Some(md_same_stem.document.key.id.clone())
+    );
+    assert_eq!(
+        lib.resolve_link(Some(&md_same_stem.path), "./01-清理.sh"),
+        None
+    );
+    Ok(())
+}

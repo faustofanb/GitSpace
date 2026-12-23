@@ -233,6 +233,8 @@ pub(super) enum WorkspaceEvent {
         /// 为 `true` 时关闭整个原生窗口，否则仅关闭该工作区标签。
         close_window: bool,
     },
+    /// 关窗保存草稿弹窗被用户取消，通知壳层重置关窗状态。
+    DraftCloseCancelled,
     /// 标题栏徽标或状态发生变化，需要刷新窗口顶栏。
     ChromeChanged,
     /// 打开或切换壳层原生右侧抽屉（活动中心、CI/CD 历史、服务器详情、远端运维工作台）。
@@ -396,6 +398,7 @@ pub(super) struct WorkspacePreview {
     board: Option<work::Board>,
     pending_work_jump: Option<WorkJump>,
     pending_doc_id: Option<String>,
+    pending_doc_anchor: Option<String>,
     pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
     pending_cicd_view: Option<(
         ops::cicd::CicdViewMode,
@@ -565,6 +568,7 @@ impl WorkspacePreview {
             board: None,
             pending_work_jump: None,
             pending_doc_id: None,
+            pending_doc_anchor: None,
             pending_new_doc: None,
             pending_cicd_view: None,
             ops: None,
@@ -647,6 +651,7 @@ impl WorkspacePreview {
             board: None,
             pending_work_jump: None,
             pending_doc_id: None,
+            pending_doc_anchor: None,
             pending_new_doc: None,
             pending_cicd_view: None,
             ops: None,
@@ -1125,6 +1130,12 @@ impl WorkspacePreview {
         } else {
             self.focus_if_active(window, cx);
         }
+    }
+
+    /// 用户取消关窗保存确认窗时清除待关闭标记并通知壳层复位。
+    pub(super) fn notify_window_close_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_window = false;
+        cx.emit(WorkspaceEvent::DraftCloseCancelled);
     }
 
     /// 更新当前一级视图并持久化至本区 `ui-state.json`。
@@ -2619,6 +2630,15 @@ impl Render for WorkspacePreview {
                 git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
                     .show_sign();
             p.reflow(show_sign, window, cx);
+        }
+        if self.active_view == PrimaryView::Documents
+            && let Some(desk) = &mut self.desk
+        {
+            let dark = cx.theme().is_dark();
+            if desk.last_dark != Some(dark) {
+                desk.last_dark = Some(dark);
+                desk.warm_selected(dark);
+            }
         }
         let body = if self.selection.is_some() {
             self.repositories(window, cx)

@@ -846,6 +846,7 @@ struct Editor {
     _preview_task: Option<Task<()>>,
     _body_watch: Subscription,
     _raw_watch: Subscription,
+    _meta_watches: Vec<Subscription>,
 }
 
 /// 每个文档视图独占搜索、目录树折叠状态、预编译缓存、多文档草稿缓冲与后台任务。
@@ -884,12 +885,19 @@ pub(super) struct Desk {
     draft_buffers: BTreeMap<String, Editor>,
     autosave_task: Option<Task<()>>,
     autosave_status: Option<String>,
+    autosave_in_flight: bool,
+    autosave_own_revision: bool,
+    pub(super) last_dark: Option<bool>,
+    selected_images: BTreeMap<String, PathBuf>,
+    selected_disk_path: Option<PathBuf>,
+    selected_meta_key: Option<(String, String)>,
+    desk_generation: u64,
     last_synced_line: usize,
     panes: Entity<ResizableState>,
     pub(super) list_focus: FocusHandle,
     _sizing: Subscription,
     fallback: bool,
-    frozen: Option<String>,
+    pub(super) frozen: Option<String>,
     editor: Option<Editor>,
     _events: Subscription,
     _timer: Task<()>,
@@ -952,7 +960,7 @@ impl Desk {
         cached
     }
 
-    /// 安排 150ms 防抖的分屏实时预览编译，避免每次按键阻塞渲染线程。
+    /// 安排 150ms 防抖的分屏实时预览编译，同时后台解析本地图片路径（零渲染线程 I/O）。
     pub(super) fn schedule_split_preview(&mut self, cx: &mut Context<WorkspacePreview>) {
         let Some(editor) = &mut self.editor else {
             return;
@@ -963,20 +971,38 @@ impl Desk {
         let text = editor.body.read(cx).value().to_string();
         let dark = cx.theme().is_dark();
         let draft_key = editor.draft_key.clone();
+        let vault = self.opened.vault.clone();
+        let expected_ws = vault.workspace();
+        let doc_path = editor.before.as_ref().map(|b| b.path.clone());
         editor._preview_task = Some(cx.spawn(async move |owner, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let compiled = cx
-                .background_spawn(
-                    async move { Arc::new(CompiledMarkdown::compile(&text, 0, dark)) },
-                )
+            let (compiled, resolved_imgs) = cx
+                .background_spawn(async move {
+                    let compiled = Arc::new(CompiledMarkdown::compile(&text, 0, dark));
+                    let mut imgs = BTreeMap::new();
+                    if let Some(path) = doc_path {
+                        for raw_rel in compiled.image_refs() {
+                            if let Some(abs) = vault.resolve_local_image(&path, &raw_rel) {
+                                imgs.insert(raw_rel, abs);
+                            }
+                        }
+                    }
+                    (compiled, imgs)
+                })
                 .await;
             let _ = owner.update(cx, |view, cx| {
+                if view.workspace_key() != Some(expected_ws) {
+                    return;
+                }
                 if let Some(desk) = &mut view.desk
                     && let Some(ed) = &mut desk.editor
                     && ed.draft_key == draft_key
                 {
+                    if !resolved_imgs.is_empty() {
+                        desk.selected_images.extend(resolved_imgs);
+                    }
                     ed.split_preview_doc = Some(compiled);
                     cx.notify();
                 }
@@ -1130,10 +1156,10 @@ impl Desk {
         })
     }
 
-    /// 构造安全本地图片路径解析器。
-    pub(super) fn image_resolver(&self, doc_path: PathBuf) -> ImageResolver {
-        let vault = self.opened.vault.clone();
-        Rc::new(move |raw_rel: &str| vault.resolve_local_image(&doc_path, raw_rel))
+    /// 构造安全本地图片路径解析器（仅读取异步预热后的内存缓存，绝不阻塞渲染线程）。
+    pub(super) fn image_resolver(&self, _doc_path: PathBuf) -> ImageResolver {
+        let cache = self.selected_images.clone();
+        Rc::new(move |raw_rel: &str| cache.get(raw_rel).cloned())
     }
 
     /// 后台预热当前选中文档的 `CompiledMarkdown` 或脚本高亮行缓存（不在 render 阶段解析）。
@@ -1165,8 +1191,17 @@ impl Desk {
         false
     }
 
-    /// 跳转到指定标题 slug（展开折叠、高亮并滚动到阅读器对应块）。
+    /// 跳转到指定标题 slug（分屏态滚右侧预览，阅读态滚正文画布）。
     pub(super) fn scroll_to_heading(&mut self, slug: &str, dark: bool) {
+        if let Some(ed) = &self.editor
+            && ed.view_mode == DocViewMode::Split
+            && let Some(compiled) = &ed.split_preview_doc
+            && let Some(&idx) = compiled.doc.heading_blocks.get(slug)
+        {
+            self.highlight_slug = Some(slug.to_owned());
+            self.preview_scroll.scroll_to_top_of_item(idx);
+            return;
+        }
         let Some(page) = self.page().cloned() else {
             return;
         };
@@ -1660,7 +1695,7 @@ impl Desk {
 }
 
 impl WorkspacePreview {
-    /// 拦截切区、刷新、关闭等可能丢失草稿的入口（多文档草稿缓冲同样受保护）。
+    /// 拦截关窗、后台覆盖与外置写盘等可能丢失草稿的入口（含全部后台草稿缓冲）。
     pub(super) fn editing(&self) -> bool {
         self.desk
             .as_ref()
@@ -1668,23 +1703,31 @@ impl WorkspacePreview {
             || self.editing_work()
     }
 
-    /// 登记、策略预览和保存各自独占窗口。
+    /// 仅判断当前是否存在正在打开的文档/源码编辑器（后台暂存草稿不阻断阅读与切页）。
+    pub(super) fn has_active_doc_editor(&self) -> bool {
+        self.desk
+            .as_ref()
+            .is_some_and(|d| d.editor.is_some() || d.code.is_some())
+    }
+
+    /// 登记、策略预览和保存各自独占窗口；后台暂存草稿仍允许在工作区内切换视图。
     pub(super) fn may_switch_view(&self) -> bool {
         self.session.profile.is_some()
             && self.selection.is_none()
             && self.policy.is_none()
             && !self.busy()
-            && !self.editing()
+            && !self.has_active_doc_editor()
+            && !self.editing_work()
     }
 
-    /// 从其他视图跳转至「文档」页并定位到指定文档 ID（若正在编辑则自动暂存缓冲）。
+    /// 从其他视图跳转至「文档」页并定位到指定文档 ID（若存在该文档草稿缓冲则自动恢复）。
     pub(super) fn open_document_by_id(
         &mut self,
         id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let req_prefetch = if let Some(desk) = &mut self.desk
+        let (req_prefetch, restored_focus) = if let Some(desk) = &mut self.desk
             && desk.opened.shelf.library.pages.contains_key(&id)
         {
             desk.stash_active_editor();
@@ -1700,6 +1743,18 @@ impl WorkspacePreview {
                 }
             }
             desk.selected = Some(id.clone());
+            let mut restored = None;
+            if let Some(buf) = desk.draft_buffers.remove(&id) {
+                restored = Some(if buf.mode == EditorMode::Script || buf.yaml {
+                    buf.raw.read(cx).focus_handle(cx)
+                } else {
+                    buf.body.read(cx).focus_handle(cx)
+                });
+                desk.editor = Some(buf);
+                desk.schedule_split_preview(cx);
+            } else {
+                desk.body_scroll.set_offset(point(px(0.), px(0.)));
+            }
             desk.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             desk.display(
@@ -1714,14 +1769,20 @@ impl WorkspacePreview {
             }
             let pref = target_page.and_then(|p| desk.owner_req_dir(&p));
             self.set_active_view(PrimaryView::Documents, cx);
-            self.focus_if_active(window, cx);
+            if let Some(fh) = &restored {
+                fh.focus(window, cx);
+            } else {
+                self.focus_if_active(window, cx);
+            }
             cx.notify();
-            pref
+            (pref, restored.is_some())
         } else {
             self.pending_doc_id = Some(id);
             self.open_documents(window, cx);
             return;
         };
+        let _ = restored_focus;
+        self.ensure_selected_assets(window, cx);
         if let Some((rid, rdir)) = req_prefetch {
             self.ensure_req_artifacts(rid, rdir, window, cx);
         }
@@ -1833,8 +1894,13 @@ impl WorkspacePreview {
             cx.notify();
             return;
         }
+        if self.desk.is_none() {
+            self.pending_doc_anchor = anchor.map(str::to_owned);
+        }
         self.open_document_by_id(id, window, cx);
-        if let Some(sec) = anchor {
+        if self.desk.is_some()
+            && let Some(sec) = anchor
+        {
             let slug = gitspace_domain::documents::normalize_heading_slug(sec);
             let dark = cx.theme().is_dark();
             if let Some(desk) = &mut self.desk {
@@ -1911,44 +1977,58 @@ impl WorkspacePreview {
 
     /// 后退至上一篇阅读文档，不覆盖前进栈。
     pub(super) fn go_back_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.editing() {
+        if self.busy() || self.has_active_doc_editor() {
             return;
         }
-        let Some(desk) = &mut self.desk else { return };
-        let Some(prev) = desk.back_stack.pop() else {
-            return;
+        let req_prefetch = {
+            let Some(desk) = &mut self.desk else { return };
+            let Some(prev) = desk.back_stack.pop() else {
+                return;
+            };
+            if !desk.opened.shelf.library.pages.contains_key(&prev) {
+                return;
+            }
+            if let Some(cur) = desk.selected.clone()
+                && cur != prev
+            {
+                desk.forward_stack.push(cur);
+            }
+            Self::focus_desk_doc(desk, &prev, window, cx);
+            desk.page().and_then(|p| desk.owner_req_dir(p))
         };
-        if !desk.opened.shelf.library.pages.contains_key(&prev) {
-            return;
+        self.ensure_selected_assets(window, cx);
+        if let Some((rid, rdir)) = req_prefetch {
+            self.ensure_req_artifacts(rid, rdir, window, cx);
         }
-        if let Some(cur) = desk.selected.clone()
-            && cur != prev
-        {
-            desk.forward_stack.push(cur);
-        }
-        Self::focus_desk_doc(desk, &prev, window, cx);
         self.focus_if_active(window, cx);
         cx.notify();
     }
 
     /// 前进至下一篇阅读文档，不覆盖后退栈。
     pub(super) fn go_forward_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.editing() {
+        if self.busy() || self.has_active_doc_editor() {
             return;
         }
-        let Some(desk) = &mut self.desk else { return };
-        let Some(next) = desk.forward_stack.pop() else {
-            return;
+        let req_prefetch = {
+            let Some(desk) = &mut self.desk else { return };
+            let Some(next) = desk.forward_stack.pop() else {
+                return;
+            };
+            if !desk.opened.shelf.library.pages.contains_key(&next) {
+                return;
+            }
+            if let Some(cur) = desk.selected.clone()
+                && cur != next
+            {
+                desk.back_stack.push(cur);
+            }
+            Self::focus_desk_doc(desk, &next, window, cx);
+            desk.page().and_then(|p| desk.owner_req_dir(p))
         };
-        if !desk.opened.shelf.library.pages.contains_key(&next) {
-            return;
+        self.ensure_selected_assets(window, cx);
+        if let Some((rid, rdir)) = req_prefetch {
+            self.ensure_req_artifacts(rid, rdir, window, cx);
         }
-        if let Some(cur) = desk.selected.clone()
-            && cur != next
-        {
-            desk.back_stack.push(cur);
-        }
-        Self::focus_desk_doc(desk, &next, window, cx);
         self.focus_if_active(window, cx);
         cx.notify();
     }
@@ -1960,7 +2040,9 @@ impl WorkspacePreview {
         {
             desk.doc_filter = DocFilter::All;
         }
+        desk.highlight_slug = None;
         desk.selected = Some(id.to_owned());
+        desk.body_scroll.set_offset(point(px(0.), px(0.)));
         if !desk.visible.iter().any(|s| s == id) {
             desk.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1971,6 +2053,7 @@ impl WorkspacePreview {
             );
         }
         desk.unfold_ancestors(id, cx);
+        desk.warm_selected(cx.theme().is_dark());
         if let Some(pos) = desk.doc_row_index(id) {
             desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
         }
@@ -2085,7 +2168,7 @@ impl WorkspacePreview {
                         ))
                         .child(shell::dialog_notice(
                             "info",
-                            "如需自定义路径或目录名，请先前往「设置 → 文档库」。",
+                            "如需自定义路径或目录名，请先前往「设置 → 文档与知识库」。",
                             shell::Tone::Neutral,
                             cx,
                         )),
@@ -2125,6 +2208,66 @@ impl WorkspacePreview {
                 cx.notify();
             }
         })
+    }
+
+    /// 订阅编辑器元数据输入框变更事件：标记脏状态并触发 2s 自动暂存。
+    pub(super) fn subscribe_editor_meta(
+        inputs: &[&Entity<InputState>],
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        inputs
+            .iter()
+            .map(|inp| {
+                cx.subscribe(*inp, |view, _src, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(desk) = &mut view.desk
+                    {
+                        if let Some(ed) = &mut desk.editor {
+                            ed.dirty = true;
+                        }
+                        desk.schedule_autosave(cx);
+                        cx.notify();
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// 从后台暂存缓冲恢复指定文档或新建草稿（`@new:*`）并切换为当前激活编辑器。
+    pub(super) fn resume_stashed_draft(
+        &mut self,
+        key: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(desk) = &mut self.desk else { return };
+        let Some(buf) = desk.draft_buffers.remove(key) else {
+            return;
+        };
+        desk.stash_active_editor();
+        if let Some(before) = &buf.before {
+            let id = before.document.key.id.clone();
+            desk.selected = Some(id.clone());
+            desk.unfold_ancestors(&id, cx);
+            if let Some(pos) = desk.doc_row_index(&id) {
+                desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+            }
+        }
+        let focus = if buf.mode == EditorMode::Script || buf.yaml {
+            buf.raw.read(cx).focus_handle(cx)
+        } else if buf.before.is_none() {
+            buf.title.read(cx).focus_handle(cx)
+        } else {
+            buf.body.read(cx).focus_handle(cx)
+        };
+        desk.editor = Some(buf);
+        desk.schedule_split_preview(cx);
+        focus.focus(w, cx);
+        self.error = None;
+        cx.notify();
     }
 
     /// 应用 `[[` 自动补全选中的候选项到当前正文编辑器。
@@ -2172,36 +2315,50 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let image_payload: Option<(String, Vec<u8>)> =
-            item.entries().iter().find_map(|entry| match entry {
-                ClipboardEntry::Image(img) => {
-                    let ext = match img.format {
-                        ImageFormat::Png => "png",
-                        ImageFormat::Jpeg => "jpg",
-                        ImageFormat::Webp => "webp",
-                        ImageFormat::Gif => "gif",
-                        _ => "png",
-                    };
-                    Some((format!("paste.{ext}"), img.bytes.clone()))
-                }
-                ClipboardEntry::ExternalPaths(paths) => {
-                    let p = paths.paths().first()?;
-                    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
-                    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-                        let bytes = std::fs::read(p).ok()?;
-                        let name = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("image.png")
-                            .to_owned();
-                        Some((name, bytes))
-                    } else {
-                        None
+        enum PasteSource {
+            Bytes(String, Vec<u8>),
+            File(PathBuf, String),
+        }
+        let mut unsupported_image = false;
+        let source: Option<PasteSource> = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => {
+                let ext = match img.format {
+                    ImageFormat::Png => "png",
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    _ => {
+                        unsupported_image = true;
+                        return None;
                     }
+                };
+                Some(PasteSource::Bytes(
+                    format!("paste.{ext}"),
+                    img.bytes.clone(),
+                ))
+            }
+            ClipboardEntry::ExternalPaths(paths) => {
+                let p = paths.paths().first()?;
+                let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+                if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image.png")
+                        .to_owned();
+                    Some(PasteSource::File(p.clone(), name))
+                } else {
+                    None
                 }
-                _ => None,
-            });
-        let Some((hint_name, bytes)) = image_payload else {
+            }
+            _ => None,
+        });
+        if unsupported_image && source.is_none() {
+            self.error = Some("暂不支持粘贴该图片格式，请使用 PNG/JPG/WebP/GIF".into());
+            cx.notify();
+            return true;
+        }
+        let Some(source) = source else {
             return false;
         };
         let Some(desk) = &self.desk else {
@@ -2221,31 +2378,105 @@ impl WorkspacePreview {
             return true;
         }
         let vault = desk.opened.vault.clone();
+        let expected_ws = vault.workspace();
+        let expected_draft_key = editor.draft_key.clone();
         let doc_path = before.path.clone();
         let target_state = if is_raw_editor {
             editor.raw.clone()
         } else {
             editor.body.clone()
         };
+        let hint_name = match &source {
+            PasteSource::Bytes(name, _) | PasteSource::File(_, name) => name.clone(),
+        };
         let alt_text = hint_name
             .rsplit_once('.')
             .map(|(stem, _)| stem.to_owned())
             .unwrap_or_else(|| "image".into());
-        let task =
-            cx.background_spawn(
-                async move { vault.save_pasted_image(&doc_path, &hint_name, &bytes) },
-            );
+        let task = cx.background_spawn(async move {
+            const MAX_PASTE_BYTES: u64 = 16 * 1024 * 1024;
+            match source {
+                PasteSource::Bytes(name, bytes) => {
+                    if bytes.len() as u64 > MAX_PASTE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "图片超过 16 MiB 上限",
+                        ));
+                    }
+                    vault.save_pasted_image(&doc_path, &name, &bytes)
+                }
+                PasteSource::File(path, name) => {
+                    let meta = std::fs::symlink_metadata(&path)?;
+                    if !meta.file_type().is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "仅支持粘贴普通图片文件，已拒绝符号链接或特殊文件",
+                        ));
+                    }
+                    if meta.len() > MAX_PASTE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "图片超过 16 MiB 上限",
+                        ));
+                    }
+                    let bytes = std::fs::read(&path)?;
+                    if bytes.len() as u64 > MAX_PASTE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "图片超过 16 MiB 上限",
+                        ));
+                    }
+                    vault.save_pasted_image(&doc_path, &name, &bytes)
+                }
+            }
+        });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(expected_ws) {
+                        return;
+                    }
+                    if !v
+                        .desk
+                        .as_ref()
+                        .and_then(|d| d.editor.as_ref())
+                        .is_some_and(|e| e.draft_key == expected_draft_key)
+                    {
+                        return;
+                    }
                     match res {
-                        Ok((_, rel_ref)) => {
-                            let md_ref = format!("![{alt_text}]({rel_ref})");
+                        Ok((abs_path, rel_ref)) => {
+                            let md_ref = {
+                                let state_ref = target_state.read(cx);
+                                let text = state_ref.value();
+                                let cursor = state_ref.cursor().min(text.len());
+                                let before_cursor = text.get(..cursor).unwrap_or("");
+                                let need_leading_nl =
+                                    !before_cursor.is_empty() && !before_cursor.ends_with("\n\n");
+                                let prefix = if need_leading_nl {
+                                    if before_cursor.ends_with('\n') {
+                                        "\n"
+                                    } else {
+                                        "\n\n"
+                                    }
+                                } else {
+                                    ""
+                                };
+                                let after_cursor = text.get(cursor..).unwrap_or("");
+                                let suffix =
+                                    if after_cursor.is_empty() || after_cursor.starts_with('\n') {
+                                        "\n"
+                                    } else {
+                                        "\n\n"
+                                    };
+                                format!("{prefix}![{alt_text}]({rel_ref}){suffix}")
+                            };
                             target_state.update(cx, |s, cx| s.insert(md_ref, w, cx));
                             v.receipt = Some(format!("已粘贴图片：{rel_ref}"));
                             v.error = None;
                             if let Some(d) = &mut v.desk {
+                                d.selected_images.insert(rel_ref, abs_path);
                                 if let Some(ed) = &mut d.editor {
                                     ed.dirty = true;
                                 }
@@ -2265,6 +2496,73 @@ impl WorkspacePreview {
         true
     }
 
+    /// 异步预热当前选中文档的真实磁盘路径与 Markdown 本地图片映射（消除渲染线程 I/O）。
+    pub(super) fn ensure_selected_assets(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let dark = cx.theme().is_dark();
+        let (vault, desk_gen, meta_key, page, refs) = {
+            let Some(desk) = &mut self.desk else { return };
+            let Some(page) = desk.page().cloned() else {
+                desk.selected_meta_key = None;
+                desk.selected_disk_path = None;
+                desk.selected_images.clear();
+                return;
+            };
+            let meta_key = (page.document.key.id.clone(), page.version.0.clone());
+            if desk.selected_meta_key.as_ref() == Some(&meta_key) {
+                return;
+            }
+            desk.warm_selected(dark);
+            let refs = if page.document.format.is_markdown() {
+                desk.compiled_cache
+                    .get(&(page.document.key.id.clone(), page.version.0.clone(), dark))
+                    .map(|c| c.image_refs())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            desk.selected_meta_key = Some(meta_key.clone());
+            desk.selected_disk_path = None;
+            desk.selected_images.clear();
+            (
+                desk.opened.vault.clone(),
+                desk.desk_generation,
+                meta_key,
+                page,
+                refs,
+            )
+        };
+        let expected_ws = vault.workspace();
+        let task = cx.background_spawn(async move {
+            let disk_path = vault.disk_path(&page);
+            let mut images = BTreeMap::new();
+            for raw_rel in refs {
+                if let Some(abs) = vault.resolve_local_image(&page.path, &raw_rel) {
+                    images.insert(raw_rel, abs);
+                }
+            }
+            (disk_path, images)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let (disk_path, images) = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(expected_ws) {
+                        return;
+                    }
+                    if let Some(d) = &mut v.desk
+                        && d.desk_generation == desk_gen
+                        && d.selected_meta_key.as_ref() == Some(&meta_key)
+                    {
+                        d.selected_disk_path = Some(disk_path);
+                        d.selected_images.extend(images);
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     /// 异步预热需求目录附件元数据，杜绝在 `reader_panel()` 渲染路径同步读盘。
     pub(super) fn ensure_req_artifacts(
         &mut self,
@@ -2278,6 +2576,8 @@ impl WorkspacePreview {
         {
             return;
         }
+        let expected_ws = desk.opened.vault.workspace();
+        let desk_gen = desk.desk_generation;
         desk.req_artifacts_loading.insert(req_id.clone());
         let abs_dir = desk.opened.vault.root().join(req_rel_dir);
         let id_bg = req_id.clone();
@@ -2287,7 +2587,12 @@ impl WorkspacePreview {
             let artifacts = task.await;
             let _ = cx.update(|_, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if let Some(d) = &mut v.desk {
+                    if v.workspace_key() != Some(expected_ws) {
+                        return;
+                    }
+                    if let Some(d) = &mut v.desk
+                        && d.desk_generation == desk_gen
+                    {
                         d.req_artifacts_loading.remove(&req_id);
                         d.req_artifacts.insert(req_id, artifacts);
                         cx.notify();
@@ -2298,7 +2603,7 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 切换当前文档的三态视图模式（`阅读 | 分屏 | 源码`），只读文档禁用编辑分屏。
+    /// 切换当前文档的三态视图模式（`阅读 | 分屏 | 源码`），仅在切换成功后持久化偏好。
     pub(super) fn switch_view_mode(
         &mut self,
         mode: DocViewMode,
@@ -2306,6 +2611,56 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         if self.busy() {
+            return;
+        }
+        // 新建未落盘文档优先处理，避免被当前选中旧文档的 `page()` 状态误导。
+        let new_doc_state = self
+            .desk
+            .as_ref()
+            .and_then(|d| d.editor.as_ref())
+            .filter(|e| e.before.is_none())
+            .map(|e| (e.mode, e.view_mode));
+        if let Some((ed_mode, cur_view)) = new_doc_state {
+            match mode {
+                DocViewMode::Reading => {
+                    if let Some(desk) = &mut self.desk {
+                        desk.stash_active_editor();
+                    }
+                    self.ui_state.doc_view_mode = mode.as_str().into();
+                    self.persist_ui_state(cx);
+                    w.focus(&self.focus, cx);
+                    cx.notify();
+                }
+                DocViewMode::Split => {
+                    if ed_mode == EditorMode::Script {
+                        self.error = Some("脚本文件仅支持源码编辑模式".into());
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(desk) = &mut self.desk {
+                        if let Some(ed) = &mut desk.editor
+                            && cur_view != DocViewMode::Split
+                        {
+                            ed.view_mode = DocViewMode::Split;
+                            ed.yaml = false;
+                        }
+                        desk.schedule_split_preview(cx);
+                    }
+                    self.ui_state.doc_view_mode = mode.as_str().into();
+                    self.persist_ui_state(cx);
+                    cx.notify();
+                }
+                DocViewMode::Source => {
+                    if ed_mode == EditorMode::Markdown {
+                        self.error = Some("新建文档请先保存后再切换 YAML 源码模式".into());
+                        cx.notify();
+                        return;
+                    }
+                    self.ui_state.doc_view_mode = mode.as_str().into();
+                    self.persist_ui_state(cx);
+                    cx.notify();
+                }
+            }
             return;
         }
         let Some(desk) = &self.desk else { return };
@@ -2322,6 +2677,8 @@ impl WorkspacePreview {
                 if let Some(desk) = &mut self.desk {
                     desk.stash_active_editor();
                 }
+                self.ui_state.doc_view_mode = mode.as_str().into();
+                self.persist_ui_state(cx);
                 w.focus(&self.focus, cx);
                 cx.notify();
             }
@@ -2330,30 +2687,44 @@ impl WorkspacePreview {
                     Self::show_raw(page.path.display().to_string(), page.raw.clone(), w, cx);
                     return;
                 }
-                if self.desk.as_ref().is_some_and(|d| d.editor.is_some())
-                    && let Some(desk) = &mut self.desk
-                    && let Some(ed) = &mut desk.editor
-                    && ed
-                        .before
+                let same_doc = self
+                    .desk
+                    .as_ref()
+                    .and_then(|d| d.editor.as_ref())
+                    .and_then(|e| e.before.as_ref())
+                    .is_some_and(|b| b.document.key == page.document.key);
+                if same_doc {
+                    let toggle_yaml = self
+                        .desk
                         .as_ref()
-                        .is_some_and(|b| b.document.key == page.document.key)
-                {
-                    if ed.view_mode != mode {
-                        if mode == DocViewMode::Source && !ed.yaml {
-                            self.change_markup(false, w, cx);
-                            return;
+                        .and_then(|d| d.editor.as_ref())
+                        .is_some_and(|ed| {
+                            ed.view_mode != mode
+                                && ((mode == DocViewMode::Source && !ed.yaml)
+                                    || (mode == DocViewMode::Split && ed.yaml))
+                        });
+                    if toggle_yaml {
+                        if self.change_markup(false, w, cx) {
+                            self.ui_state.doc_view_mode = mode.as_str().into();
+                            self.persist_ui_state(cx);
                         }
-                        if mode == DocViewMode::Split && ed.yaml {
-                            self.change_markup(false, w, cx);
-                            return;
-                        }
-                        ed.view_mode = mode;
-                        desk.schedule_split_preview(cx);
-                        cx.notify();
+                        return;
                     }
+                    if let Some(desk) = &mut self.desk {
+                        if let Some(ed) = &mut desk.editor {
+                            ed.view_mode = mode;
+                        }
+                        desk.schedule_split_preview(cx);
+                    }
+                    self.ui_state.doc_view_mode = mode.as_str().into();
+                    self.persist_ui_state(cx);
+                    cx.notify();
                     return;
                 }
-                self.start_editor_with_mode(None, mode, w, cx);
+                if self.start_editor_with_mode(None, mode, w, cx) {
+                    self.ui_state.doc_view_mode = mode.as_str().into();
+                    self.persist_ui_state(cx);
+                }
             }
         }
     }
@@ -2390,6 +2761,7 @@ impl WorkspacePreview {
                     .flatten();
                 if let Some((vault, path, opened_stamp, draft_key)) = stamp_probe {
                     last_stamp_check = Instant::now();
+                    let expected_ws = vault.workspace();
                     let changed = cx
                         .background_spawn(async move {
                             vault
@@ -2401,6 +2773,9 @@ impl WorkspacePreview {
                     if changed {
                         let _ = cx.update(|_, cx| {
                             let _ = owner.update(cx, |view, cx| {
+                                if view.workspace_key() != Some(expected_ws) {
+                                    return;
+                                }
                                 if let Some(desk) = &mut view.desk
                                     && let Some(ed) = &mut desk.editor
                                     && ed.draft_key == draft_key
@@ -2498,6 +2873,13 @@ impl WorkspacePreview {
                     draft_buffers: BTreeMap::new(),
                     autosave_task: None,
                     autosave_status: None,
+                    autosave_in_flight: false,
+                    autosave_own_revision: false,
+                    last_dark: Some(cx.theme().is_dark()),
+                    selected_images: BTreeMap::new(),
+                    selected_disk_path: None,
+                    selected_meta_key: None,
+                    desk_generation: 1,
                     last_synced_line: 0,
                     panes,
                     list_focus: cx.focus_handle(),
@@ -2520,9 +2902,15 @@ impl WorkspacePreview {
                     }
                 }
                 desk.warm_selected(cx.theme().is_dark());
+                let pending_anchor = self.pending_doc_anchor.take();
+                if let Some(sec) = pending_anchor {
+                    let slug = gitspace_domain::documents::normalize_heading_slug(&sec);
+                    desk.scroll_to_heading(&slug, cx.theme().is_dark());
+                }
                 let initial_req = desk.page().and_then(|p| desk.owner_req_dir(p));
                 self.desk = Some(desk);
                 self.set_active_view(PrimaryView::Documents, cx);
+                self.ensure_selected_assets(window, cx);
                 if let Some((rid, rdir)) = initial_req {
                     self.ensure_req_artifacts(rid, rdir, window, cx);
                 }
@@ -2541,67 +2929,92 @@ impl WorkspacePreview {
                 }
             }
             Response::Updated(result, saved) => {
-                let Some(desk) = &mut self.desk else { return };
-                if let Some(id) = saved {
-                    desk.draft_buffers.remove(&id);
-                    desk.editor = None;
-                    desk.selected = Some(id);
-                    if desk.draft_buffers.is_empty() {
-                        desk.autosave_task = None;
-                        desk.autosave_status = None;
-                    }
-                    desk.search
-                        .update(cx, |input, cx| input.set_value("", window, cx));
-                    window.focus(&self.focus, cx);
-                }
-                match result {
-                    Ok(shelf) => {
-                        let doc_count = shelf.library.pages.len();
-                        let req_count = shelf
-                            .library
-                            .pages
-                            .values()
-                            .filter(|p| p.document.kind == Kind::Requirement)
-                            .count();
-                        desk.opened.shelf = shelf;
-                        desk.req_artifacts.clear();
-                        desk.compiled_cache.clear();
-                        desk.script_lines_cache.clear();
-                        if let Some(code) = &mut desk.code
-                            && let Some(page) = desk
-                                .opened
-                                .shelf
-                                .library
-                                .find(&code.scope.page.document.key)
-                        {
-                            code.scope.page = page.clone();
+                let had_saved = saved.is_some();
+                let (req_prefetch, stats_ctx) = {
+                    let Some(desk) = &mut self.desk else { return };
+                    if let Some(id) = saved {
+                        desk.draft_buffers.remove(&id);
+                        desk.editor = None;
+                        desk.selected = Some(id);
+                        if desk.draft_buffers.is_empty() {
+                            desk.autosave_task = None;
+                            desk.autosave_status = None;
                         }
-                        desk.frozen = None;
-                        desk.filter(cx);
-                        if let Some(id) = desk.selected.clone() {
-                            desk.unfold_ancestors(&id, cx);
-                            if let Some(row) = desk.doc_row_index(&id) {
-                                desk.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                        desk.search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        window.focus(&self.focus, cx);
+                    }
+                    let mut req_prefetch = None;
+                    let mut stats_ctx = None;
+                    match result {
+                        Ok(shelf) => {
+                            let doc_count = shelf.library.pages.len();
+                            let req_count = shelf
+                                .library
+                                .pages
+                                .values()
+                                .filter(|p| p.document.kind == Kind::Requirement)
+                                .count();
+                            desk.opened.shelf = shelf;
+                            desk.req_artifacts.clear();
+                            desk.req_artifacts_loading.clear();
+                            desk.compiled_cache.clear();
+                            desk.script_lines_cache.clear();
+                            desk.selected_meta_key = None;
+                            desk.selected_disk_path = None;
+                            desk.selected_images.clear();
+                            desk.desk_generation = desk.desk_generation.wrapping_add(1);
+                            if let Some(code) = &mut desk.code
+                                && let Some(page) = desk
+                                    .opened
+                                    .shelf
+                                    .library
+                                    .find(&code.scope.page.document.key)
+                            {
+                                code.scope.page = page.clone();
+                            }
+                            desk.frozen = None;
+                            desk.filter(cx);
+                            if let Some(id) = desk.selected.clone() {
+                                desk.unfold_ancestors(&id, cx);
+                                if let Some(row) = desk.doc_row_index(&id) {
+                                    desk.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                                }
+                            }
+                            desk.warm_selected(cx.theme().is_dark());
+                            req_prefetch = desk.page().and_then(|p| desk.owner_req_dir(p));
+                            self.runtime.publish(runtime::DomainEvent::DocVaultUpdated {
+                                doc_count,
+                                req_count,
+                            });
+                            if self.settings.is_some() {
+                                stats_ctx = Some(desk.opened.vault.clone());
                             }
                         }
-                        self.runtime.publish(runtime::DomainEvent::DocVaultUpdated {
-                            doc_count,
-                            req_count,
-                        });
-                        if self.settings.is_some() {
-                            let vault = desk.opened.vault.clone();
-                            let stats_task =
-                                cx.background_spawn(async move { vault.index_stats() });
-                            cx.spawn(async move |owner, cx| {
-                                let stats = stats_task.await;
-                                let _ = owner.update(cx, |v, cx| {
-                                    v.set_doc_index_stats(stats, cx);
-                                });
-                            })
-                            .detach();
-                        }
+                        Err(error) => desk.frozen = Some(error.to_string()),
                     }
-                    Err(error) => desk.frozen = Some(error.to_string()),
+                    (req_prefetch, stats_ctx)
+                };
+                if let Some(vault) = stats_ctx {
+                    let expected_ws = vault.workspace();
+                    let stats_task = cx.background_spawn(async move { vault.index_stats() });
+                    cx.spawn(async move |owner, cx| {
+                        let stats = stats_task.await;
+                        let _ = owner.update(cx, |v, cx| {
+                            if v.workspace_key() != Some(expected_ws) {
+                                return;
+                            }
+                            v.set_doc_index_stats(stats, cx);
+                        });
+                    })
+                    .detach();
+                }
+                self.ensure_selected_assets(window, cx);
+                if let Some((rid, rdir)) = req_prefetch {
+                    self.ensure_req_artifacts(rid, rdir, window, cx);
+                }
+                if had_saved {
+                    self.sync_drafts_to_disk_quiet(cx);
                 }
             }
             Response::Conflict(conflict) => {
@@ -2637,9 +3050,17 @@ impl WorkspacePreview {
         desk.opened.warning = warning;
         desk.opened.shelf = shelf.clone();
         desk.req_artifacts.clear();
+        desk.req_artifacts_loading.clear();
         desk.compiled_cache.clear();
         desk.script_lines_cache.clear();
+        desk.selected_meta_key = None;
+        desk.selected_disk_path = None;
+        desk.selected_images.clear();
+        desk.desk_generation = desk.desk_generation.wrapping_add(1);
         desk.frozen = None;
+        if let Some(ed) = &mut desk.editor {
+            ed.disk_changed = true;
+        }
         if let Some(code) = &mut desk.code
             && let Some(page) = shelf.library.find(&code.scope.page.document.key)
         {
@@ -2652,6 +3073,7 @@ impl WorkspacePreview {
                 desk.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
             }
         }
+        desk.warm_selected(cx.theme().is_dark());
         self.runtime.publish(runtime::DomainEvent::DocVaultUpdated {
             doc_count,
             req_count,
@@ -2707,43 +3129,76 @@ impl WorkspacePreview {
     }
 
     /// 以指定三态模式新建或编辑文档（自动检查 `WritePolicy` 并捕获初始 `FileStamp`）。
+    /// 返回是否真正打开或恢复了编辑器（用于决定是否持久化视图模式）。
     fn start_editor_with_mode(
         &mut self,
         new: Option<Kind>,
         desired_mode: DocViewMode,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.busy()
             || self
                 .desk
                 .as_ref()
                 .is_some_and(|d| d.code.is_some() && new.is_some())
         {
-            return;
+            return false;
         }
-        let Some(desk) = &mut self.desk else { return };
-        if desk.frozen.is_some() {
-            return;
-        }
-        if new.is_none()
-            && let Some(cur_id) = desk.selected.clone()
-            && let Some(buf) = desk.draft_buffers.remove(&cur_id)
-        {
-            desk.stash_active_editor();
-            desk.editor = Some(buf);
-            if let Some(ed) = &mut desk.editor
-                && ed.mode == EditorMode::Markdown
-                && matches!(desired_mode, DocViewMode::Split | DocViewMode::Source)
-            {
-                ed.view_mode = desired_mode;
-                ed.yaml = desired_mode == DocViewMode::Source;
+        let restore_switch = {
+            let Some(desk) = &mut self.desk else {
+                return false;
+            };
+            if desk.frozen.is_some() {
+                return false;
             }
-            desk.schedule_split_preview(cx);
+            if new.is_none()
+                && let Some(cur_id) = desk.selected.clone()
+                && let Some(buf) = desk.draft_buffers.remove(&cur_id)
+            {
+                desk.stash_active_editor();
+                let need_toggle_yaml = buf.mode == EditorMode::Markdown
+                    && matches!(desired_mode, DocViewMode::Split | DocViewMode::Source)
+                    && buf.yaml != (desired_mode == DocViewMode::Source);
+                let focus_fh = if buf.mode == EditorMode::Script || buf.yaml {
+                    buf.raw.read(cx).focus_handle(cx)
+                } else {
+                    buf.body.read(cx).focus_handle(cx)
+                };
+                desk.editor = Some(buf);
+                Some((need_toggle_yaml, focus_fh))
+            } else {
+                None
+            }
+        };
+        if let Some((need_toggle_yaml, focus_fh)) = restore_switch {
+            if need_toggle_yaml {
+                if !self.change_markup(false, window, cx) {
+                    if let Some(desk) = &mut self.desk {
+                        desk.schedule_split_preview(cx);
+                    }
+                    self.error =
+                        Some("已恢复本地草稿，但未能切换 YAML/表单视图，请先修正语法".into());
+                    cx.notify();
+                    return false;
+                }
+            } else if let Some(desk) = &mut self.desk {
+                if let Some(ed) = &mut desk.editor
+                    && ed.mode == EditorMode::Markdown
+                    && matches!(desired_mode, DocViewMode::Split | DocViewMode::Source)
+                {
+                    ed.view_mode = desired_mode;
+                }
+                desk.schedule_split_preview(cx);
+            }
+            focus_fh.focus(window, cx);
             self.error = None;
             cx.notify();
-            return;
+            return true;
         }
+        let Some(desk) = &mut self.desk else {
+            return false;
+        };
         desk.stash_active_editor();
         let before = desk.page().filter(|_| new.is_none()).cloned();
         if let Some(ref p) = before
@@ -2751,10 +3206,10 @@ impl WorkspacePreview {
         {
             self.error = Some(p.document.write_policy.reason_text().into());
             cx.notify();
-            return;
+            return false;
         }
         let Some(kind) = new.or_else(|| before.as_ref().map(|p| p.document.kind)) else {
-            return;
+            return false;
         };
         let is_script = before
             .as_ref()
@@ -2821,8 +3276,40 @@ impl WorkspacePreview {
                 .searchable(true)
                 .default_value(body_text)
         });
+        let filename = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("文件名（不含扩展名）")
+                .default_value(filename_default)
+        });
+        let extension = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("扩展名（如 md、sql、sh）")
+                .default_value(ext_default)
+        });
+        let id_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("唯一文档 ID")
+                .default_value(id)
+        });
+        let title_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("文档标题")
+                .default_value(title)
+        });
+        let slug_in = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选简短需求概述（留空按标题推导）")
+        });
+        let tags_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("逗号分隔，写入文档 Frontmatter tags")
+                .default_value(tags_default)
+        });
         let body_watch = Self::subscribe_editor_body(&body_state, cx);
         let raw_watch = Self::subscribe_editor_raw(&raw_state, cx);
+        let meta_watches = Self::subscribe_editor_meta(
+            &[&filename, &extension, &id_in, &title_in, &slug_in, &tags_in],
+            cx,
+        );
         let editor = Editor {
             draft_key,
             mode,
@@ -2836,34 +3323,12 @@ impl WorkspacePreview {
             kind,
             target_dir: None,
             owner_req: None,
-            filename: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("文件名（不含扩展名）")
-                    .default_value(filename_default)
-            }),
-            extension: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("扩展名（如 md、sql、sh）")
-                    .default_value(ext_default)
-            }),
-            id: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("唯一文档 ID")
-                    .default_value(id)
-            }),
-            title: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("文档标题")
-                    .default_value(title)
-            }),
-            slug: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("可选简短需求概述（留空按标题推导）")
-            }),
-            tags: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("逗号分隔，写入文档 Frontmatter tags")
-                    .default_value(tags_default)
-            }),
+            filename,
+            extension,
+            id: id_in,
+            title: title_in,
+            slug: slug_in,
+            tags: tags_in,
             body: body_state,
             conflict: None,
             wiki_suggest: None,
@@ -2871,6 +3336,7 @@ impl WorkspacePreview {
             _preview_task: None,
             _body_watch: body_watch,
             _raw_watch: raw_watch,
+            _meta_watches: meta_watches,
         };
         if is_script || view_mode == DocViewMode::Source {
             editor.raw.read(cx).focus_handle(cx).focus(window, cx);
@@ -2883,6 +3349,7 @@ impl WorkspacePreview {
         desk.schedule_split_preview(cx);
         self.error = None;
         cx.notify();
+        true
     }
 
     /// 在指定目录（如需求会话目录或知识库目录）下新建 Markdown 子文档或脚本文件。
@@ -2949,8 +3416,34 @@ impl WorkspacePreview {
                 .searchable(true)
                 .default_value(initial_body.to_owned())
         });
+        let filename = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("文件名（如：01-调研分析 或 02-存量清理）")
+                .default_value(suggested_name)
+        });
+        let extension = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("扩展名（如 sql、sh、py、md）")
+                .default_value(ext_hint.to_owned())
+        });
+        let id_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("唯一文档 ID")
+                .default_value(doc_id.clone())
+        });
+        let title_in = cx.new(|cx| InputState::new(window, cx).placeholder("文档标题"));
+        let slug_in = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选简短需求概述（留空按标题推导）")
+        });
+        let tags_in = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("逗号分隔，写入文档 Frontmatter tags")
+        });
         let body_watch = Self::subscribe_editor_body(&body_state, cx);
         let raw_watch = Self::subscribe_editor_raw(&raw_state, cx);
+        let meta_watches = Self::subscribe_editor_meta(
+            &[&filename, &extension, &id_in, &title_in, &slug_in, &tags_in],
+            cx,
+        );
         let editor = Editor {
             draft_key: format!("@new:{doc_id}"),
             mode,
@@ -2966,28 +3459,12 @@ impl WorkspacePreview {
             kind,
             target_dir,
             owner_req,
-            filename: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("文件名（如：01-调研分析 或 02-存量清理）")
-                    .default_value(suggested_name)
-            }),
-            extension: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("扩展名（如 sql、sh、py、md）")
-                    .default_value(ext_hint.to_owned())
-            }),
-            id: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("唯一文档 ID")
-                    .default_value(doc_id)
-            }),
-            title: cx.new(|cx| InputState::new(window, cx).placeholder("文档标题")),
-            slug: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("可选简短需求概述（留空按标题推导）")
-            }),
-            tags: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("逗号分隔，写入文档 Frontmatter tags")
-            }),
+            filename,
+            extension,
+            id: id_in,
+            title: title_in,
+            slug: slug_in,
+            tags: tags_in,
             body: body_state,
             raw: raw_state,
             yaml: mode == EditorMode::Script,
@@ -2997,6 +3474,7 @@ impl WorkspacePreview {
             _preview_task: None,
             _body_watch: body_watch,
             _raw_watch: raw_watch,
+            _meta_watches: meta_watches,
         };
         editor.filename.read(cx).focus_handle(cx).focus(window, cx);
         desk.stash_active_editor();
@@ -3165,7 +3643,7 @@ impl WorkspacePreview {
         if self.busy() {
             return;
         }
-        if let Some(desk) = &mut self.desk {
+        let empty_after = if let Some(desk) = &mut self.desk {
             if let Some(ed) = desk.editor.take() {
                 desk.draft_buffers.remove(&ed.draft_key);
             }
@@ -3174,7 +3652,13 @@ impl WorkspacePreview {
                 desk.autosave_status = None;
             }
             window.focus(&self.focus, cx);
-            if desk.draft_buffers.is_empty() {
+            Some(desk.draft_buffers.is_empty())
+        } else {
+            None
+        };
+        if let Some(empty) = empty_after {
+            self.sync_drafts_to_disk_quiet(cx);
+            if empty {
                 self.refresh_documents(true, false, window, cx);
             } else {
                 cx.notify();
@@ -3189,15 +3673,19 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_editor_with_mode(Some(Kind::Knowledge), DocViewMode::Split, window, cx);
-        if let Some(desk) = &self.desk
+        if !self.start_editor_with_mode(Some(Kind::Knowledge), DocViewMode::Split, window, cx) {
+            return;
+        }
+        if let Some(desk) = &mut self.desk
             && let Some(ed) = &desk.editor
+            && ed.before.is_none()
         {
             ed.title
                 .update(cx, |s, cx| s.set_value(title.clone(), window, cx));
             ed.body.update(cx, |s, cx| {
                 s.set_value(format!("# {title}\n\n"), window, cx);
             });
+            desk.schedule_split_preview(cx);
         }
         cx.notify();
     }
@@ -3226,8 +3714,6 @@ impl WorkspacePreview {
         } else {
             DocViewMode::Split
         };
-        self.ui_state.doc_view_mode = next.as_str().into();
-        self.persist_ui_state(cx);
         self.switch_view_mode(next, w, cx);
     }
 
@@ -3247,8 +3733,6 @@ impl WorkspacePreview {
             DocViewMode::Split => DocViewMode::Source,
             DocViewMode::Source => DocViewMode::Reading,
         };
-        self.ui_state.doc_view_mode = next.as_str().into();
-        self.persist_ui_state(cx);
         self.switch_view_mode(next, w, cx);
     }
 

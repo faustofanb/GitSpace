@@ -935,5 +935,56 @@ fn pasted_image_saves_into_assets_and_blocks_traversal() -> io::Result<()> {
             .save_pasted_image(&know.path, "fake.png", b"not-an-image")
             .is_err()
     );
+    // 纯中文图片名必须保留 `.png` 扩展名并可解析回显。
+    let (zh_abs, zh_rel) = vault.save_pasted_image(&know.path, "截图.png", png)?;
+    assert!(zh_abs.extension().is_some_and(|e| e == "png"), "{zh_abs:?}");
+    assert!(zh_rel.ends_with(".png"), "{zh_rel}");
+    assert_eq!(vault.resolve_local_image(&know.path, &zh_rel), Some(zh_abs));
+
+    // 需求子目录文档贴图落盘需求根 `assets/` 并返回 `../assets/...`，且 `resolve_local_image` 正常解析。
+    let req = create_document(
+        &vault,
+        &draft("REQ-20261222-901", Kind::Requirement, "需求"),
+    )
+    .map_err(failed)?;
+    let req_dir = req
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::other("no dir"))?;
+    let sub = gitspace_application::documents::create_file_document(
+        &vault,
+        req_dir.join("notes/01-调研.md"),
+        "# 调研\n".into(),
+    )
+    .map_err(failed)?;
+    let (sub_abs, sub_rel) = vault.save_pasted_image(&sub.path, "架构图.png", png)?;
+    assert!(
+        sub_rel.starts_with("../assets/") && sub_rel.ends_with(".png"),
+        "{sub_rel}"
+    );
+    assert_eq!(
+        vault.resolve_local_image(&sub.path, &sub_rel),
+        Some(sub_abs)
+    );
+
+    // 损坏 SQLite 派生缓存后，普通 `refresh(None, false)` 必须自动重建自愈。
+    let _ = vault.refresh(None, false)?;
+    fs::write(vault.cache_path(), b"not-a-valid-sqlite-database")?;
+    let healed = vault.refresh(None, false)?;
+    assert!(healed.warning.is_none(), "{:?}", healed.warning);
+    assert_eq!(vault.index_stats().schema_version, 2);
+
+    // 1–2 字中文 `section_mode` 正常返回匹配章节与行号。
+    let (short_hits, fb) = vault.search_ranked(
+        &healed,
+        &gitspace_application::documents::SearchQuery {
+            text: "调研".into(),
+            section_mode: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fb);
+    assert!(short_hits.iter().any(|h| h.doc_id == sub.document.key.id));
     Ok(())
 }

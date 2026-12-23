@@ -53,75 +53,126 @@ pub(super) fn render_local_graph(
 ) -> Div {
     let t = cx.theme();
     let center_id = graph.center.clone();
-    let incoming_ids: BTreeSet<&str> = graph
+    let incoming_1: BTreeSet<&str> = graph
         .edges
         .iter()
         .filter(|e| e.to == center_id)
         .map(|e| e.from.as_str())
         .collect();
-    let mut left_nodes: Vec<&LocalGraphNode> = Vec::new();
-    let mut right_nodes: Vec<&LocalGraphNode> = Vec::new();
+    let outgoing_1: BTreeSet<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| e.from == center_id)
+        .map(|e| e.to.as_str())
+        .collect();
+    let incoming_2: BTreeSet<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| incoming_1.contains(e.to.as_str()) && e.from != center_id)
+        .map(|e| e.from.as_str())
+        .collect();
+
+    let mut in2_nodes: Vec<&LocalGraphNode> = Vec::new();
+    let mut in1_nodes: Vec<&LocalGraphNode> = Vec::new();
+    let mut out1_nodes: Vec<&LocalGraphNode> = Vec::new();
+    let mut out2_nodes: Vec<&LocalGraphNode> = Vec::new();
     let mut center_node: Option<&LocalGraphNode> = None;
 
     for node in &graph.nodes {
-        if node.id == center_id {
+        let id = node.id.as_str();
+        if id == center_id {
             center_node = Some(node);
-        } else if node.missing {
-            right_nodes.push(node);
-        } else if incoming_ids.contains(node.id.as_str()) {
-            left_nodes.push(node);
+        } else if node.hop <= 1 {
+            if node.missing || (outgoing_1.contains(id) && !incoming_1.contains(id)) {
+                out1_nodes.push(node);
+            } else {
+                in1_nodes.push(node);
+            }
+        } else if incoming_2.contains(id) {
+            in2_nodes.push(node);
         } else {
-            right_nodes.push(node);
+            out2_nodes.push(node);
         }
     }
-    left_nodes.truncate(6);
-    right_nodes.truncate(6);
 
-    let height =
-        ((left_nodes.len().max(right_nodes.len()).max(2) as f32) * 34.0 + 24.0).clamp(124.0, 240.0);
-    let left_ys = distribute_y(left_nodes.len(), height);
-    let right_ys = distribute_y(right_nodes.len(), height);
-    let center_y = height * 0.5;
+    let cap = if hops >= 2 { 5 } else { 6 };
+    let hidden_count = in2_nodes.len().saturating_sub(cap)
+        + in1_nodes.len().saturating_sub(cap)
+        + out1_nodes.len().saturating_sub(cap)
+        + out2_nodes.len().saturating_sub(cap);
+    in2_nodes.truncate(cap);
+    in1_nodes.truncate(cap);
+    out1_nodes.truncate(cap);
+    out2_nodes.truncate(cap);
 
-    let left_edges_count = left_nodes.len();
-    let right_edges_colors: Vec<(f32, bool, Hsla)> = right_nodes
+    let max_rows = in2_nodes
+        .len()
+        .max(in1_nodes.len())
+        .max(out1_nodes.len())
+        .max(out2_nodes.len())
+        .max(2);
+    let height = ((max_rows as f32) * 34.0 + 24.0).clamp(124.0, 240.0);
+    let two_hop_active = hops >= 2 && (!in2_nodes.is_empty() || !out2_nodes.is_empty());
+
+    // 共享列归一化横坐标（与下方 DOM 列 `flex_1` 严格对齐）与 Y 坐标表，保证边端点精确落于节点中心。
+    let col_specs: Vec<(f32, Vec<&LocalGraphNode>)> = if two_hop_active {
+        vec![
+            (0.10, in2_nodes.clone()),
+            (0.30, in1_nodes.clone()),
+            (0.50, center_node.into_iter().collect()),
+            (0.70, out1_nodes.clone()),
+            (0.90, out2_nodes.clone()),
+        ]
+    } else {
+        vec![
+            (0.1667, in1_nodes.clone()),
+            (0.50, center_node.into_iter().collect()),
+            (0.8333, out1_nodes.clone()),
+        ]
+    };
+
+    let mut pos_map: BTreeMap<&str, (f32, f32, bool, Hsla)> = BTreeMap::new();
+    for (x_frac, col_nodes) in &col_specs {
+        let ys = distribute_y(col_nodes.len(), height);
+        for (n, y) in col_nodes.iter().zip(ys) {
+            pos_map.insert(
+                n.id.as_str(),
+                (
+                    *x_frac,
+                    y,
+                    n.missing,
+                    node_color(n.origin_key, n.missing, cx),
+                ),
+            );
+        }
+    }
+
+    let edge_segments: Vec<(f32, f32, f32, f32, bool, Hsla)> = graph
+        .edges
         .iter()
-        .zip(&right_ys)
-        .map(|(n, y)| (*y, n.missing, node_color(n.origin_key, n.missing, cx)))
+        .filter_map(|e| {
+            let &(x1, y1, _, c1) = pos_map.get(e.from.as_str())?;
+            let &(x2, y2, m2, c2) = pos_map.get(e.to.as_str())?;
+            Some((x1, y1, x2, y2, m2, if m2 { c2 } else { c1 }))
+        })
         .collect();
-    let left_edges_colors: Vec<(f32, Hsla)> = left_nodes
-        .iter()
-        .zip(&left_ys)
-        .map(|(n, y)| (*y, node_color(n.origin_key, n.missing, cx)))
-        .collect();
+
     let edge_canvas = canvas(
         |_, _, _| (),
         move |bounds, _, w, _| {
-            let x_left = bounds.origin.x + px(48.);
-            let x_center = bounds.origin.x + bounds.size.width * 0.5;
-            let x_right = bounds.origin.x + bounds.size.width - px(48.);
-            let yc = bounds.origin.y + px(center_y);
-            for (yl_raw, col) in &left_edges_colors {
-                let yl = bounds.origin.y + px(*yl_raw);
-                let mid = (x_left + x_center) * 0.5;
-                let mut pb = PathBuilder::stroke(px(1.4));
-                pb.move_to(point(x_left, yl));
-                pb.cubic_bezier_to(point(x_center, yc), point(mid, yl), point(mid, yc));
+            for &(x1f, y1_raw, x2f, y2_raw, missing, col) in &edge_segments {
+                let x1 = bounds.origin.x + bounds.size.width * x1f;
+                let x2 = bounds.origin.x + bounds.size.width * x2f;
+                let y1 = bounds.origin.y + px(y1_raw);
+                let y2 = bounds.origin.y + px(y2_raw);
+                let mid = (x1 + x2) * 0.5;
+                let mut pb = PathBuilder::stroke(if missing { px(1.2) } else { px(1.4) });
+                pb.move_to(point(x1, y1));
+                pb.cubic_bezier_to(point(x2, y2), point(mid, y1), point(mid, y2));
                 if let Ok(path) = pb.build() {
-                    w.paint_path(path, col.opacity(0.6));
+                    w.paint_path(path, col.opacity(if missing { 0.45 } else { 0.58 }));
                 }
             }
-            for (yr_raw, missing, col) in &right_edges_colors {
-                let yr = bounds.origin.y + px(*yr_raw);
-                let mid = (x_center + x_right) * 0.5;
-                let mut pb = PathBuilder::stroke(if *missing { px(1.2) } else { px(1.4) });
-                pb.move_to(point(x_center, yc));
-                pb.cubic_bezier_to(point(x_right, yr), point(mid, yc), point(mid, yr));
-                if let Ok(path) = pb.build() {
-                    w.paint_path(path, col.opacity(if *missing { 0.45 } else { 0.6 }));
-                }
-            }
-            let _ = left_edges_count;
         },
     )
     .absolute()
@@ -131,6 +182,7 @@ pub(super) fn render_local_graph(
     let node_pill = |idx: usize,
                      node: &LocalGraphNode,
                      is_center: bool,
+                     compact: bool,
                      cx: &Context<WorkspacePreview>|
      -> AnyElement {
         let col = node_color(node.origin_key, node.missing, cx);
@@ -141,7 +193,16 @@ pub(super) fn render_local_graph(
         } else {
             format!("{} · {}（第 {} 跳）", node.title, node.id, node.hop)
         };
-        let label = short_label(&node.title, if is_center { 11 } else { 9 });
+        let label = short_label(
+            &node.title,
+            if is_center {
+                9
+            } else if compact {
+                5
+            } else {
+                8
+            },
+        );
         let bg = if is_center {
             t.primary.opacity(0.14)
         } else if missing {
@@ -158,8 +219,14 @@ pub(super) fn render_local_graph(
         };
         div()
             .id(("graph-node", idx))
-            .max_w(px(if is_center { 96. } else { 78. }))
-            .px_1p5()
+            .max_w(px(if is_center {
+                88.
+            } else if compact {
+                56.
+            } else {
+                76.
+            }))
+            .px_1()
             .py(px(2.))
             .rounded(px(10.))
             .border_1()
@@ -181,7 +248,7 @@ pub(super) fn render_local_graph(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(10.))
+                    .text_size(px(9.5))
                     .when(is_center, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .child(label),
             )
@@ -197,11 +264,20 @@ pub(super) fn render_local_graph(
             .into_any_element()
     };
 
-    let center_el = center_node
-        .map(|n| node_pill(900, n, true, cx))
-        .unwrap_or_else(|| div().into_any_element());
-
     let mut wrap = v_flex().w_full().gap_1p5().px_2().py_1();
+    let count_label = if hidden_count > 0 {
+        format!(
+            "局部图谱（{} 节点 · {} 边 · +{hidden_count} 未展开）",
+            graph.nodes.len(),
+            graph.edges.len()
+        )
+    } else {
+        format!(
+            "局部图谱（{} 节点 · {} 边）",
+            graph.nodes.len(),
+            graph.edges.len()
+        )
+    };
     wrap = wrap.child(
         h_flex()
             .w_full()
@@ -211,11 +287,7 @@ pub(super) fn render_local_graph(
                 div()
                     .text_size(px(10.5))
                     .text_color(t.muted_foreground)
-                    .child(format!(
-                        "局部图谱（{} 节点 · {} 边）",
-                        graph.nodes.len(),
-                        graph.edges.len()
-                    )),
+                    .child(count_label),
             )
             .child(
                 h_flex()
@@ -265,18 +337,28 @@ pub(super) fn render_local_graph(
         );
     }
 
-    let left_col = v_flex().h_full().justify_around().items_start().children(
-        left_nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| node_pill(i, n, false, cx)),
-    );
-    let right_col = v_flex().h_full().justify_around().items_end().children(
-        right_nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| node_pill(100 + i, n, false, cx)),
-    );
+    let mut row = h_flex().relative().w_full().h_full().items_stretch();
+    let mut pill_seq = 0usize;
+    for (_, col_nodes) in &col_specs {
+        let ys = distribute_y(col_nodes.len(), height);
+        let mut col = div().relative().flex_1().h_full();
+        for (n, y) in col_nodes.iter().zip(ys) {
+            let is_center = n.id == center_id;
+            let el = node_pill(pill_seq, n, is_center, two_hop_active, cx);
+            pill_seq += 1;
+            col = col.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px((y - 11.0).max(2.0)))
+                    .flex()
+                    .justify_center()
+                    .child(el),
+            );
+        }
+        row = row.child(col);
+    }
 
     let stage = div()
         .relative()
@@ -288,18 +370,7 @@ pub(super) fn render_local_graph(
         .bg(t.muted.opacity(0.14))
         .overflow_hidden()
         .child(edge_canvas)
-        .child(
-            h_flex()
-                .relative()
-                .w_full()
-                .h_full()
-                .px_1p5()
-                .items_center()
-                .justify_between()
-                .child(left_col)
-                .child(center_el)
-                .child(right_col),
-        );
+        .child(row);
 
     wrap.child(stage)
 }

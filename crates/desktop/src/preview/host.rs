@@ -323,6 +323,11 @@ impl AppShell {
                 } => {
                     this.handle_draft_saved(*workspace, *close_window, window, cx);
                 }
+                WorkspaceEvent::DraftCloseCancelled => {
+                    this.closing_window = false;
+                    this.pending_window_saves.clear();
+                    cx.notify();
+                }
                 WorkspaceEvent::ChromeChanged => {
                     cx.notify();
                 }
@@ -1094,7 +1099,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if toggle_if_same && matches!(self.active_overlay, ActiveOverlay::RightDrawer(k) if k == kind)
+        if toggle_if_same
+            && matches!(self.active_overlay, ActiveOverlay::RightDrawer(k) if k == kind)
         {
             self.close_overlay(window, cx);
             return;
@@ -2508,7 +2514,9 @@ impl Render for AppShell {
         let cmd_overlay = match &self.active_overlay {
             ActiveOverlay::CommandCenter(center) => {
                 let entries = self.collect_command_entries(center.workspace_first, cx);
-                Some(spatial::render_command_center_overlay(center, entries, window, cx))
+                Some(spatial::render_command_center_overlay(
+                    center, entries, window, cx,
+                ))
             }
             _ => None,
         };

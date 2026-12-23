@@ -93,12 +93,23 @@ pub fn merge_detailed(before: &str, local: &str, disk: &str) -> MergeOutcome {
             disk: disk.into(),
         }],
     };
+    // 含裸 `\r`（非 `\r\n`）时 `similar::TextDiff` 切行边界与 `split_inclusive('\n')` 不一致，退回保守冲突避免丢行。
+    let has_bare_cr = {
+        let b = before.as_bytes();
+        b.iter()
+            .enumerate()
+            .any(|(i, &c)| c == b'\r' && b.get(i + 1) != Some(&b'\n'))
+    };
+    if has_bare_cr {
+        return fallback();
+    }
     let (Some(a_edits), Some(b_edits)) = (edits(before, local), edits(before, disk)) else {
         return fallback();
     };
     let lines = before.split_inclusive('\n').collect::<Vec<_>>();
+    let ends_with_nl = |s: &str| s.is_empty() || s.ends_with('\n');
     let ensure_nl = |s: &str| {
-        if s.is_empty() || s.ends_with('\n') {
+        if ends_with_nl(s) {
             s.to_owned()
         } else {
             format!("{s}\n")
@@ -144,11 +155,15 @@ pub fn merge_detailed(before: &str, local: &str, disk: &str) -> MergeOutcome {
                     ib += 1;
                     continue;
                 }
-                // 判断两段编辑是否严格分离（空插入点相同也视为冲突）。
+                // 判断两段编辑是否严格分离（空插入点相同，或相邻前段去掉尾换行导致粘连，均视为冲突）。
                 let a_before_b = ea.range.end < eb.range.start
-                    || (ea.range.end == eb.range.start && ea.range.start < eb.range.start);
+                    || (ea.range.end == eb.range.start
+                        && ea.range.start < eb.range.start
+                        && ends_with_nl(&ea.lines));
                 let b_before_a = eb.range.end < ea.range.start
-                    || (eb.range.end == ea.range.start && eb.range.start < ea.range.start);
+                    || (eb.range.end == ea.range.start
+                        && eb.range.start < ea.range.start
+                        && ends_with_nl(&eb.lines));
                 if a_before_b {
                     if ea.range.end > lines.len() || ea.range.start < cursor {
                         return fallback();
@@ -392,5 +407,17 @@ mod tests {
         let filtered = visible(&paths, &open, "Y");
         assert_eq!(filtered.len(), 3);
         assert_eq!(filtered[2].path, Path::new("a/b/y"));
+    }
+
+    /// 回归：一侧去掉尾换行同时另一侧在 EOF 追加行时必须触发冲突，禁止静默粘连；含裸 `\r` 保守走冲突。
+    #[test]
+    fn merge_detailed_flags_eof_newline_glue_and_bare_cr() {
+        let res = merge_detailed("a\n", "a", "a\nb\n");
+        assert!(!res.conflicts.is_empty());
+        assert!(unresolved(&res.text));
+
+        let cr = merge_detailed("a\rb\nc\nd\n", "a\rb\nx\nd\n", "a\rb\nc\ny\n");
+        assert!(!cr.conflicts.is_empty());
+        assert!(unresolved(&cr.text));
     }
 }

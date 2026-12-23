@@ -178,21 +178,34 @@ impl WorkspacePreview {
                 );
             }
             desk.selected = Some(id.to_owned());
+            let mut restored_focus = None;
             if let Some(buf) = desk.draft_buffers.remove(id) {
+                restored_focus = Some(if buf.mode == EditorMode::Script || buf.yaml {
+                    buf.raw.read(cx).focus_handle(cx)
+                } else {
+                    buf.body.read(cx).focus_handle(cx)
+                });
                 desk.editor = Some(buf);
                 desk.schedule_split_preview(cx);
+            } else {
+                desk.body_scroll.set_offset(point(px(0.), px(0.)));
             }
             desk.unfold_ancestors(id, cx);
             desk.warm_selected(cx.theme().is_dark());
             if let Some(pos) = desk.doc_row_index(id) {
                 desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
             }
-            desk.owner_req_dir(&target)
+            (desk.owner_req_dir(&target), restored_focus)
         };
-        if let Some((rid, rdir)) = req_prefetch {
+        self.ensure_selected_assets(window, cx);
+        if let Some((rid, rdir)) = req_prefetch.0 {
             self.ensure_req_artifacts(rid, rdir, window, cx);
         }
-        window.focus(&self.focus, cx);
+        if let Some(fh) = req_prefetch.1 {
+            fh.focus(window, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -225,7 +238,7 @@ impl WorkspacePreview {
             "enter"
                 if desk
                     .page()
-                    .is_some_and(|p| p.document.kind != Kind::Project) =>
+                    .is_some_and(|p| p.document.write_policy.is_writable()) =>
             {
                 return self.start_editor(None, window, cx);
             }
@@ -244,7 +257,7 @@ impl WorkspacePreview {
             .small()
             .primary()
             .label("新建")
-            .disabled(self.busy() || self.editing() || desk.frozen.is_some())
+            .disabled(self.busy() || self.has_active_doc_editor() || desk.frozen.is_some())
             .child(shell::icon("chevron-down"))
             .dropdown_menu(move |mut menu, _, _| {
                 for kind in [Kind::Requirement, Kind::Knowledge] {
@@ -511,7 +524,7 @@ impl WorkspacePreview {
                     Input::new(&desk.search)
                         .small()
                         .cleanable(true)
-                        .disabled(self.editing())
+                        .disabled(self.has_active_doc_editor())
                         .prefix(shell::icon("search")),
                 ),
             )
@@ -765,8 +778,12 @@ impl WorkspacePreview {
                                                 })),
                                         );
                                     }
-                                    if view.editing() || searching {
-                                        row = row.opacity(if view.editing() { 0.6 } else { 0.9 });
+                                    if view.has_active_doc_editor() || searching {
+                                        row = row.opacity(if view.has_active_doc_editor() {
+                                            0.6
+                                        } else {
+                                            0.9
+                                        });
                                     } else {
                                         row = row.on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(desk) = &mut view.desk {
@@ -843,11 +860,19 @@ impl WorkspacePreview {
                                                         .max_w(px(58.))
                                                         .truncate()
                                                         .px_1()
-                                                        .h((crate::themes::type_scale(cx).micro + px(6.)).max(px(16.)))
-                                                        .line_height((crate::themes::type_scale(cx).micro + px(6.)).max(px(16.)))
+                                                        .h((crate::themes::type_scale(cx).micro
+                                                            + px(6.))
+                                                        .max(px(16.)))
+                                                        .line_height(
+                                                            (crate::themes::type_scale(cx).micro
+                                                                + px(6.))
+                                                            .max(px(16.)),
+                                                        )
                                                         .rounded(px(4.))
                                                         .bg(cx.theme().primary.opacity(0.11))
-                                                        .text_size(crate::themes::type_scale(cx).micro)
+                                                        .text_size(
+                                                            crate::themes::type_scale(cx).micro,
+                                                        )
                                                         .text_color(cx.theme().primary)
                                                         .child(tag.clone())
                                                 },
@@ -1020,7 +1045,6 @@ impl WorkspacePreview {
                 let t = cx.theme();
                 let vault_recheck = desk.opened.vault.clone();
                 let before_for_diff = editor.before.clone();
-                let local_for_diff = editor.local(desk, cx).unwrap_or_default();
                 h_flex()
                     .w_full()
                     .px_3()
@@ -1045,7 +1069,7 @@ impl WorkspacePreview {
                     )
                     .when_some(before_for_diff, |bar, orig| {
                         let v_diff = vault_recheck.clone();
-                        let l_diff = local_for_diff.clone();
+                        let expected_ws = v_diff.workspace();
                         bar.child(
                             Button::new("banner-smart-merge")
                                 .xsmall()
@@ -1053,13 +1077,57 @@ impl WorkspacePreview {
                                 .label("智能三方合并")
                                 .disabled(busy)
                                 .on_click(cx.listener(move |v, _, w, cx| {
-                                    let disk = v_diff.read_original(&orig.path).ok();
-                                    let conflict = Conflict {
-                                        opened: orig.raw.clone(),
-                                        local: l_diff.clone().into(),
-                                        disk,
+                                    let (local_text, warn_msg, draft_key) = match v
+                                        .desk
+                                        .as_ref()
+                                        .and_then(|d| d.editor.as_ref().map(|e| (d, e)))
+                                    {
+                                        Some((d, e)) => match e.local(d, cx) {
+                                            Ok(txt) => (txt, None, e.draft_key.clone()),
+                                            Err(err) => (
+                                                e.raw.read(cx).value().to_string(),
+                                                Some(err),
+                                                e.draft_key.clone(),
+                                            ),
+                                        },
+                                        None => return,
                                     };
-                                    v.show_conflict_resolver(conflict, w, cx);
+                                    if let Some(msg) = warn_msg {
+                                        v.error = Some(format!(
+                                            "局部语法未通过校验，已改用原始缓冲比对 · {msg}"
+                                        ));
+                                    }
+                                    let v_bg = v_diff.clone();
+                                    let p_bg = orig.path.clone();
+                                    let opened_raw = orig.raw.clone();
+                                    let task = cx.background_spawn(async move {
+                                        v_bg.read_original(&p_bg).ok()
+                                    });
+                                    cx.spawn_in(w, async move |owner, cx| {
+                                        let disk = task.await;
+                                        let _ = cx.update(|w, cx| {
+                                            let _ = owner.update(cx, |v, cx| {
+                                                if v.workspace_key() != Some(expected_ws) {
+                                                    return;
+                                                }
+                                                if !v
+                                                    .desk
+                                                    .as_ref()
+                                                    .and_then(|d| d.editor.as_ref())
+                                                    .is_some_and(|e| e.draft_key == draft_key)
+                                                {
+                                                    return;
+                                                }
+                                                let conflict = Conflict {
+                                                    opened: opened_raw,
+                                                    local: local_text.into(),
+                                                    disk,
+                                                };
+                                                v.show_conflict_resolver(conflict, w, cx);
+                                            });
+                                        });
+                                    })
+                                    .detach();
                                 })),
                         )
                     })
@@ -1123,6 +1191,17 @@ impl WorkspacePreview {
             pop
         });
 
+        let owner_split_callout = cx.weak_entity();
+        let split_callout_cb: CalloutToggleHandler = Rc::new(move |key, _, cx| {
+            let _ = owner_split_callout.update(cx, |v, cx| {
+                if let Some(d) = &mut v.desk {
+                    if !d.toggled_callouts.remove(&key) {
+                        d.toggled_callouts.insert(key);
+                    }
+                    cx.notify();
+                }
+            });
+        });
         let preview_blocks = editor
             .split_preview_doc
             .as_ref()
@@ -1134,9 +1213,16 @@ impl WorkspacePreview {
                     link_preview: Some(&preview_res),
                     image_resolver: img_res.as_ref(),
                     toggled_callouts: Some(&desk.toggled_callouts),
+                    on_toggle_callout: Some(&split_callout_cb),
+                    highlight_slug: desk.highlight_slug.as_deref(),
                     ..MarkdownRenderHooks::default()
                 };
-                render_compiled_blocks("md-split-preview", compiled, &hooks, cx)
+                render_compiled_blocks(
+                    &format!("md-split-{}", editor.draft_key),
+                    compiled,
+                    &hooks,
+                    cx,
+                )
             })
             .unwrap_or_default();
 
@@ -1146,18 +1232,6 @@ impl WorkspacePreview {
                     .child(shell::title(heading))
                     .when(!new && !is_script, |bar| {
                         bar.child(self.view_mode_segment(active_mode, true, None, cx))
-                    })
-                    .when(!new && !is_script, |bar| {
-                        bar.child(
-                            Button::new("raw-toggle")
-                                .xsmall()
-                                .ghost()
-                                .label(if editor.yaml { "表单" } else { "YAML" })
-                                .disabled(busy)
-                                .on_click(
-                                    cx.listener(|view, _, w, cx| view.change_markup(false, w, cx)),
-                                ),
-                        )
                     })
                     .child(
                         Button::new("discard")
@@ -1361,20 +1435,87 @@ impl WorkspacePreview {
                                         .h_full()
                                         .gap_1()
                                         .child(
-                                            div().flex_1().min_h_0().w_full().child(
-                                                CodeEditor::new(&editor.body)
-                                                    .h(relative(1.))
-                                                    .disabled(busy)
-                                                    .on_paste(move |item, w, cx| {
-                                                        owner_paste_body
-                                                            .update(cx, |v, cx| {
-                                                                v.handle_editor_paste(
-                                                                    item, false, w, cx,
-                                                                )
-                                                            })
-                                                            .unwrap_or(false)
-                                                    }),
-                                            ),
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .capture_key_down(cx.listener(
+                                                    |v, ev: &KeyDownEvent, w, cx| {
+                                                        let (action, picked) = {
+                                                            let Some(desk) = &mut v.desk else {
+                                                                return;
+                                                            };
+                                                            let Some(ed) = &mut desk.editor else {
+                                                                return;
+                                                            };
+                                                            let Some(sug) = &mut ed.wiki_suggest
+                                                            else {
+                                                                return;
+                                                            };
+                                                            if sug.items.is_empty() {
+                                                                return;
+                                                            }
+                                                            match ev.keystroke.key.as_str() {
+                                                                "up" => {
+                                                                    sug.selected =
+                                                                        if sug.selected == 0 {
+                                                                            sug.items.len() - 1
+                                                                        } else {
+                                                                            sug.selected - 1
+                                                                        };
+                                                                    (1u8, None)
+                                                                }
+                                                                "down" => {
+                                                                    sug.selected = (sug.selected
+                                                                        + 1)
+                                                                        % sug.items.len();
+                                                                    (1u8, None)
+                                                                }
+                                                                "enter" | "tab" => {
+                                                                    let item = sug
+                                                                        .items
+                                                                        .get(sug.selected)
+                                                                        .cloned();
+                                                                    (2u8, item)
+                                                                }
+                                                                "escape" => {
+                                                                    ed.wiki_suggest = None;
+                                                                    (1u8, None)
+                                                                }
+                                                                _ => (0u8, None),
+                                                            }
+                                                        };
+                                                        match action {
+                                                            1 => {
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }
+                                                            2 => {
+                                                                if let Some(item) = picked {
+                                                                    cx.stop_propagation();
+                                                                    v.apply_wiki_completion(
+                                                                        &item, w, cx,
+                                                                    );
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    },
+                                                ))
+                                                .child(
+                                                    CodeEditor::new(&editor.body)
+                                                        .h(relative(1.))
+                                                        .disabled(busy)
+                                                        .on_paste(move |item, w, cx| {
+                                                            owner_paste_body
+                                                                .update(cx, |v, cx| {
+                                                                    v.handle_editor_paste(
+                                                                        item, false, w, cx,
+                                                                    )
+                                                                })
+                                                                .unwrap_or(false)
+                                                        }),
+                                                ),
                                         )
                                         .when_some(suggest_overlay, |col, pop| col.child(pop)),
                                 )
@@ -1417,12 +1558,16 @@ impl WorkspacePreview {
         let is_script = !page.document.format.is_markdown();
         let writable = page.document.write_policy.is_writable();
         let ro_reason = (!writable).then(|| page.document.write_policy.reason_text().to_owned());
-        let disk_path = desk.opened.vault.disk_path(page);
+        let disk_path_cached = desk.selected_disk_path.clone();
+        let disk_path = disk_path_cached
+            .clone()
+            .unwrap_or_else(|| page.path.clone());
         let name = if is_project {
             disk_path.display().to_string()
         } else {
             page.path.display().to_string()
         };
+        let has_stashed_draft = desk.draft_buffers.contains_key(&page.document.key.id);
         let breadcrumb = strip_project_prefix(&page.path)
             .unwrap_or(&page.path)
             .display()
@@ -1437,6 +1582,7 @@ impl WorkspacePreview {
         let vault_menu = desk.opened.vault.clone();
         let req_menu = req_ctx.clone();
         let page_title_menu = page.document.title.clone();
+        let page_kind_menu = page.document.kind;
         let raw_menu = raw.clone();
         let name_menu = name.clone();
         let assigned_repos: Vec<String> = page
@@ -1450,7 +1596,10 @@ impl WorkspacePreview {
             })
             .map(|p| p.repositories.iter().map(|a| a.repo.clone()).collect())
             .unwrap_or_default();
-        let parent_for_open = disk_path.parent().map(Path::to_path_buf);
+        let parent_for_open = disk_path_cached
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
 
         let more_btn = Button::new("doc-reader-more")
             .xsmall()
@@ -1458,7 +1607,7 @@ impl WorkspacePreview {
             .icon(shell::icon("more-horizontal").size(px(14.)))
             .tooltip("更多文档操作")
             .dropdown_menu(move |mut menu, _, _| {
-                if writable {
+                if writable && !is_project && matches!(page_kind_menu, Kind::Requirement) {
                     let o_prom = owner_menu.clone();
                     menu = menu.item(PopupMenuItem::new("沉淀为知识文档").on_click(
                         move |_, w, cx| {
@@ -1570,6 +1719,59 @@ impl WorkspacePreview {
                 menu
             });
 
+        let draft_notice_bar = has_stashed_draft.then(|| {
+            let t = cx.theme();
+            let doc_id_resume = page.document.key.id.clone();
+            let doc_id_drop = page.document.key.id.clone();
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(t.primary.opacity(0.35))
+                .bg(t.primary.opacity(0.08))
+                .child(
+                    shell::icon("file-pen-line")
+                        .size(px(12.))
+                        .text_color(t.primary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(t.foreground)
+                        .child("此文档有未保存的本地草稿（磁盘原文未被覆盖）。"),
+                )
+                .child(
+                    Button::new("resume-doc-draft")
+                        .xsmall()
+                        .primary()
+                        .label("继续编辑")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.resume_stashed_draft(&doc_id_resume, w, cx);
+                        })),
+                )
+                .child(
+                    Button::new("drop-doc-draft")
+                        .xsmall()
+                        .ghost()
+                        .label("放弃草稿")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(d) = &mut v.desk {
+                                d.draft_buffers.remove(&doc_id_drop);
+                                if d.draft_buffers.is_empty() && d.editor.is_none() {
+                                    d.autosave_task = None;
+                                    d.autosave_status = None;
+                                }
+                            }
+                            v.sync_drafts_to_disk_quiet(cx);
+                            cx.notify();
+                        })),
+                )
+        });
         let bar = shell::toolbar(cx)
             .child(
                 shell::tool("doc-nav-back", "arrow-left", "后退")
@@ -1816,15 +2018,17 @@ impl WorkspacePreview {
                             .collect(),
                     )
                 });
-            return panel.child(bar).child(props_summary).child(
-                div().flex_1().min_h_0().p_4().child(render_script_viewer(
+            return panel
+                .child(bar)
+                .when_some(draft_notice_bar, |p, b| p.child(b))
+                .child(props_summary)
+                .child(div().flex_1().min_h_0().p_4().child(render_script_viewer(
                     page,
                     &disk_path,
                     lines,
                     &desk.script_scroll,
                     cx,
-                )),
-            );
+                )));
         }
 
         let cache_key = (
@@ -1883,17 +2087,21 @@ impl WorkspacePreview {
             &hooks,
             cx,
         );
-        panel.child(bar).child(props_summary).child(
-            v_flex()
-                .id(SharedString::from(format!("body-{}", page.document.key.id)))
-                .track_scroll(&desk.body_scroll)
-                .flex_1()
-                .min_h_0()
-                .p_5()
-                .gap_1p5()
-                .overflow_y_scroll()
-                .children(blocks),
-        )
+        panel
+            .child(bar)
+            .when_some(draft_notice_bar, |p, b| p.child(b))
+            .child(props_summary)
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("body-{}", page.document.key.id)))
+                    .track_scroll(&desk.body_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .p_5()
+                    .gap_1p5()
+                    .overflow_y_scroll()
+                    .children(blocks),
+            )
     }
 
     /// 三栏保持独立滚动，窄屏沿用共享停靠规则。
@@ -2052,10 +2260,14 @@ impl WorkspacePreview {
                                         )
                                     });
                                     let win_handle = w.window_handle();
+                                    let expected_ws_attach = v_save.workspace();
                                     cx.spawn(async move |cx| {
                                         let res = task.await;
                                         let _ = win_handle.update(cx, |_, w, cx| {
                                             let _ = o_bg.update(cx, |v, cx| {
+                                                if v.workspace_key() != Some(expected_ws_attach) {
+                                                    return;
+                                                }
                                                 match res {
                                                     Ok((_, saved)) => {
                                                         v.error = None;

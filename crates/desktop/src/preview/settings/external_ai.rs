@@ -510,18 +510,24 @@ impl WorkspacePreview {
                             let vault =
                                 db.bind_existing_vault(&prof.workspace, path, layout_seed)?;
                             let doc_text = db.read_documents_settings_text(key).ok();
+                            let stats = vault.index_stats();
                             Ok::<_, io::Error>((
                                 vault.root().to_path_buf(),
                                 vault.layout().clone(),
                                 doc_text,
+                                stats,
                             ))
                         });
                         cx.spawn_in(w, async move |owner, cx| {
                             let res = task.await;
                             let _ = cx.update(|w, cx| {
                                 let _ = owner.update(cx, |v, cx| {
+                                    if v.workspace_key() != Some(key) {
+                                        return;
+                                    }
                                     match res {
-                                        Ok((bound_path, layout, doc_text)) => {
+                                        Ok((bound_path, layout, doc_text, stats)) => {
+                                            let doc_count = stats.doc_count;
                                             v.board = None;
                                             v.desk = None;
                                             let path_str = bound_path.display().to_string();
@@ -531,6 +537,7 @@ impl WorkspacePreview {
                                                     root: Some(path_str.clone()),
                                                     layout,
                                                 };
+                                                page.doc_index_stats = Some(stats);
                                                 page.inputs.sync_docs(&page.docs, w, cx);
                                                 if let Some(raw) = doc_text {
                                                     page.documents_editor.update(cx, |s, cx| {
@@ -542,6 +549,12 @@ impl WorkspacePreview {
                                                     false,
                                                 ));
                                             }
+                                            v.runtime.publish(
+                                                runtime::DomainEvent::DocVaultUpdated {
+                                                    doc_count,
+                                                    req_count: 0,
+                                                },
+                                            );
                                             v.receipt = Some(format!("已绑定文档库 · {display}"));
                                         }
                                         Err(e) => {
@@ -623,7 +636,7 @@ impl WorkspacePreview {
                             });
                             Self::sync_editors_from_models(page, w, cx);
                             page.notice = Some((
-                                format!("已加入额外目录「{label}」（{rel_or_abs}），请点击「保存文档设置」生效。"),
+                                format!("已加入额外目录「{label}」（{rel_or_abs}），请点击「保存文档库设置」生效。"),
                                 false,
                             ));
                         }

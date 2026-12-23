@@ -608,3 +608,87 @@ fn quick_fix_previews_preserve_frontmatter_and_fences() -> Result<(), String> {
     assert!(fixed_link.contains("```\n# 代码注释\n[[旧目标]]\n```"));
     Ok(())
 }
+
+/// 回归：高版本 `schema_version`、兼容别名受管字段、`set_custom` 写 `title`/`tags`、
+/// Callout 首段富文本保留、双链标题 slug 一致性及围栏/GFM `\|` 替换边界。
+#[test]
+fn review_regressions_schema_callout_slug_and_quick_fix() -> Result<(), String> {
+    let key = WorkspaceKey::fresh();
+    let layout = Layout::default();
+    let path = Path::new("知识/reg.md");
+
+    // 1. compat 分支与 patch_frontmatter 均拒绝 schema_version != 1
+    let v2 = "---\nschema_version: 2\ntitle: \"未来格式\"\n---\n# 未来格式\n";
+    assert!(Document::parse(key, &layout, path, v2).is_err());
+    assert!(Document::patch_frontmatter(v2, &layout, &FrontmatterPatch::default()).is_err());
+
+    // 2. compat 受管别名与 title/tags/alias 禁止经 set_custom 绕过
+    let base = "---\ntitle: \"普通笔记\"\n---\n# 普通笔记\n";
+    for forbidden in [
+        "status",
+        "需求状态",
+        "需求简称",
+        "需求编号",
+        "title",
+        "tags",
+        "alias",
+    ] {
+        assert!(
+            Document::patch_frontmatter(
+                base,
+                &layout,
+                &FrontmatterPatch {
+                    set_custom: [(forbidden.into(), serde_json::json!("x"))].into(),
+                    ..FrontmatterPatch::default()
+                }
+            )
+            .is_err(),
+            "should block {forbidden}"
+        );
+    }
+    // 无 YAML 原文新增未闭合 frontmatter 必须报错
+    assert!(Document::check_edit("# 纯笔记\n", "---\nstate: done\n", &layout).is_err());
+
+    // 3. Callout 首段保留加粗、行内代码、超链与双链
+    let callout_md =
+        "> [!warning]- 注意\n> 查看 **重点**、`code`、[链接](a.md) 与 [[DOC-1|文档一]]。\n";
+    let ast = super::markdown_ast::parse_markdown_doc(callout_md, 0);
+    let Some(super::markdown_ast::MarkdownBlock::Callout { blocks, .. }) = ast.blocks.first()
+    else {
+        panic!("expected callout");
+    };
+    let Some(super::markdown_ast::MarkdownBlock::Paragraph { inline, .. }) = blocks.first() else {
+        panic!("expected paragraph inside callout");
+    };
+    assert!(inline.spans.iter().any(|(_, s)| s.bold));
+    assert!(inline.spans.iter().any(|(_, s)| s.code));
+    assert_eq!(inline.links.len(), 2);
+
+    // 4. 含双链标题在 structure 与 markdown_ast 之间 slug 完全一致
+    let h_md = "# 参考 [[DOC-1|文档一]]\n\n> ## 引用标题\n";
+    let parsed_s = super::structure::extract_structure(h_md, 0, path, key, None, false)?;
+    let parsed_a = super::markdown_ast::parse_markdown_doc(h_md, 0);
+    assert_eq!(parsed_s.outline.len(), 2);
+    for h in &parsed_s.outline {
+        assert!(
+            parsed_a.heading_blocks.contains_key(&h.slug),
+            "missing slug {} in {:?}",
+            h.slug,
+            parsed_a.heading_blocks
+        );
+    }
+
+    // 5. GFM 表格转义管道 `\|` 与嵌套围栏代码保护
+    let table_fix = preview_quick_fix(
+        "````md\n```\n[[OLD]]\n```\n# 嵌套标题\n````\n\n| 列 |\n| --- |\n| [[OLD\\|别名]] |\n",
+        &layout,
+        "示例",
+        &QuickFixKind::ReplaceWikiTarget {
+            from: "OLD".into(),
+            to: "NEW".into(),
+        },
+    )?;
+    assert!(table_fix.contains("```\n[[OLD]]\n```"));
+    assert!(table_fix.contains("[[NEW\\|别名]]"));
+    Ok(())
+}

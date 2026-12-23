@@ -128,14 +128,24 @@ fn assemble_resolved_merge(
 
 impl WorkspacePreview {
     /// 先完成全部解析再切换，错误 YAML 留在原编辑器内。智能三方合并仅载入建议不写盘。
-    pub(super) fn change_markup(&mut self, combine: bool, w: &mut Window, cx: &mut Context<Self>) {
+    /// 返回是否成功切换。
+    pub(super) fn change_markup(
+        &mut self,
+        combine: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.busy() {
-            return;
+            return false;
         }
-        let Some(desk) = &mut self.desk else { return };
-        let Some(editor) = &desk.editor else { return };
+        let Some(desk) = &mut self.desk else {
+            return false;
+        };
+        let Some(editor) = &desk.editor else {
+            return false;
+        };
         let Some(original) = editor.before.as_ref() else {
-            return;
+            return false;
         };
         let vault = &desk.opened.vault;
         let prepare = || -> Result<_, String> {
@@ -169,11 +179,11 @@ impl WorkspacePreview {
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
-                return;
+                return false;
             }
         };
         let Some(editor) = &mut desk.editor else {
-            return;
+            return false;
         };
         if combine {
             editor.before = Some(Arc::new(page));
@@ -208,6 +218,7 @@ impl WorkspacePreview {
         desk.schedule_split_preview(cx);
         desk.schedule_autosave(cx);
         cx.notify();
+        true
     }
 
     /// 块级冲突裁决器：按重叠块逐项选择「采纳本地 / 采纳磁盘 / 保留两者」，并保留原始三版兜底入口。
@@ -468,6 +479,11 @@ impl WorkspacePreview {
             cx.notify();
             return;
         };
+        if disk_page.document.key != orig.document.key {
+            self.error = Some("磁盘文档身份已变化，已保留本地编辑".into());
+            cx.notify();
+            return;
+        }
         let stamp = vault.check_file_stamp(&disk_page.path).ok();
         let parsed_resolved = Page::parse(
             vault.workspace(),

@@ -30,20 +30,63 @@ impl WorkspacePreview {
             InputState::new(w, cx).placeholder("输入关键词跳转文档，@ 跳当前大纲，# 按标签筛选…")
         });
         let library = desk.opened.shelf.library.clone();
-        let recent = desk.back_stack.clone();
+        // 去重最近访问栈，保留最近顺序。
+        let mut recent_seen = BTreeSet::new();
+        let mut recent = Vec::new();
+        for rid in desk.back_stack.iter().rev() {
+            if recent_seen.insert(rid.clone()) {
+                recent.push(rid.clone());
+            }
+        }
         let active_outline = desk
             .page()
             .map(|p| p.document.outline.clone())
             .unwrap_or_default();
+        let selected_idx = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let last_rows: std::rc::Rc<std::cell::RefCell<Vec<SwitcherTarget>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let owner = cx.weak_entity();
-        input.read(cx).focus_handle(cx).focus(w, cx);
         let sub_in = input.clone();
-        let _keep_alive = cx.subscribe(&sub_in, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let sel_sub = selected_idx.clone();
+        let rows_sub = last_rows.clone();
+        let o_enter = owner.clone();
+        let _keep_alive =
+            cx.subscribe_in(
+                &sub_in,
+                w,
+                move |_, _, event: &InputEvent, w, cx| match event {
+                    InputEvent::Change => {
+                        sel_sub.set(0);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let targets = rows_sub.borrow();
+                        let target = targets
+                            .get(sel_sub.get())
+                            .or_else(|| targets.first())
+                            .cloned();
+                        drop(targets);
+                        if let Some(target) = target {
+                            w.close_dialog(cx);
+                            let _ = o_enter.update(cx, |v, cx| match target {
+                                SwitcherTarget::Doc(id) => v.select_page(&id, w, cx),
+                                SwitcherTarget::Heading(slug) => {
+                                    let dark = cx.theme().is_dark();
+                                    if let Some(d) = &mut v.desk {
+                                        d.scroll_to_heading(&slug, dark);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                },
+            );
         let sub_holder = std::rc::Rc::new(_keep_alive);
+        let focus_after = input.clone();
+        let sel_render = selected_idx.clone();
+        let rows_render = last_rows.clone();
         w.open_dialog(cx, move |dialog, _, cx| {
             let _keep = &sub_holder;
             let raw_q = input.read(cx).value().to_string();
@@ -78,7 +121,7 @@ impl WorkspacePreview {
                     }
                 }
             } else if q.is_empty() {
-                for rid in recent.iter().rev() {
+                for rid in &recent {
                     if let Some(pg) = library.pages.get(rid) {
                         rows.push(SwitcherRow {
                             target: SwitcherTarget::Doc(pg.document.key.id.clone()),
@@ -89,7 +132,7 @@ impl WorkspacePreview {
                     }
                 }
                 for pg in library.pages.values().take(40) {
-                    if recent.contains(&pg.document.key.id) {
+                    if recent_seen.contains(&pg.document.key.id) {
                         continue;
                     }
                     rows.push(SwitcherRow {
@@ -153,6 +196,13 @@ impl WorkspacePreview {
                 rows = scored.into_iter().take(40).map(|(_, r)| r).collect();
             }
             rows.truncate(40);
+            *rows_render.borrow_mut() = rows.iter().map(|r| r.target.clone()).collect();
+            let cur_sel = if rows.is_empty() {
+                0
+            } else {
+                sel_render.get().min(rows.len() - 1)
+            };
+            sel_render.set(cur_sel);
             let t = cx.theme();
             let mut list = v_flex()
                 .id("doc-switcher-list")
@@ -173,6 +223,7 @@ impl WorkspacePreview {
                 for (idx, row) in rows.into_iter().enumerate() {
                     let o_click = owner.clone();
                     let target = row.target.clone();
+                    let is_active = idx == cur_sel;
                     list = list.child(
                         h_flex()
                             .id(("doc-sw-row", idx))
@@ -182,6 +233,7 @@ impl WorkspacePreview {
                             .gap_2()
                             .rounded(px(5.))
                             .cursor_pointer()
+                            .when(is_active, |s| s.bg(t.primary.opacity(0.14)))
                             .hover(|s| s.bg(t.muted))
                             .on_click(move |_, w, cx| {
                                 w.close_dialog(cx);
@@ -226,9 +278,34 @@ impl WorkspacePreview {
                     );
                 }
             }
+            let sel_key = sel_render.clone();
+            let rows_key = rows_render.clone();
             dialog.w(px(580.)).title("快速切换文档").child(
                 v_flex()
                     .gap_2()
+                    .on_key_down(move |ev, w, cx| {
+                        let len = rows_key.borrow().len();
+                        if len == 0 {
+                            return;
+                        }
+                        match ev.keystroke.key.as_str() {
+                            "down" => {
+                                sel_key.set((sel_key.get() + 1) % len);
+                                cx.stop_propagation();
+                                cx.refresh_windows();
+                            }
+                            "up" => {
+                                sel_key.set((sel_key.get() + len - 1) % len);
+                                cx.stop_propagation();
+                                cx.refresh_windows();
+                            }
+                            "escape" => {
+                                w.close_dialog(cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    })
                     .child(
                         Input::new(&input)
                             .small()
@@ -237,6 +314,10 @@ impl WorkspacePreview {
                     )
                     .child(list),
             )
+        });
+        // 在 `open_dialog` 之后下一帧聚焦输入框，避免焦点被对话框外层吞掉或 Esc 失焦。
+        w.on_next_frame(move |w, cx| {
+            focus_after.read(cx).focus_handle(cx).focus(w, cx);
         });
     }
 }
