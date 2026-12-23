@@ -30,12 +30,16 @@ impl WorkspacePreview {
                     let color = git_tab_group_color(&req_id, cx);
                     let grp_key = shell::stable_key(&req_id);
                     let collapsed = p.collapsed_tab_groups.contains(&req_id);
-                    let contains_active = members
-                        .iter()
-                        .any(|&idx| p.tabs.get(idx) == Some(&p.query.checkout));
-                    let has_inactive_member = members
-                        .iter()
-                        .any(|&idx| p.tabs.get(idx) != Some(&p.query.checkout));
+                    let contains_active = members.iter().any(|&idx| {
+                        p.tabs
+                            .get(idx)
+                            .is_some_and(|co| Self::same_checkout(co, &p.query.checkout))
+                    });
+                    let has_inactive_member = members.iter().any(|&idx| {
+                        p.tabs
+                            .get(idx)
+                            .is_some_and(|co| !Self::same_checkout(co, &p.query.checkout))
+                    });
                     let group_label = short_req_group_label(&req_id, &title);
                     let member_count = members.len();
                     let header_tip = if title.trim().is_empty() {
@@ -96,7 +100,9 @@ impl WorkspacePreview {
                                 .flex_shrink_0()
                                 .px(px(4.))
                                 .h((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
-                                .line_height((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
+                                .line_height(
+                                    (crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)),
+                                )
                                 .rounded_full()
                                 .bg(color.opacity(if dark { 0.26 } else { 0.18 }))
                                 .text_size(crate::themes::type_scale(cx).micro)
@@ -197,7 +203,7 @@ impl WorkspacePreview {
                                 co.relative_path.display(),
                                 co.git_dir.display()
                             ));
-                            let active = co == &p.query.checkout;
+                            let active = Self::same_checkout(co, &p.query.checkout);
                             let path = self.repo_full_display(co.relative_path.as_path());
                             let label = self.repo_short_name(co.relative_path.as_path());
                             let tip = if title.trim().is_empty() {
@@ -205,11 +211,13 @@ impl WorkspacePreview {
                             } else {
                                 format!("{req_id} · {title}\n{path}")
                             };
-                            let query = p
-                                .inactive
-                                .iter()
-                                .find(|t| &t.query.checkout == co)
-                                .map(|t| t.query.clone());
+                            let query = (!active).then(|| {
+                                p.inactive
+                                    .iter()
+                                    .find(|t| Self::same_checkout(&t.query.checkout, co))
+                                    .map(|t| t.query.clone())
+                                    .unwrap_or_else(|| self.query_for_checkout(co.clone()))
+                            });
                             let closed = co.clone();
                             let closed_mid = co.clone();
                             members_row = members_row.child(
@@ -310,7 +318,7 @@ impl WorkspacePreview {
                         co.relative_path.display(),
                         co.git_dir.display()
                     ));
-                    let active = co == &p.query.checkout;
+                    let active = Self::same_checkout(co, &p.query.checkout);
                     let path = self.repo_full_display(co.relative_path.as_path());
                     let label = self.repo_short_name(co.relative_path.as_path());
                     let tip = match self.checkout_req_group(p, co) {
@@ -320,11 +328,13 @@ impl WorkspacePreview {
                         Some((req_id, _)) => format!("{req_id}\n{path}"),
                         None => path,
                     };
-                    let query = p
-                        .inactive
-                        .iter()
-                        .find(|t| &t.query.checkout == co)
-                        .map(|t| t.query.clone());
+                    let query = (!active).then(|| {
+                        p.inactive
+                            .iter()
+                            .find(|t| Self::same_checkout(&t.query.checkout, co))
+                            .map(|t| t.query.clone())
+                            .unwrap_or_else(|| self.query_for_checkout(co.clone()))
+                    });
                     let closed = co.clone();
                     let closed_mid = co.clone();
                     row = row.child(
@@ -393,8 +403,12 @@ impl WorkspacePreview {
                                 e.child(
                                     div()
                                         .px(px(4.))
-                                        .h((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
-                                        .line_height((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
+                                        .h((crate::themes::type_scale(cx).micro + px(5.))
+                                            .max(px(15.)))
+                                        .line_height(
+                                            (crate::themes::type_scale(cx).micro + px(5.))
+                                                .max(px(15.)),
+                                        )
                                         .rounded(px(4.))
                                         .bg(cx.theme().link.opacity(0.14))
                                         .text_size(crate::themes::type_scale(cx).micro)

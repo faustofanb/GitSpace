@@ -480,6 +480,7 @@ impl WorkspacePreview {
 
             let card_inner = h_flex()
                 .size_full()
+                .items_stretch()
                 .overflow_hidden()
                 .rounded(px(8.))
                 .border_1()
@@ -500,7 +501,13 @@ impl WorkspacePreview {
                     t.popover
                 })
                 .when(!job.enabled, |el| el.opacity(0.72))
-                .child(div().w(px(3.)).flex_shrink_0().h_full().bg(role_accent))
+                .child(
+                    v_flex()
+                        .py_2()
+                        .pl_1p5()
+                        .flex_shrink_0()
+                        .child(div().w(px(3.)).flex_1().rounded_full().bg(role_accent)),
+                )
                 .child(
                     v_flex()
                         .flex_1()

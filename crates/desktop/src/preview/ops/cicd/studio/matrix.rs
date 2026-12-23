@@ -373,30 +373,35 @@ impl WorkspacePreview {
 
         // 矩阵列头行（弹性等宽分布 + 阶段序号 + 阶段间流向箭标/栅栏标线）。
         let total_real_stages = stages.len();
-        let mut header_row = h_flex().w_full().items_stretch().child(
-            v_flex()
-                .w(px(ROW_HDR_W))
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .justify_center()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(t.border)
-                .bg(t.popover)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("服务泳道"),
-                )
-                .child(
-                    div()
-                        .text_size(ts.micro)
-                        .text_color(t.muted_foreground)
-                        .child(format!("{} 行 · 勾选启停整行", rows.len())),
-                ),
-        );
+        let mut header_row = h_flex()
+            .w_full()
+            .pl(px(1.))
+            .pr(px(9.))
+            .items_stretch()
+            .child(
+                v_flex()
+                    .w(px(ROW_HDR_W))
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.popover)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("服务泳道"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ts.micro)
+                            .text_color(t.muted_foreground)
+                            .child(format!("{} 行 · 勾选启停整行", rows.len())),
+                    ),
+            );
         for (ci, col) in display_cols.iter().enumerate() {
             let is_real_col = has_stages && col.id != "__unassigned";
             let is_barrier = barrier_flags.get(ci).copied().unwrap_or(false);
@@ -481,9 +486,6 @@ impl WorkspacePreview {
                     t.warning.opacity(0.06)
                 } else {
                     t.popover
-                })
-                .when(is_barrier, |el| {
-                    el.child(div().w_full().h(px(2.)).flex_shrink_0().bg(t.warning))
                 })
                 .when(is_real_col && !busy, |el| {
                     let d_sid = col_id_drop.clone();
@@ -740,117 +742,140 @@ impl WorkspacePreview {
             let row_label = row.label.clone();
             let is_wgt_row = row.is_wgt;
             let first_icon = row.jobs.first().map(job_icon_name).unwrap_or("layers");
+            let lane_accent = if row_en_cnt > 0 {
+                t.primary
+            } else {
+                t.border.opacity(0.5)
+            };
 
-            let row_hdr = v_flex()
+            let row_hdr = h_flex()
                 .w(px(ROW_HDR_W))
                 .flex_shrink_0()
-                .px_3()
-                .py_2p5()
-                .gap_1()
-                .justify_center()
+                .items_stretch()
                 .border_r_1()
                 .border_color(t.border.opacity(0.65))
                 .child(
-                    h_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .items_center()
+                    v_flex()
+                        .py_2()
+                        .pl_1p5()
+                        .flex_shrink_0()
+                        .child(div().w(px(3.)).flex_1().rounded_full().bg(lane_accent)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_2p5()
+                        .gap_1()
+                        .justify_center()
                         .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "matrix-row-chk-wrap-{row_key_id}"
-                                )))
-                                .flex_shrink_0()
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("一键启用或禁用本服务泳道全部节点").build(w, cx)
-                                })
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .items_center()
                                 .child(
-                                    Checkbox::new(SharedString::from(format!(
-                                        "matrix-row-chk-{row_key_id}"
-                                    )))
-                                    .checked(all_enabled)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |v, val: &bool, _, cx| {
-                                        let mut n = 0usize;
-                                        if let Some(o) = &mut v.ops
-                                            && let Some(p) = o.cicd.active_pipeline_mut()
-                                        {
-                                            if let Some(ref gk) = row_gk {
-                                                n = cicd_v2::set_group_enabled(
-                                                    &mut p.jobs,
-                                                    gk,
-                                                    *val,
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "matrix-row-chk-wrap-{row_key_id}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("一键启用或禁用本服务泳道全部节点")
+                                                .build(w, cx)
+                                        })
+                                        .child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "matrix-row-chk-{row_key_id}"
+                                            )))
+                                            .checked(all_enabled)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |v, val: &bool, _, cx| {
+                                                let mut n = 0usize;
+                                                if let Some(o) = &mut v.ops
+                                                    && let Some(p) = o.cicd.active_pipeline_mut()
+                                                {
+                                                    if let Some(ref gk) = row_gk {
+                                                        n = cicd_v2::set_group_enabled(
+                                                            &mut p.jobs,
+                                                            gk,
+                                                            *val,
+                                                        );
+                                                    } else {
+                                                        n = cicd_v2::set_job_enabled_smart(
+                                                            &mut p.jobs,
+                                                            &row_first_id,
+                                                            *val,
+                                                            false,
+                                                        )
+                                                        .len()
+                                                            + 1;
+                                                    }
+                                                }
+                                                v.persist_cicd_config_v2(
+                                                    &format!(
+                                                        "已{}服务「{}」({n} 节点)",
+                                                        if *val { "启用" } else { "禁用" },
+                                                        row_label
+                                                    ),
+                                                    cx,
                                                 );
-                                            } else {
-                                                n = cicd_v2::set_job_enabled_smart(
-                                                    &mut p.jobs,
-                                                    &row_first_id,
-                                                    *val,
-                                                    false,
-                                                )
-                                                .len()
-                                                    + 1;
-                                            }
-                                        }
-                                        v.persist_cicd_config_v2(
-                                            &format!(
-                                                "已{}服务「{}」({n} 节点)",
-                                                if *val { "启用" } else { "禁用" },
-                                                row_label
-                                            ),
-                                            cx,
-                                        );
-                                    })),
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    shell::icon(first_icon)
+                                        .size(px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(if row_en_cnt > 0 {
+                                            t.primary
+                                        } else {
+                                            t.muted_foreground
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(row.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ts.micro)
+                                        .font_family(t.mono_font_family.clone())
+                                        .font_features(shell::tabular_figures())
+                                        .text_color(t.muted_foreground)
+                                        .child(format!("{row_en_cnt}/{row_tot_cnt}")),
                                 ),
                         )
-                        .child(
-                            shell::icon(first_icon)
-                                .size(px(13.))
-                                .flex_shrink_0()
-                                .text_color(if row_en_cnt > 0 {
-                                    t.primary
-                                } else {
-                                    t.muted_foreground
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(row.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(ts.micro)
-                                .font_family(t.mono_font_family.clone())
-                                .font_features(shell::tabular_figures())
-                                .text_color(t.muted_foreground)
-                                .child(format!("{row_en_cnt}/{row_tot_cnt}")),
-                        ),
-                )
-                .when_some(row.source_hint.as_ref(), |v, hint| {
-                    let full_hint = hint.clone();
-                    v.child(
-                        h_flex().w_full().min_w_0().child(
-                            div()
-                                .id(SharedString::from(format!("matrix-row-src-{row_key_id}")))
-                                .max_w_full()
-                                .truncate()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(t.muted.opacity(0.45))
-                                .text_size(ts.micro)
-                                .font_family(t.mono_font_family.clone())
-                                .text_color(t.muted_foreground)
-                                .tooltip(move |w, cx| Tooltip::new(full_hint.clone()).build(w, cx))
-                                .child(hint.clone()),
-                        ),
-                    )
-                });
+                        .when_some(row.source_hint.as_ref(), |v, hint| {
+                            let full_hint = hint.clone();
+                            v.child(
+                                h_flex().w_full().min_w_0().child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "matrix-row-src-{row_key_id}"
+                                        )))
+                                        .max_w_full()
+                                        .truncate()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(t.muted.opacity(0.45))
+                                        .text_size(ts.micro)
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_color(t.muted_foreground)
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(full_hint.clone()).build(w, cx)
+                                        })
+                                        .child(hint.clone()),
+                                ),
+                            )
+                        }),
+                );
 
             let col_has_enabled: Vec<bool> = display_cols
                 .iter()
@@ -904,7 +929,6 @@ impl WorkspacePreview {
                     };
                     cells.push(
                         div()
-                            .relative()
                             .w(px(CONN_W))
                             .flex_shrink_0()
                             .flex()
@@ -912,29 +936,30 @@ impl WorkspacePreview {
                             .justify_center()
                             .when(is_barrier, |c| {
                                 c.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .left(px(CONN_W * 0.5 - 0.75))
-                                        .w(px(1.5))
-                                        .bg(t.warning.opacity(0.5)),
+                                    h_flex()
+                                        .gap(px(1.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(2.))
+                                                .h(px(24.))
+                                                .rounded_full()
+                                                .bg(t.warning.opacity(0.7)),
+                                        )
+                                        .child(
+                                            shell::icon("chevron-right")
+                                                .size(px(11.))
+                                                .text_color(conn_col),
+                                        ),
                                 )
                             })
-                            .child(
-                                h_flex()
-                                    .relative()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(div().flex_1().h(px(1.5)).bg(conn_col))
-                                    .child(
-                                        shell::icon("chevron-right")
-                                            .size(px(10.))
-                                            .flex_shrink_0()
-                                            .text_color(conn_col),
-                                    ),
-                            )
+                            .when(!is_barrier, |c| {
+                                c.child(
+                                    shell::icon("arrow-right")
+                                        .size(px(11.))
+                                        .text_color(conn_col),
+                                )
+                            })
                             .into_any_element(),
                     );
                 } else {
@@ -1113,6 +1138,7 @@ impl WorkspacePreview {
                             h_flex()
                                 .id(SharedString::from(format!("matrix-job-{}", job.id)))
                                 .w_full()
+                                .items_stretch()
                                 .overflow_hidden()
                                 .rounded(px(7.))
                                 .border_1()
@@ -1151,7 +1177,15 @@ impl WorkspacePreview {
                                         cx.notify();
                                     }
                                 }))
-                                .child(div().w(px(3.)).flex_shrink_0().h_full().bg(role_accent))
+                                .child(
+                                    v_flex()
+                                        .py_1p5()
+                                        .pl_1p5()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div().w(px(3.)).flex_1().rounded_full().bg(role_accent),
+                                        ),
+                                )
                                 .child(
                                     v_flex()
                                         .flex_1()
@@ -1283,11 +1317,6 @@ impl WorkspacePreview {
                 cells.push(cell_box.into_any_element());
             }
 
-            let lane_accent = if row_en_cnt > 0 {
-                t.primary
-            } else {
-                t.border.opacity(0.5)
-            };
             swimlane_rows.push(
                 h_flex()
                     .w_full()
@@ -1307,7 +1336,6 @@ impl WorkspacePreview {
                         t.muted.opacity(0.22)
                     })
                     .hover(|s| s.border_color(t.primary.opacity(0.35)))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(lane_accent))
                     .child(row_hdr)
                     .children(cells),
             );

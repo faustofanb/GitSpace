@@ -2357,10 +2357,11 @@ impl WorkspacePreview {
     /// 收起后台页签不操作仓库。重新进入显式保留多分支选择，过期引用允许关闭后重新选仓。
     fn close_git_tab(&mut self, co: &CheckoutIdentity, cx: &mut Context<Self>) {
         if let Some(p) = &mut self.git
-            && &p.query.checkout != co
+            && !Self::same_checkout(&p.query.checkout, co)
         {
-            p.inactive.retain(|t| &t.query.checkout != co);
-            p.tabs.retain(|t| t != co);
+            p.inactive
+                .retain(|t| !Self::same_checkout(&t.query.checkout, co));
+            p.tabs.retain(|t| !Self::same_checkout(t, co));
             let board = self.board.as_ref();
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for tab in &p.tabs {
@@ -2394,7 +2395,7 @@ impl WorkspacePreview {
             let to_close: Vec<CheckoutIdentity> = p
                 .tabs
                 .iter()
-                .filter(|tab| **tab != active)
+                .filter(|tab| !Self::same_checkout(tab, &active))
                 .filter(|tab| {
                     let head = Self::head_for_tab(p, tab);
                     resolve_req_for_checkout(board, tab, head)
@@ -2405,9 +2406,13 @@ impl WorkspacePreview {
             if to_close.is_empty() {
                 return;
             }
-            p.inactive
-                .retain(|t| !to_close.iter().any(|c| c == &t.query.checkout));
-            p.tabs.retain(|t| !to_close.iter().any(|c| c == t));
+            p.inactive.retain(|t| {
+                !to_close
+                    .iter()
+                    .any(|c| Self::same_checkout(c, &t.query.checkout))
+            });
+            p.tabs
+                .retain(|t| !to_close.iter().any(|c| Self::same_checkout(c, t)));
             p.collapsed_tab_groups.remove(req_id);
             self.persist_ui_state(cx);
             cx.notify();
@@ -2416,12 +2421,12 @@ impl WorkspacePreview {
 
     /// 解析指定检出页签的已知 HEAD（优先当前快照，其次后台缓存快照）。
     fn head_for_tab<'a>(p: &'a GitPage, co: &CheckoutIdentity) -> Option<&'a gitspace_domain::Head> {
-        if co == &p.query.checkout {
+        if Self::same_checkout(co, &p.query.checkout) {
             Some(&p.snapshot.head)
         } else {
             p.inactive
                 .iter()
-                .find(|t| &t.query.checkout == co)
+                .find(|t| Self::same_checkout(&t.query.checkout, co))
                 .and_then(|t| t.cached.as_ref())
                 .map(|c| &c.snapshot.head)
         }
