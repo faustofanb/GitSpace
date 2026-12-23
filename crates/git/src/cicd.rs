@@ -1372,6 +1372,104 @@ pub fn list_tracked_and_untracked_files(repo_dir: &Path) -> io::Result<Vec<Strin
     Ok(files)
 }
 
+/// 单条工作区未提交变更项（由 `git status --porcelain=v1 -z -uall` 解析）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirtyEntry {
+    /// 仓库相对路径（统一使用 `/` 分隔符）。
+    pub path: String,
+    /// 是否包含暂存区（index）变更。
+    pub staged: bool,
+    /// 是否包含工作区（working tree）未暂存变更。
+    pub unstaged: bool,
+    /// 是否为未跟踪文件（`??`）。
+    pub untracked: bool,
+}
+
+/// 校验单个相对路径可安全传给 `git checkout -- <path>`（禁绝对路径、禁 `..`、禁控制字符、禁 `-` 前缀）。
+fn safe_restore_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(char::is_control)
+        && !raw.starts_with(['/', '\\'])
+        && !raw.contains(['\\', ':'])
+        && raw.split('/').all(|seg| {
+            !seg.is_empty() && seg != "." && seg != ".." && !seg.eq_ignore_ascii_case(".git")
+        })
+}
+
+/// 解析 `git status --porcelain=v1 -z -uall` 输出（正确处理 `R`/`C` 双路径记录）。
+fn parse_porcelain_z(bytes: &[u8]) -> Vec<DirtyEntry> {
+    let mut out = Vec::new();
+    let mut parts = bytes.split(|b| *b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let x = rec[0];
+        let y = rec[1];
+        let path_bytes = &rec[3..];
+        let path = String::from_utf8_lossy(path_bytes).replace('\\', "/");
+        if matches!(x, b'R' | b'C') {
+            // `-z` 模式下重命名/复制后紧跟原路径记录，消费掉以防错位解析。
+            let _ = parts.next();
+        }
+        let untracked = x == b'?' && y == b'?';
+        let ignored = x == b'!' && y == b'!';
+        if ignored {
+            continue;
+        }
+        let staged = !untracked && x != b' ';
+        let unstaged = !untracked && y != b' ';
+        out.push(DirtyEntry {
+            path,
+            staged,
+            unstaged,
+            untracked,
+        });
+    }
+    out
+}
+
+/// 枚举指定工作区目录的当前脏文件明细（精确区分暂存、未暂存与未跟踪）。
+pub fn list_dirty_entries(dir: &Path) -> io::Result<Vec<DirtyEntry>> {
+    let out = cicd_git(dir, &["status", "--porcelain=v1", "-z", "-uall"]).output()?;
+    if !out.status.success() {
+        return Err(git_err("枚举工作区变更失败", &out));
+    }
+    Ok(parse_porcelain_z(&out.stdout))
+}
+
+/// 精准还原指定的已跟踪相对路径的工作区改动（每批最多 64 个路径，不触碰其他文件）。
+pub fn restore_tracked_paths(dir: &Path, paths: &[String]) -> io::Result<usize> {
+    let mut clean: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in paths {
+        let norm = raw.trim().replace('\\', "/");
+        let norm = norm.trim_start_matches("./").to_owned();
+        if !safe_restore_path(&norm) {
+            return Err(io::Error::other(format!("拒绝还原不安全路径 · {raw}")));
+        }
+        if seen.insert(norm.clone()) {
+            clean.push(norm);
+        }
+    }
+    if clean.is_empty() {
+        return Ok(0);
+    }
+    for chunk in clean.chunks(64) {
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 2);
+        args.push("checkout");
+        args.push("--");
+        for p in chunk {
+            args.push(p.as_str());
+        }
+        let out = cicd_git(dir, &args).output()?;
+        if !out.status.success() {
+            return Err(git_err("还原生成文件失败", &out));
+        }
+    }
+    Ok(clean.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1602,6 +1700,65 @@ mod tests {
             )?;
             let remote_show = run_git(&bare, &["show", "main:version.json"])?;
             assert!(remote_show.contains("1.0.1"));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
+
+    #[test]
+    fn list_dirty_entries_and_restore_tracked_paths_only_touches_targets() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gitspace-cicd-restore-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("src"))?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<()> {
+                let out = Command::new("git")
+                    .current_dir(&root)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(())
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::write(root.join("src/auto-imports.d.ts"), "// orig\n")?;
+            std::fs::write(root.join("src/app.ts"), "export const v = 1;\n")?;
+            run_git(&["add", "."])?;
+            run_git(&["commit", "-m", "init"])?;
+
+            std::fs::write(root.join("src/auto-imports.d.ts"), "// gen-dirty\n")?;
+            std::fs::write(root.join("src/app.ts"), "export const v = 2;\n")?;
+            std::fs::write(root.join("scratch.txt"), "keep-me\n")?;
+
+            let entries = list_dirty_entries(&root)?;
+            assert_eq!(entries.len(), 3);
+            let restored = restore_tracked_paths(&root, &["src/auto-imports.d.ts".to_owned()])?;
+            assert_eq!(restored, 1);
+
+            assert_eq!(
+                std::fs::read_to_string(root.join("src/auto-imports.d.ts"))?,
+                "// orig\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("src/app.ts"))?,
+                "export const v = 2;\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("scratch.txt"))?,
+                "keep-me\n"
+            );
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&root);

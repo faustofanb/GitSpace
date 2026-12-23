@@ -123,6 +123,168 @@ pub fn branch_name(name: &str) -> bool {
             .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
 }
 
+/// 校验 `checkout.default` 取值：允许 `primary`、`template` 或安全相对工作树路径。
+pub fn safe_default_checkout(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    matches!(trimmed, "primary" | "template")
+        || (!trimmed.starts_with(['/', '\\'])
+            && !trimmed.contains(['\\', ':'])
+            && trimmed
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg != ".git"))
+}
+
+/// 校验 `git.generated_files` 单项模式：安全相对路径或 glob（禁绝对路径、禁 `..`、禁控制字符）。
+pub fn safe_generated_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with(['/', '\\'])
+        || trimmed.contains(['\\', ':'])
+    {
+        return false;
+    }
+    trimmed.split('/').all(|seg| {
+        !seg.is_empty() && seg != "." && seg != ".." && !seg.eq_ignore_ascii_case(".git")
+    })
+}
+
+/// 判断单段 glob（仅支持 `*` 与 `?`）是否匹配文本。
+fn match_segment_glob(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 按路径段递归匹配（支持 `**` 跨目录通配、`*` 单段通配与 `?` 单字符通配）。
+fn match_path_segments(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        return match_path_segments(&pat[1..], path)
+            || (!path.is_empty() && match_path_segments(pat, &path[1..]));
+    }
+    if path.is_empty() {
+        return false;
+    }
+    match_segment_glob(pat[0], path[0]) && match_path_segments(&pat[1..], &path[1..])
+}
+
+/// 判断仓库相对路径是否命中 `git.generated_files` 任一模式（统一 `/` 分隔并忽略前导 `./`）。
+pub fn matches_generated_file(rel_path: &str, patterns: &[String]) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let clean = normalized.trim_start_matches("./").trim_start_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let path_segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if path_segs.is_empty() {
+        return false;
+    }
+    patterns.iter().any(|raw| {
+        let pat_clean = raw.trim().replace('\\', "/");
+        let pat_clean = pat_clean.trim_start_matches("./").trim_start_matches('/');
+        if pat_clean.is_empty() {
+            return false;
+        }
+        let pat_segs: Vec<&str> = pat_clean.split('/').filter(|s| !s.is_empty()).collect();
+        match_path_segments(&pat_segs, &path_segs)
+    })
+}
+
+/// 读取指定仓库在当前策略下生效的 `checkout.default`（禁用、冲突或未配置返回 `None`）。
+pub fn resolved_default_checkout(policy: &super::Policy, repo: &str) -> Option<String> {
+    let layers = [
+        policy.preset.get("checkout.default"),
+        policy.workspace.get("checkout.default"),
+        policy
+            .repositories
+            .get(repo)
+            .and_then(|l| l.get("checkout.default")),
+    ];
+    let mut current: Option<String> = None;
+    for item in layers.into_iter().flatten() {
+        match item {
+            crate::discovery::Override::Inherit => {}
+            crate::discovery::Override::Disable | crate::discovery::Override::Clear => {
+                current = None;
+            }
+            crate::discovery::Override::Use(v) => {
+                current = safe_default_checkout(v).then(|| v.trim().to_owned());
+            }
+            crate::discovery::Override::Set(vs) => {
+                current = vs
+                    .first()
+                    .filter(|_| vs.len() == 1)
+                    .filter(|v| safe_default_checkout(v))
+                    .map(|v| v.trim().to_owned());
+            }
+        }
+    }
+    current
+}
+
+/// 读取指定仓库在当前策略下生效的 `git.generated_files` 列表（已处理仓级覆盖、清空与禁用）。
+pub fn resolved_generated_files(policy: &super::Policy, repo: &str) -> Vec<String> {
+    let layers = [
+        policy.preset.get("git.generated_files"),
+        policy.workspace.get("git.generated_files"),
+        policy
+            .repositories
+            .get(repo)
+            .and_then(|l| l.get("git.generated_files")),
+    ];
+    let mut current: Vec<String> = Vec::new();
+    for item in layers.into_iter().flatten() {
+        match item {
+            crate::discovery::Override::Inherit => {}
+            crate::discovery::Override::Disable | crate::discovery::Override::Clear => {
+                current.clear();
+            }
+            crate::discovery::Override::Set(vs) => {
+                current = vs
+                    .iter()
+                    .filter(|v| safe_generated_pattern(v))
+                    .map(|v| v.trim().to_owned())
+                    .collect();
+            }
+            crate::discovery::Override::Use(v) => {
+                if safe_generated_pattern(v) {
+                    current = vec![v.trim().to_owned()];
+                }
+            }
+        }
+    }
+    current
+}
+
 impl Effective {
     /// 按字段校验基数和值域。失败保留用户原值，便于显示具体阻因。
     pub(super) fn validate_values(&mut self, repo: &str) {
@@ -149,6 +311,7 @@ impl Effective {
                         | "delivery.private"
                         | "mcp.tools"
                         | "workflow.skip"
+                        | "git.generated_files"
                         | "cicd.build"
                         | "cicd.extra_build"
                         | "cicd.deploy_cmd"
@@ -250,6 +413,8 @@ impl Effective {
                     }
                     "sync.method" => method(value).is_some(),
                     "template.path" => fixed_path(value, repo).is_some(),
+                    "checkout.default" => safe_default_checkout(value),
+                    "git.generated_files" => r.values.iter().all(|p| safe_generated_pattern(p)),
                     "template.placement" => matches!(
                         value.as_str(),
                         "ref_only" | "main_checkout" | "fixed_tree" | "upstream"

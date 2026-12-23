@@ -58,6 +58,8 @@ pub struct CicdRunContextV2 {
     pub prior_run: Option<RunRecordV2>,
     /// 额外全局资源预算与工具链配置。
     pub runner: gitspace_domain::cicd::RunnerConfig,
+    /// 按仓库相对路径映射的 `git.generated_files` 规则，用于构建前豁免与构建后洁净差集还原。
+    pub generated_files_by_repo: BTreeMap<String, Vec<String>>,
 }
 
 pub use migrate::{migrate_v1_to_v2, project_run_v1_to_v2, project_run_v2_to_v1, project_v2_to_v1};

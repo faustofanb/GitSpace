@@ -48,23 +48,44 @@ pub const EXTRA_PREFIX: &str = "@extra";
 
 /// 默认支持作为一等文档保存、检索与高亮预览的脚本/文本扩展名（小写、无点）。
 pub const DEFAULT_SCRIPT_EXTENSIONS: &[&str] = &[
-    "sql",
-    "sh",
-    "bash",
-    "zsh",
-    "py",
-    "js",
-    "ts",
+    "sql", "sh", "bash", "zsh", "py", "yaml", "yml", "toml", "http",
+];
+
+/// 设置页供用户按需勾选的额外脚本/文本扩展名预设（默认不自动启用，避免误索引工程源码与配置）。
+pub const EXTRA_SCRIPT_EXTENSION_PRESETS: &[&str] = &[
     "json",
-    "yaml",
-    "yml",
-    "toml",
     "xml",
     "txt",
-    "http",
-    "groovy",
     "properties",
+    "js",
+    "ts",
+    "groovy",
+    "ini",
+    "conf",
 ];
+
+/// 默认跳过的构建产物、依赖缓存与归档目录名（可通过 `use_default_excludes` 关闭）。
+pub const DEFAULT_EXCLUDE_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "dist",
+    "build",
+    "产出物",
+    "artifacts",
+    "releases",
+    "logs",
+    "surefire-reports",
+    ".pnpm",
+    ".next",
+    ".nuxt",
+    "unpackage",
+    "coverage",
+    "__pycache__",
+];
+
+/// 单次文档库扫描的最大安全文件数上限，防止超大目录拖垮启动与内存。
+pub const MAX_VAULT_SCAN_FILES: usize = 10_000;
 
 /// 判断逻辑路径是否属于工作区手动加入的额外文档目录（以 `@extra/` 开头）。
 pub fn is_extra_path(path: &Path) -> bool {
@@ -660,9 +681,12 @@ pub struct Layout {
     /// 额外识别的项目文档目录名（位于工作区根或已登记仓根下，留空沿用内置通用目录集）。
     #[serde(default)]
     pub project_dirs: Vec<String>,
-    /// 索引遍历时跳过的一级或多级目录名（留空沿用内置构建缓存跳过集）。
+    /// 索引遍历时跳过的一级或多级目录名（与默认排除集按 `use_default_excludes` 合并）。
     #[serde(default)]
     pub exclude_dirs: Vec<String>,
+    /// 是否启用内置默认排除目录集（`DEFAULT_EXCLUDE_DIRS`，默认 `true`）。
+    #[serde(default = "default_true")]
+    pub use_default_excludes: bool,
     /// 新建需求是否按 `YYYY/MM/<id>__<slug>/需求.md` 按月归档（默认 `false` 保持兼容）。
     #[serde(default)]
     pub group_by_month: bool,
@@ -702,6 +726,7 @@ impl Default for Layout {
             knowledge_template: String::new(),
             project_dirs: Vec::new(),
             exclude_dirs: Vec::new(),
+            use_default_excludes: true,
             group_by_month: false,
             show_project_docs: true,
             hidden_dirs: Vec::new(),
@@ -762,16 +787,42 @@ impl Layout {
                 .any(|d| d.eq_ignore_ascii_case(name))
     }
 
-    /// 判断目录名是否在文档库排除列表中（大小写不敏感）。
+    /// 返回当前生效的排除目录列表（按 `use_default_excludes` 决定是否合并默认排除集并去重）。
+    pub fn effective_exclude_dirs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let iter_defaults = if self.use_default_excludes {
+            DEFAULT_EXCLUDE_DIRS
+        } else {
+            &[]
+        };
+        for raw in iter_defaults
+            .iter()
+            .copied()
+            .chain(self.exclude_dirs.iter().map(String::as_str))
+        {
+            let trimmed = raw.trim().trim_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_lowercase()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
+
+    /// 判断目录名是否在文档库生效排除列表中（大小写不敏感）。
     pub fn is_excluded_dir(&self, name: &str) -> bool {
-        self.exclude_dirs
+        self.effective_exclude_dirs()
             .iter()
             .any(|d| !d.contains('/') && d.eq_ignore_ascii_case(name))
     }
 
-    /// 判断相对路径或其任一目录段是否命中 `exclude_dirs`（大小写不敏感）。
+    /// 判断相对路径或其任一目录段是否命中生效排除目录规则（大小写不敏感）。
     pub fn is_excluded_path(&self, rel: &Path) -> bool {
-        if self.exclude_dirs.is_empty() {
+        let excludes = self.effective_exclude_dirs();
+        if excludes.is_empty() {
             return false;
         }
         let rel_norm = rel
@@ -782,7 +833,7 @@ impl Layout {
             })
             .collect::<Vec<_>>();
         let joined = rel_norm.join("/").to_lowercase();
-        for raw in &self.exclude_dirs {
+        for raw in &excludes {
             let rule = raw.trim().trim_matches('/').to_lowercase();
             if rule.is_empty() {
                 continue;
@@ -1743,16 +1794,43 @@ impl Document {
         Ok(updated)
     }
 
-    /// 写入或更新顶层状态属性；若现有 frontmatter 缺少该键则追加，无 frontmatter 时补齐最小头。
+    /// 写入或更新顶层状态属性；兼容 `需求状态` / `status` 旧键避免双键冲突，无 frontmatter 时补齐最小头。
     pub fn upsert_state(source: &str, layout: &Layout, value: &str) -> Result<String, String> {
         if value.trim().is_empty() || value.chars().any(char::is_control) || !valid_id(value) {
             return Err("状态不能为空或包含非法字符".into());
         }
         let key = layout.field("state");
+        let explicit_mapping = layout.fields.contains_key("state");
         if let Ok((yaml, _)) = frontmatter::split(source) {
             let props = frontmatter::properties(yaml)?;
+            let is_str_key = |k: &str| props.get(k).and_then(serde_json::Value::as_str).is_some();
             if props.contains_key(key) {
-                frontmatter::replace(source, key, value)
+                let mut updated = frontmatter::replace(source, key, value)?;
+                if !explicit_mapping {
+                    if is_str_key("需求状态") {
+                        let zh = requirement_state_label(value);
+                        if let Ok(next) = frontmatter::replace(&updated, "需求状态", zh) {
+                            updated = next;
+                        }
+                    }
+                    if is_str_key("status")
+                        && let Ok(next) = frontmatter::replace(&updated, "status", value)
+                    {
+                        updated = next;
+                    }
+                }
+                Ok(updated)
+            } else if !explicit_mapping && is_str_key("需求状态") {
+                let mut updated =
+                    frontmatter::replace(source, "需求状态", requirement_state_label(value))?;
+                if is_str_key("status")
+                    && let Ok(next) = frontmatter::replace(&updated, "status", value)
+                {
+                    updated = next;
+                }
+                Ok(updated)
+            } else if !explicit_mapping && is_str_key("status") {
+                frontmatter::replace(source, "status", value)
             } else {
                 work::append_fields(
                     source,

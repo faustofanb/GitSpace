@@ -652,7 +652,31 @@ impl WorkspacePreview {
         let checkout = p.query.checkout.clone();
         let has_head = p.snapshot.oid.is_some();
         let op = if stage {
-            QuickIndexOp::StageAll
+            let gen_pats = &p.generated_files;
+            if !gen_pats.is_empty() {
+                let non_gen: Vec<PathBuf> = p
+                    .detail
+                    .files
+                    .iter()
+                    .filter(|c| {
+                        matches!(c.side, Side::Working | Side::New)
+                            && !(c.side == Side::Working
+                                && gitspace_domain::policy::matches_generated_file(
+                                    &c.path.display().to_string().replace('\\', "/"),
+                                    gen_pats,
+                                ))
+                    })
+                    .map(|c| c.path.clone())
+                    .collect();
+                if non_gen.is_empty() {
+                    self.receipt = Some("未暂存项均为构建生成文件，已跳过全量暂存".into());
+                    cx.notify();
+                    return;
+                }
+                QuickIndexOp::StagePaths(non_gen)
+            } else {
+                QuickIndexOp::StageAll
+            }
         } else {
             QuickIndexOp::UnstageAll
         };
@@ -675,6 +699,39 @@ impl WorkspacePreview {
             }
             .outcome())
         })
+    }
+
+    /// 精准还原「构建生成」分组下的已跟踪改动文件，不触碰其他未提交修改。
+    pub(super) fn restore_generated_changes(
+        &mut self,
+        paths: Vec<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_busy() || paths.is_empty() {
+            return;
+        }
+        let Some(p) = &self.git else { return };
+        let Some(ws_root) = self
+            .session
+            .profile
+            .as_ref()
+            .map(|pr| pr.workspace.root.path.clone())
+        else {
+            return;
+        };
+        let checkout = p.query.checkout.clone();
+        let co_dir = ws_root.join(&checkout.relative_path);
+        let co_write = checkout.clone();
+        let n_req = paths.len();
+        self.run_repo_write(&co_write, "还原构建生成文件", w, cx, move |_| {
+            let count = gitspace_workspace::restore_tracked_paths(&co_dir, &paths)?;
+            Ok(Response::Executed {
+                checkout,
+                result: Ok(format!("已还原 {count}/{n_req} 个构建生成文件")),
+            }
+            .outcome())
+        });
     }
 
     /// 批量执行目录级暂存/取消暂存/丢弃已跟踪修改/删除未跟踪文件操作，并原地刷新工作区状态。
@@ -869,7 +926,8 @@ impl WorkspacePreview {
             }
         }
         if need_clear_filter && let Some(p) = &mut self.git {
-            p.repo_files.search
+            p.repo_files
+                .search
                 .update(cx, |s, cx| s.set_value(String::new(), w, cx));
             p.repo_files.filter(cx);
         }
@@ -1054,7 +1112,8 @@ impl WorkspacePreview {
         if action != SaveStash {
             p.action_modal.stash_options = gitspace_domain::history::StashOptions::default();
         }
-        p.action_modal.target = id.or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()));
+        p.action_modal.target =
+            id.or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()));
         if matches!(action, CommitIndex | AmendCommit)
             && let Some(raw) = param
         {
@@ -1077,7 +1136,11 @@ impl WorkspacePreview {
         if !p.action_modal.open {
             self.preview_action(w, cx)
         } else {
-            p.action_modal.parameter.read(cx).focus_handle(cx).focus(w, cx);
+            p.action_modal
+                .parameter
+                .read(cx)
+                .focus_handle(cx)
+                .focus(w, cx);
         }
     }
 
@@ -1117,7 +1180,9 @@ impl WorkspacePreview {
                                 .bg(cx.theme().warning.opacity(0.18))
                                 .text_color(cx.theme().warning)
                                 .text_size(crate::themes::type_scale(cx).micro)
-                                .line_height((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
+                                .line_height(
+                                    (crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)),
+                                )
                                 .child(changes_count.to_string()),
                         )
                     })
@@ -1317,7 +1382,14 @@ impl WorkspacePreview {
                         .unwrap_or("工作树");
                     format!("{dir} · {branch_label}")
                 };
-                (wt.path.clone(), label, req_tag, is_tpl, is_cur, is_primary_wt)
+                (
+                    wt.path.clone(),
+                    label,
+                    req_tag,
+                    is_tpl,
+                    is_cur,
+                    is_primary_wt,
+                )
             })
             .collect();
         let template_wt = worktree_items
@@ -1898,10 +1970,11 @@ impl WorkspacePreview {
         }
         if p.action_modal.kind.parameter().is_some() {
             bar = bar.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&p.action_modal.parameter).small().disabled(self.git_busy())),
+                div().flex_1().min_w_0().child(
+                    Input::new(&p.action_modal.parameter)
+                        .small()
+                        .disabled(self.git_busy()),
+                ),
             );
         }
         bar.child(
@@ -1947,7 +2020,11 @@ impl WorkspacePreview {
             return;
         };
         let catalog = self.session.catalog.clone();
-        let dedup = Some(format!("rebase-editor:{}:{}", co.git_dir.display(), base.as_str()));
+        let dedup = Some(format!(
+            "rebase-editor:{}:{}",
+            co.git_dir.display(),
+            base.as_str()
+        ));
         self.run_read(
             Lane::GitLocate,
             "读取线性变基提交链",
@@ -1955,8 +2032,8 @@ impl WorkspacePreview {
             w,
             cx,
             move |db, _| {
-                let commits = LocalWorkspace::new(db, catalog)
-                    .first_parent_rebase_commits(&co, &base)?;
+                let commits =
+                    LocalWorkspace::new(db, catalog).first_parent_rebase_commits(&co, &base)?;
                 Ok(Response::RebaseEditorLoaded {
                     checkout: co,
                     base,
@@ -2159,11 +2236,7 @@ impl WorkspacePreview {
                                                         });
                                                     } else if entry.op == "reword"
                                                         && next_op == "squash"
-                                                        && entry
-                                                            .custom_msg
-                                                            .read(cx)
-                                                            .value()
-                                                            .trim()
+                                                        && entry.custom_msg.read(cx).value().trim()
                                                             == entry.subject.trim()
                                                     {
                                                         entry.custom_msg.update(cx, |inp, cx| {
@@ -2236,14 +2309,12 @@ impl WorkspacePreview {
                 .title("可视化交互式变基（线性单父链，从旧到新）")
                 .child(summary)
                 .when(has_shared, |d| {
-                    d.child(
-                        div().mb_2().child(shell::dialog_notice(
-                            "triangle-alert",
-                            "检测到列表包含已推送或被远端/标签引用的提交，预检阶段将被安全阻断。",
-                            shell::Tone::Warning,
-                            cx,
-                        )),
-                    )
+                    d.child(div().mb_2().child(shell::dialog_notice(
+                        "triangle-alert",
+                        "检测到列表包含已推送或被远端/标签引用的提交，预检阶段将被安全阻断。",
+                        shell::Tone::Warning,
+                        cx,
+                    )))
                 })
                 .when_some(warning_banner, |d, b| d.child(b))
                 .when(plan_unchanged && plan_check.is_ok() && !has_shared, |d| {
@@ -2281,7 +2352,8 @@ impl WorkspacePreview {
                                     let mut msgs = BTreeMap::new();
                                     for r in &snapshot {
                                         if matches!(r.op.as_str(), "reword" | "squash") {
-                                            let val = r.custom_msg.read(cx).value().trim().to_owned();
+                                            let val =
+                                                r.custom_msg.read(cx).value().trim().to_owned();
                                             if !val.is_empty() {
                                                 msgs.insert(r.oid.clone(), val);
                                             }
@@ -2299,7 +2371,13 @@ impl WorkspacePreview {
                                             if let Some(p) = &mut v.git {
                                                 p.action_modal.rebase_messages = msgs;
                                             }
-                                            v.choose_action(Rebase, Some(b), Some(&plan_str), w, cx);
+                                            v.choose_action(
+                                                Rebase,
+                                                Some(b),
+                                                Some(&plan_str),
+                                                w,
+                                                cx,
+                                            );
                                         }
                                     });
                                 }),

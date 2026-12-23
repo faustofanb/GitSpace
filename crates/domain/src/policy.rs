@@ -9,7 +9,11 @@ mod tests;
 use crate::discovery::{
     DiscoveryConfig, Evidence, Layer, NODE_MANAGERS, Override, Provider, Resolution, resolve_field,
 };
-pub use parameters::{Branch, Method, Placement, Sync, Template, Timing, branch_name};
+pub use parameters::{
+    Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
+    resolved_default_checkout, resolved_generated_files, safe_default_checkout,
+    safe_generated_pattern,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -202,6 +206,8 @@ fn field_supported(key: &str) -> bool {
         key,
         "template.placement"
             | "template.path"
+            | "checkout.default"
+            | "git.generated_files"
             | "sync.when"
             | "sync.method"
             | "installer"

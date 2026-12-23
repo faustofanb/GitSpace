@@ -291,6 +291,7 @@ impl WorkspacePreview {
                     );
                 }
                 let tone = match node.status {
+                    StageStatus::Pending => shell::Tone::Neutral,
                     StageStatus::Done => shell::Tone::Success,
                     StageStatus::Active => shell::Tone::Primary,
                     StageStatus::WaitingHuman => shell::Tone::Warning,

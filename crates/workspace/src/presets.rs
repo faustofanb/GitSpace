@@ -184,10 +184,9 @@ pub fn generate_workspace_preset(
     // 工作区层通用规则
     match kind {
         PresetProfile::FullstackFixedTemplate | PresetProfile::MultiLineDelivery => {
-            policy.workspace.insert(
-                "template.placement".into(),
-                Override::Set(vec!["fixed_tree".into()]),
-            );
+            policy
+                .workspace
+                .insert("template.placement".into(), Override::Use("fixed".into()));
             policy.workspace.insert(
                 "template.path".into(),
                 Override::Set(vec![".worktrees/.templates/{repo}".into()]),
@@ -204,16 +203,14 @@ pub fn generate_workspace_preset(
                 "sync.when".into(),
                 Override::Set(vec!["before_create".into()]),
             );
-            policy.workspace.insert(
-                "sync.method".into(),
-                Override::Set(vec!["merge".into()]),
-            );
+            policy
+                .workspace
+                .insert("sync.method".into(), Override::Set(vec!["merge".into()]));
         }
         PresetProfile::LightweightDirect => {
-            policy.workspace.insert(
-                "template.placement".into(),
-                Override::Set(vec!["upstream".into()]),
-            );
+            policy
+                .workspace
+                .insert("template.placement".into(), Override::Use("direct".into()));
             policy.workspace.insert(
                 "task.path".into(),
                 Override::Set(vec![".worktrees/{id}__{slug}/{repo}".into()]),
@@ -224,14 +221,12 @@ pub fn generate_workspace_preset(
             );
         }
         PresetProfile::TrunkFastForward => {
-            policy.workspace.insert(
-                "template.placement".into(),
-                Override::Set(vec!["upstream".into()]),
-            );
-            policy.workspace.insert(
-                "sync.method".into(),
-                Override::Set(vec!["ff_only".into()]),
-            );
+            policy
+                .workspace
+                .insert("template.placement".into(), Override::Use("direct".into()));
+            policy
+                .workspace
+                .insert("sync.method".into(), Override::Set(vec!["ff_only".into()]));
         }
     }
     policy.workspace.insert(
@@ -247,15 +242,64 @@ pub fn generate_workspace_preset(
         let mut layer = Layer::new();
         let has = |name: &str| root.join(name).exists();
 
-        if let Some(br) = head_branch.as_deref().filter(|s| !s.is_empty()) {
-            layer.insert("role.upstream".into(), Override::Set(vec![br.to_owned()]));
+        // 避免把明显的临时发布/热修分支盲目固化为 upstream；优先选择开发主线或主检出常规分支。
+        let looks_ephemeral_branch = |name: &str| {
+            let low = name.to_ascii_lowercase();
+            low.contains("release/")
+                || low.contains("hotfix/")
+                || low.ends_with("/prod")
+                || low == "prod"
+                || low.contains("/tmp")
+        };
+        let picked_upstream = head_branch
+            .as_deref()
+            .filter(|s| !s.is_empty() && !looks_ephemeral_branch(s))
+            .map(str::to_owned)
+            .or_else(|| {
+                ["develop", "dev", "main", "master"]
+                    .into_iter()
+                    .find(|cand| branches.iter().any(|b| b == cand))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                head_branch
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(br) = picked_upstream {
+            layer.insert("role.upstream".into(), Override::Set(vec![br]));
         }
         if matches!(
             kind,
             PresetProfile::FullstackFixedTemplate | PresetProfile::MultiLineDelivery
-        ) && branches.iter().any(|b| b == "local")
-        {
-            layer.insert("role.template".into(), Override::Set(vec!["local".into()]));
+        ) {
+            // 优先从 Git 真实工作树中探测位于 `.templates/` 下的模板分支与自定义路径（不局限于 `local` 分支名）。
+            let detected_tpl = gitspace_git::inspect(root).ok().and_then(|snap| {
+                snap.occupied.into_iter().find_map(|wt| {
+                    if wt.prunable {
+                        return None;
+                    }
+                    let rel_wt = wt.path.strip_prefix(workspace_root).ok()?;
+                    if !rel_wt.components().any(|c| c.as_os_str() == ".templates") {
+                        return None;
+                    }
+                    let rel_str = rel_wt.display().to_string().replace('\\', "/");
+                    let br = match wt.head {
+                        Some(gitspace_domain::Head::Branch(name)) => Some(name),
+                        _ => None,
+                    };
+                    Some((rel_str, br))
+                })
+            });
+            if let Some((tpl_rel, tpl_br)) = detected_tpl {
+                layer.insert("template.path".into(), Override::Set(vec![tpl_rel]));
+                if let Some(br) = tpl_br {
+                    layer.insert("role.template".into(), Override::Set(vec![br]));
+                }
+            } else if branches.iter().any(|b| b == "local") {
+                layer.insert("role.template".into(), Override::Set(vec!["local".into()]));
+            }
         }
 
         // 根据技术栈清单自动装配最小编译与构建命令
@@ -288,6 +332,18 @@ pub fn generate_workspace_preset(
                 || root.join("src/manifest.json").exists();
             let is_pnpm = has("pnpm-lock.yaml");
             if is_uniapp {
+                let gen_files: Vec<String> = [
+                    "src/auto-imports.d.ts",
+                    "src/components.d.ts",
+                    "src/manifest.json",
+                ]
+                .into_iter()
+                .filter(|rel_f| root.join(rel_f).exists())
+                .map(str::to_owned)
+                .collect();
+                if !gen_files.is_empty() {
+                    layer.insert("git.generated_files".into(), Override::Set(gen_files));
+                }
                 if has_package_script(root, "type-check") {
                     layer.insert(
                         "job.compile".into(),
@@ -386,7 +442,12 @@ pub fn generate_workspace_preset(
         } else if has("go.mod") {
             layer.insert(
                 "job.compile".into(),
-                Override::Set(vec!["compile".into(), "go".into(), "build".into(), "./...".into()]),
+                Override::Set(vec![
+                    "compile".into(),
+                    "go".into(),
+                    "build".into(),
+                    "./...".into(),
+                ]),
             );
             matched_repos += 1;
         }

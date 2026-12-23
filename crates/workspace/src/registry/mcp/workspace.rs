@@ -174,7 +174,7 @@ impl WorkspaceMcpHandler<'_> {
     pub(super) fn open_vault_and_library(
         &self,
         entry: &WorkspaceRef,
-    ) -> Result<(LocalVault, Library), String> {
+    ) -> Result<(LocalVault, std::sync::Arc<Library>), String> {
         let (vault, shelf) = self.open_vault_shelf(entry)?;
         Ok((vault, shelf.library))
     }

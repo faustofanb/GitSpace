@@ -67,9 +67,7 @@ struct HighWaitGuard<'a> {
 impl Drop for HighWaitGuard<'_> {
     fn drop(&mut self) {
         let (lock, cvar) = self.state;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.waiting_high = guard.waiting_high.saturating_sub(1);
         cvar.notify_all();
     }
@@ -83,9 +81,7 @@ pub(super) struct ReadPermit {
 impl Drop for ReadPermit {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.active = guard.active.saturating_sub(1);
         cvar.notify_all();
     }
@@ -109,22 +105,22 @@ impl ReadLimiter {
     /// 动态更新最大并发读取槽位数并唤醒等待队列。
     pub(super) fn set_max_concurrent(&self, limit: usize) {
         let (lock, cvar) = &*self.state;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.max_concurrent = limit.clamp(1, 8);
         cvar.notify_all();
     }
 
     /// 阻塞等待可用槽位；若等待期间收到取消令牌则立即退出。
-    pub(super) fn acquire(&self, high_priority: bool, cancel: &CancelToken) -> io::Result<ReadPermit> {
+    pub(super) fn acquire(
+        &self,
+        high_priority: bool,
+        cancel: &CancelToken,
+    ) -> io::Result<ReadPermit> {
         cancel.check()?;
         let (lock, cvar) = &*self.state;
         // 快路径：无争用时直接获取槽位，避免无谓增减 waiting_high。
         {
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let blocked_by_high = !high_priority && guard.waiting_high > 0;
             if guard.active < guard.max_concurrent && !blocked_by_high {
                 guard.active += 1;
@@ -138,9 +134,7 @@ impl ReadLimiter {
         }
         // `_high` 必须声明在 `guard` 之前，确保函数返回或展开时先释放互斥锁再回收 waiting_high。
         let _high = high_priority.then_some(HighWaitGuard { state: &self.state });
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if cancel.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
@@ -268,11 +262,20 @@ impl TaskHub {
 
     /// 结束指定代次的读取任务。仅当槽位仍属于该代次时返回 `true`。
     pub(super) fn finish_read(&mut self, lane: Lane, epoch: u64) -> bool {
-        if self.reads.get(&lane).is_some_and(|slot| slot.epoch == epoch) {
+        if self
+            .reads
+            .get(&lane)
+            .is_some_and(|slot| slot.epoch == epoch)
+        {
             self.reads.remove(&lane);
             return true;
         }
         false
+    }
+
+    /// 判断指定读取通道当前是否仍有在途任务。
+    pub(super) fn is_lane_active(&self, lane: Lane) -> bool {
+        self.reads.contains_key(&lane)
     }
 
     /// 主动取消单个读取通道并尝试终止其只读子进程。
@@ -326,11 +329,7 @@ impl TaskHub {
 
     /// 结束指定物理仓的写操作并返回是否匹配。
     pub(super) fn finish_repo_write(&mut self, common_dir: &Path, id: u64) -> bool {
-        if self
-            .repo_writes
-            .get(common_dir)
-            .is_some_and(|w| w.id == id)
-        {
+        if self.repo_writes.get(common_dir).is_some_and(|w| w.id == id) {
             self.repo_writes.remove(common_dir);
             return true;
         }
@@ -372,7 +371,10 @@ mod tests {
         let first_diff = hub.begin_read(Lane::GitDiff, "diff", Some("a".into()));
         assert!(first_diff.is_some());
         // 相同去重键合并。
-        assert!(hub.begin_read(Lane::GitDiff, "diff", Some("a".into())).is_none());
+        assert!(
+            hub.begin_read(Lane::GitDiff, "diff", Some("a".into()))
+                .is_none()
+        );
         // 不同通道独立并发。
         let commit = hub.begin_read(Lane::GitCommit, "commit", Some("c1".into()));
         assert!(commit.is_some());

@@ -656,7 +656,8 @@ pub fn extract_structure(
     Ok(result)
 }
 
-/// 逐行扫描脚本文本（最多 256 KiB）中的 `[[...]]` 双链引用，保留准确行号与上下文摘录。
+/// 仅在脚本文本的显式注释行（`--` / `#` / `//` / `/*` / `*`）内提取 `[[...]]` 双链引用，
+/// 跳过代码/JSON 数组字面量且不产生健康告警，避免误报大量伪断链。
 pub fn extract_script_links(
     source: &str,
     workspace: WorkspaceKey,
@@ -673,9 +674,18 @@ pub fn extract_script_links(
     };
     let all_lines: Vec<&str> = slice.lines().collect();
     let mut rich_links = Vec::new();
-    let mut warnings = Vec::new();
+    let mut dummy_warnings = Vec::new();
     let mut dummy_images = Vec::new();
     for (idx, line) in all_lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let is_comment = trimmed.starts_with("--")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*');
+        if !is_comment {
+            continue;
+        }
         extract_wiki_from_text(
             line,
             idx + 1,
@@ -684,10 +694,10 @@ pub fn extract_script_links(
             self_id,
             &mut rich_links,
             &mut dummy_images,
-            &mut warnings,
+            &mut dummy_warnings,
         )?;
     }
-    Ok((rich_links, warnings))
+    Ok((rich_links, Vec::new()))
 }
 
 /// 生成一键修复后的候选原文预览（绝不直接写盘，须经用户确认与 CAS 保存）。

@@ -116,6 +116,8 @@ pub struct StepExecCtx<'a> {
     pub job: &'a JobSpec,
     /// 当前节点源码绑定（纯运维节点为 `None`）。
     pub source_binding: Option<&'a JobSourceBinding>,
+    /// 当前仓库生效的 `git.generated_files` 匹配规则（为空表示不启用生成文件豁免与还原）。
+    pub generated_files: &'a [String],
     /// 本节点实际工作目录（检出步骤可修改）。
     pub work_dir: PathBuf,
     /// 本节点日志文件路径（聚合）。

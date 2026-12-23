@@ -106,6 +106,8 @@ impl StageKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageStatus {
+    /// 尚未进入（前置阶段仍在推进）。
+    Pending,
     /// 该层条件已满足。
     Done,
     /// 当前正在推进。
@@ -122,6 +124,7 @@ impl StageStatus {
     /// 状态简短中文说明。
     pub fn label(self) -> &'static str {
         match self {
+            Self::Pending => "待进入",
             Self::Done => "已完成",
             Self::Active => "进行中",
             Self::WaitingHuman => "待人工确认",
@@ -457,7 +460,7 @@ pub fn project_lifecycle(input: &LifecycleInput) -> StageLedger {
             MachineVerdict::NotRun if input.state == "done" => {
                 (StageStatus::NotApplicable, "未记录自动核验".into())
             }
-            MachineVerdict::NotRun => (StageStatus::Active, "未运行".into()),
+            MachineVerdict::NotRun => (StageStatus::Pending, "待进入".into()),
         };
         StageNode {
             kind: StageKind::Verification,
@@ -487,8 +490,8 @@ pub fn project_lifecycle(input: &LifecycleInput) -> StageLedger {
     } else {
         StageNode {
             kind: StageKind::Verification,
-            status: StageStatus::Active,
-            summary: "待送验".into(),
+            status: StageStatus::Pending,
+            summary: "待进入".into(),
         }
     };
 
@@ -523,7 +526,7 @@ pub fn project_lifecycle(input: &LifecycleInput) -> StageLedger {
             HumanAcceptanceState::Approved | HumanAcceptanceState::NotRequired => StageStatus::Done,
             HumanAcceptanceState::Rejected => StageStatus::Blocked,
             HumanAcceptanceState::Pending if input.state == "review" => StageStatus::WaitingHuman,
-            HumanAcceptanceState::Pending => StageStatus::Active,
+            HumanAcceptanceState::Pending => StageStatus::Pending,
         };
         StageNode {
             kind: StageKind::Acceptance,
@@ -539,8 +542,8 @@ pub fn project_lifecycle(input: &LifecycleInput) -> StageLedger {
     } else {
         StageNode {
             kind: StageKind::Acceptance,
-            status: StageStatus::Active,
-            summary: "待进入验收".into(),
+            status: StageStatus::Pending,
+            summary: "待进入".into(),
         }
     };
 
@@ -733,6 +736,33 @@ mod tests {
         assert_eq!(
             in_prog.stages[StageKind::Execution.index()].status,
             StageStatus::Active
+        );
+    }
+
+    #[test]
+    fn unstarted_verification_and_acceptance_use_pending_status() {
+        let fresh = project_lifecycle(&LifecycleInput {
+            has_doc: true,
+            is_managed: true,
+            approved: true,
+            state: "active".into(),
+            assigned_repos: 1,
+            managed_ready_repos: 1,
+            machine: Some(MachineVerdict::NotRun),
+            human: Some(HumanAcceptanceState::Pending),
+            ..LifecycleInput::default()
+        });
+        assert_eq!(
+            fresh.stages[StageKind::Verification.index()].status,
+            StageStatus::Pending
+        );
+        assert_eq!(
+            fresh.stages[StageKind::Verification.index()].summary,
+            "待进入"
+        );
+        assert_eq!(
+            fresh.stages[StageKind::Acceptance.index()].status,
+            StageStatus::Pending
         );
     }
 }

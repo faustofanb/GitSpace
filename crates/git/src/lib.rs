@@ -303,6 +303,9 @@ fn parse_worktrees(bytes: &[u8]) -> io::Result<Vec<(Occupancy, Option<String>)>>
             }
         }
         if detached {
+            if oid.is_none() {
+                tree.prunable = true;
+            }
             tree.head = oid.clone().map(Head::Detached);
         }
         result.push((tree, oid));
@@ -629,7 +632,9 @@ pub(crate) fn run_child_captured(
     };
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let res = stdout.take(max_stdout.saturating_add(1)).read_to_end(&mut buf);
+        let res = stdout
+            .take(max_stdout.saturating_add(1))
+            .read_to_end(&mut buf);
         res.map(|_| buf)
     });
     let stderr_handle = std::thread::spawn(move || {
@@ -1224,5 +1229,18 @@ summary: (done in 4.21 seconds)
         })();
         let _ = std::fs::remove_dir_all(&base);
         res
+    }
+
+    #[test]
+    fn parse_worktrees_marks_unborn_detached_as_prunable() -> io::Result<()> {
+        let raw = b"worktree /tmp/demo-main\0HEAD 0123456789abcdef0123456789abcdef01234567\0branch refs/heads/main\0\0\
+worktree /tmp/demo-unborn\0HEAD 0000000000000000000000000000000000000000\0detached\0\0";
+        let trees = parse_worktrees(raw)?;
+        assert_eq!(trees.len(), 2);
+        assert!(!trees[0].0.prunable);
+        assert!(trees[1].0.prunable);
+        assert!(trees[1].0.head.is_none());
+        assert!(trees[1].1.is_none());
+        Ok(())
     }
 }

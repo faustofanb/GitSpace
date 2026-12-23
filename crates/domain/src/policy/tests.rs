@@ -298,20 +298,100 @@ fn git_actions_cannot_expand_the_upper_bound() -> Result<(), String> {
 #[test]
 fn allows_git_action_enforces_layers_and_permissions() -> Result<(), String> {
     let mut policy = Policy::default();
-    assert!(policy.allows_git_action("web", crate::history::GitAction::Stage).is_ok());
-    policy.workspace.insert(
-        "git.actions".into(),
-        set(&["fetch", "index.stage"]),
+    assert!(
+        policy
+            .allows_git_action("web", crate::history::GitAction::Stage)
+            .is_ok()
     );
-    assert!(policy.allows_git_action("web", crate::history::GitAction::Stage).is_ok());
-    assert!(policy.allows_git_action("web", crate::history::GitAction::Unstage).is_err());
+    policy
+        .workspace
+        .insert("git.actions".into(), set(&["fetch", "index.stage"]));
+    assert!(
+        policy
+            .allows_git_action("web", crate::history::GitAction::Stage)
+            .is_ok()
+    );
+    assert!(
+        policy
+            .allows_git_action("web", crate::history::GitAction::Unstage)
+            .is_err()
+    );
     policy.repositories.insert(
         "web".into(),
         [("git.actions".into(), set(&["fetch"]))].into(),
     );
-    assert!(policy.allows_git_action("web", crate::history::GitAction::Stage).is_err());
+    assert!(
+        policy
+            .allows_git_action("web", crate::history::GitAction::Stage)
+            .is_err()
+    );
     let mut no_perm = Policy::default();
-    no_perm.workspace.insert("permissions".into(), set(&["sync"]));
-    assert!(no_perm.allows_git_action("web", crate::history::GitAction::Stage).is_err());
+    no_perm
+        .workspace
+        .insert("permissions".into(), set(&["sync"]));
+    assert!(
+        no_perm
+            .allows_git_action("web", crate::history::GitAction::Stage)
+            .is_err()
+    );
+    Ok(())
+}
+
+/// 校验 `checkout.default` 与 `git.generated_files` 安全规则、glob 匹配与单仓覆盖/禁用。
+#[test]
+fn checkout_default_and_generated_files_validation_and_matching() -> Result<(), String> {
+    assert!(safe_default_checkout("primary"));
+    assert!(safe_default_checkout("template"));
+    assert!(safe_default_checkout("worktrees/dev"));
+    assert!(!safe_default_checkout("../escape"));
+    assert!(!safe_default_checkout("/abs/path"));
+    assert!(!safe_default_checkout("bad\0path"));
+
+    assert!(safe_generated_pattern("src/auto-imports.d.ts"));
+    assert!(safe_generated_pattern("dist/**"));
+    assert!(safe_generated_pattern("*.d.ts"));
+    assert!(!safe_generated_pattern("../secret"));
+    assert!(!safe_generated_pattern("/etc/hosts"));
+
+    let pats = vec![
+        "src/auto-imports.d.ts".to_owned(),
+        "dist/**".to_owned(),
+        "src/gen-?.ts".to_owned(),
+    ];
+    assert!(matches_generated_file("src\\auto-imports.d.ts", &pats));
+    assert!(matches_generated_file("dist/sub/app.js", &pats));
+    assert!(matches_generated_file("src/gen-1.ts", &pats));
+    assert!(!matches_generated_file("src/gen-12.ts", &pats));
+    assert!(!matches_generated_file("src/main.ts", &pats));
+
+    let mut policy = Policy::default();
+    policy
+        .workspace
+        .insert("checkout.default".into(), set(&["template"]));
+    policy.workspace.insert(
+        "git.generated_files".into(),
+        set(&["src/auto-imports.d.ts"]),
+    );
+    policy.repositories.insert(
+        "demo-app".into(),
+        [
+            ("checkout.default".into(), set(&["worktrees/dev"])),
+            ("git.generated_files".into(), Override::Disable),
+        ]
+        .into(),
+    );
+    assert_eq!(
+        resolved_default_checkout(&policy, "other-app").as_deref(),
+        Some("template")
+    );
+    assert_eq!(
+        resolved_default_checkout(&policy, "demo-app").as_deref(),
+        Some("worktrees/dev")
+    );
+    assert_eq!(
+        resolved_generated_files(&policy, "other-app"),
+        vec!["src/auto-imports.d.ts"]
+    );
+    assert!(resolved_generated_files(&policy, "demo-app").is_empty());
     Ok(())
 }

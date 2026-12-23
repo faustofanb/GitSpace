@@ -140,6 +140,8 @@ impl Ops {
         preferred_checkout: Option<PathBuf>,
         preferred_mode: Option<Mode>,
         switch_view: bool,
+        cached_shelf: Option<Arc<gitspace_workspace::Shelf>>,
+        cancel: &gitspace_workspace::CancelToken,
     ) -> io::Result<Outcome> {
         let manual = db.manual(key)?;
         let (repos, active_repo) = repo_ops::RepoOpsState::scan(
@@ -158,7 +160,11 @@ impl Ops {
         let entry = catalog.find(key)?;
         if let VaultStatus::Ready(vault) = db.inspect_vault(entry)? {
             let port = LocalWorkspace::new(db.clone(), catalog.clone());
-            let shelf = vault.refresh(None, false)?;
+            // 优先复用跨视图共享的 `Shelf` 快照，避免打开运维页时阻塞全库二次扫描。
+            let shelf = match cached_shelf.filter(|s| s.library.workspace == key) {
+                Some(s) => s,
+                None => Arc::new(vault.refresh_cancellable(None, false, cancel)?),
+            };
             if let Ok(book) = vault.notebook() {
                 for d in book.drafts.values() {
                     if d.action == gitspace_application::work::Action::Adopt {
@@ -440,13 +446,18 @@ impl WorkspacePreview {
             )
         });
         let catalog = self.session.catalog.clone();
+        let cached_shelf = self
+            .cached_shelf
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, s)| s.clone());
         self.run_read(
             Lane::Ops,
             "核对运维任务与当前输入",
             Some(format!("{}:{all}", key.0)),
             w,
             cx,
-            move |db, _| {
+            move |db, cancel| {
                 Ops::load(
                     db,
                     catalog,
@@ -457,9 +468,24 @@ impl WorkspacePreview {
                     preferred_checkout,
                     target_mode,
                     switch_view,
+                    cached_shelf,
+                    &cancel,
                 )
             },
         );
+    }
+
+    /// 使陈旧的运维检出/策略快照失效：若当前正在查看运维或 CI/CD 正在运行则后台静默重扫，否则清空以便下次切入重读。
+    pub(super) fn invalidate_ops_cache(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let should_reload_now = self.active_view == PrimaryView::Ops
+            || self.ops.as_ref().is_some_and(|o| o.cicd.running);
+        if should_reload_now {
+            if let Some(mode) = self.ops.as_ref().map(|o| o.mode) {
+                self.open_ops_with_mode_opt(Some(mode), None, None, false, w, cx);
+            }
+        } else {
+            self.ops = None;
+        }
     }
 
     /// 运行期间禁止跨区提交，取消仍等到后台回收子进程后再开放操作。
@@ -1185,48 +1211,53 @@ impl WorkspacePreview {
                     shell::Tone::Neutral
                 };
                 card = card.child(
-                    shell::selectable_row_focused(item.clone(), active, self.focus.is_focused(w), cx)
-                        .min_h(px(36.))
-                        .h_auto()
-                        .rounded_none()
-                        .border_0()
-                        .when(ji > 0, |r| {
-                            r.border_t_1().border_color(t.border.opacity(0.45))
-                        })
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            shell::icon("terminal")
-                                .size(px(14.))
+                    shell::selectable_row_focused(
+                        item.clone(),
+                        active,
+                        self.focus.is_focused(w),
+                        cx,
+                    )
+                    .min_h(px(36.))
+                    .h_auto()
+                    .rounded_none()
+                    .border_0()
+                    .when(ji > 0, |r| {
+                        r.border_t_1().border_color(t.border.opacity(0.45))
+                    })
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        shell::icon("terminal")
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(t.muted_foreground),
+                    )
+                    .child(shell::text(
+                        SharedString::from(format!("title-{item}")),
+                        id.clone(),
+                    ))
+                    .when(!time.is_empty(), |row| {
+                        row.child(
+                            div()
                                 .flex_shrink_0()
-                                .text_color(t.muted_foreground),
+                                .font_family(t.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(time),
                         )
-                        .child(shell::text(
-                            SharedString::from(format!("title-{item}")),
-                            id.clone(),
-                        ))
-                        .when(!time.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(t.mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(time),
-                            )
-                        })
-                        .child(shell::badge(status, tone, cx))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(p) = &mut v.ops {
-                                p.current = i;
-                                p.selected = Some(key.clone());
-                                p.selected_light = None;
-                                v.pinned = Some(true);
-                                cx.notify()
-                            }
-                        })),
+                    })
+                    .child(shell::badge(status, tone, cx))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(p) = &mut v.ops {
+                            p.current = i;
+                            p.selected = Some(key.clone());
+                            p.selected_light = None;
+                            v.pinned = Some(true);
+                            cx.notify()
+                        }
+                    })),
                 );
             }
             list = list.child(card);

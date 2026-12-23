@@ -568,3 +568,42 @@ fn review_regressions_quick_fix_and_link_index() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// 回归：`Library::assemble` 延后断链候选推荐（保持空列表），由 `suggest_link_candidates_for` 按需计算。
+#[test]
+fn assemble_defers_broken_link_candidates_until_requested() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let target = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("知识/部署规范.md"),
+        "# 部署规范\n\n正文。\n".into(),
+    )?);
+    let broken = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("知识/索引.md"),
+        "# 索引\n\n参见 [[部署规]]\n".into(),
+    )?);
+    let sources = Sources::from([
+        (target.path.clone(), Ok(target.clone())),
+        (broken.path.clone(), Ok(broken.clone())),
+    ]);
+    let lib = Library::assemble(key, &sources);
+    let first_broken = lib
+        .health
+        .broken_links
+        .values()
+        .flatten()
+        .next()
+        .ok_or_else(|| "expected broken link".to_owned())?;
+    assert!(first_broken.candidates.is_empty());
+    let suggestions = suggest_link_candidates_for(&lib, &first_broken.target);
+    assert!(
+        suggestions.contains(&target.document.key.id)
+            || suggestions.iter().any(|c| c.contains("部署规范")),
+        "unexpected suggestions: {suggestions:?}"
+    );
+    Ok(())
+}

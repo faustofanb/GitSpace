@@ -667,7 +667,14 @@ impl WorkspacePreview {
                     card_seq += 1;
                     let target_name = brk.target.clone();
                     let target_create = brk.target.clone();
-                    let cand_opt = brk.candidates.first().cloned();
+                    let cand_opt = brk.candidates.first().cloned().or_else(|| {
+                        gitspace_application::documents::suggest_link_candidates_for(
+                            library,
+                            &brk.target,
+                        )
+                        .into_iter()
+                        .next()
+                    });
                     let p_fix = page.clone();
                     let v_fix = desk.opened.vault.clone();
                     let old_t = brk.target.clone();
@@ -810,9 +817,29 @@ impl WorkspacePreview {
         }
 
         let skipped_large = desk.opened.shelf.skipped_large;
+        let skipped_count = desk.opened.shelf.skipped_count;
+        let truncated = desk.opened.shelf.truncated;
         let skipped_sym = desk.opened.shelf.skipped_symlinks.len();
-        if skipped_large > 0 || skipped_sym > 0 {
+        if skipped_large > 0 || skipped_count > 0 || truncated || skipped_sym > 0 {
             out = out.child(shell::section_header("扫描跳过摘要", None, cx));
+            if truncated {
+                out = out.child(
+                    div()
+                        .px_2p5()
+                        .text_xs()
+                        .text_color(t.warning)
+                        .child("已触发单次扫描上限，建议在设置中排除产物目录"),
+                );
+            }
+            if skipped_count > 0 {
+                out = out.child(
+                    div()
+                        .px_2p5()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(format!("跳过文件总数：{skipped_count} 个")),
+                );
+            }
             if skipped_large > 0 {
                 out = out.child(
                     div()

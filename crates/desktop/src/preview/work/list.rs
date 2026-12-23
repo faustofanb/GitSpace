@@ -287,12 +287,42 @@ impl WorkspacePreview {
                     }),
             );
 
+        let (doc_count, wt_only_count) = b.entry_doc_and_wt_counts();
+        let batch_mode = b.batch_mode;
+        let selected_count = b.selected_ids.len();
+        let selectable_ids = b.selectable_entry_ids();
+        let selectable_total = selectable_ids.len();
         let list_focus = b.list_focus.clone();
         let mut panel = shell::pane(cx)
             .track_focus(&list_focus)
             .child(
                 shell::toolbar(cx)
-                    .child(shell::title(format!("需求  {}", b.entries.len())))
+                    .child(shell::title(format!("需求  {doc_count}")))
+                    .when(wt_only_count > 0, |bar| {
+                        bar.child(shell::badge(
+                            format!("+{wt_only_count} 待建档"),
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        Button::new("work-batch-toggle")
+                            .xsmall()
+                            .when(batch_mode, Button::primary)
+                            .when(!batch_mode, Button::ghost)
+                            .disabled(busy)
+                            .label(if batch_mode { "退出批量" } else { "批量" })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(b) = &mut v.board {
+                                    b.batch_mode = !b.batch_mode;
+                                    if !b.batch_mode {
+                                        b.selected_ids.clear();
+                                        b.last_selected_id = None;
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
                     .child(
                         shell::tool("work-board-toggle", "layout-grid", "切换 4 列状态看板")
                             .disabled(busy)
@@ -363,7 +393,55 @@ impl WorkspacePreview {
                 ),
             )
             .child(pills)
-            .child(filter_row);
+            .child(filter_row)
+            .when(batch_mode, |p| {
+                let all_ids = selectable_ids.clone();
+                p.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .bg(cx.theme().muted.opacity(0.32))
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.55))
+                        .child(
+                            Button::new("work-batch-all")
+                                .xsmall()
+                                .outline()
+                                .disabled(busy || selectable_total == 0)
+                                .label(format!("全选筛选 ({selectable_total})"))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if let Some(b) = &mut v.board {
+                                        b.selected_ids.extend(all_ids.iter().cloned());
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("work-batch-clear")
+                                .xsmall()
+                                .ghost()
+                                .disabled(busy || selected_count == 0)
+                                .label("清空")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    if let Some(b) = &mut v.board {
+                                        b.selected_ids.clear();
+                                        b.last_selected_id = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("已选 {selected_count} 项")),
+                        ),
+                )
+            });
 
         if b.tree_rows.is_empty() {
             panel = panel.child(shell::empty(
@@ -393,6 +471,15 @@ impl WorkspacePreview {
                                         folded,
                                     } => {
                                         let dir_key = key.clone();
+                                        let group_ids = if batch_mode {
+                                            b.group_selectable_ids(&dir_key)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let group_all_sel = !group_ids.is_empty()
+                                            && group_ids
+                                                .iter()
+                                                .all(|id| b.selected_ids.contains(id));
                                         let indent = 8. + (*depth).min(12) as f32 * 14.;
                                         Some(
                                             shell::row(("work-dir", i), false, false, cx)
@@ -411,6 +498,40 @@ impl WorkspacePreview {
                                                     .size(px(12.))
                                                     .flex_shrink_0(),
                                                 )
+                                                .when(batch_mode && !group_ids.is_empty(), |row| {
+                                                    let ids_toggle = group_ids.clone();
+                                                    row.child(
+                                                        Button::new(("work-dir-sel", i))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(if group_all_sel {
+                                                                "取消组"
+                                                            } else {
+                                                                "选组"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |v, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if let Some(b) = &mut v.board {
+                                                                        if group_all_sel {
+                                                                            for id in &ids_toggle {
+                                                                                b.selected_ids
+                                                                                    .remove(id);
+                                                                            }
+                                                                        } else {
+                                                                            for id in &ids_toggle {
+                                                                                b.selected_ids
+                                                                                    .insert(
+                                                                                        id.clone(),
+                                                                                    );
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -466,9 +587,16 @@ impl WorkspacePreview {
                                                 _ => shell::Tone::Neutral,
                                             }
                                         };
+                                        let can_batch_select = matches!(
+                                            entry.focus,
+                                            ItemFocus::Saved(Focus::Page(_, _))
+                                        );
+                                        let is_checked =
+                                            can_batch_select && b.selected_ids.contains(&entry.id);
+                                        let batch_id = entry.id.clone();
                                         let mut row = shell::row(
                                             ("work", i),
-                                            selected,
+                                            selected || is_checked,
                                             selected
                                                 && (b.list_focus.is_focused(w)
                                                     || view.focus.is_focused(w)),
@@ -478,6 +606,35 @@ impl WorkspacePreview {
                                         .pl(px(indent))
                                         .pr_2()
                                         .gap_1p5()
+                                        .when(batch_mode, |r| {
+                                            r.child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .h(px(14.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(3.))
+                                                    .border_1()
+                                                    .border_color(if is_checked {
+                                                        cx.theme().primary
+                                                    } else if can_batch_select {
+                                                        cx.theme().border
+                                                    } else {
+                                                        cx.theme().border.opacity(0.35)
+                                                    })
+                                                    .when(is_checked, |c| {
+                                                        c.bg(cx.theme().primary).child(
+                                                            shell::icon("check")
+                                                                .size(px(10.))
+                                                                .text_color(
+                                                                    cx.theme().primary_foreground,
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                        })
                                         .child(shell::text(("work-title", i), entry.title.clone()));
                                         if entry.has_pending_draft {
                                             row = row.child(shell::badge(
@@ -515,12 +672,26 @@ impl WorkspacePreview {
                                             })
                                             .when(busy, |row| row.cursor_default().opacity(0.7))
                                             .when(!busy, |row| {
-                                                row.on_click(cx.listener(move |v, _, w, cx| {
-                                                    if let Some(b) = &v.board {
-                                                        w.focus(&b.list_focus, cx);
-                                                    }
-                                                    v.pick_work(target.clone(), w, cx)
-                                                }))
+                                                row.on_click(cx.listener(
+                                                    move |v, ev: &ClickEvent, w, cx| {
+                                                        if batch_mode {
+                                                            if can_batch_select
+                                                                && let Some(b) = &mut v.board
+                                                            {
+                                                                b.toggle_batch_selection(
+                                                                    &batch_id,
+                                                                    ev.modifiers().shift,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                            return;
+                                                        }
+                                                        if let Some(b) = &v.board {
+                                                            w.focus(&b.list_focus, cx);
+                                                        }
+                                                        v.pick_work(target.clone(), w, cx)
+                                                    },
+                                                ))
                                             });
                                         Some(row.into_any_element())
                                     }
@@ -536,29 +707,93 @@ impl WorkspacePreview {
             );
         }
 
-        panel.child(
-            shell::footer_bar(cx)
-                .child(
-                    Button::new("policy")
-                        .small()
-                        .ghost()
-                        .disabled(busy)
-                        .label("配置预览")
-                        .on_click(cx.listener(|v, _, w, cx| v.load_policy(Source::Active, w, cx))),
+        panel
+            .when(batch_mode && selected_count > 0, |p| {
+                p.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .px_2()
+                        .py_1p5()
+                        .gap_1()
+                        .items_center()
+                        .bg(cx.theme().primary.opacity(0.08))
+                        .border_t_1()
+                        .border_color(cx.theme().primary.opacity(0.28))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(format!("批量设 {selected_count} 项：")),
+                        )
+                        .child(
+                            Button::new("work-batch-new")
+                                .xsmall()
+                                .outline()
+                                .disabled(busy)
+                                .label("新建")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.batch_set_work_state("new", w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("work-batch-active")
+                                .xsmall()
+                                .outline()
+                                .disabled(busy)
+                                .label("进行中")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.batch_set_work_state("active", w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("work-batch-review")
+                                .xsmall()
+                                .outline()
+                                .disabled(busy)
+                                .label("验收中")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.batch_set_work_state("review", w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("work-batch-done")
+                                .xsmall()
+                                .primary()
+                                .disabled(busy)
+                                .label("已完成")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.batch_set_work_state("done", w, cx);
+                                })),
+                        ),
                 )
-                .child(div().flex_1())
-                .child(
-                    Button::new("rescan")
-                        .small()
-                        .ghost()
-                        .disabled(busy)
-                        .label("核对登记")
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            if let Some(p) = &v.session.profile {
-                                v.scan(p.workspace.root.path.clone(), w, cx)
-                            }
-                        })),
-                ),
-        )
+            })
+            .child(
+                shell::footer_bar(cx)
+                    .child(
+                        Button::new("policy")
+                            .small()
+                            .ghost()
+                            .disabled(busy)
+                            .label("配置预览")
+                            .on_click(
+                                cx.listener(|v, _, w, cx| v.load_policy(Source::Active, w, cx)),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("rescan")
+                            .small()
+                            .ghost()
+                            .disabled(busy)
+                            .label("核对登记")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                if let Some(p) = &v.session.profile {
+                                    v.scan(p.workspace.root.path.clone(), w, cx)
+                                }
+                            })),
+                    ),
+            )
     }
 }

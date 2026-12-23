@@ -60,6 +60,43 @@ impl DocumentWatch {
     }
 }
 
+/// 判定监听事件相对路径应忽略、增量入队还是升级全量重扫。
+#[derive(Debug, PartialEq, Eq)]
+enum WatchDecision {
+    Ignore,
+    Track,
+    Rescan,
+}
+
+fn classify_watch_path(
+    layout: &gitspace_domain::documents::Layout,
+    rel: &std::path::Path,
+    virt: &std::path::Path,
+    is_dir: bool,
+    is_project: bool,
+    queue_full: bool,
+) -> WatchDecision {
+    if rel
+        .components()
+        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+        || layout.is_excluded_path(rel)
+    {
+        return WatchDecision::Ignore;
+    }
+    let matched = if is_project {
+        layout.kind(virt) == Some(Kind::Project)
+    } else {
+        layout.kind(virt).is_some()
+    };
+    if matched && !queue_full {
+        WatchDecision::Track
+    } else if is_dir || queue_full {
+        WatchDecision::Rescan
+    } else {
+        WatchDecision::Ignore
+    }
+}
+
 impl LocalVault {
     /// 监听已确认文档根，并尽力监听工作区项目文档目录与已启用的额外目录（失败不降级主监听）。
     pub fn watch(&self) -> io::Result<DocumentWatch> {
@@ -102,6 +139,7 @@ impl LocalVault {
                     if relative
                         .components()
                         .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                        || layout.is_excluded_path(relative)
                     {
                         continue;
                     }
@@ -121,11 +159,21 @@ impl LocalVault {
                     if is_asset_img {
                         continue;
                     }
-                    if layout.kind(relative).is_some() && changes.paths.len() < 1024 {
-                        changes.paths.insert(relative.to_owned());
-                    } else {
-                        // 目录的删除或改名会同时影响后代，必须重新核对 ID。
-                        changes.rescan = true;
+                    match classify_watch_path(
+                        &layout,
+                        relative,
+                        relative,
+                        path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false),
+                        false,
+                        changes.paths.len() >= 1024,
+                    ) {
+                        WatchDecision::Track => {
+                            changes.paths.insert(relative.to_owned());
+                        }
+                        WatchDecision::Rescan => {
+                            changes.rescan = true;
+                        }
+                        WatchDecision::Ignore => {}
                     }
                 } else if let Some((id, extra_rel)) = extra_roots_for_cb
                     .iter()
@@ -134,16 +182,28 @@ impl LocalVault {
                     if extra_rel
                         .components()
                         .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                        || layout.is_excluded_path(extra_rel)
                     {
                         continue;
                     }
                     let virt = PathBuf::from(gitspace_domain::documents::EXTRA_PREFIX)
                         .join(id)
                         .join(extra_rel);
-                    if layout.kind(&virt).is_some() && changes.paths.len() < 1024 {
-                        changes.paths.insert(virt);
-                    } else {
-                        changes.rescan = true;
+                    match classify_watch_path(
+                        &layout,
+                        extra_rel,
+                        &virt,
+                        path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false),
+                        false,
+                        changes.paths.len() >= 1024,
+                    ) {
+                        WatchDecision::Track => {
+                            changes.paths.insert(virt);
+                        }
+                        WatchDecision::Rescan => {
+                            changes.rescan = true;
+                        }
+                        WatchDecision::Ignore => {}
                     }
                 } else if let Ok(ws_rel) = path.strip_prefix(&ws_root_for_cb) {
                     if !layout.show_project_docs {
@@ -164,13 +224,21 @@ impl LocalVault {
                         continue;
                     }
                     let virt = PathBuf::from(PROJECT_PREFIX).join(ws_rel);
-                    if layout.kind(&virt) == Some(Kind::Project) && changes.paths.len() < 1024 {
-                        changes.paths.insert(virt);
-                    } else if path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(true)
-                        || changes.paths.len() >= 1024
-                    {
-                        // 目录创建/改名/删除或批事件超限触发全量重扫，避免残留幽灵项目文档。
-                        changes.rescan = true;
+                    match classify_watch_path(
+                        &layout,
+                        ws_rel,
+                        &virt,
+                        path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(true),
+                        true,
+                        changes.paths.len() >= 1024,
+                    ) {
+                        WatchDecision::Track => {
+                            changes.paths.insert(virt);
+                        }
+                        WatchDecision::Rescan => {
+                            changes.rescan = true;
+                        }
+                        WatchDecision::Ignore => {}
                     }
                 } else {
                     changes.rescan = true;
@@ -233,5 +301,72 @@ impl LocalVault {
             pending,
             vault: self.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WatchDecision, classify_watch_path};
+    use gitspace_domain::documents::Layout;
+    use std::path::Path;
+
+    #[test]
+    fn classify_watch_path_ignores_excluded_dirs_and_unsupported_files() {
+        let layout = Layout::default();
+        assert_eq!(
+            classify_watch_path(
+                &layout,
+                Path::new("node_modules/pkg/readme.md"),
+                Path::new("node_modules/pkg/readme.md"),
+                false,
+                false,
+                false,
+            ),
+            WatchDecision::Ignore
+        );
+        assert_eq!(
+            classify_watch_path(
+                &layout,
+                Path::new("dist/bundle.js"),
+                Path::new("dist/bundle.js"),
+                false,
+                false,
+                false,
+            ),
+            WatchDecision::Ignore
+        );
+        assert_eq!(
+            classify_watch_path(
+                &layout,
+                Path::new("知识/binary.dat"),
+                Path::new("知识/binary.dat"),
+                false,
+                false,
+                false,
+            ),
+            WatchDecision::Ignore
+        );
+        assert_eq!(
+            classify_watch_path(
+                &layout,
+                Path::new("知识/note.md"),
+                Path::new("知识/note.md"),
+                false,
+                false,
+                false,
+            ),
+            WatchDecision::Track
+        );
+        assert_eq!(
+            classify_watch_path(
+                &layout,
+                Path::new("知识/new_dir"),
+                Path::new("知识/new_dir"),
+                true,
+                false,
+                false,
+            ),
+            WatchDecision::Rescan
+        );
     }
 }

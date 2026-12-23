@@ -777,8 +777,8 @@ pub(super) fn build_doc_tree(
 /// 只有已确认的新文档根能启动监听。监听不可用时保留定时校对和明确的提示。
 pub(super) struct Opened {
     drafts: Box<Drafts>,
-    vault: LocalVault,
-    shelf: Arc<Shelf>,
+    pub(super) vault: LocalVault,
+    pub(super) shelf: Arc<Shelf>,
     watcher: Option<Arc<DocumentWatch>>,
     warning: Option<String>,
 }
@@ -801,13 +801,22 @@ impl Response {
         Outcome::Documents(Box::new(self))
     }
 
-    /// 先订阅再读取，覆盖首次枚举期间发生的外部修改。
+    /// 先订阅再读取，覆盖首次枚举期间发生的外部修改；支持协作取消与复用已有快照。
     fn open(vault: LocalVault) -> io::Result<Outcome> {
+        Self::open_cancellable(vault, None, &gitspace_workspace::CancelToken::new())
+    }
+
+    /// 可取消的文档库打开流程，支持跨视图复用同工作区 `Shelf` 缓存。
+    fn open_cancellable(
+        vault: LocalVault,
+        previous: Option<&Shelf>,
+        cancel: &gitspace_workspace::CancelToken,
+    ) -> io::Result<Outcome> {
         let (watcher, warning) = match vault.watch() {
             Ok(watch) => (Some(Arc::new(watch)), None),
             Err(e) => (None, Some(format!("监听不可用，定时校对 · {e}"))),
         };
-        let shelf = Arc::new(vault.refresh(None, false)?);
+        let shelf = Arc::new(vault.refresh_cancellable(previous, false, cancel)?);
         Ok(Self::Open(Opened {
             drafts: Box::new(vault.editor_drafts()?),
             vault,
@@ -852,7 +861,7 @@ struct Editor {
 /// 每个文档视图独占搜索、目录树折叠状态、预编译缓存、多文档草稿缓冲与后台任务。
 pub(super) struct Desk {
     code: Option<code::Pane>,
-    opened: Opened,
+    pub(super) opened: Opened,
     search: Entity<InputState>,
     doc_filter: DocFilter,
     tag_filters: BTreeSet<String>,
@@ -876,6 +885,7 @@ pub(super) struct Desk {
     preview_scroll: ScrollHandle,
     script_scroll: UniformListScrollHandle,
     properties_expanded: bool,
+    pub(super) session_strip_expanded: bool,
     toggled_callouts: BTreeSet<String>,
     highlight_slug: Option<String>,
     compiled_cache: BTreeMap<(String, String, bool), Arc<CompiledMarkdown>>,
@@ -1636,7 +1646,7 @@ impl Desk {
     }
 
     /// 搜索与监听可交错，旧查询由任务句柄取消，结果再核对快照和输入（保留 FTS5 排序切片）。
-    fn filter(&mut self, cx: &mut Context<WorkspacePreview>) {
+    pub(super) fn filter(&mut self, cx: &mut Context<WorkspacePreview>) {
         self.query = None;
         let query = self.search.read(cx).value();
         let shelf = self.opened.shelf.clone();
@@ -2078,17 +2088,24 @@ impl WorkspacePreview {
         }
         if let Some(profile) = &self.session.profile {
             let entry = profile.workspace.clone();
+            let prev_shelf = self
+                .cached_shelf
+                .as_ref()
+                .filter(|(k, _)| *k == entry.key)
+                .map(|(_, s)| s.clone());
             self.run_read(
                 Lane::Documents,
                 "核对文档根",
                 Some(entry.key.0.to_string()),
                 window,
                 cx,
-                move |db, _| match db.inspect_vault(&entry)? {
+                move |db, cancel| match db.inspect_vault(&entry)? {
                     VaultStatus::Proposed(plan) => {
                         Ok(Response::Ask(plan, db.document_settings(entry.key)).outcome())
                     }
-                    VaultStatus::Ready(vault) => Response::open(vault),
+                    VaultStatus::Ready(vault) => {
+                        Response::open_cancellable(vault, prev_shelf.as_deref(), &cancel)
+                    }
                 },
             );
         }
@@ -2881,6 +2898,7 @@ impl WorkspacePreview {
                     preview_scroll: ScrollHandle::new(),
                     script_scroll: UniformListScrollHandle::new(),
                     properties_expanded: false,
+                    session_strip_expanded: false,
                     toggled_callouts: BTreeSet::new(),
                     highlight_slug: None,
                     compiled_cache: BTreeMap::new(),
@@ -2911,6 +2929,8 @@ impl WorkspacePreview {
                     query: None,
                 };
                 desk.filter(cx);
+                self.cached_shelf =
+                    Some((desk.opened.vault.workspace(), desk.opened.shelf.clone()));
                 if let Some(target_id) = self.pending_doc_id.take()
                     && desk.opened.shelf.library.pages.contains_key(&target_id)
                 {
@@ -2984,7 +3004,8 @@ impl WorkspacePreview {
                                 .values()
                                 .filter(|p| p.document.kind == Kind::Requirement)
                                 .count();
-                            desk.opened.shelf = shelf;
+                            desk.opened.shelf = shelf.clone();
+                            self.cached_shelf = Some((desk.opened.vault.workspace(), shelf));
                             desk.req_artifacts.clear();
                             desk.req_artifacts_loading.clear();
                             desk.compiled_cache.clear();

@@ -289,16 +289,34 @@ fn render_changes_file_row(
                 );
             }
             if is_working {
-                menu = menu.item(
-                    PopupMenuItem::new("丢弃工作区修改")
-                        .icon(shell::icon("undo-2"))
-                        .danger()
-                        .on_click(move |_, w, cx| {
-                            let _ = o_disc.update(cx, |v, cx| {
-                                v.choose_action(GitAction::DiscardFile, None, Some(&disc), w, cx);
-                            });
-                        }),
-                );
+                let rel_gen = hp.display().to_string().replace('\\', "/");
+                let o_gen = owner.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("丢弃工作区修改")
+                            .icon(shell::icon("undo-2"))
+                            .danger()
+                            .on_click(move |_, w, cx| {
+                                let _ = o_disc.update(cx, |v, cx| {
+                                    v.choose_action(
+                                        GitAction::DiscardFile,
+                                        None,
+                                        Some(&disc),
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("标记为构建生成文件")
+                            .icon(shell::icon("sparkles"))
+                            .on_click(move |_, w, cx| {
+                                let _ = o_gen.update(cx, |v, cx| {
+                                    v.append_repo_generated_file(rel_gen.clone(), w, cx);
+                                });
+                            }),
+                    );
             } else if is_untracked {
                 let hp_ign = hp.clone();
                 menu = menu
@@ -407,10 +425,16 @@ impl WorkspacePreview {
         let tree_mode = p.file_tree_mode;
         let query = p.changes.filter.read(cx).value().trim().to_lowercase();
         let total = p.detail.files.len();
-        let model = p
-            .changes
-            .display_model(&p.detail.files, p.detail.files_version, tree_mode, cx);
+        let model = p.changes.display_model(
+            &p.detail.files,
+            p.detail.files_version,
+            tree_mode,
+            &p.generated_files,
+            cx,
+        );
         let all_staged_count = model.all_staged_count;
+        let all_generated_count = model.all_generated_count;
+        let generated_paths = model.generated_paths.clone();
         let any_dir_folded = !p.changes.folded_dirs.is_empty();
         let all_dir_keys = model.all_dir_keys.clone();
         let visible_order = model.visible_order.clone();
@@ -583,7 +607,9 @@ impl WorkspacePreview {
             let op_external = p.snapshot.status.operation_external;
             let op_owned = op.clone();
             let hint = if op_external {
-                format!("检测到归属不明的外部 Git 操作或锁状态（{op}），GitSpace 仅提示占用而不擅自接管，请在原外部工具处理后刷新")
+                format!(
+                    "检测到归属不明的外部 Git 操作或锁状态（{op}），GitSpace 仅提示占用而不擅自接管，请在原外部工具处理后刷新"
+                )
             } else if conflict_count > 0 {
                 format!("剩余 {conflict_count} 个冲突文件，请先解决冲突后再继续")
             } else if op == "索引被锁定" {
@@ -623,25 +649,27 @@ impl WorkspacePreview {
                         .text_xs()
                         .text_color(op_tone_color)
                         .child(
-                            shell::icon(if op_external { "shield-alert" } else { "circle-alert" })
-                                .size(px(13.))
-                                .mt(px(2.))
-                                .flex_shrink_0(),
+                            shell::icon(if op_external {
+                                "shield-alert"
+                            } else {
+                                "circle-alert"
+                            })
+                            .size(px(13.))
+                            .mt(px(2.))
+                            .flex_shrink_0(),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .gap(px(1.))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(if op_external {
-                                            format!("外部占用 ·「{op}」")
-                                        } else {
-                                            format!("正在进行「{op}」")
-                                        }),
-                                )
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                    if op_external {
+                                        format!("外部占用 ·「{op}」")
+                                    } else {
+                                        format!("正在进行「{op}」")
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .text_size(crate::themes::type_scale(cx).caption)
@@ -676,7 +704,10 @@ impl WorkspacePreview {
                 }
                 if caps.can_skip {
                     let op_s = op_owned.clone();
-                    let btn = Button::new("op-skip").xsmall().disabled(busy).label("跳过提交");
+                    let btn = Button::new("op-skip")
+                        .xsmall()
+                        .disabled(busy)
+                        .label("跳过提交");
                     let btn = if total == 0 && conflict_count == 0 {
                         btn.primary()
                     } else {
@@ -737,56 +768,96 @@ impl WorkspacePreview {
             }
             container = container.child(op_bar);
         }
+        let real_total = total.saturating_sub(all_generated_count);
         if p.primary() && total > 0 && p.snapshot.status.operation.is_none() {
             let t = cx.theme();
-            container = container.child(
-                v_flex()
-                    .w_full()
-                    .px_2p5()
-                    .py_2()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .bg(t.warning.opacity(0.1))
-                    .border_b_1()
-                    .border_color(t.warning.opacity(0.3))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .items_start()
-                            .child(
-                                shell::icon("shield-alert")
-                                    .size(px(13.))
-                                    .mt(px(2.))
-                                    .flex_shrink_0()
-                                    .text_color(t.warning),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(crate::themes::type_scale(cx).caption)
-                                    .line_height(px(15.))
-                                    .whitespace_normal()
-                                    .text_color(t.foreground.opacity(0.88))
-                                    .child(format!(
-                                        "当前位于主检出目录（{total} 项未提交变更），建议迁移至隔离工作树开发"
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex().w_full().justify_end().child(
-                            Button::new("primary-migrate-wt")
+            if real_total == 0 && all_generated_count > 0 {
+                let gen_restore = (*generated_paths).clone();
+                container = container.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_shrink_0()
+                        .bg(t.muted.opacity(0.35))
+                        .border_b_1()
+                        .border_color(t.border.opacity(0.55))
+                        .child(
+                            shell::icon("sparkles")
+                                .size(px(12.))
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(crate::themes::type_scale(cx).caption)
+                                .text_color(t.muted_foreground)
+                                .child(format!("仅 {all_generated_count} 项构建生成文件变动")),
+                        )
+                        .child(
+                            Button::new("primary-restore-gen")
                                 .xsmall()
                                 .outline()
                                 .disabled(busy)
-                                .label("迁移至新工作树…")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.open_migrate_worktree_dialog(w, cx);
+                                .label("一键还原")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.restore_generated_changes(gen_restore.clone(), w, cx);
                                 })),
                         ),
-                    ),
-            );
+                );
+            } else {
+                container = container.child(
+                    v_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .bg(t.warning.opacity(0.1))
+                        .border_b_1()
+                        .border_color(t.warning.opacity(0.3))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .items_start()
+                                .child(
+                                    shell::icon("shield-alert")
+                                        .size(px(13.))
+                                        .mt(px(2.))
+                                        .flex_shrink_0()
+                                        .text_color(t.warning),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .line_height(px(15.))
+                                        .whitespace_normal()
+                                        .text_color(t.foreground.opacity(0.88))
+                                        .child(format!(
+                                            "当前位于主检出目录（{real_total} 项未提交变更），建议迁移至隔离工作树开发"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex().w_full().justify_end().child(
+                                Button::new("primary-migrate-wt")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .label("迁移至新工作树…")
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.open_migrate_worktree_dialog(w, cx);
+                                    })),
+                            ),
+                        ),
+                );
+            }
         }
         if total > 0 {
             container = container.child(
@@ -1030,6 +1101,70 @@ impl WorkspacePreview {
                                                         cx.stop_propagation();
                                                         v.stage_all_changes(!is_staged, w, cx);
                                                     })),
+                                                )
+                                            })
+                                            .child(shell::count_badge(*count, cx))
+                                            .into_any_element()
+                                    }
+                                    ChangesRow::GeneratedHeader {
+                                        count,
+                                        all_count,
+                                        folded,
+                                    } => {
+                                        let gen_restore = (*model_for_list.generated_paths).clone();
+                                        h_flex()
+                                            .id("grp-generated")
+                                            .w_full()
+                                            .min_w_0()
+                                            .h(px(28.))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .border_t_1()
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .bg(cx.theme().muted.opacity(0.32))
+                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(p) = &mut v.git {
+                                                    p.changes.generated_folded =
+                                                        !p.changes.generated_folded;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                shell::icon(if *folded {
+                                                    "chevron-right"
+                                                } else {
+                                                    "chevron-down"
+                                                })
+                                                .size(px(12.)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("构建生成"),
+                                            )
+                                            .when(*all_count > 0, |bar| {
+                                                bar.child(
+                                                    Button::new("restore-all-generated")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(busy)
+                                                        .label("全部还原")
+                                                        .on_click(cx.listener(
+                                                            move |v, _, w, cx| {
+                                                                cx.stop_propagation();
+                                                                v.restore_generated_changes(
+                                                                    gen_restore.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .child(shell::count_badge(*count, cx))
@@ -1379,8 +1514,14 @@ impl WorkspacePreview {
                             menu = menu.separator().label("一键微调当前草稿");
                             for (label, instr) in [
                                 ("精简为一两句", "请将提交说明精简为 1 至 2 句简洁中文摘要"),
-                                ("补充变更要点", "请保留首行主题并补充 2 至 4 条 `- ` 变更要点"),
-                                ("改为英文 Conventional", "请改写为英文 Conventional Commits 格式"),
+                                (
+                                    "补充变更要点",
+                                    "请保留首行主题并补充 2 至 4 条 `- ` 变更要点",
+                                ),
+                                (
+                                    "改为英文 Conventional",
+                                    "请改写为英文 Conventional Commits 格式",
+                                ),
                             ] {
                                 let o = owner_ai.clone();
                                 menu = menu.item(
@@ -1419,21 +1560,22 @@ impl WorkspacePreview {
                                     let o_ag = owner_ai.clone();
                                     let id_ag = ag.id.clone();
                                     let selected = cur_agent_id.as_deref() == Some(ag.id.as_str());
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!(
-                                            "{} ({})",
-                                            ag.name,
-                                            ag.kind.label()
-                                        ))
-                                        .checked(selected)
-                                        .on_click(move |_, _, cx| {
-                                            let id = id_ag.clone();
-                                            let _ = o_ag.update(cx, |v, cx| {
-                                                v.commit_hub.selected_agent_id = Some(id);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    );
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "{} ({})",
+                                                ag.name,
+                                                ag.kind.label()
+                                            ))
+                                            .checked(selected)
+                                            .on_click(move |_, _, cx| {
+                                                let id = id_ag.clone();
+                                                let _ = o_ag.update(cx, |v, cx| {
+                                                    v.commit_hub.selected_agent_id = Some(id);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        );
                                 }
                             }
                         }
@@ -1492,11 +1634,7 @@ impl WorkspacePreview {
                     .when(ai_generating, |b| {
                         b.child(gpui_kit::component::spinner::Spinner::new().xsmall())
                     })
-                    .label(if ai_generating {
-                        "停止"
-                    } else {
-                        "AI 生成"
-                    })
+                    .label(if ai_generating { "停止" } else { "AI 生成" })
                     .tooltip(if ai_generating {
                         "点击立即停止后台 AI 生成（提交框仍可随时手动编辑）"
                     } else {
@@ -1561,7 +1699,15 @@ impl WorkspacePreview {
                     })),
             );
         let stream_bar = stream_preview.map(|txt| {
-            let single_line: String = txt.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
+            let single_line: String = txt
+                .lines()
+                .rev()
+                .take(2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" ");
             h_flex()
                 .w_full()
                 .px_2()

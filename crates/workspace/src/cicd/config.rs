@@ -734,6 +734,8 @@ pub struct CicdRunContext {
     pub dirty_branch_policy: DirtyBranchPolicy,
     /// 是否默认强制后端服务先于前端应用完成发布与健康检查。
     pub enforce_backend_before_frontend: bool,
+    /// 按仓库相对路径映射的 `git.generated_files` 规则，用于构建前豁免与构建后洁净差集还原。
+    pub generated_files_by_repo: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl LocalRegistry {

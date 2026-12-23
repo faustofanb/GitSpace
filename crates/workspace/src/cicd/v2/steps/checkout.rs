@@ -47,8 +47,26 @@ pub(super) fn run_checkout(
             ctx.emit(format!("预检来源 · {label} ({})", path.display()));
             let is_primary = path.canonicalize().ok() == binding.repo_root.canonicalize().ok();
             let will_pull = is_primary && pull_primary && ctx.mode != CicdRunMode::DeployOnly;
-            let (_, _, pre_dirty) = gitspace_git::head_status(path)?;
+            let (_, _, raw_pre_dirty) = gitspace_git::head_status(path)?;
+            let mut pre_dirty = raw_pre_dirty;
+            let needs_clean_preflight =
+                dirty_policy != DirtyBranchPolicy::KeepAndBuild || will_pull;
+            let only_gen_dirty =
+                if needs_clean_preflight && pre_dirty && !ctx.generated_files.is_empty() {
+                    crate::cicd::generated_only_dirty_paths(path, ctx.generated_files)
+                        .filter(|v| !v.is_empty())
+                } else {
+                    None
+                };
             if ctx.mode == CicdRunMode::DryRun {
+                if let Some(ref matched) = only_gen_dirty {
+                    pre_dirty = false;
+                    ctx.emit(format!(
+                        "预演：仅检测到 {} 个已配置构建生成文件变动（{}），正式执行将在拉取/构建前自动还原",
+                        matched.len(),
+                        matched.join(", ")
+                    ));
+                }
                 if pre_dirty {
                     ctx.emit(format!(
                         "预演提示：检测到未提交变更（当前策略：{}）",
@@ -63,6 +81,20 @@ pub(super) fn run_checkout(
                     ));
                 }
             } else if ctx.mode != CicdRunMode::DeployOnly {
+                if let Some(matched) = only_gen_dirty {
+                    match gitspace_git::cicd::restore_tracked_paths(path, &matched) {
+                        Ok(n) => {
+                            pre_dirty = false;
+                            ctx.emit(format!(
+                                "构建前已自动还原 {n} 个构建生成文件（{}）并继续",
+                                matched.join(", ")
+                            ));
+                        }
+                        Err(e) => {
+                            ctx.emit(format!("自动还原生成文件失败，回退原脏检查策略 · {e}"));
+                        }
+                    }
+                }
                 if pre_dirty {
                     match dirty_policy {
                         DirtyBranchPolicy::Fail => {

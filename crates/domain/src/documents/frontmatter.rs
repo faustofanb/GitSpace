@@ -774,15 +774,33 @@ fn first_heading(body: &str) -> Option<String> {
     None
 }
 
-/// 将 Obsidian/常见中文需求状态映射为统一内部状态键。
+/// 将 Obsidian/常见中英文需求状态映射为统一内部状态键。
 fn map_requirement_state(raw: Option<&str>) -> String {
     let Some(s) = raw.map(str::trim) else {
         return "new".into();
     };
     match s.to_lowercase().as_str() {
-        "done" | "closed" | "已完成" | "完成" | "已交付" | "已结案" => "done".into(),
-        "review" | "verifying" | "验收中" | "待验收" => "review".into(),
-        "active" | "in_progress" | "进行中" | "实施中" | "开发中" => "active".into(),
+        "done" | "completed" | "closed" | "archived" | "cancelled" | "canceled" | "delivered"
+        | "已完成" | "完成" | "已交付" | "已结案" | "已归档" | "已关闭" | "已取消" | "已废弃" => {
+            "done".into()
+        }
+        "review"
+        | "verifying"
+        | "testing"
+        | "verified"
+        | "implemented"
+        | "awaiting_review"
+        | "awaiting_acceptance"
+        | "验收中"
+        | "待验收"
+        | "待确认"
+        | "验证中"
+        | "测试中"
+        | "已实施"
+        | "评审中" => "review".into(),
+        "active" | "in_progress" | "in-progress" | "investigating" | "analyzing" | "analyzed"
+        | "planned" | "ready" | "doing" | "进行中" | "实施中" | "开发中" | "调查中" | "分析中"
+        | "已分析" | "规划中" | "已规划" | "可执行" => "active".into(),
         _ => "new".into(),
     }
 }
@@ -1056,7 +1074,13 @@ impl Document {
         } else if is_extra {
             derive_extra_id(path)
         } else {
-            str_prop(&[layout.field("id"), "id", "需求编号"])
+            // 仅需求主文档可从 `"需求编号"` 提取自身 ID；子文档/知识文档引用 `"需求编号"` 仅作关联语义，不得撞车。
+            let id_keys: &[&str] = if kind == Kind::Requirement {
+                &[layout.field("id"), "id", "需求编号"]
+            } else {
+                &[layout.field("id"), "id"]
+            };
+            str_prop(id_keys)
                 .filter(|s| valid_id(s))
                 .or_else(|| pair.as_ref().map(|(i, _)| i.clone()))
                 .unwrap_or_else(|| derive_path_id(path))

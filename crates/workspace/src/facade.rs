@@ -27,8 +27,12 @@ pub struct RepoOpsSnapshotEntry {
     pub checkout: CheckoutIdentity,
     /// 可执行目录列表：`[(标签, 绝对路径)]`（主检出 + 全部有效工作树）。
     pub checkouts: Vec<(String, PathBuf)>,
+    /// 检出选项完整元数据（含 `is_primary` / `is_template` 标记）。
+    pub checkout_options: Vec<CheckoutOption>,
     /// 当前命中的检出下标。
     pub active_co: usize,
+    /// 当前仓库生效的 `checkout.default` 规则（若已配置）。
+    pub configured_default_checkout: Option<String>,
     /// 已合并自动装配、工作区/单仓覆写、来源标签与用户排序的命令清单。
     pub commands: Vec<RepoCommand>,
     /// 探测到的技术栈特征文件名。
@@ -80,7 +84,8 @@ pub fn generate_ai_commit_message_streaming(
     let agent = resolve_agent_by_id_or_default(&cfg, agent_id_override).ok_or_else(|| {
         io::Error::other("未配置可用的 AI Agent，请前往「设置 → 第三方 AI Agent」添加或选择")
     })?;
-    let prompt = build_commit_prompt_with_options(repo_root, branch, &cfg.commit_prompt, opts, cancel)?;
+    let prompt =
+        build_commit_prompt_with_options(repo_root, branch, &cfg.commit_prompt, opts, cancel)?;
     let generated = invoke_ai_agent_streaming(&agent, &prompt, repo_root, cancel, on_chunk)?;
     Ok((agent.name, generated))
 }
@@ -103,6 +108,31 @@ pub fn run_pre_commit_diff_risk_check(
     Ok(parse_risk_report(agent.name, &raw, checked_files))
 }
 
+/// 提取某仓库生效的 `template.path` 覆盖字符串（展开 `{repo}`）。
+fn effective_template_path(policy: &gitspace_domain::policy::Policy, repo: &str) -> Option<String> {
+    let mut raw: Option<&str> = None;
+    for item in [
+        policy.preset.get("template.path"),
+        policy.workspace.get("template.path"),
+        policy
+            .repositories
+            .get(repo)
+            .and_then(|l| l.get("template.path")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match item {
+            gitspace_domain::discovery::Override::Inherit => {}
+            gitspace_domain::discovery::Override::Disable
+            | gitspace_domain::discovery::Override::Clear => raw = None,
+            gitspace_domain::discovery::Override::Use(v) => raw = Some(v.as_str()),
+            gitspace_domain::discovery::Override::Set(vs) => raw = vs.first().map(String::as_str),
+        }
+    }
+    raw.map(|p| p.replace("{repo}", repo))
+}
+
 /// 统一扫描工作区全部已登记仓库的检出目录、命令装配、来源标记与持久化排序。
 pub fn scan_repo_ops_workspace(
     db: &LocalRegistry,
@@ -113,11 +143,7 @@ pub fn scan_repo_ops_workspace(
 ) -> io::Result<(Vec<RepoOpsSnapshotEntry>, usize)> {
     let entry = catalog.find(key)?;
     let profile = db.read(entry)?;
-    let policy = db
-        .read_policy_draft_text(key)
-        .ok()
-        .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-        .unwrap_or_default();
+    let policy = db.load_effective_policy(key);
     let ui_state = db.load_ui_state(key).unwrap_or_default();
     let origins = db.load_command_origins(key).unwrap_or_default();
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
@@ -125,20 +151,42 @@ pub fn scan_repo_ops_workspace(
     let mut repos = Vec::with_capacity(profile.repositories.len());
     for co in &profile.repositories {
         let rel = co.relative_path.display().to_string();
-        let checkouts = port
-            .repo_checkouts(co)
-            .unwrap_or_else(|_| vec![(rel.clone(), entry.root.path.join(&co.relative_path))]);
-        let root = checkouts
+        let tpl_path = effective_template_path(&policy, &rel);
+        let configured_default = gitspace_domain::policy::resolved_default_checkout(&policy, &rel);
+        let primary_root = entry.root.path.join(&co.relative_path);
+        let checkout_options = port
+            .repo_checkout_options_with_template(co, tpl_path.as_deref())
+            .unwrap_or_else(|_| {
+                vec![CheckoutOption {
+                    label: rel.clone(),
+                    path: primary_root.clone(),
+                    branch: "当前".into(),
+                    is_primary: true,
+                    is_template: false,
+                }]
+            });
+        let checkouts: Vec<(String, PathBuf)> = checkout_options
+            .iter()
+            .map(|o| (o.label.clone(), o.path.clone()))
+            .collect();
+        let root = checkout_options
             .first()
-            .map(|(_, p)| p.clone())
-            .unwrap_or_else(|| entry.root.path.join(&co.relative_path));
+            .map(|o| o.path.clone())
+            .unwrap_or(primary_root);
         let active_co = preferred_checkout
             .and_then(|want| {
                 checkouts.iter().position(|(_, p)| {
                     p == want || canon_want.is_some() && p.canonicalize().ok() == canon_want
                 })
             })
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                crate::history::pick_default_checkout(
+                    &root,
+                    Some(&entry.root.path),
+                    &checkout_options,
+                    configured_default.as_deref(),
+                )
+            });
         let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
         apply_command_origins(&mut commands, &rel, &origins);
         if let Some(order) = ui_state.repo_command_order.get(&rel) {
@@ -148,7 +196,9 @@ pub fn scan_repo_ops_workspace(
             rel,
             checkout: co.clone(),
             checkouts,
+            checkout_options,
             active_co,
+            configured_default_checkout: configured_default,
             commands,
             detected,
         });
@@ -182,6 +232,10 @@ pub struct CicdRepoChoices {
     pub checkouts: Vec<CheckoutOption>,
     /// 全部本地分支名列表。
     pub branches: Vec<String>,
+    /// 该仓库在当前策略下生效的默认检出索引（`checkout.default` 解析结果）。
+    pub default_checkout_idx: usize,
+    /// 该仓库在当前策略下生效的构建生成文件规则（`git.generated_files`）。
+    pub generated_files: Vec<String>,
 }
 
 /// 工作区 CI/CD 初始化与刷新所需的复合只读快照。
@@ -209,10 +263,7 @@ pub fn scan_cicd_workspace(
 ) -> io::Result<CicdWorkspaceSnapshot> {
     let entry = catalog.find(key)?;
     let profile = db.read(entry)?;
-    let policy = db
-        .read_policy_draft_text(key)
-        .ok()
-        .and_then(|s| LocalRegistry::parse_policy(&s).ok());
+    let policy = Some(db.load_effective_policy(key));
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut repo_pairs = Vec::with_capacity(profile.repositories.len());
     let mut choices = BTreeMap::new();
@@ -231,14 +282,33 @@ pub fn scan_cicd_workspace(
         };
         let root = entry.root.path.join(&co.relative_path);
         repo_pairs.push((rel.clone(), root.clone()));
-        let checkouts = port.repo_checkout_options(co).unwrap_or_else(|_| {
-            vec![CheckoutOption {
-                label: format!("主检出 · {display}"),
-                path: root.clone(),
-                branch: "当前".into(),
-                is_primary: true,
-            }]
-        });
+        let tpl_path = policy
+            .as_ref()
+            .and_then(|p| effective_template_path(p, &rel));
+        let configured_default = policy
+            .as_ref()
+            .and_then(|p| gitspace_domain::policy::resolved_default_checkout(p, &rel));
+        let generated_files = policy
+            .as_ref()
+            .map(|p| gitspace_domain::policy::resolved_generated_files(p, &rel))
+            .unwrap_or_default();
+        let checkouts = port
+            .repo_checkout_options_with_template(co, tpl_path.as_deref())
+            .unwrap_or_else(|_| {
+                vec![CheckoutOption {
+                    label: format!("主检出 · {display}"),
+                    path: root.clone(),
+                    branch: "当前".into(),
+                    is_primary: true,
+                    is_template: false,
+                }]
+            });
+        let default_checkout_idx = crate::history::pick_default_checkout(
+            &root,
+            Some(&entry.root.path),
+            &checkouts,
+            configured_default.as_deref(),
+        );
         let branches = port.repo_local_branches(co).unwrap_or_default();
         choices.insert(
             rel,
@@ -246,6 +316,8 @@ pub fn scan_cicd_workspace(
                 repo_root: root,
                 checkouts,
                 branches,
+                default_checkout_idx,
+                generated_files,
             },
         );
     }

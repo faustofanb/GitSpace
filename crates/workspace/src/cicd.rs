@@ -69,6 +69,78 @@ pub use toolchain::{
     resolve_shell_env_var, validate_mise_task_name,
 };
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
 pub(crate) static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 检查当前工作区是否“仅包含未暂存、已跟踪且命中 `git.generated_files` 的变动”。
+/// 若存在任意非生成文件、已暂存或未跟踪文件则返回 `None`（沿用原脏检查策略）。
+pub(crate) fn generated_only_dirty_paths(dir: &Path, patterns: &[String]) -> Option<Vec<String>> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let entries = gitspace_git::cicd::list_dirty_entries(dir).ok()?;
+    if entries.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut matched = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.staged
+            || entry.untracked
+            || !entry.unstaged
+            || !gitspace_domain::policy::matches_generated_file(&entry.path, patterns)
+        {
+            return None;
+        }
+        matched.push(entry.path);
+    }
+    Some(matched)
+}
+
+/// 记录构建/命令开始前已处于脏状态的生成文件路径集合（避免事后误还原用户预先改动）。
+pub fn snapshot_dirty_generated_paths(dir: &Path, patterns: &[String]) -> BTreeSet<String> {
+    if patterns.is_empty() {
+        return BTreeSet::new();
+    }
+    gitspace_git::cicd::list_dirty_entries(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| gitspace_domain::policy::matches_generated_file(&e.path, patterns))
+        .map(|e| e.path)
+        .collect()
+}
+
+/// 构建/命令结束后，仅还原「执行前干净、执行后变为未暂存已跟踪改动且命中规则」的生成文件。
+pub fn restore_newly_dirty_generated_paths(
+    dir: &Path,
+    patterns: &[String],
+    pre_dirty: &BTreeSet<String>,
+) -> Vec<String> {
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = gitspace_git::cicd::list_dirty_entries(dir) else {
+        return Vec::new();
+    };
+    let to_restore: Vec<String> = entries
+        .into_iter()
+        .filter(|e| {
+            !e.staged
+                && !e.untracked
+                && e.unstaged
+                && !pre_dirty.contains(&e.path)
+                && gitspace_domain::policy::matches_generated_file(&e.path, patterns)
+        })
+        .map(|e| e.path)
+        .collect();
+    if to_restore.is_empty() {
+        return Vec::new();
+    }
+    if gitspace_git::cicd::restore_tracked_paths(dir, &to_restore).is_ok() {
+        to_restore
+    } else {
+        Vec::new()
+    }
+}

@@ -2,9 +2,9 @@
 //! 全部使用 `tempfile` 临时仓库与本地 stub 脚本运行，无网络访问，不使用 `.unwrap()` / `.expect()`。
 
 use super::{
-    *,
     discovery::base_target_config,
     process::{resolve_js_preflight_commands, summarize_command_failure},
+    *,
 };
 use gitspace_git::cicd::{
     CommitDeployStatus, ReleaseBranchOutcome, ReleaseCheckoutMode,
@@ -98,6 +98,7 @@ fn test_ctx(root: &Path) -> CicdRunContext {
         fail_fast: true,
         dirty_branch_policy: DirtyBranchPolicy::default(),
         enforce_backend_before_frontend: true,
+        generated_files_by_repo: BTreeMap::new(),
     }
 }
 
@@ -3580,4 +3581,120 @@ fn generate_mise_pipeline_toml_emits_stage_depends_without_secrets() {
     assert!(toml.contains("depends = [\"deploy:api\"]"));
     assert!(toml.contains("[tasks.\"pipeline:deploy\"]"));
     assert!(!toml.to_ascii_lowercase().contains("password"));
+}
+
+#[cfg(unix)]
+#[test]
+fn v1_generated_files_preflight_exempt_and_snapshot_diff_restore() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_bare, repo) = setup_bare_and_clone(dir.path())?;
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/clean-gen.d.ts"), "// clean-orig\n")?;
+    fs::write(repo.join("src/dirty-gen.d.ts"), "// dirty-orig\n")?;
+    fs::write(repo.join("src/app.ts"), "export const a = 1;\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-m", "init"])?;
+    run_git(&repo, &["push", "-u", "origin", "main"])?;
+
+    // 1. 仅存在已配置生成文件未暂存改动时，Fail 策略预检应放行并自动还原。
+    fs::write(repo.join("src/clean-gen.d.ts"), "// pre-gen-noise\n")?;
+    let mut ctx = test_ctx(dir.path());
+    ctx.dirty_branch_policy = DirtyBranchPolicy::Fail;
+    ctx.generated_files_by_repo.insert(
+        "app".into(),
+        vec!["src/clean-gen.d.ts".into(), "src/dirty-gen.d.ts".into()],
+    );
+    let make_req = |script: &str| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "app".into(),
+            label: "app".into(),
+            repo_rel: "app".into(),
+            enabled: true,
+            build_cmd: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            artifact_path: "out.txt".into(),
+            verify_archive: false,
+            ..base_target_config("app", "app".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+    let rec_exempt = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(
+            "echo '// built-dirty' > src/clean-gen.d.ts && echo ok > out.txt",
+        )],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        rec_exempt.passed,
+        "generated-only dirty should pass: {:?}",
+        rec_exempt.targets
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/clean-gen.d.ts"))?,
+        "// clean-orig\n"
+    );
+
+    // 2. 存在非生成文件改动时，Fail 策略仍必须拦截。
+    fs::write(repo.join("src/app.ts"), "export const a = 2;\n")?;
+    let rec_blocked = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req("echo ok > out.txt")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec_blocked.passed);
+    run_git(&repo, &["checkout", "--", "src/app.ts"])?;
+
+    // 3. 暂存了生成文件改动时，Fail 策略也必须拦截。
+    fs::write(repo.join("src/clean-gen.d.ts"), "// staged-noise\n")?;
+    run_git(&repo, &["add", "src/clean-gen.d.ts"])?;
+    let rec_staged = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req("echo ok > out.txt")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec_staged.passed);
+    run_git(&repo, &["reset", "HEAD", "--", "src/clean-gen.d.ts"])?;
+    run_git(&repo, &["checkout", "--", "src/clean-gen.d.ts"])?;
+
+    // 4. KeepAndBuild：构建前已脏的生成文件绝不自动还原；构建前干净、构建中变脏的生成文件自动还原。
+    let _ = fs::remove_file(repo.join("out.txt"));
+    fs::write(repo.join("src/dirty-gen.d.ts"), "// user-pre-dirty\n")?;
+    let mut ctx_keep = ctx;
+    ctx_keep.dirty_branch_policy = DirtyBranchPolicy::KeepAndBuild;
+    let rec_diff = execute_cicd_run_with_context(
+        ctx_keep,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(
+            "echo '// build-noise' > src/clean-gen.d.ts && echo '// user-touched' >> src/dirty-gen.d.ts && echo ok > out.txt",
+        )],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(rec_diff.passed, "{:?}", rec_diff.targets);
+    assert_eq!(
+        fs::read_to_string(repo.join("src/clean-gen.d.ts"))?,
+        "// clean-orig\n"
+    );
+    assert!(fs::read_to_string(repo.join("src/dirty-gen.d.ts"))?.contains("// user-pre-dirty"));
+    Ok(())
 }

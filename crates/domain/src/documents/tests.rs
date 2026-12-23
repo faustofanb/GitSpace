@@ -692,3 +692,93 @@ fn review_regressions_schema_callout_slug_and_quick_fix() -> Result<(), String> 
     assert!(table_fix.contains("[[NEW\\|别名]]"));
     Ok(())
 }
+
+/// 回归：子文档 frontmatter 中的 `需求编号` 不得劫持所属主需求 ID 造成重复冲突；
+/// 常见中英文状态映射与 `upsert_state` 兼容键（`state` / `需求状态` / `status`）保持单一更新。
+#[test]
+fn subdoc_req_number_isolated_and_state_upsert_compat_keys() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let req_doc = Document::parse(
+        key,
+        &layout,
+        Path::new("需求/2026/REQ-20261201-001__demo/需求.md"),
+        "---\n需求编号: REQ-20261201-001\n标题: 主需求\n需求状态: 已完成\n---\n# 主需求\n",
+    )?;
+    assert_eq!(req_doc.key.id, "REQ-20261201-001");
+    assert_eq!(req_doc.state.as_deref(), Some("done"));
+
+    let sub_doc = Document::parse(
+        key,
+        &layout,
+        Path::new("需求/2026/REQ-20261201-001__demo/01-调研.md"),
+        "---\n需求编号: REQ-20261201-001\n标题: 调研子文档\n---\n# 调研子文档\n",
+    )?;
+    assert_ne!(sub_doc.key.id, "REQ-20261201-001");
+
+    for (raw, expected) in [
+        ("已完成", "done"),
+        ("completed", "done"),
+        ("implemented", "review"),
+        ("待验收", "review"),
+        ("进行中", "active"),
+        ("in_progress", "active"),
+        ("待分诊", "new"),
+    ] {
+        let src = format!("---\ntitle: 测试\nstate: \"{raw}\"\n---\n# 测试\n");
+        let parsed = Document::parse(
+            key,
+            &layout,
+            Path::new("需求/2026/REQ-20261201-002__t/需求.md"),
+            &src,
+        )?;
+        assert_eq!(parsed.state.as_deref(), Some(expected), "raw={raw}");
+    }
+
+    let zh_src = "---\n标题: 中文状态\n需求状态: 待分诊\n---\n# 中文状态\n";
+    let zh_updated = Document::upsert_state(zh_src, &layout, "active")?;
+    assert!(zh_updated.contains("需求状态: 进行中"));
+    assert!(!zh_updated.contains("\nstate:"));
+    let zh_reparsed = Document::parse(
+        key,
+        &layout,
+        Path::new("需求/2026/REQ-20261201-003__zh/需求.md"),
+        &zh_updated,
+    )?;
+    assert_eq!(zh_reparsed.state.as_deref(), Some("active"));
+
+    let status_src = "---\ntitle: StatusKey\nstatus: open\n---\n# StatusKey\n";
+    let status_updated = Document::upsert_state(status_src, &layout, "done")?;
+    assert!(status_updated.contains("status: done"));
+    assert!(!status_updated.contains("\nstate:"));
+    Ok(())
+}
+
+/// 回归：脚本双链仅提取显式注释行（`--` / `#` / `//` / `/*` / `*`），跳过代码与 JSON 二维数组且零告警。
+#[test]
+fn script_links_only_extract_from_comment_lines_without_warnings() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let src = "\
+-- 关联 [[REQ-20261201-001]]
+# 参考 [[REQ-20261201-002]]
+// 见 [[REQ-20261201-003]]
+/* 块注 [[REQ-20261201-004]] */
+ * 续行 [[REQ-20261201-005]]
+const matrix = [[1, 2], [3, 4]];
+SELECT '[[NOT_A_LINK]]';
+";
+    let (links, warnings) = extract_script_links(src, key, None)?;
+    let targets: Vec<&str> = links.iter().map(|l| l.raw_target.as_str()).collect();
+    assert_eq!(
+        targets,
+        vec![
+            "REQ-20261201-001",
+            "REQ-20261201-002",
+            "REQ-20261201-003",
+            "REQ-20261201-004",
+            "REQ-20261201-005",
+        ]
+    );
+    assert!(warnings.is_empty());
+    Ok(())
+}

@@ -20,6 +20,78 @@ pub struct CheckoutOption {
     pub branch: String,
     /// 是否为主检出目录。
     pub is_primary: bool,
+    /// 是否为模板工作树（匹配 `.templates` 目录段或策略配置的 `template.path`）。
+    pub is_template: bool,
+}
+
+/// 根据生效的 `checkout.default` 规则从检出列表选取默认索引（失效时安全回退主检出 `0`）。
+pub fn pick_default_checkout(
+    primary: &Path,
+    ws_root: Option<&Path>,
+    options: &[CheckoutOption],
+    configured: Option<&str>,
+) -> usize {
+    let Some(rule) = configured.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    if rule == "primary" {
+        return options.iter().position(|o| o.is_primary).unwrap_or(0);
+    }
+    if rule == "template" {
+        return options
+            .iter()
+            .position(|o| o.is_template)
+            .or_else(|| options.iter().position(|o| o.is_primary))
+            .unwrap_or(0);
+    }
+    let norm_rule = rule.replace('\\', "/").trim_matches('/').to_owned();
+    let expected_abs = ws_root
+        .map(|wr| wr.join(&norm_rule))
+        .unwrap_or_else(|| primary.join(&norm_rule));
+    let expected_canon = expected_abs.canonicalize().ok();
+    options
+        .iter()
+        .position(|o| {
+            let rel = ws_root
+                .and_then(|wr| o.path.strip_prefix(wr).ok())
+                .map(|p| p.display().to_string().replace('\\', "/"));
+            rel.as_deref() == Some(norm_rule.as_str())
+                || o.path == expected_abs
+                || (expected_canon.is_some() && o.path.canonicalize().ok() == expected_canon)
+        })
+        .unwrap_or(0)
+}
+
+/// 判断给定检出相对路径是否属于模板目录（兼容 `.templates` 段及策略显式配置的 `template.path`）。
+fn is_template_worktree_path(
+    wt_path: &Path,
+    ws_root: Option<&Path>,
+    configured_tpl_path: Option<&str>,
+) -> bool {
+    let rel_path = ws_root
+        .and_then(|wr| wt_path.strip_prefix(wr).ok())
+        .unwrap_or(wt_path);
+    if rel_path.components().any(|c| c.as_os_str() == ".templates") {
+        return true;
+    }
+    if let Some(tpl) = configured_tpl_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_tpl = tpl.replace('\\', "/").trim_matches('/').to_owned();
+        if rel_path.display().to_string().replace('\\', "/") == norm_tpl {
+            return true;
+        }
+        if let Some(wr) = ws_root {
+            let expected = wr.join(&norm_tpl);
+            if wt_path == expected
+                || expected
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|c| wt_path.canonicalize().ok().as_ref() == Some(&c))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 判断引用全名是否命中排除规则集合（精确匹配或以 `/` 结尾的目录前缀匹配）。
@@ -117,49 +189,30 @@ impl LocalWorkspace {
 
     /// 列出指定仓库的主检出及全部有效工作树（模板工作树标记并紧随主检出排列）。
     pub fn repo_checkouts(&self, co: &CheckoutIdentity) -> io::Result<Vec<(String, PathBuf)>> {
-        let root = self.checkout_root(co)?;
-        let ws_root = self
-            .catalog
-            .find(co.repo.workspace)
-            .ok()
-            .map(|w| w.root.path.clone());
-        let label = |h: &gitspace_domain::Head| match h {
-            gitspace_domain::Head::Branch(name) => name.clone(),
-            gitspace_domain::Head::Detached(oid) => format!("游离 {}", &oid[..oid.len().min(8)]),
-        };
-        let Ok(snap) = gitspace_git::inspect(&root) else {
-            return Ok(vec![(co.relative_path.display().to_string(), root)]);
-        };
-        let mut out = vec![(format!("主检出 · {}", label(&snap.head)), snap.main)];
-        let mut templates = Vec::new();
-        let mut others = Vec::new();
-        for wt in snap.occupied {
-            if wt.prunable {
-                continue;
-            }
-            let head = wt
-                .head
-                .as_ref()
-                .map(label)
-                .unwrap_or_else(|| "未知引用".into());
-            let rel_path = ws_root
-                .as_deref()
-                .and_then(|wr| wt.path.strip_prefix(wr).ok())
-                .unwrap_or(wt.path.as_path());
-            let is_tpl = rel_path.components().any(|c| c.as_os_str() == ".templates");
-            if is_tpl {
-                templates.push((format!("模板工作树 · {head}"), wt.path));
-            } else {
-                others.push((format!("工作树 · {head}"), wt.path));
-            }
-        }
-        out.extend(templates);
-        out.extend(others);
-        Ok(out)
+        self.repo_checkouts_with_template(co, None)
     }
 
-    /// 列出指定仓库的主检出及全部有效关联工作树（带分支名和主检出标记；模板工作树紧随主检出）。
+    /// 列出指定仓库检出列表，同时识别策略配置的自定义 `template.path`。
+    pub fn repo_checkouts_with_template(
+        &self,
+        co: &CheckoutIdentity,
+        template_path: Option<&str>,
+    ) -> io::Result<Vec<(String, PathBuf)>> {
+        let opts = self.repo_checkout_options_with_template(co, template_path)?;
+        Ok(opts.into_iter().map(|o| (o.label, o.path)).collect())
+    }
+
+    /// 列出指定仓库的主检出及全部有效关联工作树（带分支名、主检出与模板标记；模板工作树紧随主检出）。
     pub fn repo_checkout_options(&self, co: &CheckoutIdentity) -> io::Result<Vec<CheckoutOption>> {
+        self.repo_checkout_options_with_template(co, None)
+    }
+
+    /// 列出指定仓库检出选项，同时将匹配 `template_path` 的工作树标记为模板环境并过滤 `prunable` 异常工作树。
+    pub fn repo_checkout_options_with_template(
+        &self,
+        co: &CheckoutIdentity,
+        template_path: Option<&str>,
+    ) -> io::Result<Vec<CheckoutOption>> {
         let root = self.checkout_root(co)?;
         let ws_root = self
             .catalog
@@ -176,6 +229,7 @@ impl LocalWorkspace {
                 path: root,
                 branch: "未知引用".into(),
                 is_primary: true,
+                is_template: false,
             }]);
         };
         let primary_branch = branch_name(&snap.head);
@@ -184,6 +238,7 @@ impl LocalWorkspace {
             path: snap.main,
             branch: primary_branch,
             is_primary: true,
+            is_template: false,
         }];
         let mut templates = Vec::new();
         let mut others = Vec::new();
@@ -196,11 +251,7 @@ impl LocalWorkspace {
                 .as_ref()
                 .map(branch_name)
                 .unwrap_or_else(|| "未知引用".into());
-            let rel_path = ws_root
-                .as_deref()
-                .and_then(|wr| wt.path.strip_prefix(wr).ok())
-                .unwrap_or(wt.path.as_path());
-            let is_tpl = rel_path.components().any(|c| c.as_os_str() == ".templates");
+            let is_tpl = is_template_worktree_path(&wt.path, ws_root.as_deref(), template_path);
             let opt = CheckoutOption {
                 label: if is_tpl {
                     format!("模板工作树 · {br}")
@@ -210,6 +261,7 @@ impl LocalWorkspace {
                 path: wt.path,
                 branch: br,
                 is_primary: false,
+                is_template: is_tpl,
             };
             if is_tpl {
                 templates.push(opt);
@@ -585,5 +637,54 @@ mod tests {
             &excluded
         ));
         assert!(!ref_matches_exclusion("refs/heads/main", &excluded));
+    }
+
+    #[test]
+    fn pick_default_checkout_handles_primary_template_relative_and_fallback() {
+        use super::{CheckoutOption, pick_default_checkout};
+        use std::path::Path;
+
+        let ws = Path::new("/tmp/ws");
+        let primary = Path::new("/tmp/ws/demo-app");
+        let opts = vec![
+            CheckoutOption {
+                label: "主检出".into(),
+                path: primary.to_path_buf(),
+                branch: "main".into(),
+                is_primary: true,
+                is_template: false,
+            },
+            CheckoutOption {
+                label: "模板".into(),
+                path: Path::new("/tmp/ws/.worktrees/.templates/demo-app").to_path_buf(),
+                branch: "dev".into(),
+                is_primary: false,
+                is_template: true,
+            },
+            CheckoutOption {
+                label: "任务".into(),
+                path: Path::new("/tmp/ws/.worktrees/feat/demo-app").to_path_buf(),
+                branch: "feat/demo".into(),
+                is_primary: false,
+                is_template: false,
+            },
+        ];
+        assert_eq!(pick_default_checkout(primary, Some(ws), &opts, None), 0);
+        assert_eq!(
+            pick_default_checkout(primary, Some(ws), &opts, Some("primary")),
+            0
+        );
+        assert_eq!(
+            pick_default_checkout(primary, Some(ws), &opts, Some("template")),
+            1
+        );
+        assert_eq!(
+            pick_default_checkout(primary, Some(ws), &opts, Some(".worktrees/feat/demo-app")),
+            2
+        );
+        assert_eq!(
+            pick_default_checkout(primary, Some(ws), &opts, Some("missing/path")),
+            0
+        );
     }
 }

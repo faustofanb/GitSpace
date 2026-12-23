@@ -12,14 +12,14 @@ use super::{
 };
 use crate::{CancelToken, identity};
 use gitspace_application::{
-    documents::{DocumentStore, Library, Page, SaveError, Sources, WritePlan},
+    documents::{BatchStateSummary, DocumentStore, Library, Page, SaveError, Sources, WritePlan},
     policy::Fingerprint,
 };
 use gitspace_domain::{
     DirectoryIdentity, WorkspaceKey,
     documents::{
-        Document, ExtraDocDir, Kind, Layout, PROJECT_PREFIX, is_extra_path, is_project_path,
-        is_sensitive_doc_name, parse_extra_path, strip_project_prefix,
+        Document, ExtraDocDir, Kind, Layout, MAX_VAULT_SCAN_FILES, PROJECT_PREFIX, is_extra_path,
+        is_project_path, is_sensitive_doc_name, parse_extra_path, strip_project_prefix,
     },
 };
 pub use index::IndexStats;
@@ -661,21 +661,28 @@ fn is_probably_binary(head: &[u8]) -> bool {
     head.contains(&0)
 }
 
-/// 文档读取结果，区分超大/二进制快跳与正常 UTF-8 原文。
+/// 文档读取结果，区分超大/二进制、非 UTF-8 快跳与正常 UTF-8 原文。
 enum RawRead {
     Text(Arc<str>),
     SkippedLargeOrBinary,
+    SkippedNonUtf8,
 }
 
 /// 不可变本区投影。缓存异常时原文仍可查看与搜索。
 #[derive(Clone, Debug)]
 pub struct Shelf {
-    /// 本次核对后的有效文档、关系和异常。
-    pub library: Library,
+    /// 本次核对后的有效文档、关系和异常（使用 `Arc` 避免桌面端渲染每帧深拷贝）。
+    pub library: Arc<Library>,
     /// 缓存未能发布的原因。原文保存与缓存更新分别报告。
     pub warning: Option<String>,
     /// 本次索引因超过 4 MiB 上限或包含二进制内容而快速跳过的文件数。
     pub skipped_large: usize,
+    /// 本次扫描跳过的文件总数（含超大、二进制、非 UTF-8、硬链接、非普通文件与超上限项）。
+    pub skipped_count: usize,
+    /// 是否触发单次扫描上限 `MAX_VAULT_SCAN_FILES`。
+    pub truncated: bool,
+    /// 最多记录前 20 条跳过样例，供设置面板排查。
+    pub skipped_samples: Vec<String>,
     /// 本次扫描安全跳过的符号链接路径清单（不阻断全库索引）。
     pub skipped_symlinks: Vec<PathBuf>,
     /// 本次刷新通过元数据指纹直接复用内存解析结果的文档数。
@@ -685,14 +692,33 @@ pub struct Shelf {
     revision: Fingerprint,
 }
 
-/// 文档扫描收集结果（源码、指纹、跳过大文件数、缓存复用数、跳过孤立符号链接）。
-pub(crate) type CollectedSources = (
-    Sources,
-    BTreeMap<PathBuf, FileStamp>,
-    usize,
-    usize,
-    Vec<PathBuf>,
-);
+/// 文档扫描收集结果。
+pub(crate) struct CollectedSources {
+    pub(crate) sources: Sources,
+    pub(crate) stamps: BTreeMap<PathBuf, FileStamp>,
+    pub(crate) skipped_large: usize,
+    pub(crate) skipped_count: usize,
+    pub(crate) truncated: bool,
+    pub(crate) skipped_samples: Vec<String>,
+    pub(crate) reused_cached: usize,
+    pub(crate) skipped_symlinks: Vec<PathBuf>,
+}
+
+/// 扫描得到的待读取路径清单与上限状态。
+struct ScannedPaths {
+    paths: BTreeSet<PathBuf>,
+    skipped_symlinks: Vec<PathBuf>,
+    truncated: bool,
+    skipped_count: usize,
+}
+
+/// 记录最多 20 条跳过样例，避免日志或内存膨胀。
+fn record_skip_sample(samples: &mut Vec<String>, count: &mut usize, path: &Path, reason: &str) {
+    *count += 1;
+    if samples.len() < 20 {
+        samples.push(format!("{}（{reason}）", path.display()));
+    }
+}
 
 impl LocalVault {
     /// 只向调用方暴露已确认的位置。
@@ -872,13 +898,14 @@ impl LocalVault {
         Ok(self.root().join(relative))
     }
 
-    /// 安全校验文件路径与硬链接边界，并按需跳过超大/二进制文件（供大库按需索引复用）。
-    fn raw_checked(
-        &self,
-        path: &Path,
-        skip_large_or_binary: bool,
-    ) -> io::Result<(RawRead, FileStamp)> {
+    /// 安全校验文件路径与硬链接边界，并按需跳过超大/二进制/非 UTF-8 文件。
+    fn raw_checked(&self, path: &Path, skip_non_text: bool) -> io::Result<(RawRead, FileStamp)> {
         let file = self.location(path, false)?;
+        self.raw_checked_at(&file, skip_non_text)
+    }
+
+    /// 对已完成父目录安全校验的文件路径执行读取，避免索引循环内重复 `canonicalize`。
+    fn raw_checked_at(&self, file: &Path, skip_non_text: bool) -> io::Result<(RawRead, FileStamp)> {
         let meta = file.symlink_metadata()?;
         #[cfg(unix)]
         {
@@ -891,10 +918,10 @@ impl LocalVault {
             return Err(io::Error::other("目标不是普通文件"));
         }
         let stamp = FileStamp::from_meta(&meta);
-        if skip_large_or_binary && meta.len() > LIMIT {
+        if skip_non_text && meta.len() > LIMIT {
             return Ok((RawRead::SkippedLargeOrBinary, stamp));
         }
-        let mut reader = File::open(&file)?.take(LIMIT + 1);
+        let mut reader = File::open(file)?.take(LIMIT + 1);
         let mut head = [0u8; 8192];
         let mut head_len = 0usize;
         while head_len < head.len() {
@@ -904,21 +931,23 @@ impl LocalVault {
             }
             head_len += n;
         }
-        if skip_large_or_binary && is_probably_binary(&head[..head_len]) {
+        if skip_non_text && is_probably_binary(&head[..head_len]) {
             return Ok((RawRead::SkippedLargeOrBinary, stamp));
         }
         let mut bytes = Vec::with_capacity(head_len.min(meta.len() as usize));
         bytes.extend_from_slice(&head[..head_len]);
         reader.read_to_end(&mut bytes)?;
         if bytes.len() as u64 > LIMIT {
-            if skip_large_or_binary {
+            if skip_non_text {
                 return Ok((RawRead::SkippedLargeOrBinary, stamp));
             }
             return Err(io::Error::other("文件超过 4 MiB 上限"));
         }
-        let text = String::from_utf8(bytes)
-            .map(Arc::from)
-            .map_err(|_| io::Error::other("文档不是 UTF-8，请在外部核对原文"))?;
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => Arc::from(s),
+            Err(_) if skip_non_text => return Ok((RawRead::SkippedNonUtf8, stamp)),
+            Err(_) => return Err(io::Error::other("文档不是 UTF-8，请在外部核对原文")),
+        };
         Ok((RawRead::Text(text), stamp))
     }
 
@@ -927,6 +956,7 @@ impl LocalVault {
         match self.raw_checked(path, false)?.0 {
             RawRead::Text(text) => Ok(text),
             RawRead::SkippedLargeOrBinary => Err(io::Error::other("文件超过 4 MiB 上限")),
+            RawRead::SkippedNonUtf8 => Err(io::Error::other("文档不是 UTF-8，请在外部核对原文")),
         }
     }
 
@@ -1137,10 +1167,7 @@ impl LocalVault {
                         rel_dir.join(name)
                     };
                     if ty.is_dir() {
-                        let skip = PROJECT_SKIP_DIRS
-                            .iter()
-                            .any(|s| s.eq_ignore_ascii_case(name))
-                            || self.layout().is_excluded_path(&rel);
+                        let skip = self.layout().is_excluded_path(&rel);
                         if !skip && depth < MAX_EXTRA_DEPTH {
                             stack.push((rel, depth + 1));
                         }
@@ -1400,10 +1427,12 @@ impl LocalVault {
 
     /// 从文档库根目录遍历全部非隐藏 Markdown 与启用的脚本文档，并合并项目文档与额外目录。
     /// 遇孤立符号链接文件安全跳过并记入 `skipped_symlinks`；若已有索引目录被替换为符号链接则报错阻断。
-    fn paths(&self, previous: Option<&Shelf>) -> io::Result<(BTreeSet<PathBuf>, Vec<PathBuf>)> {
+    fn paths(&self, previous: Option<&Shelf>) -> io::Result<ScannedPaths> {
         let mut dirs = vec![PathBuf::new()];
         let mut paths = BTreeSet::new();
         let mut skipped_symlinks = Vec::new();
+        let mut truncated = false;
+        let mut skipped_count = 0usize;
         while let Some(relative) = dirs.pop() {
             let dir = if relative.as_os_str().is_empty() {
                 self.root().to_path_buf()
@@ -1452,22 +1481,42 @@ impl LocalVault {
                     continue;
                 }
                 if ty.is_dir() {
-                    let name = entry.file_name();
-                    let excluded = name.to_str().is_some_and(|n| {
-                        self.layout().is_excluded_path(&path)
-                            || PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(n))
-                    });
+                    let excluded = self.layout().is_excluded_path(&path);
                     if !excluded && path.components().count() <= 32 {
                         dirs.push(path);
                     }
                 } else if ty.is_file() && self.layout().kind(&path).is_some() {
+                    if paths.len() >= MAX_VAULT_SCAN_FILES {
+                        truncated = true;
+                        skipped_count += 1;
+                        continue;
+                    }
                     paths.insert(path);
                 }
             }
         }
-        paths.extend(self.project_paths());
-        paths.extend(self.extra_paths());
-        Ok((paths, skipped_symlinks))
+        for p in self.project_paths() {
+            if paths.len() >= MAX_VAULT_SCAN_FILES {
+                truncated = true;
+                skipped_count += 1;
+            } else {
+                paths.insert(p);
+            }
+        }
+        for p in self.extra_paths() {
+            if paths.len() >= MAX_VAULT_SCAN_FILES {
+                truncated = true;
+                skipped_count += 1;
+            } else {
+                paths.insert(p);
+            }
+        }
+        Ok(ScannedPaths {
+            paths,
+            skipped_symlinks,
+            truncated,
+            skipped_count,
+        })
     }
 
     /// 监听按路径合并。项目文档异常绝不污染 `sources` / `issues` 以免冻结文档库索引。
@@ -1478,11 +1527,11 @@ impl LocalVault {
     ) -> io::Result<Sources> {
         Ok(self
             .collect_cancellable(previous, changed, &CancelToken::new())?
-            .0)
+            .sources)
     }
 
     /// 可取消的文档收集：每 64 个文件检查取消令牌，基于文件元数据指纹零读取复用未改文档，
-    /// 并快速跳过超大、二进制或孤立符号链接文件。
+    /// 对已完成父目录校验的普通文档避免重复 `canonicalize`，并将硬链接/非 UTF-8/超大/二进制记入跳过统计。
     pub(crate) fn collect_cancellable(
         &self,
         previous: Option<&Shelf>,
@@ -1496,24 +1545,55 @@ impl LocalVault {
         let mut sources = Sources::new();
         let mut stamps = BTreeMap::new();
         let mut skipped_large = 0usize;
+        let mut skipped_count = 0usize;
+        let mut skipped_samples = Vec::new();
         let mut reused_cached = 0usize;
+        let mut truncated = false;
         let (paths, skipped_symlinks) = if let (Some(old), Some(paths)) = (previous, changed) {
             sources = old.sources.clone();
             stamps = old.stamps.clone();
             (paths.clone(), old.skipped_symlinks.clone())
         } else {
-            self.paths(previous)?
+            let scanned = self.paths(previous)?;
+            truncated = scanned.truncated;
+            skipped_count = scanned.skipped_count;
+            (scanned.paths, scanned.skipped_symlinks)
         };
         for (idx, path) in paths.into_iter().enumerate() {
             if idx.is_multiple_of(64) && cancel.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
             }
-            let project = is_project_path(&path)
+            let is_proj = is_project_path(&path);
+            let is_ext = is_extra_path(&path);
+            let project = is_proj
                 || parse_extra_path(&path)
                     .and_then(|(id, _)| self.layout().extra_dir(id))
                     .is_some_and(|d| !d.writable);
-            let located = self.location(&path, false);
-            let meta = located.and_then(|f| f.symlink_metadata());
+            // 全量扫描时 `paths()` 已逐级核验文档库父目录与软链，直接 `join` 免去每文件两次 `canonicalize`。
+            let file_path = if changed.is_none() && !is_proj && !is_ext {
+                Ok(self.root().join(&path))
+            } else {
+                self.location(&path, false)
+            };
+            let file = match file_path {
+                Ok(f) => f,
+                Err(_) if project => {
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && changed.is_some() => {
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                Err(e) => {
+                    sources.insert(path.clone(), Err(e.to_string()));
+                    stamps.remove(&path);
+                    continue;
+                }
+            };
+            let meta = file.symlink_metadata();
             let stamp = match meta {
                 Err(_) if project => {
                     sources.remove(&path);
@@ -1530,15 +1610,15 @@ impl LocalVault {
                     {
                         use std::os::unix::fs::MetadataExt;
                         if m.nlink() != 1 {
-                            if project {
-                                sources.remove(&path);
-                                stamps.remove(&path);
-                            } else {
-                                sources.insert(
-                                    path.clone(),
-                                    Err("文档有额外硬链接，已停止读取".into()),
+                            sources.remove(&path);
+                            stamps.remove(&path);
+                            if !project {
+                                record_skip_sample(
+                                    &mut skipped_samples,
+                                    &mut skipped_count,
+                                    &path,
+                                    "硬链接",
                                 );
-                                stamps.remove(&path);
                             }
                             continue;
                         }
@@ -1546,12 +1626,16 @@ impl LocalVault {
                     FileStamp::from_meta(m)
                 }
                 Ok(_) => {
-                    if project {
-                        sources.remove(&path);
-                    } else {
-                        sources.insert(path.clone(), Err("目标不是普通文件".into()));
-                    }
+                    sources.remove(&path);
                     stamps.remove(&path);
+                    if !project {
+                        record_skip_sample(
+                            &mut skipped_samples,
+                            &mut skipped_count,
+                            &path,
+                            "非普通文件",
+                        );
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -1573,13 +1657,36 @@ impl LocalVault {
             }
             if stamp.size > LIMIT {
                 skipped_large += 1;
+                record_skip_sample(
+                    &mut skipped_samples,
+                    &mut skipped_count,
+                    &path,
+                    "超过 4 MiB",
+                );
                 sources.remove(&path);
                 stamps.remove(&path);
                 continue;
             }
-            let (raw, actual_stamp) = match self.raw_checked(&path, true) {
+            let (raw, actual_stamp) = match self.raw_checked_at(&file, true) {
                 Ok((RawRead::SkippedLargeOrBinary, _)) => {
                     skipped_large += 1;
+                    record_skip_sample(
+                        &mut skipped_samples,
+                        &mut skipped_count,
+                        &path,
+                        "超大或二进制",
+                    );
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                Ok((RawRead::SkippedNonUtf8, _)) => {
+                    record_skip_sample(
+                        &mut skipped_samples,
+                        &mut skipped_count,
+                        &path,
+                        "非 UTF-8 编码",
+                    );
                     sources.remove(&path);
                     stamps.remove(&path);
                     continue;
@@ -1617,13 +1724,16 @@ impl LocalVault {
             sources.insert(path, parsed);
         }
         self.check()?;
-        Ok((
+        Ok(CollectedSources {
             sources,
             stamps,
             skipped_large,
+            skipped_count,
+            truncated,
+            skipped_samples,
             reused_cached,
             skipped_symlinks,
-        ))
+        })
     }
 
     /// 核对全部文件。强制重建只替换验证通过的临时索引。
@@ -1641,7 +1751,7 @@ impl LocalVault {
         self.update_cancellable(old, None, rebuild, cancel)
     }
 
-    /// 可取消的文档扫描与索引发布实现。
+    /// 可取消的文档扫描与索引发布实现（获取登记写锁）。
     fn update_cancellable(
         &self,
         old: Option<&Shelf>,
@@ -1653,20 +1763,33 @@ impl LocalVault {
             return Err(io::Error::other("不允许跨区增量更新"));
         }
         let _lock = self.registry.lock_registry()?;
-        let (sources, stamps, skipped_large, reused_cached, skipped_symlinks) =
-            self.collect_cancellable(old, paths, cancel)?;
+        self.update_cancellable_locked(old, paths, rebuild, cancel)
+    }
+
+    /// 在调用方已持有 `lock_registry()` 时执行扫描与索引发布（避免不可重入锁死锁）。
+    fn update_cancellable_locked(
+        &self,
+        old: Option<&Shelf>,
+        paths: Option<&BTreeSet<PathBuf>>,
+        rebuild: bool,
+        cancel: &CancelToken,
+    ) -> io::Result<Shelf> {
+        let collected = self.collect_cancellable(old, paths, cancel)?;
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
         }
-        let library = Library::assemble(self.workspace(), &sources);
+        let library = Arc::new(Library::assemble(self.workspace(), &collected.sources));
         let revision = library.fingerprint()?;
         let mut shelf = Shelf {
             library,
-            sources,
-            stamps,
-            skipped_large,
-            skipped_symlinks,
-            reused_cached,
+            sources: collected.sources,
+            stamps: collected.stamps,
+            skipped_large: collected.skipped_large,
+            skipped_count: collected.skipped_count,
+            truncated: collected.truncated,
+            skipped_samples: collected.skipped_samples,
+            skipped_symlinks: collected.skipped_symlinks,
+            reused_cached: collected.reused_cached,
             revision,
             warning: None,
         };
@@ -1738,7 +1861,7 @@ impl LocalVault {
         compare()?;
         // 优先借助 v2 SQLite 索引的 FileStamp 快速校验 ID 唯一性；若索引不可用或存在任何变动则回退全量核对。
         let fast_ok = if let Some(idx_entries) = self.load_index_entries() {
-            let (current_paths, _) = self.paths(None)?;
+            let current_paths = self.paths(None)?.paths;
             let all_match = current_paths.len() == idx_entries.len()
                 && current_paths.iter().all(|p| {
                     idx_entries.get(p).is_some_and(|(_, _, stamp)| {
@@ -1835,6 +1958,121 @@ impl LocalVault {
             return Err(io::Error::other("保存后原文发生变化，请核对磁盘与恢复前像").into());
         }
         Ok(())
+    }
+
+    /// 一次性批量更新多个轻量需求的状态（单次持锁、跳过受管需求、保留恢复前像、末尾仅执行一次增量刷新）。
+    pub fn batch_set_requirement_state(
+        &self,
+        ids: &[String],
+        state: &str,
+    ) -> io::Result<(Shelf, BatchStateSummary)> {
+        self.check()?;
+        let target = state.trim();
+        if !matches!(target, "new" | "active" | "review" | "done") {
+            return Err(io::Error::other(format!("不支持的需求状态 · {target}")));
+        }
+        let _lock = self.registry.lock_registry()?;
+        let shelf = self.update_cancellable_locked(None, None, false, &CancelToken::new())?;
+        let mut summary = BatchStateSummary::default();
+        let mut changed_paths = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for raw_id in ids {
+            let id = raw_id.trim();
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let Some(page) = shelf.library.pages.get(id) else {
+                summary
+                    .failed
+                    .push((id.to_owned(), "未找到需求文档".into()));
+                continue;
+            };
+            if page.document.kind != Kind::Requirement {
+                summary
+                    .failed
+                    .push((id.to_owned(), "目标不是需求文档".into()));
+                continue;
+            }
+            if page.document.project.is_some() {
+                summary.skipped_managed.push(id.to_owned());
+                continue;
+            }
+            if page.document.state.as_deref() == Some(target) {
+                summary.unchanged.push(id.to_owned());
+                continue;
+            }
+            let updated_raw = match Document::upsert_state(&page.raw, self.layout(), target) {
+                Ok(s) => s,
+                Err(e) => {
+                    summary.failed.push((id.to_owned(), e));
+                    continue;
+                }
+            };
+            if let Err(e) = Page::parse(
+                self.workspace(),
+                self.layout(),
+                page.path.clone(),
+                Arc::from(updated_raw.as_str()),
+            ) {
+                summary.failed.push((id.to_owned(), e));
+                continue;
+            }
+            let write_res = (|| -> io::Result<()> {
+                let dest = self.location(&page.path, false)?;
+                let dir = dest
+                    .parent()
+                    .ok_or_else(|| io::Error::other("缺少文档父目录"))?;
+                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                temp.write_all(updated_raw.as_bytes())?;
+                temp.as_file().sync_all()?;
+                let history = self.data().join("recovery");
+                match private_directory(&history) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        require_directory(&history)?
+                    }
+                    result => result?,
+                }
+                let ext = page
+                    .path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| gitspace_domain::documents::valid_extension(s))
+                    .unwrap_or("md");
+                let name = format!("{}-{}.{ext}", page.document.key.id, Uuid::new_v4());
+                let mut backup = tempfile::NamedTempFile::new_in(&history)?;
+                backup.write_all(page.raw.as_bytes())?;
+                backup.as_file().sync_all()?;
+                backup
+                    .persist_noclobber(history.join(name))
+                    .map_err(|e| e.error)?;
+                #[cfg(unix)]
+                File::open(&history)?.sync_all()?;
+                temp.persist(&dest).map_err(|e| e.error)?;
+                #[cfg(unix)]
+                File::open(dir)?.sync_all()?;
+                Ok(())
+            })();
+            match write_res {
+                Ok(()) => {
+                    changed_paths.insert(page.path.clone());
+                    summary.updated.push(id.to_owned());
+                }
+                Err(e) => {
+                    summary.failed.push((id.to_owned(), e.to_string()));
+                }
+            }
+        }
+        let next = if changed_paths.is_empty() {
+            shelf
+        } else {
+            self.update_cancellable_locked(
+                Some(&shelf),
+                Some(&changed_paths),
+                false,
+                &CancelToken::new(),
+            )?
+        };
+        Ok((next, summary))
     }
 }
 

@@ -558,6 +558,10 @@ fn format_hunk_header(lines: &[Line], hunk_id: usize) -> (String, usize, usize) 
 }
 
 impl Patch {
+    /// 是否处于未加载任何差异或说明提示的初始空态。
+    pub(super) fn is_unloaded(&self) -> bool {
+        self.diff.is_none() && self.note.is_empty() && self.rows.is_empty()
+    }
     /// 转换为可跨文件切换复用的不可变缓存载荷。
     pub(super) fn to_cached(&self) -> CachedPatch {
         let diff_bytes = self
@@ -4981,5 +4985,16 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(2048), "2.0 KB");
         assert_eq!(format_byte_size(1_427_661), "1.36 MB");
+    }
+
+    /// `is_unloaded` 区分空占位差异与已载入内容。
+    #[::core::prelude::v1::test]
+    fn patch_is_unloaded_distinguishes_default_and_loaded() {
+        assert!(Patch::default().is_unloaded());
+        let loaded = Patch {
+            diff: Comparison::text(b"a\n", b"b\n").map(Arc::new),
+            ..Default::default()
+        };
+        assert!(!loaded.is_unloaded());
     }
 }

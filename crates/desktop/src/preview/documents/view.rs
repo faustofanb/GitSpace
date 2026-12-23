@@ -906,9 +906,11 @@ impl WorkspacePreview {
             );
         }
         let health_total = desk.opened.shelf.library.health_report().total_issues();
+        let skipped_count = desk.opened.shelf.skipped_count;
+        let truncated = desk.opened.shelf.truncated;
         let dot_color = if desk.frozen.is_some() {
             cx.theme().danger
-        } else if desk.opened.shelf.warning.is_some() || desk.fallback {
+        } else if desk.opened.shelf.warning.is_some() || desk.fallback || truncated {
             cx.theme().warning
         } else {
             cx.theme().success
@@ -920,6 +922,21 @@ impl WorkspacePreview {
         } else {
             format!("{} 篇已索引", desk.opened.shelf.library.pages.len())
         };
+        let skip_chip = (skipped_count > 0 || truncated).then(|| {
+            let text = if truncated {
+                format!("已截断 · 跳过 {skipped_count}")
+            } else {
+                format!("跳过 {skipped_count}")
+            };
+            Button::new("doc-footer-skipped")
+                .xsmall()
+                .ghost()
+                .label(text)
+                .tooltip("点击前往设置 → 文档与知识库调整扩展名与排除目录")
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.open_settings_section(super::settings::SettingsSection::Documents, w, cx);
+                }))
+        });
         list.child(
             shell::footer_bar(cx)
                 .child(
@@ -942,7 +959,8 @@ impl WorkspacePreview {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(footer_label),
-                        ),
+                        )
+                        .when_some(skip_chip, |row, chip| row.child(chip)),
                 )
                 .when(health_total > 0, |bar| {
                     bar.child(
@@ -1958,8 +1976,27 @@ impl WorkspacePreview {
                     );
                 }
                 if let Some((req_id, _)) = &req_ctx {
-                    let docs = desk.opened.shelf.library.requirement_docs(req_id);
+                    let mut docs = desk.opened.shelf.library.requirement_docs(req_id);
                     if docs.len() > 1 {
+                        // 优先将标准编号主文档（`00-`..`09-`）与当前打开文档排在前面，默认最多展示 8 枚避免铺满屏幕。
+                        let active_id = page.document.key.id.as_str();
+                        docs.sort_by_key(|sub| {
+                            let is_active = sub.document.key.id == active_id;
+                            let fname = sub.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            let is_numbered =
+                                fname.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                                    && fname.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+                            (!is_numbered && !is_active, !is_active, fname.to_owned())
+                        });
+                        const MAX_CHIPS: usize = 8;
+                        let total_docs = docs.len();
+                        let expanded = desk.session_strip_expanded;
+                        let hidden_n = total_docs.saturating_sub(MAX_CHIPS);
+                        let shown_docs: Vec<_> = if expanded || hidden_n == 0 {
+                            docs
+                        } else {
+                            docs.into_iter().take(MAX_CHIPS).collect()
+                        };
                         let mut siblings =
                             h_flex().w_full().flex_wrap().gap_1().items_center().child(
                                 div()
@@ -1968,7 +2005,7 @@ impl WorkspacePreview {
                                     .text_color(t.muted_foreground)
                                     .child("会话文档"),
                             );
-                        for (idx, sub) in docs.into_iter().enumerate() {
+                        for (idx, sub) in shown_docs.into_iter().enumerate() {
                             let doc_id = sub.document.key.id.clone();
                             let active = doc_id == page.document.key.id;
                             let fname = sub
@@ -1985,6 +2022,24 @@ impl WorkspacePreview {
                                 siblings.child(btn.on_click(cx.listener(move |v, _, w, cx| {
                                     v.select_page(&doc_id, w, cx);
                                 })));
+                        }
+                        if hidden_n > 0 {
+                            siblings = siblings.child(
+                                Button::new("session-strip-toggle")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if expanded {
+                                        "收起".to_owned()
+                                    } else {
+                                        format!("+{hidden_n} 展开全部")
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(d) = &mut v.desk {
+                                            d.session_strip_expanded = !d.session_strip_expanded;
+                                            cx.notify();
+                                        }
+                                    })),
+                            );
                         }
                         detail = detail.child(siblings);
                     }

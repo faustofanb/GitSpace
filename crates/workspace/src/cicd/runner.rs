@@ -70,6 +70,7 @@ pub fn execute_cicd_run(
         fail_fast: true,
         dirty_branch_policy: DirtyBranchPolicy::default(),
         enforce_backend_before_frontend: true,
+        generated_files_by_repo: BTreeMap::new(),
     };
     execute_cicd_run_with_context(ctx, env, mode, resources, requests, cancel, on_event)
 }
@@ -792,8 +793,35 @@ pub fn execute_cicd_run_with_context(
                                         .config
                                         .should_pull_primary(ctx.pull_before_primary_build)
                                     && mode != CicdRunMode::DeployOnly;
-                                let (_, _, pre_dirty) = gitspace_git::head_status(path)?;
+                                let gen_patterns = ctx
+                                    .generated_files_by_repo
+                                    .get(&req.config.repo_rel)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let (_, _, raw_pre_dirty) = gitspace_git::head_status(path)?;
+                                let mut pre_dirty = raw_pre_dirty;
+                                let needs_clean_preflight = dirty_policy
+                                    != DirtyBranchPolicy::KeepAndBuild
+                                    || will_pull_primary;
+                                let only_gen_dirty = if needs_clean_preflight
+                                    && pre_dirty
+                                    && !gen_patterns.is_empty()
+                                {
+                                    crate::cicd::generated_only_dirty_paths(path, gen_patterns)
+                                        .filter(|v| !v.is_empty())
+                                } else {
+                                    None
+                                };
                                 if mode == CicdRunMode::DryRun {
+                                    if let Some(ref matched) = only_gen_dirty {
+                                        pre_dirty = false;
+                                        emit_log(format!(
+                                            "[{}] 预演：仅检测到 {} 个已配置构建生成文件变动（{}），正式执行将在拉取/构建前自动还原",
+                                            req.config.repo_rel,
+                                            matched.len(),
+                                            matched.join(", ")
+                                        ));
+                                    }
                                     if pre_dirty {
                                         let hint = match dirty_policy {
                                             DirtyBranchPolicy::Fail => {
@@ -832,6 +860,26 @@ pub fn execute_cicd_run_with_context(
                                         ));
                                     }
                                 } else if mode != CicdRunMode::DeployOnly {
+                                    if let Some(matched) = only_gen_dirty {
+                                        match gitspace_git::cicd::restore_tracked_paths(
+                                            path, &matched,
+                                        ) {
+                                            Ok(n) => {
+                                                pre_dirty = false;
+                                                emit_log(format!(
+                                                    "[{}] 构建前已自动还原 {n} 个构建生成文件（{}）并继续",
+                                                    req.config.repo_rel,
+                                                    matched.join(", ")
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                emit_log(format!(
+                                                    "[{}] 自动还原生成文件失败，回退原脏检查策略 · {e}",
+                                                    req.config.repo_rel
+                                                ));
+                                            }
+                                        }
+                                    }
                                     if pre_dirty {
                                         match dirty_policy {
                                             DirtyBranchPolicy::Fail => {
@@ -1233,6 +1281,58 @@ pub fn execute_cicd_run_with_context(
                             mark_build_done(idx, false, is_int);
                             continue;
                         }
+                    };
+
+                    // 非临时隔离目录且配置了 `git.generated_files` 时，构建前记录洁净快照，
+                    // 离开本目标构建+制品校验作用域（含失败/中止）后仅还原新变脏的生成文件。
+                    let gen_patterns = ctx
+                        .generated_files_by_repo
+                        .get(&req.config.repo_rel)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let track_generated = tmp_guard.is_none()
+                        && !gen_patterns.is_empty()
+                        && !matches!(mode, CicdRunMode::DryRun | CicdRunMode::DeployOnly);
+                    let pre_build_dirty_gen = if track_generated {
+                        crate::cicd::snapshot_dirty_generated_paths(&work_dir, gen_patterns)
+                    } else {
+                        BTreeSet::new()
+                    };
+                    struct GenRestoreGuard<'a> {
+                        active: bool,
+                        dir: PathBuf,
+                        patterns: &'a [String],
+                        pre_dirty: &'a BTreeSet<String>,
+                        repo_rel: &'a str,
+                        emit: &'a dyn Fn(String),
+                    }
+                    impl Drop for GenRestoreGuard<'_> {
+                        fn drop(&mut self) {
+                            if !self.active {
+                                return;
+                            }
+                            let restored = crate::cicd::restore_newly_dirty_generated_paths(
+                                &self.dir,
+                                self.patterns,
+                                self.pre_dirty,
+                            );
+                            if !restored.is_empty() {
+                                (self.emit)(format!(
+                                    "[{}] 构建后已自动还原 {} 个生成文件：{}",
+                                    self.repo_rel,
+                                    restored.len(),
+                                    restored.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                    let _gen_restore_guard = GenRestoreGuard {
+                        active: track_generated,
+                        dir: work_dir.clone(),
+                        patterns: gen_patterns,
+                        pre_dirty: &pre_build_dirty_gen,
+                        repo_rel: &req.config.repo_rel,
+                        emit: &emit_log,
                     };
 
                     // Stage 3: 构建打包（支持纯 Rust 内容指纹缓存；DeployOnly 模式跳过构建）

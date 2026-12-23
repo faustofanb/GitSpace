@@ -984,6 +984,12 @@ pub fn execute_pipeline_run(
                             }
                         }
 
+                        let job_gen_files: &[String] = job
+                            .repo_binding
+                            .as_ref()
+                            .and_then(|b| ctx_ref.generated_files_by_repo.get(&b.repo_rel))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
                         let mut step_ctx = StepExecCtx {
                             run_id: run_id_ref,
                             mode: mode_val,
@@ -1001,6 +1007,7 @@ pub fn execute_pipeline_run(
                             allow_ci_git_push: ctx_ref.allow_ci_git_push,
                             job: &job,
                             source_binding: source_binding.as_ref(),
+                            generated_files: job_gen_files,
                             work_dir: initial_work_dir,
                             job_log_path: Some(job_log_path.clone()),
                             step_log_path: None,
@@ -1025,6 +1032,9 @@ pub fn execute_pipeline_run(
 
                         let mut cleanup_worktree: Option<(PathBuf, PathBuf)> = None;
                         let mut cleanup_branch: Option<(PathBuf, String)> = None;
+                        let mut pre_build_dirty_gen: Option<BTreeSet<String>> = None;
+                        let track_gen_for_job = !job_gen_files.is_empty()
+                            && !matches!(mode_val, CicdRunMode::DryRun | CicdRunMode::DeployOnly);
                         job_failed = false;
                         job_cancelled = false;
                         job_error = None;
@@ -1283,6 +1293,20 @@ pub fn execute_pipeline_run(
                                         fail_fast.then_some(fail_abort_ref),
                                         eff_timeout,
                                     );
+                                    // 若节点未执行 GitCheckout 步骤即进入构建步骤，在首步前采集洁净快照。
+                                    if track_gen_for_job
+                                        && pre_build_dirty_gen.is_none()
+                                        && !matches!(step.kind, StepKind::GitCheckout(_))
+                                        && cleanup_worktree.is_none()
+                                        && step_ctx.work_dir.join(".git").exists()
+                                    {
+                                        pre_build_dirty_gen = Some(
+                                            crate::cicd::snapshot_dirty_generated_paths(
+                                                &step_ctx.work_dir,
+                                                job_gen_files,
+                                            ),
+                                        );
+                                    }
                                     let exec_res = {
                                         let mut per_step_ctx = StepExecCtx {
                                             run_id: step_ctx.run_id,
@@ -1301,6 +1325,7 @@ pub fn execute_pipeline_run(
                                             allow_ci_git_push: step_ctx.allow_ci_git_push,
                                             job: step_ctx.job,
                                             source_binding: step_ctx.source_binding,
+                                            generated_files: step_ctx.generated_files,
                                             work_dir: step_ctx.work_dir.clone(),
                                             job_log_path: step_ctx.job_log_path.clone(),
                                             step_log_path: step_ctx.step_log_path.clone(),
@@ -1363,6 +1388,17 @@ pub fn execute_pipeline_run(
                                                 if cu.cleanup_branch.is_some() {
                                                     cleanup_branch = cu.cleanup_branch;
                                                 }
+                                            }
+                                            if track_gen_for_job
+                                                && matches!(step.kind, StepKind::GitCheckout(_))
+                                                && cleanup_worktree.is_none()
+                                            {
+                                                pre_build_dirty_gen = Some(
+                                                    crate::cicd::snapshot_dirty_generated_paths(
+                                                        &step_ctx.work_dir,
+                                                        job_gen_files,
+                                                    ),
+                                                );
                                             }
                                             if outcome.cache_hit {
                                                 rec.cache_hit = true;
@@ -1515,6 +1551,25 @@ pub fn execute_pipeline_run(
                                         "[产物提示] 声明的产物「{name}」（{expanded}）未找到，跳过导出"
                                     ));
                                 }
+                            }
+                        }
+
+                        // 节点结束（含产物导出后、失败或取消）时仅还原「执行前干净、执行后新变脏且命中规则」的生成文件。
+                        if track_gen_for_job
+                            && cleanup_worktree.is_none()
+                            && let Some(ref pre_dirty) = pre_build_dirty_gen
+                        {
+                            let restored = crate::cicd::restore_newly_dirty_generated_paths(
+                                &step_ctx.work_dir,
+                                job_gen_files,
+                                pre_dirty,
+                            );
+                            if !restored.is_empty() {
+                                step_ctx.emit(format!(
+                                    "[生成文件] 构建后已自动还原 {} 个文件：{}",
+                                    restored.len(),
+                                    restored.join(", ")
+                                ));
                             }
                         }
 

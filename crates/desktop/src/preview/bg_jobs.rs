@@ -134,7 +134,7 @@ impl WorkspacePreview {
         });
         self.prune_finished_bg_runs();
         self.publish_bg_projection();
-        self.spawn_bg_status_watcher(watch, true, w, cx);
+        self.spawn_bg_status_watcher(watch, true, None, w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -152,7 +152,16 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.start_background_run_inner(title, display_cmd, checkout, cwd, argv_or_shell, None, w, cx)
+        self.start_background_run_inner(
+            title,
+            display_cmd,
+            checkout,
+            cwd,
+            argv_or_shell,
+            None,
+            w,
+            cx,
+        )
     }
 
     /// 内部后台命令启动实现；`skip_dedup_id` 用于重启时排除正在终止中的旧会话，避免去重竞态吞掉新进程。
@@ -203,6 +212,17 @@ impl WorkspacePreview {
         };
         let replay_argv = Some(spawn_argv.clone());
         let term_cwd = cwd.clone();
+        let gen_ctx = self.workspace_key().and_then(|key| {
+            let db = self.workspace_db().ok()?;
+            let policy = db.load_effective_policy(key);
+            let rel = checkout.relative_path.display().to_string();
+            let patterns = gitspace_domain::policy::resolved_generated_files(&policy, &rel);
+            (!patterns.is_empty()).then(|| {
+                let pre_dirty =
+                    gitspace_workspace::cicd::snapshot_dirty_generated_paths(&cwd, &patterns);
+                (cwd.clone(), patterns, pre_dirty)
+            })
+        });
         let terminal =
             cx.new(|cx| terminal::TerminalView::spawn(term_cwd, Some(spawn_argv), toolchain, cx));
         let running = terminal.read(cx).running_flag();
@@ -223,7 +243,7 @@ impl WorkspacePreview {
         });
         self.prune_finished_bg_runs();
         self.publish_bg_projection();
-        self.spawn_bg_status_watcher(watch, false, w, cx);
+        self.spawn_bg_status_watcher(watch, false, gen_ctx, w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -293,9 +313,11 @@ impl WorkspacePreview {
         &self,
         running: Arc<AtomicBool>,
         is_shell: bool,
+        gen_ctx: Option<(PathBuf, Vec<String>, std::collections::BTreeSet<String>)>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut gen_ctx = gen_ctx;
         cx.spawn_in(w, async move |owner, cx| {
             loop {
                 cx.background_executor()
@@ -309,10 +331,30 @@ impl WorkspacePreview {
                 if is_shell && still_running {
                     continue;
                 }
-                let ok = cx.update(|_, cx| {
+                let restored_names =
+                    if !still_running && let Some((cwd, patterns, pre_dirty)) = gen_ctx.take() {
+                        cx.background_executor()
+                            .spawn(async move {
+                                gitspace_workspace::cicd::restore_newly_dirty_generated_paths(
+                                    &cwd, &patterns, &pre_dirty,
+                                )
+                            })
+                            .await
+                    } else {
+                        Vec::new()
+                    };
+                let ok = cx.update(|w, cx| {
                     owner.update(cx, |v, cx| {
                         if !still_running {
                             v.publish_bg_projection();
+                            if !restored_names.is_empty() {
+                                v.receipt = Some(format!(
+                                    "命令结束，已自动还原 {} 个构建生成文件：{}",
+                                    restored_names.len(),
+                                    restored_names.join("、")
+                                ));
+                                v.refresh_active_git_background(w, cx);
+                            }
                         }
                         cx.notify();
                     })
@@ -410,7 +452,10 @@ impl WorkspacePreview {
 
     /// 统计仍在运行的后台快捷命令/服务数量（不含空闲交互终端 Shell）。
     pub(super) fn running_bg_count(&self) -> usize {
-        self.bg_runs.iter().filter(|r| r.is_active_command()).count()
+        self.bg_runs
+            .iter()
+            .filter(|r| r.is_active_command())
+            .count()
     }
 
     /// 统计当前打开且仍存活的交互式 Shell 终端数量。

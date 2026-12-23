@@ -913,6 +913,19 @@ impl WorkspacePreview {
         for (k, v) in user_inputs {
             inputs.insert(k, v);
         }
+        let effective_policy = db.load_effective_policy(key);
+        let generated_files_by_repo: BTreeMap<String, Vec<String>> = pipeline
+            .jobs
+            .iter()
+            .filter_map(|j| j.repo_binding.as_ref().map(|b| b.repo_rel.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|rel| {
+                let pats =
+                    gitspace_domain::policy::resolved_generated_files(&effective_policy, &rel);
+                (!pats.is_empty()).then_some((rel, pats))
+            })
+            .collect();
         let ctx = CicdRunContextV2 {
             lock_path: db.cicd_lock_dir(key),
             tmp_root: db.cicd_tmp_root(key),
@@ -929,6 +942,7 @@ impl WorkspacePreview {
             only_job_ids: only_job_ids.clone(),
             prior_run,
             runner,
+            generated_files_by_repo,
         };
 
         let selected_ids: BTreeSet<String> = match &only_job_ids {

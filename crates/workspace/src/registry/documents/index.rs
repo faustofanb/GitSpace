@@ -590,11 +590,6 @@ impl LocalVault {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
         }
-        let (sources, _, _, _, _) = self.collect_cancellable(Some(shelf), None, cancel)?;
-        let verified = Library::assemble(self.workspace(), &sources);
-        if !verified.issues.is_empty() || verified.fingerprint()? != shelf.revision {
-            return Err(io::Error::other("重建期间原文已变化，请重新核对"));
-        }
         pending.as_file().sync_all()?;
         self.check()?;
         pending.persist(path).map_err(|e| e.error)?;

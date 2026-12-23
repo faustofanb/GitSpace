@@ -386,7 +386,6 @@ impl Library {
                         let first_rl = rich_by_norm
                             .get(reference.target.as_str())
                             .and_then(|v| v.first().copied());
-                        let candidates = suggest_link_candidates(&result.pages, &reference.target);
                         result
                             .unresolved_by_doc
                             .entry(id.clone())
@@ -395,7 +394,8 @@ impl Library {
                                 target: reference.target.clone(),
                                 line: first_rl.map(|r| r.line),
                                 context: first_rl.map(|r| r.context.clone()).unwrap_or_default(),
-                                candidates,
+                                // 候选建议改为检视器按需计算，避免万级文档装配期出现 O(N*M) 卡顿。
+                                candidates: Vec::new(),
                             });
                     }
                     continue;
@@ -1551,6 +1551,24 @@ impl LinkIndex {
             .or_else(|| self.unique_aliases.get(&lower).and_then(Option::as_ref))
             .cloned()
     }
+}
+
+/// 批量修改轻量需求状态的汇总结果（自动跳过受管需求以保护立项收据与状态机）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchStateSummary {
+    /// 实际更新并落盘的需求 ID。
+    pub updated: Vec<String>,
+    /// 状态本就与目标一致、无需写入的需求 ID。
+    pub unchanged: Vec<String>,
+    /// 因受管立项而安全跳过的需求 ID。
+    pub skipped_managed: Vec<String>,
+    /// 写入失败的需求 ID 与错误原因。
+    pub failed: Vec<(String, String)>,
+}
+
+/// 按需为单条断链目标计算最多 3 个候选文档 ID，避免在全库装配阶段触发 $O(N \times M)$ 扫描。
+pub fn suggest_link_candidates_for(library: &Library, raw_target: &str) -> Vec<String> {
+    suggest_link_candidates(&library.pages, raw_target)
 }
 
 /// 按子串/前缀匹配为断链推荐最多 3 个候选文档 ID。

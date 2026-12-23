@@ -48,6 +48,7 @@ fn make_ctx(dir: &Path) -> CicdRunContextV2 {
             build_jobs: 2,
             ..RunnerConfig::default()
         },
+        generated_files_by_repo: BTreeMap::new(),
     }
 }
 
@@ -698,6 +699,7 @@ fn legacy_runner_refuses_silent_success_when_extra_artifact_enabled_with_native_
         fail_fast: true,
         dirty_branch_policy: crate::cicd::DirtyBranchPolicy::KeepAndBuild,
         enforce_backend_before_frontend: false,
+        generated_files_by_repo: BTreeMap::new(),
     };
     let rec = execute_cicd_run_with_context(
         ctx,
@@ -2591,5 +2593,172 @@ fn scheduler_enforces_stage_column_barriers_streaming_and_atomic_abort() -> io::
         rec_flow.jobs
     );
     assert!(jd_early.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_generated_files_preflight_exempt_and_snapshot_diff_restore() -> io::Result<()> {
+    let dir = tempdir()?;
+    let bare = dir.path().join("origin.git");
+    let repo = dir.path().join("app");
+    fs::create_dir_all(&bare)?;
+    let run_git = |cwd: &Path, args: &[&str]| -> io::Result<()> {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(())
+    };
+    run_git(&bare, &["init", "--bare", "-b", "main"])?;
+    run_git(dir.path(), &["clone", &bare.display().to_string(), "app"])?;
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/clean-gen.d.ts"), "// clean-orig\n")?;
+    fs::write(repo.join("src/dirty-gen.d.ts"), "// dirty-orig\n")?;
+    fs::write(repo.join("src/app.ts"), "export const v = 1;\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-m", "init"])?;
+    run_git(&repo, &["push", "-u", "origin", "main"])?;
+
+    let env = EnvironmentProfile {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        require_approval: false,
+        credentials_file: None,
+        require_0600: false,
+        vars: BTreeMap::new(),
+        connections: Vec::new(),
+    };
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "build-job".into(),
+        JobSourceBinding {
+            repo_root: repo.clone(),
+            source: CicdSource::CurrentCheckout {
+                path: repo.clone(),
+                label: "主检出".into(),
+            },
+        },
+    );
+    let make_pipe = |policy: DirtyPolicyV2, script: &str| PipelineSpec {
+        id: "gen-v2".into(),
+        name: "生成文件测试".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![JobSpec {
+            id: "build-job".into(),
+            name: "构建".into(),
+            enabled: true,
+            stage_id: None,
+            lane_id: None,
+            group_key: None,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: Some(RepoBinding {
+                repo_rel: "app".into(),
+                dev_branch: None,
+                remote_name: "origin".into(),
+                reusable_deploy_dir: None,
+                pull_before_build: Some(false),
+                dirty_policy: Some(policy),
+            }),
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![
+                StepSpec {
+                    id: "co".into(),
+                    name: "检出".into(),
+                    enabled: true,
+                    phase: StepPhase::Preflight,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::GitCheckout(GitCheckoutStep::default()),
+                },
+                StepSpec {
+                    id: "cmd".into(),
+                    name: "构建".into(),
+                    enabled: true,
+                    phase: StepPhase::Build,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::Command(CommandStep {
+                        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                        ..CommandStep::default()
+                    }),
+                },
+            ],
+            artifacts: Vec::new(),
+        }],
+    };
+    let mut ctx = make_ctx(dir.path());
+    ctx.generated_files_by_repo.insert(
+        "app".into(),
+        vec!["src/clean-gen.d.ts".into(), "src/dirty-gen.d.ts".into()],
+    );
+
+    // 1. 仅未暂存生成文件变脏时，Fail 预检应豁免并自动还原；构建过程中产生的生成文件变动也自动还原。
+    fs::write(repo.join("src/clean-gen.d.ts"), "// pre-noise\n")?;
+    let rec_exempt = execute_pipeline_run(
+        ctx.clone(),
+        env.clone(),
+        make_pipe(
+            DirtyPolicyV2::Fail,
+            "echo '// build-noise' > src/clean-gen.d.ts",
+        ),
+        CicdRunMode::BuildOnly,
+        sources.clone(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        rec_exempt.passed,
+        "v2 generated-only should pass: {:?}",
+        rec_exempt.jobs
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/clean-gen.d.ts"))?,
+        "// clean-orig\n"
+    );
+
+    // 2. KeepAndBuild：构建前已脏的生成文件绝不自动还原；构建前干净、构建中变脏的生成文件自动还原。
+    fs::write(repo.join("src/dirty-gen.d.ts"), "// user-pre-dirty\n")?;
+    let rec_diff = execute_pipeline_run(
+        ctx,
+        env,
+        make_pipe(
+            DirtyPolicyV2::KeepAndBuild,
+            "echo '// build-noise' > src/clean-gen.d.ts && echo '// touched' >> src/dirty-gen.d.ts",
+        ),
+        CicdRunMode::BuildOnly,
+        sources,
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        rec_diff.passed,
+        "v2 diff run should pass: {:?}",
+        rec_diff.jobs
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/clean-gen.d.ts"))?,
+        "// clean-orig\n"
+    );
+    assert!(fs::read_to_string(repo.join("src/dirty-gen.d.ts"))?.contains("// user-pre-dirty"));
     Ok(())
 }

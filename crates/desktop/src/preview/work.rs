@@ -311,7 +311,7 @@ pub(super) struct Snapshot {
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
 pub(super) fn load(vault: LocalVault, new: bool) -> io::Result<Outcome> {
-    let mut data = snapshot(vault)?;
+    let mut data = snapshot_cancellable(vault, None, &gitspace_workspace::CancelToken::new())?;
     populate_summaries_and_caches(&mut data, None);
     Ok(Response::Loaded(data, new).outcome())
 }
@@ -323,8 +323,10 @@ fn load_with_worktrees(
     db: &LocalRegistry,
     catalog: &gitspace_application::Catalog,
     profile: &gitspace_application::Registration,
+    prev_shelf: Option<&gitspace_workspace::Shelf>,
+    cancel: &gitspace_workspace::CancelToken,
 ) -> io::Result<Outcome> {
-    let mut data = snapshot(vault)?;
+    let mut data = snapshot_cancellable(vault, prev_shelf, cancel)?;
     let ((reqs, templates), live_all) = scan_worktrees_full(db, catalog, profile);
     data.worktree_reqs = reqs;
     data.template_worktrees = templates;
@@ -336,8 +338,17 @@ fn load_with_worktrees(
 
 /// 流转后同一窗口重新核准主记录与立项凭据，再恢复需求选择。
 fn snapshot(vault: LocalVault) -> io::Result<Snapshot> {
+    snapshot_cancellable(vault, None, &gitspace_workspace::CancelToken::new())
+}
+
+/// 可取消且可复用已有 `Shelf` 的需求快照构建。
+fn snapshot_cancellable(
+    vault: LocalVault,
+    prev_shelf: Option<&gitspace_workspace::Shelf>,
+    cancel: &gitspace_workspace::CancelToken,
+) -> io::Result<Snapshot> {
     let book = vault.notebook()?;
-    let shelf = Arc::new(vault.refresh(None, false)?);
+    let shelf = Arc::new(vault.refresh_cancellable(prev_shelf, false, cancel)?);
     let mut approved = BTreeSet::new();
     for (id, page) in &shelf.library.pages {
         if page.document.project.is_some() && vault.approved(page)? {
@@ -594,6 +605,7 @@ pub(super) enum Response {
     Prior(Arc<Page>),
     Delivered(Snapshot, Option<Box<delivery::Panel>>, String),
     Published(String, Option<String>),
+    BatchStateUpdated(Arc<gitspace_workspace::Shelf>, String),
 }
 
 impl Response {
@@ -1069,6 +1081,9 @@ pub(super) struct Board {
     pub(super) entries: Vec<Entry>,
     pub(super) folded_dirs: BTreeSet<String>,
     pub(super) tree_rows: Vec<WorkTreeRow>,
+    pub(super) batch_mode: bool,
+    pub(super) selected_ids: BTreeSet<String>,
+    pub(super) last_selected_id: Option<String>,
     current: Option<Focus>,
     selected_worktree: Option<String>,
     form: Option<Form>,
@@ -1103,6 +1118,80 @@ impl Board {
     /// 只读访问本工作区检测到的全部本地开发模板工作树（`.templates`）。
     pub(super) fn template_worktrees(&self) -> &[WorktreeLink] {
         &self.data.template_worktrees
+    }
+
+    /// 统计当前列表中正式需求文档数与仅存在于活跃工作树的待建档项数。
+    pub(super) fn entry_doc_and_wt_counts(&self) -> (usize, usize) {
+        let mut docs = 0usize;
+        let mut wt_only = 0usize;
+        for e in &self.entries {
+            match e.focus {
+                ItemFocus::Worktree(_) => wt_only += 1,
+                ItemFocus::Saved(_) => docs += 1,
+            }
+        }
+        (docs, wt_only)
+    }
+
+    /// 返回当前筛选结果下所有可批量修改状态的已建档需求 ID（按展示顺序）。
+    pub(super) fn selectable_entry_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.focus, ItemFocus::Saved(Focus::Page(_, _))))
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    /// 返回指定分组目录键下所有可批量选择的需求 ID。
+    pub(super) fn group_selectable_ids(&self, dir_key: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut in_group = false;
+        let mut group_depth = 0usize;
+        for row in &self.tree_rows {
+            match row {
+                WorkTreeRow::Dir { key, depth, .. } => {
+                    if in_group && *depth <= group_depth {
+                        break;
+                    }
+                    if key == dir_key {
+                        in_group = true;
+                        group_depth = *depth;
+                    }
+                }
+                WorkTreeRow::Item { entry_idx, .. } if in_group => {
+                    if let Some(e) = self.entries.get(*entry_idx)
+                        && matches!(e.focus, ItemFocus::Saved(Focus::Page(_, _)))
+                    {
+                        out.push(e.id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 批量设置已勾选轻量需求状态（跳过受管需求，仅执行一次刷新与汇总提示）。
+    pub(super) fn toggle_batch_selection(&mut self, id: &str, shift: bool) {
+        let ordered = self.selectable_entry_ids();
+        if shift
+            && let Some(anchor) = self.last_selected_id.clone()
+            && let (Some(a), Some(b)) = (
+                ordered.iter().position(|x| x == &anchor),
+                ordered.iter().position(|x| x == id),
+            )
+        {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            for item in &ordered[lo..=hi] {
+                self.selected_ids.insert(item.clone());
+            }
+            self.last_selected_id = Some(id.to_owned());
+            return;
+        }
+        if !self.selected_ids.remove(id) {
+            self.selected_ids.insert(id.to_owned());
+        }
+        self.last_selected_id = Some(id.to_owned());
     }
 
     /// 只读访问当前需求库中已出现的业务标签及频次统计（频次降序）。
@@ -1992,20 +2081,68 @@ impl WorkspacePreview {
         let entry = profile.workspace.clone();
         let catalog = self.session.catalog.clone();
         let prof = profile.clone();
+        let prev_shelf = self
+            .cached_shelf
+            .as_ref()
+            .filter(|(k, _)| *k == entry.key)
+            .map(|(_, s)| s.clone());
         self.run_read(
             Lane::Work,
             "读取需求",
             Some(format!("{}:{new}", entry.key.0)),
             window,
             cx,
-            move |db, _| match db.inspect_vault(&entry)? {
-                VaultStatus::Ready(vault) => load_with_worktrees(vault, new, &db, &catalog, &prof),
+            move |db, cancel| match db.inspect_vault(&entry)? {
+                VaultStatus::Ready(vault) => load_with_worktrees(
+                    vault,
+                    new,
+                    &db,
+                    &catalog,
+                    &prof,
+                    prev_shelf.as_deref(),
+                    &cancel,
+                ),
                 VaultStatus::Proposed(plan) if new => {
                     Ok(Response::Ask(plan, db.document_settings(entry.key)).outcome())
                 }
                 VaultStatus::Proposed(_) => Ok(Response::NoVault.outcome()),
             },
         );
+    }
+
+    /// 对当前批量勾选的轻量需求一次性写入新状态，跳过受管需求并仅刷新一次文档快照。
+    pub(super) fn batch_set_work_state(
+        &mut self,
+        target: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((vault, ids)) = self.board.as_ref().map(|b| {
+            (
+                b.vault().clone(),
+                b.selected_ids.iter().cloned().collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let label = gitspace_domain::documents::requirement_state_label(target);
+        self.run("批量更新需求状态", None, window, cx, move |_| {
+            let (shelf, summary) = vault.batch_set_requirement_state(&ids, target)?;
+            let mut parts = vec![format!("已更新 {} 项为「{label}」", summary.updated.len())];
+            if !summary.unchanged.is_empty() {
+                parts.push(format!("{} 项未变化", summary.unchanged.len()));
+            }
+            if !summary.skipped_managed.is_empty() {
+                parts.push(format!("跳过 {} 项受管需求", summary.skipped_managed.len()));
+            }
+            if !summary.failed.is_empty() {
+                parts.push(format!("失败 {} 项", summary.failed.len()));
+            }
+            Ok(Response::BatchStateUpdated(Arc::new(shelf), parts.join(" · ")).outcome())
+        });
     }
 
     /// 工作区结果统一还原焦点与列表。成功发布后先清掉旧确认计划再重新取主记录。
@@ -2088,6 +2225,9 @@ impl WorkspacePreview {
                         entries: vec![],
                         folded_dirs: BTreeSet::new(),
                         tree_rows: vec![],
+                        batch_mode: false,
+                        selected_ids: BTreeSet::new(),
+                        last_selected_id: None,
                         form: None,
                         inline_editor: None,
                         inline_saving: false,
@@ -2102,6 +2242,7 @@ impl WorkspacePreview {
                     }
                 };
                 b.update(cx);
+                self.cached_shelf = Some((workspace, b.data.shelf.clone()));
                 let (triage, drafts, idle, active) = b.projection_counts();
                 self.runtime
                     .sync_work_projection(triage, drafts, idle, active);
@@ -2170,6 +2311,30 @@ impl WorkspacePreview {
                     self.runtime
                         .sync_work_projection(triage, drafts, idle, active);
                 }
+                self.receipt = Some(message);
+                self.focus_if_active(window, cx)
+            }
+            Response::BatchStateUpdated(shelf, message) => {
+                if let Some(b) = &mut self.board {
+                    let workspace = b.data.book.workspace;
+                    b.data.shelf = shelf.clone();
+                    b.selected_ids.clear();
+                    b.last_selected_id = None;
+                    b.batch_mode = false;
+                    populate_summaries_and_caches(&mut b.data, self.registry.as_ref().ok());
+                    b.update(cx);
+                    self.cached_shelf = Some((workspace, shelf));
+                    let (triage, drafts, idle, active) = b.projection_counts();
+                    self.runtime
+                        .sync_work_projection(triage, drafts, idle, active);
+                    if let Some(d) = &mut self.desk
+                        && d.opened.vault.workspace() == workspace
+                    {
+                        d.opened.shelf = b.data.shelf.clone();
+                        d.filter(cx);
+                    }
+                }
+                self.board_rev = self.board_rev.wrapping_add(1);
                 self.receipt = Some(message);
                 self.focus_if_active(window, cx)
             }
@@ -2424,39 +2589,37 @@ impl WorkspacePreview {
                 .filter(|l| !l.is_empty())
                 .collect()
         };
-        let Some((req_id, expected_before, digest)) =
-            self.board.as_ref().and_then(|b| {
-                if b.inline_saving {
-                    return None;
-                }
-                match &b.inline_editor {
-                    Some(InlineBodyEditor::HandoffForm {
-                        req_id,
-                        expected_before,
-                        goal,
-                        completed,
-                        decisions,
-                        blockers,
-                        next_actions,
-                        evidence_refs,
-                    }) => Some((
-                        req_id.clone(),
-                        expected_before.clone(),
-                        HandoffDigest {
-                            req_id: req_id.clone(),
-                            updated_at: String::new(),
-                            goal: goal.read(cx).value().trim().to_owned(),
-                            completed: split_lines(completed.read(cx).value().to_string()),
-                            decisions: split_lines(decisions.read(cx).value().to_string()),
-                            blockers_or_risks: split_lines(blockers.read(cx).value().to_string()),
-                            next_actions: split_lines(next_actions.read(cx).value().to_string()),
-                            evidence_refs: split_lines(evidence_refs.read(cx).value().to_string()),
-                        },
-                    )),
-                    _ => None,
-                }
-            })
-        else {
+        let Some((req_id, expected_before, digest)) = self.board.as_ref().and_then(|b| {
+            if b.inline_saving {
+                return None;
+            }
+            match &b.inline_editor {
+                Some(InlineBodyEditor::HandoffForm {
+                    req_id,
+                    expected_before,
+                    goal,
+                    completed,
+                    decisions,
+                    blockers,
+                    next_actions,
+                    evidence_refs,
+                }) => Some((
+                    req_id.clone(),
+                    expected_before.clone(),
+                    HandoffDigest {
+                        req_id: req_id.clone(),
+                        updated_at: String::new(),
+                        goal: goal.read(cx).value().trim().to_owned(),
+                        completed: split_lines(completed.read(cx).value().to_string()),
+                        decisions: split_lines(decisions.read(cx).value().to_string()),
+                        blockers_or_risks: split_lines(blockers.read(cx).value().to_string()),
+                        next_actions: split_lines(next_actions.read(cx).value().to_string()),
+                        evidence_refs: split_lines(evidence_refs.read(cx).value().to_string()),
+                    },
+                )),
+                _ => None,
+            }
+        }) else {
             return;
         };
         if digest.goal.is_empty() {
@@ -2685,10 +2848,11 @@ impl WorkspacePreview {
             })
             .collect();
         let cur = b.active_focus();
-        let Some(pos) = visible_indices
-            .iter()
-            .position(|idx| b.entries.get(*idx).is_some_and(|r| Some(&r.focus) == cur.as_ref()))
-        else {
+        let Some(pos) = visible_indices.iter().position(|idx| {
+            b.entries
+                .get(*idx)
+                .is_some_and(|r| Some(&r.focus) == cur.as_ref())
+        }) else {
             return;
         };
         let next = match key {
@@ -2826,7 +2990,10 @@ impl WorkspacePreview {
                         let flag = if wt.is_idle_zero_diff {
                             Some("零改动闲置".to_owned())
                         } else if wt.dirty_count > 0 || wt.untracked_count > 0 {
-                            Some(format!("脏 {} · 未跟踪 {}", wt.dirty_count, wt.untracked_count))
+                            Some(format!(
+                                "脏 {} · 未跟踪 {}",
+                                wt.dirty_count, wt.untracked_count
+                            ))
                         } else if wt.ahead > 0 {
                             Some(format!("领先 {} 提交", wt.ahead))
                         } else {

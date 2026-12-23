@@ -1018,3 +1018,141 @@ fn save_pasted_image_blocks_frozen_compat_primary_requirement() -> io::Result<()
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     Ok(())
 }
+
+/// 回归：默认排除目录开关、硬链接/非 UTF-8 跳过但不阻断 FTS5 索引（`read_original` 仍拒硬链接）。
+#[test]
+fn default_excludes_and_skipped_unreadable_files_do_not_block_fts_index() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let db = LocalRegistry::at(root.join("data"));
+    let entry = register(&db, &root.join("ws"))?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("应当先预览"));
+    };
+    let vault = db.enable_vault(plan)?;
+    create_document(&vault, &draft("REQ-1", Kind::Requirement, "正常索引正文")).map_err(failed)?;
+    fs::create_dir_all(vault.root().join("node_modules/pkg"))?;
+    fs::write(
+        vault.root().join("node_modules/pkg/note.md"),
+        "# 依赖说明\n",
+    )?;
+    fs::create_dir_all(vault.root().join("dist"))?;
+    fs::write(vault.root().join("dist/out.md"), "# 构建产物\n")?;
+    fs::create_dir_all(vault.root().join("知识"))?;
+    fs::write(
+        vault.root().join("知识/bad_utf8.md"),
+        [0xff, 0xfe, 0x80, 0x81],
+    )?;
+    let orig = vault.root().join("知识/orig.md");
+    fs::write(&orig, "# 原件\n")?;
+    let hard = vault.root().join("知识/hardlink.md");
+    #[cfg(unix)]
+    let has_hardlink = fs::hard_link(&orig, &hard).is_ok();
+    #[cfg(not(unix))]
+    let has_hardlink = false;
+
+    let shelf = vault.refresh(None, true)?;
+    assert!(
+        shelf.library.issues.is_empty(),
+        "unexpected issues: {:?}",
+        shelf.library.issues
+    );
+    assert!(
+        shelf
+            .library
+            .pages
+            .values()
+            .all(|p| !p.path.starts_with("node_modules") && !p.path.starts_with("dist"))
+    );
+    let min_skipped = if has_hardlink { 2 } else { 1 };
+    assert!(
+        shelf.skipped_count >= min_skipped,
+        "skipped_count={} expected>={min_skipped}",
+        shelf.skipped_count
+    );
+    let stats = vault.index_stats();
+    assert!(stats.exists);
+    assert!(stats.doc_count >= 1);
+    if has_hardlink {
+        assert!(vault.read_original(Path::new("知识/hardlink.md")).is_err());
+    }
+
+    // 关闭 use_default_excludes 后，node_modules/dist 中的文档应重新被扫描纳入。
+    let raw_cfg = db.read_documents_settings_text(entry.key)?;
+    let mut cfg = LocalRegistry::parse_documents_settings(&raw_cfg)?;
+    cfg.layout.use_default_excludes = false;
+    let raw = LocalRegistry::format_documents_settings(&cfg);
+    db.save_documents_settings_text(entry.key, &raw)?;
+    let VaultStatus::Ready(vault2) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("vault2 应当为 Ready"));
+    };
+    let shelf2 = vault2.refresh(None, true)?;
+    assert!(
+        shelf2
+            .library
+            .pages
+            .values()
+            .any(|p| p.path.starts_with("node_modules"))
+    );
+    assert!(
+        shelf2
+            .library
+            .pages
+            .values()
+            .any(|p| p.path.starts_with("dist"))
+    );
+    Ok(())
+}
+
+/// 回归：`batch_set_requirement_state` 批量更新轻量需求、跳过受管需求并统计未变更项。
+#[test]
+fn batch_set_requirement_state_updates_lightweight_and_skips_managed() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let vault = setup(&root)?;
+    let r1 = create_document(&vault, &draft("REQ-B1", Kind::Requirement, "一")).map_err(failed)?;
+    let r2 = create_document(&vault, &draft("REQ-B2", Kind::Requirement, "二")).map_err(failed)?;
+    let already_done_raw =
+        Document::upsert_state(&r2.raw, vault.layout(), "done").map_err(io::Error::other)?;
+    fs::write(vault.root().join(&r2.path), already_done_raw)?;
+    let managed_id = "REQ-B3";
+    let managed_dir = vault.root().join(format!("需求/2026/{managed_id}__受管"));
+    fs::create_dir_all(&managed_dir)?;
+    let op_id = uuid::Uuid::new_v4();
+    fs::write(
+        managed_dir.join("需求.md"),
+        format!(
+            "---\nschema_version: 1\nid: {managed_id}\nworkspace: \"{}\"\ntitle: 受管需求\nslug: 受管\nstate: active\nround: 1\nacceptance: pending\nopened_by: \"{op_id}\"\nworkflow: investigation\nrepositories: []\n---\n# 受管需求\n",
+            vault.workspace().0
+        ),
+    )?;
+    let (shelf, summary) = vault.batch_set_requirement_state(
+        &[
+            r1.document.key.id.clone(),
+            r2.document.key.id.clone(),
+            managed_id.to_owned(),
+        ],
+        "done",
+    )?;
+    assert_eq!(summary.updated, vec![r1.document.key.id.clone()]);
+    assert_eq!(summary.unchanged, vec![r2.document.key.id.clone()]);
+    assert_eq!(summary.skipped_managed, vec![managed_id.to_owned()]);
+    assert!(summary.failed.is_empty());
+    assert_eq!(
+        shelf
+            .library
+            .pages
+            .get(&r1.document.key.id)
+            .and_then(|p| p.document.state.as_deref()),
+        Some("done")
+    );
+    assert_eq!(
+        shelf
+            .library
+            .pages
+            .get(managed_id)
+            .and_then(|p| p.document.state.as_deref()),
+        Some("active")
+    );
+    Ok(())
+}

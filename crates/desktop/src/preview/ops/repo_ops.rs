@@ -79,6 +79,10 @@ pub(in crate::preview) struct RepoOpsEntry {
     pub(super) checkout: gitspace_domain::CheckoutIdentity,
     /// 可执行目录列表：`[(标签, 绝对路径)]`（主检出 + 全部有效工作树）。
     pub(in crate::preview) checkouts: Vec<(String, PathBuf)>,
+    /// 检出选项完整元数据（含 `is_primary` / `is_template` 标记）。
+    pub(super) checkout_options: Vec<gitspace_workspace::CheckoutOption>,
+    /// 当前仓库生效的 `checkout.default` 规则（若已配置）。
+    pub(super) configured_default_checkout: Option<String>,
     /// 当前选中的检出索引。
     pub(super) active_co: usize,
     /// 装配后的命令集合（已合并自动装配 + 工作区层 + 单仓层）。
@@ -134,6 +138,8 @@ impl RepoOpsState {
                 rel: item.rel,
                 checkout: item.checkout,
                 checkouts: item.checkouts,
+                checkout_options: item.checkout_options,
+                configured_default_checkout: item.configured_default_checkout,
                 active_co: item.active_co,
                 commands: item.commands,
                 detected: item.detected,
@@ -1056,6 +1062,39 @@ impl WorkspacePreview {
             });
             let checkouts_for_menu = repo.checkouts.clone();
             let owner_for_menu = cx.weak_entity();
+            let repo_rel_for_default = repo.rel.clone();
+            let ws_root_for_default = self
+                .session
+                .profile
+                .as_ref()
+                .map(|p| p.workspace.root.path.clone());
+            let cur_default_opt = repo.configured_default_checkout.clone();
+            let cur_co_opts = repo.checkout_options.clone();
+            let active_default_rule = cur_co_opts.get(active_co_idx).and_then(|o| {
+                if o.is_primary {
+                    Some("primary".to_owned())
+                } else if o.is_template {
+                    Some("template".to_owned())
+                } else {
+                    ws_root_for_default
+                        .as_deref()
+                        .and_then(|wr| o.path.strip_prefix(wr).ok())
+                        .map(|p| p.display().to_string().replace('\\', "/"))
+                }
+            });
+            let default_co_idx = ws_root_for_default
+                .as_deref()
+                .zip(cur_co_opts.first())
+                .map(|(wr, primary)| {
+                    gitspace_workspace::pick_default_checkout(
+                        &primary.path,
+                        Some(wr),
+                        &cur_co_opts,
+                        cur_default_opt.as_deref(),
+                    )
+                })
+                .unwrap_or(0);
+            let owner_for_default = owner_for_menu.clone();
             let co_bar = h_flex()
                 .id("ops-co-bar")
                 .flex_shrink_0()
@@ -1091,6 +1130,7 @@ impl WorkspacePreview {
                             for (ci, (label, path)) in checkouts_for_menu.iter().enumerate() {
                                 let o = owner_for_menu.clone();
                                 let is_cur = ci == active_co_idx;
+                                let is_default = ci == default_co_idx && cur_default_opt.is_some();
                                 let is_tpl =
                                     crate::preview::git::commands::is_template_worktree_path(path)
                                         || label.starts_with("模板工作树");
@@ -1103,7 +1143,8 @@ impl WorkspacePreview {
                                     )
                                     .map(|(id, _)| id)
                                 };
-                                let display_label = if is_tpl && !label.contains("本地开发") {
+                                let mut display_label = if is_tpl && !label.contains("本地开发")
+                                {
                                     format!("{label}（本地开发）")
                                 } else if let Some(ref id) = req_suffix {
                                     if label.contains(id.as_str()) {
@@ -1114,6 +1155,9 @@ impl WorkspacePreview {
                                 } else {
                                     label.clone()
                                 };
+                                if is_default {
+                                    display_label.push_str(" · 默认");
+                                }
                                 let item_label = if is_cur {
                                     format!("✓ {display_label}")
                                 } else {
@@ -1142,6 +1186,47 @@ impl WorkspacePreview {
                                                     r.active_co = ci;
                                                     cx.notify();
                                                 }
+                                            });
+                                        }),
+                                );
+                            }
+                            if let Some(rule) = active_default_rule.clone() {
+                                let o_set = owner_for_default.clone();
+                                let rel_set = repo_rel_for_default.clone();
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new("将当前目录设为默认工作目录")
+                                        .icon(shell::icon("pin"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ =
+                                                o_set.update(cx, |v, cx| {
+                                                    v.update_repo_policy_override(
+                                                    rel_set.clone(),
+                                                    "checkout.default",
+                                                    Some(gitspace_domain::discovery::Override::Use(
+                                                        rule.clone(),
+                                                    )),
+                                                    w,
+                                                    cx,
+                                                );
+                                                });
+                                        }),
+                                );
+                            }
+                            if cur_default_opt.is_some() {
+                                let o_clr = owner_for_default.clone();
+                                let rel_clr = repo_rel_for_default.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("恢复自动主检出")
+                                        .icon(shell::icon("rotate-ccw"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_clr.update(cx, |v, cx| {
+                                                v.update_repo_policy_override(
+                                                    rel_clr.clone(),
+                                                    "checkout.default",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
                                             });
                                         }),
                                 );
@@ -2159,12 +2244,14 @@ impl WorkspacePreview {
                                 "复制选中内容（未选中时复制当前终端屏幕）",
                             )
                             .xsmall()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let text = copy_term.read(cx).copy_selection_or_screen();
-                                if !text.is_empty() {
-                                    v.copy_with_receipt(text, "已复制终端内容", cx);
-                                }
-                            })),
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    let text = copy_term.read(cx).copy_selection_or_screen();
+                                    if !text.is_empty() {
+                                        v.copy_with_receipt(text, "已复制终端内容", cx);
+                                    }
+                                },
+                            )),
                         )
                         .child(
                             shell::tool(
@@ -2173,17 +2260,19 @@ impl WorkspacePreview {
                                 "在当前仓库默认终端打开此目录",
                             )
                             .xsmall()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let rel = v.repo_rel_for_dir(&ext_cwd);
-                                v.open_path_in_external(
-                                    ext_cwd.clone(),
-                                    &rel,
-                                    None,
-                                    None,
-                                    true,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    let rel = v.repo_rel_for_dir(&ext_cwd);
+                                    v.open_path_in_external(
+                                        ext_cwd.clone(),
+                                        &rel,
+                                        None,
+                                        None,
+                                        true,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                         .child(
                             shell::tool("ops-rcmd-clear", "trash", "清空终端画面与回滚缓冲")
@@ -2219,11 +2308,7 @@ impl WorkspacePreview {
                                         .build(w, cx)
                                 })
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.copy_with_receipt(
-                                        cwd_copy.clone(),
-                                        "已复制终端工作目录",
-                                        cx,
-                                    );
+                                    v.copy_with_receipt(cwd_copy.clone(), "已复制终端工作目录", cx);
                                 }))
                                 .child(shell::icon("folder-open").size(px(11.)).flex_shrink_0())
                                 .child(

@@ -429,7 +429,10 @@ fn collect_inline_node(
             builder.push_text("\n", style);
         }
         Node::Html(h) => {
-            builder.push_text(&h.value, style);
+            let cleaned = strip_html_comments(&h.value);
+            if !cleaned.trim().is_empty() {
+                builder.push_text(&cleaned, style);
+            }
         }
         _ => {
             if let Some(children) = node.children() {
@@ -791,15 +794,37 @@ fn compile_block(
             })
         }
         Node::Html(h) => {
-            let mut builder = InlineBuilder::default();
-            builder.push_text(&h.value, InlineStyle::default());
-            Some(MarkdownBlock::Paragraph {
-                line,
-                inline: builder.finish(),
-            })
+            let cleaned = strip_html_comments(&h.value);
+            if cleaned.trim().is_empty() {
+                None
+            } else {
+                let mut builder = InlineBuilder::default();
+                builder.push_text(&cleaned, InlineStyle::default());
+                Some(MarkdownBlock::Paragraph {
+                    line,
+                    inline: builder.finish(),
+                })
+            }
         }
         _ => None,
     }
+}
+
+/// 循环剥离 HTML 注释片段 `<!-- ... -->`，避免机器托管锚点渲染为正文可见文本。
+fn strip_html_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 4..];
+        if let Some(end) = after_open.find("-->") {
+            rest = &after_open[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 将 Markdown 正文按 GFM AST 编译为结构化渲染块、锚点映射与源码行号索引。
@@ -926,5 +951,34 @@ mod tests {
         assert_eq!(rows[0][0].links.len(), 1);
         let sum: f32 = weights.iter().sum();
         assert!((sum - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn html_comments_are_stripped_inline_and_block() {
+        let src = "\
+前文 <!-- 行内隐藏注释 --> 后文
+
+<!--
+多行管理标记
+MANAGED:START
+-->
+
+保留段落
+";
+        let doc = parse_markdown_doc(src, 0);
+        let rendered: String = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                MarkdownBlock::Paragraph { inline, .. } => Some(inline.plain.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("前文"));
+        assert!(rendered.contains("后文"));
+        assert!(rendered.contains("保留段落"));
+        assert!(!rendered.contains("行内隐藏注释"));
+        assert!(!rendered.contains("MANAGED:START"));
     }
 }

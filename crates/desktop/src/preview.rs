@@ -435,6 +435,10 @@ pub(super) struct WorkspacePreview {
     ui_state: WorkspaceUiState,
     board: Option<work::Board>,
     board_rev: u64,
+    cached_shelf: Option<(
+        gitspace_domain::WorkspaceKey,
+        Arc<gitspace_workspace::Shelf>,
+    )>,
     pending_restored_tabs: Vec<gitspace_domain::CheckoutIdentity>,
     pending_work_jump: Option<WorkJump>,
     pending_work_triage: bool,
@@ -612,6 +616,7 @@ impl WorkspacePreview {
             ui_state,
             board: None,
             board_rev: 0,
+            cached_shelf: None,
             pending_restored_tabs: vec![],
             pending_work_jump: None,
             pending_work_triage: false,
@@ -699,6 +704,7 @@ impl WorkspacePreview {
             ui_state: WorkspaceUiState::default(),
             board: None,
             board_rev: 0,
+            cached_shelf: None,
             pending_restored_tabs: vec![],
             pending_work_jump: None,
             pending_work_triage: false,
@@ -1518,6 +1524,22 @@ impl WorkspacePreview {
                     "策略已启用 · 影响 {} 仓 · 审计 {} · 未执行 Git 或安装",
                     audit.affected, audit.operation
                 ));
+                if let Some(key) = self.workspace_key()
+                    && let Ok(db) = self.workspace_db()
+                {
+                    let pol = db.load_effective_policy(key);
+                    if let Some(g) = &mut self.git {
+                        let rel = g.query.checkout.relative_path.display().to_string();
+                        g.generated_files =
+                            gitspace_domain::policy::resolved_generated_files(&pol, &rel);
+                        g.changes.bump_cache();
+                    }
+                    if let Some(s) = &mut self.settings {
+                        s.policy_baseline = Some(pol.clone());
+                        s.policy = pol;
+                    }
+                }
+                self.invalidate_ops_cache(window, cx);
                 self.focus_if_active(window, cx);
             }
             Ok(Outcome::Review(plan)) => self.review(*plan, window, cx),

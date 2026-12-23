@@ -9,17 +9,23 @@ mod workspace_policy;
 
 use super::*;
 use crate::preview::git::DEFAULT_REF_GROUPS;
-use gitspace_application::{documents::DocumentStore, policy::preview_policy};
+use gitspace_application::{
+    documents::DocumentStore,
+    policy::{confirm_policy, preview_policy},
+};
 use gitspace_domain::{
     discovery::{DiscoveryConfig, Layer, Override, Provider},
-    documents::{DEFAULT_SCRIPT_EXTENSIONS, ExtraDocDir, SessionDocSlot},
+    documents::{
+        DEFAULT_EXCLUDE_DIRS, DEFAULT_SCRIPT_EXTENSIONS, EXTRA_SCRIPT_EXTENSION_PRESETS,
+        ExtraDocDir, SessionDocSlot,
+    },
     history::GitAction,
     policy::{Operation, Pack, Policy},
 };
 use gitspace_workspace::{DocSettingsDraft, IndexStats, VaultStatus};
 use gpui_kit::component::{
     checkbox::Checkbox,
-    input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel},
     switch::Switch,
 };
@@ -126,6 +132,8 @@ struct FormInputs {
     prov_val: Entity<InputState>,
     field_text: Entity<InputState>,
     active_key: String,
+    active_as_list: bool,
+    gen_file_input: Entity<InputState>,
     doc_root: Entity<InputState>,
     doc_req: Entity<InputState>,
     doc_know: Entity<InputState>,
@@ -171,6 +179,10 @@ impl FormInputs {
             field_text: cx
                 .new(|cx| InputState::new(w, cx).placeholder("输入取值（列表用逗号分隔）")),
             active_key: String::new(),
+            active_as_list: false,
+            gen_file_input: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("相对路径或 glob，如 src/auto-imports.d.ts")
+            }),
             doc_root: cx
                 .new(|cx| InputState::new(w, cx).placeholder("留空默认 <工作区>/.gitspace-vault")),
             doc_req: cx.new(|cx| InputState::new(w, cx).default_value("需求")),
@@ -193,7 +205,7 @@ impl FormInputs {
             doc_extra_label: cx.new(|cx| InputState::new(w, cx).placeholder("显示名，如 SQL 脚本")),
             doc_extra_path: cx.new(|cx| InputState::new(w, cx).placeholder("相对路径或绝对路径")),
             doc_script_exts: cx.new(|cx| {
-                InputState::new(w, cx).placeholder("留空使用默认：sql, sh, py, json, yaml...")
+                InputState::new(w, cx).placeholder("留空使用默认：sql, sh, py, yaml, toml, http")
             }),
             auto_id: cx.new(|cx| InputState::new(w, cx).placeholder("标识，如 build 或 ci")),
             auto_args: cx.new(|cx| {
@@ -279,8 +291,8 @@ pub(super) struct SettingsPage {
     /// `None` 表示工作区层，`Some(rel_path)` 表示单仓覆盖层。
     scope_repo: Option<String>,
     discovery: DiscoveryConfig,
-    policy: Policy,
-    policy_baseline: Option<Policy>,
+    pub(super) policy: Policy,
+    pub(super) policy_baseline: Option<Policy>,
     docs: DocSettingsDraft,
     doc_index_stats: Option<IndexStats>,
     external_apps: gitspace_workspace::ExternalAppsConfig,
@@ -291,10 +303,13 @@ pub(super) struct SettingsPage {
     ai_testing: bool,
     preview: Option<PolicyPlan>,
     preview_loading: bool,
+    repo_branches: BTreeMap<String, Vec<String>>,
+    repo_checkouts: BTreeMap<String, Vec<gitspace_workspace::CheckoutOption>>,
     discovery_editor: Entity<EditorState>,
     policy_editor: Entity<EditorState>,
     documents_editor: Entity<EditorState>,
     inputs: FormInputs,
+    _field_text_sub: Subscription,
     loaded: bool,
     notice: Option<(String, bool)>,
 }
@@ -427,6 +442,8 @@ fn default_display_value(key: &str, pack: Pack) -> &'static str {
             Pack::Fixed => ".worktrees/.templates/{repo}",
             _ => "（未启用固定目录）",
         },
+        "checkout.default" => "（自动 · 默认主检出）",
+        "git.generated_files" => "（未配置）",
         "role.upstream" => match pack {
             Pack::GitFlow => "develop",
             Pack::TrunkBased => "main",
@@ -458,6 +475,21 @@ fn split_csv(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// 统一解析 `template.placement` 覆盖值为分段控件下标（同时兼容 `Override::Use` 与 `Override::Set`）。
+pub(super) fn policy_placement_index(ov: Option<&Override>) -> Option<usize> {
+    match ov {
+        Some(Override::Use(u)) => ["reference", "fixed", "primary", "direct"]
+            .iter()
+            .position(|&v| v == u.as_str()),
+        Some(Override::Set(list)) => list.first().and_then(|s| {
+            ["ref_only", "fixed_tree", "main_checkout", "upstream"]
+                .iter()
+                .position(|&v| v == s.as_str())
+        }),
+        _ => None,
+    }
 }
 
 /// 按作用域读取可写 `Layer`。
@@ -650,12 +682,13 @@ fn card(
         .bg(shell::card_surface_bg(cx))
         .when(is_lacquer && ornaments, |c| {
             c.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .pt(px(1.))
-                    .flex_shrink_0()
-                    .child(div().w_full().h(px(2.)).rounded_full().bg(t.primary.opacity(0.85))),
+                div().w_full().px_3().pt(px(1.)).flex_shrink_0().child(
+                    div()
+                        .w_full()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(t.primary.opacity(0.85)),
+                ),
             )
         })
         .when(is_engraved && ornaments, |c| {
@@ -792,6 +825,27 @@ impl WorkspacePreview {
             let policy_editor = cx.new(|cx| EditorState::new(w, cx).line_number(true));
             let documents_editor = cx.new(|cx| EditorState::new(w, cx).line_number(true));
             let inputs = FormInputs::new(w, cx);
+            let field_text_sub =
+                cx.subscribe_in(&inputs.field_text, w, |v, _, event: &InputEvent, w, cx| {
+                    let active = v
+                        .settings
+                        .as_ref()
+                        .is_some_and(|s| !s.inputs.active_key.is_empty());
+                    if !active {
+                        return;
+                    }
+                    match event {
+                        InputEvent::PressEnter { .. } => {
+                            v.commit_active_policy_field(w, cx);
+                            cx.notify();
+                        }
+                        InputEvent::Blur => {
+                            v.commit_active_policy_field_keep_open(w, cx);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                });
             let appearance = self
                 .workspace_db()
                 .ok()
@@ -839,10 +893,13 @@ impl WorkspacePreview {
                 ai_testing: false,
                 preview: None,
                 preview_loading: false,
+                repo_branches: BTreeMap::new(),
+                repo_checkouts: BTreeMap::new(),
                 discovery_editor,
                 policy_editor,
                 documents_editor,
                 inputs,
+                _field_text_sub: field_text_sub,
                 loaded: false,
                 notice: None,
             });
@@ -860,19 +917,47 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 静默在后台计算当前工作区生效策略快照，仅刷新设置页右侧「生效预览」面板，不跳离设置页。
+    /// 静默在后台计算当前工作区策略预览并采集各仓本地分支与检出列表（供分支/目录友好下拉复用）。
     fn refresh_settings_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Ok(db) = self.workspace_db() else { return };
         let catalog = self.session.catalog.clone();
+        let profile = self.session.profile.clone();
         if let Some(s) = &mut self.settings {
             s.preview_loading = true;
         }
         let task = cx.background_spawn(async move {
             let reader = LocalWorkspace::new(db.clone(), catalog.clone());
-            preview_policy(&db, &reader, &catalog, Source::Active)
+            let plan = preview_policy(&db, &reader, &catalog, Source::Active);
+            let mut branches_map = BTreeMap::new();
+            let mut checkouts_map = BTreeMap::new();
+            if let Some(prof) = profile {
+                let pol = db.load_effective_policy(prof.workspace.key);
+                for co in &prof.repositories {
+                    let rel = co.relative_path.display().to_string();
+                    if let Ok(brs) = reader.repo_local_branches(co) {
+                        branches_map.insert(rel.clone(), brs);
+                    }
+                    let tpl_path = match pol
+                        .repositories
+                        .get(&rel)
+                        .and_then(|l| l.get("template.path"))
+                        .or_else(|| pol.workspace.get("template.path"))
+                    {
+                        Some(Override::Set(v)) => v.first().map(|s| s.replace("{repo}", &rel)),
+                        Some(Override::Use(s)) => Some(s.replace("{repo}", &rel)),
+                        _ => None,
+                    };
+                    if let Ok(opts) =
+                        reader.repo_checkout_options_with_template(co, tpl_path.as_deref())
+                    {
+                        checkouts_map.insert(rel, opts);
+                    }
+                }
+            }
+            (plan, branches_map, checkouts_map)
         });
         cx.spawn_in(w, async move |owner, cx| {
-            let res = task.await;
+            let (res, branches_map, checkouts_map) = task.await;
             let _ = cx.update(|_, cx| {
                 let _ = owner.update(cx, |v, cx| {
                     if let Some(s) = &mut v.settings {
@@ -880,12 +965,281 @@ impl WorkspacePreview {
                         if let Ok(plan) = res {
                             s.preview = Some(plan);
                         }
+                        if !branches_map.is_empty() {
+                            s.repo_branches = branches_map;
+                        }
+                        if !checkouts_map.is_empty() {
+                            s.repo_checkouts = checkouts_map;
+                        }
                         cx.notify();
                     }
                 });
             });
         })
         .detach();
+    }
+
+    /// 将当前正在编辑的策略行输入框内容提交回内存草稿（切换行或保存前调用，杜绝静默丢稿）。
+    fn commit_active_policy_field(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_policy_field_inner(true, w, cx);
+    }
+
+    /// 失焦时仅同步草稿值并保留编辑行展开状态，避免点击「应用 / 清空」前按钮被卸载。
+    fn commit_active_policy_field_keep_open(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_policy_field_inner(false, w, cx);
+    }
+
+    /// 提交当前策略行草稿；`clear_active` 为 `false` 时跳过空值覆盖继承的副作用。
+    fn commit_active_policy_field_inner(
+        &mut self,
+        clear_active: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, as_list, raw, has_explicit)) = self.settings.as_ref().and_then(|s| {
+            if s.inputs.active_key.is_empty() {
+                return None;
+            }
+            let has_explicit = policy_layer(&s.policy, &s.scope_repo)
+                .and_then(|l| l.get(&s.inputs.active_key))
+                .is_some();
+            Some((
+                s.inputs.active_key.clone(),
+                s.inputs.active_as_list,
+                s.inputs.field_text.read(cx).value().to_string(),
+                has_explicit,
+            ))
+        }) else {
+            return;
+        };
+        let vals = if as_list {
+            split_csv(&raw)
+        } else {
+            let t = raw.trim();
+            if t.is_empty() {
+                vec![]
+            } else {
+                vec![t.to_owned()]
+            }
+        };
+        if !clear_active {
+            let unchanged = self.settings.as_ref().is_some_and(|s| {
+                match policy_layer(&s.policy, &s.scope_repo).and_then(|l| l.get(&key)) {
+                    Some(Override::Set(prev)) => prev == &vals,
+                    None | Some(Override::Inherit) => vals.is_empty() && !has_explicit,
+                    _ => false,
+                }
+            });
+            if unchanged {
+                return;
+            }
+        }
+        self.mutate_policy(w, cx, |pol, scope| {
+            let ov = if vals.is_empty() {
+                Override::Clear
+            } else {
+                Override::Set(vals)
+            };
+            policy_layer_mut(pol, scope).insert(key, ov);
+        });
+        if clear_active && let Some(s) = &mut self.settings {
+            s.inputs.active_key.clear();
+            s.inputs.active_as_list = false;
+        }
+    }
+
+    /// 将当前策略草稿写入 `policy.json` 并在设置页内弹出轻量确认框，确认后立即启用并联动刷新 Ops / Git。
+    fn save_and_confirm_policy_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_policy_field(w, cx);
+        let Some(key) = self.workspace_key() else {
+            return;
+        };
+        let Ok(db) = self.workspace_db() else { return };
+        if let Some(page) = &mut self.settings
+            && !page.raw_mode
+        {
+            Self::sync_editors_from_models(page, w, cx);
+        }
+        let Some(raw) = self
+            .settings
+            .as_ref()
+            .map(|p| p.policy_editor.read(cx).value().to_string())
+        else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let db_bg = db.clone();
+        let task = cx.background_spawn(async move {
+            db_bg.save_policy_draft_text(key, &raw)?;
+            let reader = LocalWorkspace::new(db_bg.clone(), catalog.clone());
+            let plan = preview_policy(&db_bg, &reader, &catalog, Source::Draft)?;
+            Ok::<_, io::Error>(plan)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| match res {
+                    Ok(plan) => v.open_inline_policy_confirm_dialog(plan, w, cx),
+                    Err(e) => {
+                        if let Some(s) = &mut v.settings {
+                            s.notice = Some((format!("保存并校验策略失败 · {e}"), true));
+                        }
+                        v.error = Some(format!("保存并校验策略失败 · {e}"));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 供运维「设为默认目录」与 Git「标记为构建生成文件」复用的单仓策略写入与确认入口。
+    pub(super) fn update_repo_policy_override(
+        &mut self,
+        repo_rel: String,
+        field: &'static str,
+        value: Option<Override>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.workspace_key() else {
+            return;
+        };
+        let Ok(db) = self.workspace_db() else { return };
+        let mut pol = db.load_effective_policy(key);
+        let layer = pol.repositories.entry(repo_rel).or_default();
+        match value {
+            Some(ov) => {
+                layer.insert(field.into(), ov);
+            }
+            None => {
+                layer.remove(field);
+            }
+        }
+        pol.repositories.retain(|_, l| !l.is_empty());
+        let raw = LocalRegistry::format_policy(&pol);
+        let catalog = self.session.catalog.clone();
+        let db_bg = db.clone();
+        let task = cx.background_spawn(async move {
+            db_bg.save_policy_draft_text(key, &raw)?;
+            let reader = LocalWorkspace::new(db_bg.clone(), catalog.clone());
+            let plan = preview_policy(&db_bg, &reader, &catalog, Source::Draft)?;
+            Ok::<_, io::Error>((pol, plan))
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| match res {
+                    Ok((pol, plan)) => {
+                        if let Some(s) = &mut v.settings {
+                            s.policy = pol;
+                            Self::sync_editors_from_models(s, w, cx);
+                        }
+                        v.open_inline_policy_confirm_dialog(plan, w, cx);
+                    }
+                    Err(e) => {
+                        v.error = Some(format!("更新策略失败 · {e}"));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 将当前 Git 仓库的指定相对路径追加进 `git.generated_files` 并进入内联确认流。
+    pub(super) fn append_repo_generated_file(
+        &mut self,
+        rel_path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(key), Some(repo_rel)) = (
+            self.workspace_key(),
+            self.git
+                .as_ref()
+                .map(|g| g.query.checkout.relative_path.display().to_string()),
+        ) else {
+            return;
+        };
+        let Ok(db) = self.workspace_db() else { return };
+        let pol = db.load_effective_policy(key);
+        let mut list = gitspace_domain::policy::resolved_generated_files(&pol, &repo_rel);
+        let norm = rel_path.trim().replace('\\', "/");
+        if !norm.is_empty() && !list.contains(&norm) {
+            list.push(norm);
+        }
+        self.update_repo_policy_override(
+            repo_rel,
+            "git.generated_files",
+            Some(Override::Set(list)),
+            w,
+            cx,
+        );
+    }
+
+    /// 轻量内联策略启用确认弹窗（完整保留冲突阻断、审计与本人确认保护）。
+    fn open_inline_policy_confirm_dialog(
+        &mut self,
+        plan: PolicyPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conflicts = plan
+            .repositories()
+            .iter()
+            .filter(|r| r.proposed.conflicted())
+            .count();
+        let affected = plan.affected();
+        let can_apply = plan.can_apply();
+        let desc = if conflicts > 0 {
+            format!("检测到 {conflicts} 个仓库存在策略冲突，请先修复冲突后再启用。")
+        } else if !can_apply {
+            "当前草稿与已生效策略一致，无需重复启用。".to_owned()
+        } else {
+            format!("影响 {affected} 个仓库 · 仅更新本区策略并写入审计，不执行 Git 或安装命令。")
+        };
+        let plan_slot = Rc::new(RefCell::new(Some(plan)));
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let plan_slot = plan_slot.clone();
+            let owner = owner.clone();
+            let cancel = Button::new("pol-inline-cancel")
+                .small()
+                .label(if can_apply && conflicts == 0 {
+                    "取消"
+                } else {
+                    "关闭"
+                })
+                .on_click(|_, w, cx| w.close_dialog(cx));
+            let mut footer = DialogFooter::new().child(cancel);
+            if can_apply && conflicts == 0 {
+                let confirm = Button::new("pol-inline-confirm")
+                    .small()
+                    .primary()
+                    .label("确认生效")
+                    .on_click(move |_, w, cx| {
+                        let Some(plan) = plan_slot.borrow_mut().take() else {
+                            return;
+                        };
+                        w.close_dialog(cx);
+                        let _ = owner.update(cx, |v, cx| {
+                            let catalog = v.session.catalog.clone();
+                            v.run("启用工作区策略", None, w, cx, move |db| {
+                                let reader = LocalWorkspace::new(db.clone(), catalog);
+                                confirm_policy(&db, &reader, plan)
+                                    .map(|receipt| Outcome::Applied(Box::new(receipt)))
+                            });
+                        });
+                    });
+                footer = footer.child(confirm);
+            }
+            dialog
+                .width(px(460.))
+                .title("确认启用策略草稿")
+                .description(desc.clone())
+                .footer(footer)
+        });
     }
 
     /// 将当前结构化配置同步回 JSON 编辑器，保持双模式单一真源。
@@ -1085,6 +1439,9 @@ impl WorkspacePreview {
         };
         let Ok(db) = self.workspace_db() else { return };
         let was_raw = self.settings.as_ref().is_some_and(|p| p.raw_mode);
+        if !was_raw && target == "policy" {
+            self.commit_active_policy_field(w, cx);
+        }
         if let Some(page) = &mut self.settings
             && !page.raw_mode
         {
@@ -1161,6 +1518,7 @@ impl WorkspacePreview {
                             }
                             if target == "documents" {
                                 v.board = None;
+                                v.cached_shelf = None;
                                 if let Some(entry) =
                                     v.session.profile.as_ref().map(|p| p.workspace.clone())
                                 {
@@ -1686,6 +2044,13 @@ impl WorkspacePreview {
         let task_path_tpl = resolve_effective_raw(&page.policy, &page.scope_repo, "task.path");
         let task_branch_tpl = resolve_effective_raw(&page.policy, &page.scope_repo, "task.branch");
         let tpl_path = resolve_effective_raw(&page.policy, &page.scope_repo, "template.path");
+        let default_co = resolve_effective_raw(&page.policy, &page.scope_repo, "checkout.default");
+        let gen_files =
+            resolve_effective_raw(&page.policy, &page.scope_repo, "git.generated_files");
+        let policy_dirty = page
+            .policy_baseline
+            .as_ref()
+            .is_some_and(|base| base != &page.policy);
         let doc_req = if page.inputs.doc_req.read(cx).value().trim().is_empty() {
             page.docs.layout.requirements.clone()
         } else {
@@ -1921,9 +2286,28 @@ impl WorkspacePreview {
         );
 
         let preview_card = card(
-            "路径与命名实时试算",
-            Some("基于示例 REQ-001 · 第 1 轮"),
-            None,
+            "草稿实时预览",
+            Some(if policy_dirty {
+                "当前有未保存修改 · 基于示例 REQ-001"
+            } else {
+                "与当前草稿一致 · 基于示例 REQ-001"
+            }),
+            Some(
+                shell::badge(
+                    if policy_dirty {
+                        "待保存"
+                    } else {
+                        "已同步"
+                    },
+                    if policy_dirty {
+                        shell::Tone::Warning
+                    } else {
+                        shell::Tone::Success
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            ),
             cx,
         )
         .child(
@@ -1935,6 +2319,8 @@ impl WorkspacePreview {
                     page.policy.pack == Pack::Fixed || !tpl_path.starts_with('（'),
                     |v| v.child(kv_item("固定模板树", sub_tpl(&tpl_path), true)),
                 )
+                .child(kv_item("默认工作目录", default_co, true))
+                .child(kv_item("构建生成文件", gen_files, true))
                 .child(kv_item(
                     "需求文档",
                     format!("{doc_req}/{}/{doc_primary}", sub_tpl(&doc_folder)),
@@ -2135,12 +2521,86 @@ impl WorkspacePreview {
         last: bool,
         cx: &Context<Self>,
     ) -> Div {
+        self.policy_field_row_with_branches(page, key, title, desc, as_list, last, &[], cx)
+    }
+
+    /// 带本地分支快捷下拉的策略字段行：同时保留完整行内手填、`恢复继承` 与 `禁用` 操作。
+    #[allow(clippy::too_many_arguments)]
+    fn policy_field_row_with_branches(
+        &self,
+        page: &SettingsPage,
+        key: &'static str,
+        title: &'static str,
+        desc: &'static str,
+        as_list: bool,
+        last: bool,
+        branches: &[String],
+        cx: &Context<Self>,
+    ) -> Div {
         let layer = policy_layer(&page.policy, &page.scope_repo);
         let entry = layer.and_then(|l| l.get(key));
         let is_overridden = entry.is_some_and(|v| !matches!(v, Override::Inherit));
         let effective = resolve_effective_raw(&page.policy, &page.scope_repo, key);
+        let effective_items = if as_list {
+            split_csv(&effective)
+        } else {
+            Vec::new()
+        };
         let editing = page.inputs.active_key == key;
         let badge = override_badge(layer, key, cx);
+        let branch_btn = (!branches.is_empty()).then(|| {
+            let list: Vec<String> = branches.iter().take(40).cloned().collect();
+            let owner = cx.weak_entity();
+            let selected = effective_items.clone();
+            let cur_single = effective.clone();
+            Button::new(SharedString::from(format!("br-pick-{key}")))
+                .xsmall()
+                .outline()
+                .label("选分支 ▾")
+                .dropdown_menu(move |mut menu, _, _| {
+                    for br in &list {
+                        let o_b = owner.clone();
+                        let b_name = br.clone();
+                        let is_selected = if as_list {
+                            selected.iter().any(|s| s == br)
+                        } else {
+                            cur_single == *br
+                        };
+                        let label = if is_selected {
+                            format!("✓ {br}")
+                        } else {
+                            br.clone()
+                        };
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                            let _ = o_b.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    if as_list {
+                                        let cur_raw = resolve_effective_raw(pol, scope, key);
+                                        let mut next = split_csv(&cur_raw);
+                                        if let Some(pos) = next.iter().position(|x| x == &b_name) {
+                                            next.remove(pos);
+                                        } else {
+                                            next.push(b_name.clone());
+                                        }
+                                        let ov = if next.is_empty() {
+                                            Override::Clear
+                                        } else {
+                                            Override::Set(next)
+                                        };
+                                        policy_layer_mut(pol, scope).insert(key.into(), ov);
+                                    } else {
+                                        policy_layer_mut(pol, scope).insert(
+                                            key.into(),
+                                            Override::Set(vec![b_name.clone()]),
+                                        );
+                                    }
+                                });
+                            });
+                        }));
+                    }
+                    menu
+                })
+        });
 
         let mut row = v_flex().when(!last, |r| {
             r.border_b_1().border_color(cx.theme().border.opacity(0.55))
@@ -2196,27 +2656,37 @@ impl WorkspacePreview {
                     h_flex()
                         .flex_shrink_0()
                         .gap_1()
+                        .when_some(branch_btn, |bar, btn| bar.child(btn))
                         .child(
                             Button::new(SharedString::from(format!("edit-{key}")))
                                 .xsmall()
                                 .outline()
                                 .label(if editing { "收起" } else { "修改" })
                                 .on_click(cx.listener(move |v, _, w, cx| {
+                                    let already = v
+                                        .settings
+                                        .as_ref()
+                                        .is_some_and(|s| s.inputs.active_key == key);
+                                    if already {
+                                        v.commit_active_policy_field(w, cx);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    // 切换至新编辑行前自动提交上一行尚未点的输入，杜绝静默丢稿。
+                                    v.commit_active_policy_field(w, cx);
                                     if let Some(s) = &mut v.settings {
-                                        if s.inputs.active_key == key {
-                                            s.inputs.active_key.clear();
-                                        } else {
-                                            s.inputs.active_key = key.into();
-                                            let seed = match policy_layer(&s.policy, &s.scope_repo)
-                                                .and_then(|l| l.get(key))
-                                            {
-                                                Some(Override::Set(list)) => list.join(", "),
-                                                _ => String::new(),
-                                            };
-                                            s.inputs
-                                                .field_text
-                                                .update(cx, |i, cx| i.set_value(seed, w, cx));
-                                        }
+                                        s.inputs.active_key = key.into();
+                                        s.inputs.active_as_list = as_list;
+                                        let seed = match policy_layer(&s.policy, &s.scope_repo)
+                                            .and_then(|l| l.get(key))
+                                        {
+                                            Some(Override::Set(list)) => list.join(", "),
+                                            Some(Override::Use(v)) => v.clone(),
+                                            _ => String::new(),
+                                        };
+                                        s.inputs
+                                            .field_text
+                                            .update(cx, |i, cx| i.set_value(seed, w, cx));
                                         cx.notify();
                                     }
                                 })),
@@ -2358,10 +2828,50 @@ impl WorkspacePreview {
                 Button::new("set-policy-preview")
                     .small()
                     .primary()
-                    .label("保存并核对启用")
+                    .label("保存并生效")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        v.save_config_file("policy", true, w, cx);
+                        v.save_and_confirm_policy_dialog(w, cx);
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::policy_placement_index;
+    use gitspace_domain::discovery::Override;
+
+    #[test]
+    fn policy_placement_index_handles_use_and_set_forms() {
+        assert_eq!(
+            policy_placement_index(Some(&Override::Use("reference".into()))),
+            Some(0)
+        );
+        assert_eq!(
+            policy_placement_index(Some(&Override::Use("fixed".into()))),
+            Some(1)
+        );
+        assert_eq!(
+            policy_placement_index(Some(&Override::Use("primary".into()))),
+            Some(2)
+        );
+        assert_eq!(
+            policy_placement_index(Some(&Override::Use("direct".into()))),
+            Some(3)
+        );
+        assert_eq!(
+            policy_placement_index(Some(&Override::Set(vec!["fixed_tree".into()]))),
+            Some(1)
+        );
+        assert_eq!(
+            policy_placement_index(Some(&Override::Set(vec!["main_checkout".into()]))),
+            Some(2)
+        );
+        assert_eq!(policy_placement_index(Some(&Override::Inherit)), None);
+        assert_eq!(
+            policy_placement_index(Some(&Override::Use("unknown".into()))),
+            None
+        );
+        assert_eq!(policy_placement_index(None), None);
     }
 }
