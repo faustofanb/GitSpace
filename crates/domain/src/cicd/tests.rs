@@ -8,7 +8,9 @@ fn make_job(id: &str, name: &str, needs: &[&str]) -> JobSpec {
         id: id.into(),
         name: name.into(),
         enabled: true,
+        stage_id: None,
         lane_id: None,
+        group_key: None,
         ui_pos: None,
         needs: needs
             .iter()
@@ -210,6 +212,7 @@ fn yaml_roundtrip_preserves_steps_and_rejects_inline_secrets() -> Result<(), Str
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![job],
     };
     let yaml = export_pipeline_yaml(&pipeline);
@@ -258,6 +261,7 @@ fn yaml_roundtrip_preserves_steps_and_rejects_inline_secrets() -> Result<(), Str
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![reserved_job],
     };
     let reserved_yaml = export_pipeline_yaml(&reserved_pipe);
@@ -267,5 +271,640 @@ fn yaml_roundtrip_preserves_steps_and_rejects_inline_secrets() -> Result<(), Str
         _ => return Err("期望 HttpRequest 步骤".into()),
     };
     assert_eq!(parsed_headers, &headers);
+    Ok(())
+}
+
+fn make_coarse_ssh_job(id: &str, name: &str, lane: &str, needs: &[&str]) -> JobSpec {
+    JobSpec {
+        id: id.into(),
+        name: name.into(),
+        enabled: true,
+        stage_id: None,
+        lane_id: Some(lane.into()),
+        group_key: None,
+        ui_pos: Some(CanvasPos { x: 48.0, y: 44.0 }),
+        needs: needs
+            .iter()
+            .map(|d| JobDependency {
+                job_id: (*d).into(),
+                trigger: DependencyTrigger::OnSuccess,
+            })
+            .collect(),
+        repo_binding: Some(RepoBinding {
+            repo_rel: id.into(),
+            dev_branch: None,
+            remote_name: "origin".into(),
+            reusable_deploy_dir: None,
+            pull_before_build: None,
+            dirty_policy: None,
+        }),
+        resource_group: Some("ssh:ssh-default".into()),
+        condition: None,
+        timeout_secs: None,
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![
+            StepSpec {
+                id: "checkout".into(),
+                name: "检出".into(),
+                enabled: true,
+                phase: StepPhase::Preflight,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::GitCheckout(GitCheckoutStep::default()),
+            },
+            StepSpec {
+                id: "build".into(),
+                name: "构建".into(),
+                enabled: true,
+                phase: StepPhase::Build,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::Command(CommandStep {
+                    argv: vec!["echo".into(), "ok".into()],
+                    ..Default::default()
+                }),
+            },
+            StepSpec {
+                id: "verify".into(),
+                name: "校验".into(),
+                enabled: true,
+                phase: StepPhase::Verify,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::ArtifactVerify(ArtifactVerifyStep {
+                    artifact_path: "dist.zip".into(),
+                    artifact_name: Some("primary".into()),
+                    ..Default::default()
+                }),
+            },
+            StepSpec {
+                id: "upload".into(),
+                name: "上传".into(),
+                enabled: true,
+                phase: StepPhase::Deploy,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::SshUpload(SshUploadStep {
+                    connection_id: "ssh-default".into(),
+                    local_path: "${{ steps.verify.artifacts.primary.path }}".into(),
+                    remote_staging_name: None,
+                }),
+            },
+            StepSpec {
+                id: "deploy".into(),
+                name: "部署".into(),
+                enabled: true,
+                phase: StepPhase::Deploy,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::SshExec(SshExecStep {
+                    connection_id: "ssh-default".into(),
+                    target_key: id.into(),
+                    remote_staged_path: "${{ steps.upload.outputs.remote_staged }}".into(),
+                    remote_dest_path: None,
+                    remote_script_override: None,
+                    remote_script_args: Vec::new(),
+                    fallback_local_path: None,
+                    post_deploy_health_url: None,
+                }),
+            },
+        ],
+        artifacts: vec![ArtifactExportSpec {
+            name: "primary".into(),
+            path: "dist.zip".into(),
+        }],
+    }
+}
+
+#[test]
+fn split_coarse_ssh_and_wgt_jobs_to_two_and_three_stages() -> Result<(), DagError> {
+    let mut jobs = vec![
+        make_coarse_ssh_job("be", "后端", "backend", &[]),
+        make_coarse_ssh_job("fe", "前端", "frontend", &["be"]),
+    ];
+    assert!(can_split_job(&jobs[0], JobSplitMode::BuildUploadAndDeploy));
+    assert!(can_split_job(
+        &jobs[1],
+        JobSplitMode::BuildUploadDeployThreeStage
+    ));
+
+    // 1. 批量 2 段拆分：生成 4 节点、3 波并行、自动解除 ssh:* 默认串行锁。
+    let split_n = split_pipeline_coarse_jobs(&mut jobs, JobSplitMode::BuildUploadAndDeploy);
+    assert_eq!(split_n, 2);
+    assert_eq!(jobs.len(), 4);
+    let analysis = validate_dag(&jobs)?;
+    assert_eq!(analysis.waves.len(), 3);
+    assert!(jobs.iter().all(|j| j.resource_group.is_none()));
+
+    let fe_build = jobs
+        .iter()
+        .find(|j| j.id == "fe-build")
+        .ok_or_else(|| DagError {
+            message: "missing fe-build".into(),
+        })?;
+    assert!(fe_build.needs.is_empty());
+
+    let fe_deploy = jobs
+        .iter()
+        .find(|j| j.id == "fe-deploy")
+        .ok_or_else(|| DagError {
+            message: "missing fe-deploy".into(),
+        })?;
+    let dep_ids: BTreeSet<&str> = fe_deploy.needs.iter().map(|d| d.job_id.as_str()).collect();
+    assert!(dep_ids.contains("fe-build"));
+    assert!(dep_ids.contains("be-deploy"));
+    match &fe_deploy.steps[0].kind {
+        StepKind::SshExec(sx) => {
+            assert_eq!(
+                sx.remote_staged_path,
+                "${{ jobs.fe-build.outputs.remote_staged }}"
+            );
+            assert_eq!(
+                sx.fallback_local_path.as_deref(),
+                Some("${{ jobs.fe-build.artifacts.primary.path }}")
+            );
+        }
+        _ => {
+            return Err(DagError {
+                message: "expected SshExec".into(),
+            });
+        }
+    }
+
+    // 2. 对已 2 段拆分的 fe-build 继续拆为 3 段（fe-build -> fe-upload -> fe-deploy）。
+    assert!(can_split_job(
+        fe_build,
+        JobSplitMode::BuildUploadDeployThreeStage
+    ));
+    let created = split_job_in_pipeline(
+        &mut jobs,
+        "fe-build",
+        JobSplitMode::BuildUploadDeployThreeStage,
+    )?;
+    assert_eq!(created, vec!["fe-build", "fe-upload"]);
+    assert_eq!(jobs.len(), 5);
+    let fe_deploy2 = jobs
+        .iter()
+        .find(|j| j.id == "fe-deploy")
+        .ok_or_else(|| DagError {
+            message: "missing fe-deploy".into(),
+        })?;
+    match &fe_deploy2.steps[0].kind {
+        StepKind::SshExec(sx) => {
+            assert_eq!(
+                sx.remote_staged_path,
+                "${{ jobs.fe-upload.outputs.remote_staged }}"
+            );
+            assert_eq!(
+                sx.fallback_local_path.as_deref(),
+                Some("${{ jobs.fe-build.artifacts.primary.path }}")
+            );
+        }
+        _ => {
+            return Err(DagError {
+                message: "expected SshExec".into(),
+            });
+        }
+    }
+    let dep_ids2: BTreeSet<&str> = fe_deploy2.needs.iter().map(|d| d.job_id.as_str()).collect();
+    assert!(dep_ids2.contains("fe-upload"));
+    assert!(dep_ids2.contains("fe-build"));
+
+    // 3. 验证复合 WGT 节点 2 段拆分（重写 version.name / version.code 与 artifacts 引用，保留内部 steps.auth）。
+    let mut wgt_jobs = vec![JobSpec {
+        id: "app-wgt".into(),
+        name: "移动端 WGT".into(),
+        enabled: true,
+        stage_id: None,
+        lane_id: Some("mobile-ota".into()),
+        group_key: None,
+        ui_pos: None,
+        needs: vec![JobDependency {
+            job_id: "be-deploy".into(),
+            trigger: DependencyTrigger::OnSuccess,
+        }],
+        repo_binding: None,
+        resource_group: Some("api:api-default".into()),
+        condition: None,
+        timeout_secs: None,
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![
+            StepSpec {
+                id: "verify".into(),
+                name: "校验".into(),
+                enabled: true,
+                phase: StepPhase::Verify,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::ArtifactVerify(ArtifactVerifyStep {
+                    artifact_path: "app.wgt".into(),
+                    artifact_name: Some("wgt".into()),
+                    ..Default::default()
+                }),
+            },
+            StepSpec {
+                id: "auth".into(),
+                name: "登录".into(),
+                enabled: true,
+                phase: StepPhase::Deploy,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::HttpRequest(HttpRequestStep {
+                    method: "POST".into(),
+                    url: "/login".into(),
+                    body_json: Some(
+                        "{\"v\":\"${{ version.name }}\",\"c\":\"${{ version.code }}\",\"f\":\"${{ steps.verify.artifacts.wgt.path }}\"}".into(),
+                    ),
+                    ..Default::default()
+                }),
+            },
+            StepSpec {
+                id: "upload".into(),
+                name: "上传".into(),
+                enabled: true,
+                phase: StepPhase::Deploy,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::HttpRequest(HttpRequestStep {
+                    method: "POST".into(),
+                    url: "/upload".into(),
+                    headers: {
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "Authorization".into(),
+                            "Bearer ${{ steps.auth.outputs.token }}".into(),
+                        );
+                        m
+                    },
+                    ..Default::default()
+                }),
+            },
+        ],
+        artifacts: Vec::new(),
+    }];
+    let wgt_ids =
+        split_job_in_pipeline(&mut wgt_jobs, "app-wgt", JobSplitMode::BuildUploadAndDeploy)?;
+    assert_eq!(wgt_ids, vec!["app-wgt-build", "app-wgt-publish"]);
+    assert!(wgt_jobs[0].needs.is_empty());
+    assert!(wgt_jobs[1].resource_group.is_none());
+    let serialized = serde_json::to_string(&wgt_jobs[1].steps).unwrap_or_default();
+    assert!(serialized.contains("jobs.app-wgt-build.outputs.version_name"));
+    assert!(serialized.contains("jobs.app-wgt-build.outputs.version_code"));
+    assert!(serialized.contains("jobs.app-wgt-build.artifacts.wgt.path"));
+    assert!(serialized.contains("steps.auth.outputs.token"));
+    Ok(())
+}
+
+#[test]
+fn smart_linked_selection_enables_producers_without_forcing_cross_service_deps() {
+    let mut jobs = vec![
+        make_coarse_ssh_job("be", "后端", "backend", &[]),
+        make_coarse_ssh_job("fe", "前端", "frontend", &["be"]),
+    ];
+    let _ = split_pipeline_coarse_jobs(&mut jobs, JobSplitMode::BuildUploadAndDeploy);
+    for j in &mut jobs {
+        j.enabled = false;
+    }
+
+    // 勾选 fe-deploy：自动联动启用同组件上游 fe-build，但不得强行勾选跨服务顺序依赖 be-build/be-deploy。
+    let linked = set_job_enabled_smart(&mut jobs, "fe-deploy", true, true);
+    assert_eq!(linked, vec!["fe-build"]);
+    let enabled_ids: BTreeSet<&str> = jobs
+        .iter()
+        .filter(|j| j.enabled)
+        .map(|j| j.id.as_str())
+        .collect();
+    assert!(enabled_ids.contains("fe-deploy"));
+    assert!(enabled_ids.contains("fe-build"));
+    assert!(!enabled_ids.contains("be-build"));
+    assert!(!enabled_ids.contains("be-deploy"));
+
+    // 取消勾选 fe-deploy：联动回收闲置同组件上游 fe-build。
+    let unlinked = set_job_enabled_smart(&mut jobs, "fe-deploy", false, true);
+    assert_eq!(unlinked, vec!["fe-build"]);
+    assert!(jobs.iter().all(|j| !j.enabled));
+
+    // 关闭联动开关时仅切换目标节点本身。
+    let manual = set_job_enabled_smart(&mut jobs, "fe-deploy", true, false);
+    assert!(manual.is_empty());
+    assert!(jobs.iter().any(|j| j.id == "fe-deploy" && j.enabled));
+    assert!(jobs.iter().any(|j| j.id == "fe-build" && !j.enabled));
+
+    // 按组件批量启用/禁用。
+    assert_eq!(set_group_enabled(&mut jobs, "be", true), 2);
+    assert!(
+        jobs.iter()
+            .filter(|j| j.group_key.as_deref() == Some("be"))
+            .all(|j| j.enabled)
+    );
+}
+
+#[test]
+fn stage_barriers_compile_streaming_and_atomic_columns_and_detect_backward_cycles()
+-> Result<(), DagError> {
+    let stages = default_matrix_stages();
+    assert_eq!(stages.len(), 4);
+    assert!(!stages[0].barrier && !stages[1].barrier);
+    assert!(stages[2].barrier && stages[3].barrier);
+
+    let mk = |id: &str, stage: &str, group: &str, needs: &[&str]| -> JobSpec {
+        let mut j = make_job(id, id, needs);
+        j.stage_id = Some(stage.into());
+        j.group_key = Some(group.into());
+        j
+    };
+    let jobs = vec![
+        mk("java-build", "build", "java", &[]),
+        mk("java-upload", "upload", "java", &["java-build"]),
+        mk("java-deploy", "deploy-backend", "java", &["java-upload"]),
+        mk("web-build", "build", "web", &[]),
+        mk("web-upload", "upload", "web", &["web-build"]),
+        mk("web-deploy", "deploy-other", "web", &["web-upload"]),
+        mk("app-wgt-build", "build", "app-wgt", &[]),
+    ];
+
+    // 1. 最小汇聚边编译：后端部署等待前两列全部汇聚点；其他端部署等待后端部署。
+    let compiled = compile_effective_jobs(&stages, &jobs);
+    let java_dep_needs: BTreeSet<&str> = compiled
+        .iter()
+        .find(|j| j.id == "java-deploy")
+        .ok_or_else(|| DagError {
+            message: "missing java-deploy".into(),
+        })?
+        .needs
+        .iter()
+        .map(|d| d.job_id.as_str())
+        .collect();
+    assert_eq!(
+        java_dep_needs,
+        ["java-upload", "web-upload", "app-wgt-build"]
+            .into_iter()
+            .collect()
+    );
+    let web_dep_needs: BTreeSet<&str> = compiled
+        .iter()
+        .find(|j| j.id == "web-deploy")
+        .ok_or_else(|| DagError {
+            message: "missing web-deploy".into(),
+        })?
+        .needs
+        .iter()
+        .map(|d| d.job_id.as_str())
+        .collect();
+    assert_eq!(
+        web_dep_needs,
+        ["web-upload", "java-deploy"].into_iter().collect()
+    );
+    assert_eq!(validate_pipeline_dag(&stages, &jobs)?.waves.len(), 4);
+
+    // 2. 仅勾选单服务子图时不得引入未选中后端幽灵依赖。
+    let only_web: BTreeSet<String> = ["web-build", "web-upload", "web-deploy"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let (pruned, _) = prune_subgraph(&jobs, &only_web);
+    let pruned_compiled = compile_effective_jobs(&stages, &pruned);
+    let web_only_needs: BTreeSet<&str> = pruned_compiled
+        .iter()
+        .find(|j| j.id == "web-deploy")
+        .ok_or_else(|| DagError {
+            message: "missing web-deploy".into(),
+        })?
+        .needs
+        .iter()
+        .map(|d| d.job_id.as_str())
+        .collect();
+    assert_eq!(web_only_needs, ["web-upload"].into_iter().collect());
+
+    // 3. 跨栅栏反向依赖与成环移动必须被拦截，合法移列成功。
+    assert!(would_create_cycle_with_stages(
+        &stages,
+        &jobs,
+        "web-deploy",
+        "java-build"
+    ));
+    let mut moved = jobs.clone();
+    assert!(
+        move_job_to_stage(
+            &stages,
+            &mut moved,
+            "java-build",
+            Some("deploy-other".into()),
+            None,
+        )
+        .is_err()
+    );
+    move_job_to_stage(
+        &stages,
+        &mut moved,
+        "app-wgt-build",
+        Some("upload".into()),
+        None,
+    )?;
+    assert!(
+        moved
+            .iter()
+            .any(|j| j.id == "app-wgt-build" && j.stage_id.as_deref() == Some("upload"))
+    );
+
+    // 4. 续跑集合经同步栅栏向下游传播，不重跑无关已通过上游。
+    let prior = RunRecordV2 {
+        jobs: vec![
+            JobRunRecord {
+                id: "java-build".into(),
+                status: JobStatus::Passed,
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "java-upload".into(),
+                status: JobStatus::Passed,
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "app-wgt-build".into(),
+                status: JobStatus::Passed,
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "web-build".into(),
+                status: JobStatus::Failed,
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "web-upload".into(),
+                status: JobStatus::Skipped,
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "java-deploy".into(),
+                status: JobStatus::Skipped,
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "web-deploy".into(),
+                status: JobStatus::Skipped,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let resume = compute_resume_set_with_stages(&stages, &jobs, &prior);
+    assert_eq!(
+        resume,
+        ["web-build", "web-upload", "java-deploy", "web-deploy"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrade_pipeline_to_matrix_stages_converts_coarse_and_two_stage_pipelines_losslessly()
+-> Result<(), DagError> {
+    // Part A：旧版 1 段复合 SSH + WGT 流水线一键升级为 4 列 3/2 段矩阵并严格幂等。
+    let mut wgt_job = make_job("app-wgt", "更新包 WGT", &["be"]);
+    wgt_job.lane_id = Some("mobile-ota".into());
+    wgt_job.resource_group = Some("api:api-default".into());
+    wgt_job.steps = vec![
+        StepSpec {
+            id: "verify".into(),
+            name: "校验".into(),
+            enabled: true,
+            phase: StepPhase::Verify,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::ArtifactVerify(ArtifactVerifyStep {
+                artifact_path: "app.wgt".into(),
+                artifact_name: Some("wgt".into()),
+                ..Default::default()
+            }),
+        },
+        StepSpec {
+            id: "auth".into(),
+            name: "登录".into(),
+            enabled: true,
+            phase: StepPhase::Deploy,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::HttpRequest(HttpRequestStep {
+                method: "POST".into(),
+                url: "/login".into(),
+                ..Default::default()
+            }),
+        },
+    ];
+    let mut pipe = PipelineSpec {
+        id: "legacy".into(),
+        name: "旧版复合".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![
+            make_coarse_ssh_job("be", "后端", "backend", &[]),
+            make_coarse_ssh_job("fe", "前端", "frontend", &["be"]),
+            wgt_job,
+        ],
+    };
+
+    let changes = upgrade_pipeline_to_matrix_stages(&mut pipe);
+    assert!(changes > 0);
+    assert_eq!(pipe.stages.len(), 4);
+    assert_eq!(pipe.jobs.len(), 8);
+    assert!(pipe.jobs.iter().all(|j| j.resource_group.is_none()));
+    assert!(
+        pipe.jobs
+            .iter()
+            .any(|j| j.id == "be-deploy" && j.stage_id.as_deref() == Some("deploy-backend"))
+    );
+    assert!(
+        pipe.jobs
+            .iter()
+            .any(|j| j.id == "fe-deploy" && j.stage_id.as_deref() == Some("deploy-other"))
+    );
+    assert!(
+        pipe.jobs
+            .iter()
+            .any(|j| j.id == "app-wgt-publish" && j.stage_id.as_deref() == Some("deploy-other"))
+    );
+    assert!(
+        pipe.jobs
+            .iter()
+            .any(|j| j.id == "fe-upload" && j.stage_id.as_deref() == Some("upload"))
+    );
+    let fe_deploy = pipe
+        .jobs
+        .iter()
+        .find(|j| j.id == "fe-deploy")
+        .ok_or_else(|| DagError {
+            message: "missing fe-deploy".into(),
+        })?;
+    assert!(!fe_deploy.needs.iter().any(|d| d.job_id == "be-deploy"));
+    assert_eq!(
+        validate_pipeline_dag(&pipe.stages, &pipe.jobs)?.waves.len(),
+        4
+    );
+
+    // 二次调用必须严格幂等（0 改动）。
+    assert_eq!(upgrade_pipeline_to_matrix_stages(&mut pipe), 0);
+
+    // 用户新增自定义第 5 列并移入节点后再次升级，不得覆盖其自定义列归属。
+    pipe.stages.push(StageSpec {
+        id: "smoke".into(),
+        name: "5. 冒烟校验".into(),
+        order: 4,
+        barrier: true,
+    });
+    move_job_to_stage(
+        &pipe.stages,
+        &mut pipe.jobs,
+        "fe-deploy",
+        Some("smoke".into()),
+        None,
+    )?;
+    assert_eq!(upgrade_pipeline_to_matrix_stages(&mut pipe), 0);
+    assert!(
+        pipe.jobs
+            .iter()
+            .any(|j| j.id == "fe-deploy" && j.stage_id.as_deref() == Some("smoke"))
+    );
+
+    // Part B：已拆 2 段的流水线也可平滑升级为 4 列 3 段矩阵。
+    let mut two_stage = PipelineSpec {
+        id: "two".into(),
+        name: "两段流水线".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![
+            make_coarse_ssh_job("be", "后端", "backend", &[]),
+            make_coarse_ssh_job("fe", "前端", "frontend", &["be"]),
+        ],
+    };
+    assert_eq!(
+        split_pipeline_coarse_jobs(&mut two_stage.jobs, JobSplitMode::BuildUploadAndDeploy),
+        2
+    );
+    assert!(upgrade_pipeline_to_matrix_stages(&mut two_stage) > 0);
+    assert_eq!(two_stage.stages.len(), 4);
+    assert_eq!(two_stage.jobs.len(), 6);
+    assert!(two_stage.jobs.iter().all(|j| j.resource_group.is_none()));
+    assert_eq!(upgrade_pipeline_to_matrix_stages(&mut two_stage), 0);
     Ok(())
 }

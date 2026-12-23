@@ -616,12 +616,33 @@ impl WorkspacePreview {
         let t = cx.theme();
         let ts = crate::themes::type_scale(cx);
         let busy = state.running;
-        let waves = cicd_v2::validate_dag(&pipe.jobs)
+        let waves = cicd_v2::validate_pipeline_dag(&pipe.stages, &pipe.jobs)
             .map(|a| a.waves.len())
             .unwrap_or(0);
+        let stages_list = cicd_v2::ordered_stages(&pipe.stages);
+        let has_stages = !stages_list.is_empty();
         let can_delete = state.config_v2.pipelines.len() > 1;
         let inputs = pipe.inputs.clone();
         let pipe_id = pipe.id.clone();
+        let split_2_cnt = pipe
+            .jobs
+            .iter()
+            .filter(|j| cicd_v2::can_split_job(j, cicd_v2::JobSplitMode::BuildUploadAndDeploy))
+            .count();
+        let split_3_cnt = pipe
+            .jobs
+            .iter()
+            .filter(|j| {
+                cicd_v2::can_split_job(j, cicd_v2::JobSplitMode::BuildUploadDeployThreeStage)
+            })
+            .count();
+        let r = &state.config_v2.runner;
+        let pool_summary = format!(
+            "并发池：构建 {} · 上传 {} · 部署 {}",
+            r.build_jobs.clamp(1, 8),
+            r.upload_jobs.clamp(1, 6),
+            r.deploy_jobs.clamp(1, 8)
+        );
 
         v_flex()
             .size_full()
@@ -678,6 +699,13 @@ impl WorkspacePreview {
                                     .text_color(t.muted_foreground)
                                     .child(format!("ID: {} · {} 波拓扑", pipe.id, waves)),
                             )
+                            .child(
+                                div()
+                                    .text_size(ts.micro)
+                                    .font_family(t.mono_font_family.clone())
+                                    .text_color(t.muted_foreground)
+                                    .child(pool_summary),
+                            )
                             .when_some(pipe.description.as_ref(), |col, d| {
                                 col.child(
                                     div()
@@ -729,6 +757,180 @@ impl WorkspacePreview {
                                         v.persist_cicd_config_v2("已更新流水线快速失败策略", cx);
                                     })),
                             ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("阶段列与同步栅栏 ({})", stages_list.len())),
+                                    )
+                                    .child(
+                                        Button::new("insp-pipe-add-stage")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(shell::icon("plus").size(px(11.)))
+                                            .label("添加阶段")
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|v, _, w, cx| {
+                                                v.open_add_stage_dialog(w, cx);
+                                            })),
+                                    ),
+                            )
+                            .when(stages_list.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(ts.caption)
+                                                .text_color(t.muted_foreground)
+                                                .child("尚未配置阶段列（按纯 DAG 自由调度）。"),
+                                        )
+                                        .child(
+                                            Button::new("insp-pipe-init-matrix")
+                                                .xsmall()
+                                                .primary()
+                                                .label("一键升级为 4 列并行矩阵")
+                                                .disabled(busy)
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.run_upgrade_to_matrix_stages(cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .children(stages_list.into_iter().enumerate().map(|(si, st)| {
+                                let sid_tog = st.id.clone();
+                                let bar_on = st.barrier;
+                                h_flex()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .bg(t.muted.opacity(0.2))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .child(st.name),
+                                    )
+                                    .when(si == 0, |r| {
+                                        r.child(shell::badge("起点", shell::Tone::Success, cx))
+                                    })
+                                    .when(si > 0, |r| {
+                                        r.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "insp-stage-bar-{sid_tog}"
+                                                )))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    if v.ops
+                                                        .as_ref()
+                                                        .is_some_and(|o| o.cicd.running)
+                                                    {
+                                                        return;
+                                                    }
+                                                    let mut err_msg = None;
+                                                    if let Some(o) = &mut v.ops
+                                                        && let Some(p) =
+                                                            o.cicd.active_pipeline_mut()
+                                                        && let Some(idx) = p
+                                                            .stages
+                                                            .iter()
+                                                            .position(|x| x.id == sid_tog)
+                                                    {
+                                                        let next = !p.stages[idx].barrier;
+                                                        let mut cand = p.stages.clone();
+                                                        cand[idx].barrier = next;
+                                                        if let Err(e) =
+                                                            cicd_v2::validate_pipeline_dag(
+                                                                &cand, &p.jobs,
+                                                            )
+                                                        {
+                                                            err_msg = Some(format!(
+                                                                "无法切换栅栏：{}",
+                                                                e.message
+                                                            ));
+                                                        } else {
+                                                            p.stages[idx].barrier = next;
+                                                        }
+                                                    }
+                                                    if let Some(msg) = err_msg {
+                                                        v.error = Some(msg);
+                                                        cx.notify();
+                                                    } else {
+                                                        v.persist_cicd_config_v2(
+                                                            "已更新阶段同步栅栏",
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(shell::badge(
+                                                    if bar_on { "栅栏" } else { "流式" },
+                                                    if bar_on {
+                                                        shell::Tone::Warning
+                                                    } else {
+                                                        shell::Tone::Neutral
+                                                    },
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                            })),
+                    )
+                    .when(
+                        has_stages && (split_2_cnt > 0 || split_3_cnt > 0),
+                        |c| {
+                            let split_total = split_2_cnt.max(split_3_cnt);
+                            c.child(
+                                v_flex()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(t.primary.opacity(0.35))
+                                    .bg(t.primary.opacity(0.05))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("检测到 {split_total} 个可细粒度拆分节点")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ts.caption)
+                                            .text_color(t.muted_foreground)
+                                            .whitespace_normal()
+                                            .child("一键升级为「构建 → 上传 → 后端部署 → 其他端部署」4 列并行矩阵，自动拆解复合节点并解除默认串行锁。"),
+                                    )
+                                    .child(
+                                        Button::new("insp-pipe-split-all")
+                                            .xsmall()
+                                            .primary()
+                                            .icon(shell::icon("scissors").size(px(11.)))
+                                            .label("一键升级为 4 列并行矩阵")
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.run_upgrade_to_matrix_stages(cx);
+                                            })),
+                                    ),
+                            )
+                        },
                     )
                     .child(
                         h_flex()
@@ -878,7 +1080,7 @@ impl WorkspacePreview {
                     )
                     .child(shell::dialog_notice(
                         "info",
-                        "点击任意节点即可配置源码、步骤与依赖；拖动节点本体可自由调整画布位置；从节点右侧圆点拖向另一节点可建立依赖连线。",
+                        "在「矩阵」视图中可拖拽卡片跨阶段列调整执行时机，点击列头「栅栏 / 流式」切换同步策略；切换至「图谱」视图可自由拖拽节点坐标与拉线连边。",
                         shell::Tone::Neutral,
                         cx,
                     )),
@@ -944,13 +1146,27 @@ impl WorkspacePreview {
                             .checked(job.enabled)
                             .disabled(busy)
                             .on_click(cx.listener(move |v, on: &bool, _, cx| {
-                                if let Some(o) = &mut v.ops
-                                    && let Some(p) = o.cicd.active_pipeline_mut()
-                                    && let Some(j) = p.jobs.iter_mut().find(|x| x.id == jid_toggle)
-                                {
-                                    j.enabled = *on;
+                                let mut linked_cnt = 0usize;
+                                if let Some(o) = &mut v.ops {
+                                    let smart = o.cicd.smart_link_select;
+                                    if let Some(p) = o.cicd.active_pipeline_mut() {
+                                        linked_cnt = cicd_v2::set_job_enabled_smart(
+                                            &mut p.jobs,
+                                            &jid_toggle,
+                                            *on,
+                                            smart,
+                                        )
+                                        .len();
+                                    }
                                 }
-                                v.persist_cicd_config_v2("已更新节点启用状态", cx);
+                                let msg = if linked_cnt > 0 {
+                                    format!(
+                                        "已更新节点启用状态（联动调整 {linked_cnt} 个关联节点）"
+                                    )
+                                } else {
+                                    "已更新节点启用状态".into()
+                                };
+                                v.persist_cicd_config_v2(&msg, cx);
                             })),
                     )
                     .child(
@@ -1008,7 +1224,7 @@ impl WorkspacePreview {
             });
 
         let body = match active_tab {
-            0 => self.render_job_tab_source(state, job, cx),
+            0 => self.render_job_tab_source(state, pipe, job, cx),
             1 => self.render_job_tab_steps(state, job, cx),
             2 => self.render_job_tab_deps(pipe, job, busy, cx),
             _ => self.render_job_tab_artifacts(job, busy, cx),
@@ -1035,6 +1251,7 @@ impl WorkspacePreview {
     fn render_job_tab_source(
         &self,
         state: &CicdState,
+        pipe: &PipelineSpec,
         job: &JobSpec,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1352,8 +1569,105 @@ impl WorkspacePreview {
             );
         }
 
-        let jid_meta2 = jid;
-        col.child(
+        let stage_choices = cicd_v2::ordered_stages(&pipe.stages);
+        let cur_stage_label = job
+            .stage_id
+            .as_deref()
+            .and_then(|sid| {
+                stage_choices
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.name.clone())
+            })
+            .or_else(|| job.stage_id.clone())
+            .unwrap_or_else(|| "未分配阶段".into());
+        let owner_stage = cx.weak_entity();
+        let jid_stage = jid.clone();
+        let jid_meta2 = jid.clone();
+        let can_split_2 = cicd_v2::can_split_job(job, cicd_v2::JobSplitMode::BuildUploadAndDeploy);
+        let can_split_3 =
+            cicd_v2::can_split_job(job, cicd_v2::JobSplitMode::BuildUploadDeployThreeStage);
+        let shared_lock_peers = job
+            .resource_group
+            .as_deref()
+            .filter(|g| !g.trim().is_empty())
+            .map(|grp| {
+                pipe.jobs
+                    .iter()
+                    .filter(|other| {
+                        other.enabled
+                            && other.id != job.id
+                            && other.resource_group.as_deref() == Some(grp)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let jid_split2 = jid.clone();
+        let jid_split3 = jid;
+        col.when(!stage_choices.is_empty(), |c| {
+            c.child(
+                v_flex()
+                    .gap_1p5()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("所属矩阵阶段列"),
+                    )
+                    .child(
+                        Button::new("insp-stage-dd")
+                            .small()
+                            .outline()
+                            .icon(shell::icon("columns-3").size(px(12.)))
+                            .label(cur_stage_label)
+                            .disabled(busy)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for sc in &stage_choices {
+                                    let o = owner_stage.clone();
+                                    let j_id = jid_stage.clone();
+                                    let s_id = sc.id.clone();
+                                    let lbl = format!(
+                                        "{}（{}）",
+                                        sc.name,
+                                        if sc.barrier { "栅栏" } else { "流式" }
+                                    );
+                                    menu = menu.item(PopupMenuItem::new(lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                let mut err_msg = None;
+                                                if let Some(ops) = &mut v.ops
+                                                    && let Some(p) = ops.cicd.active_pipeline_mut()
+                                                    && let Err(e) = cicd_v2::move_job_to_stage(
+                                                        &p.stages,
+                                                        &mut p.jobs,
+                                                        &j_id,
+                                                        Some(s_id.clone()),
+                                                        None,
+                                                    )
+                                                {
+                                                    err_msg =
+                                                        Some(format!("无法移动阶段列：{}", e.message));
+                                                }
+                                                if let Some(msg) = err_msg {
+                                                    v.error = Some(msg);
+                                                    cx.notify();
+                                                } else {
+                                                    v.persist_cicd_config_v2("已更新节点阶段列", cx);
+                                                }
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    ),
+            )
+        })
+        .child(
             v_flex()
                 .gap_1p5()
                 .p_2p5()
@@ -1386,8 +1700,9 @@ impl WorkspacePreview {
                         .text_size(ts.caption)
                         .text_color(t.muted_foreground)
                         .child(format!(
-                            "互斥组: {} · 重试: {} 次 / {}s · 超时: {}",
-                            job.resource_group.as_deref().unwrap_or("无"),
+                            "组件分组: {} · 互斥组: {} · 重试: {} 次 / {}s · 超时: {}",
+                            job.group_key.as_deref().unwrap_or("无"),
+                            job.resource_group.as_deref().unwrap_or("无（并行）"),
                             job.retry.max_retries,
                             job.retry.backoff_secs,
                             job.timeout_secs
@@ -1395,6 +1710,16 @@ impl WorkspacePreview {
                                 .unwrap_or_else(|| "默认".into())
                         )),
                 )
+                .when(shared_lock_peers > 0, |c| {
+                    c.child(shell::dialog_notice(
+                        "triangle-alert",
+                        format!(
+                            "另有 {shared_lock_peers} 个已启用节点共享同一互斥组，它们将严格串行执行；清空互斥组即可由三池并发调度。"
+                        ),
+                        shell::Tone::Warning,
+                        cx,
+                    ))
+                })
                 .when_some(job.condition.as_ref(), |c, cond| {
                     c.child(
                         div()
@@ -1405,6 +1730,105 @@ impl WorkspacePreview {
                     )
                 }),
         )
+        .when(can_split_2 || can_split_3, |c| {
+            c.child(
+                v_flex()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.primary.opacity(0.32))
+                    .bg(t.primary.opacity(0.05))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("节点细粒度拆分"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ts.caption)
+                            .text_color(t.muted_foreground)
+                            .whitespace_normal()
+                            .child("将本节点原位拆分为独立 DAG 节点并自动重写表达式与依赖边，不改动其余节点。"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .when(can_split_2, |r| {
+                                r.child(
+                                    Button::new("insp-job-split2")
+                                        .xsmall()
+                                        .primary()
+                                        .icon(shell::icon("scissors").size(px(11.)))
+                                        .label("拆为 2 段（构建上传 + 部署）")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            let mut res = Ok(Vec::new());
+                                            if let Some(o) = &mut v.ops
+                                                && let Some(p) = o.cicd.active_pipeline_mut()
+                                            {
+                                                res = cicd_v2::split_job_in_pipeline(
+                                                    &mut p.jobs,
+                                                    &jid_split2,
+                                                    cicd_v2::JobSplitMode::BuildUploadAndDeploy,
+                                                );
+                                                if let Ok(ref ids) = res {
+                                                    o.cicd.selected_job_id = ids.first().cloned();
+                                                }
+                                            }
+                                            match res {
+                                                Ok(ids) => v.persist_cicd_config_v2(
+                                                    &format!("已拆分为：{}", ids.join(" → ")),
+                                                    cx,
+                                                ),
+                                                Err(e) => {
+                                                    v.error = Some(e.message);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(can_split_3, |r| {
+                                r.child(
+                                    Button::new("insp-job-split3")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(shell::icon("scissors").size(px(11.)))
+                                        .label("拆为 3 段（构建 → 上传 → 部署）")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            let mut res = Ok(Vec::new());
+                                            if let Some(o) = &mut v.ops
+                                                && let Some(p) = o.cicd.active_pipeline_mut()
+                                            {
+                                                res = cicd_v2::split_job_in_pipeline(
+                                                    &mut p.jobs,
+                                                    &jid_split3,
+                                                    cicd_v2::JobSplitMode::BuildUploadDeployThreeStage,
+                                                );
+                                                if let Ok(ref ids) = res {
+                                                    o.cicd.selected_job_id = ids.first().cloned();
+                                                }
+                                            }
+                                            match res {
+                                                Ok(ids) => v.persist_cicd_config_v2(
+                                                    &format!("已拆分为：{}", ids.join(" → ")),
+                                                    cx,
+                                                ),
+                                                Err(e) => {
+                                                    v.error = Some(e.message);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+        })
     }
 
     /// Tab 1：有序步骤列表（支持拖拽重排、上下微调、启停开关、VersionBump 显式推送警示与参数弹窗）。
@@ -1856,8 +2280,13 @@ impl WorkspacePreview {
             let cur_trig = existing
                 .map(|d| d.trigger)
                 .unwrap_or(DependencyTrigger::OnSuccess);
-            let creates_cycle =
-                !checked && cicd_v2::would_create_cycle(&pipe.jobs, &cand.id, &job.id);
+            let creates_cycle = !checked
+                && cicd_v2::would_create_cycle_with_stages(
+                    &pipe.stages,
+                    &pipe.jobs,
+                    &cand.id,
+                    &job.id,
+                );
             let j_chk = jid.clone();
             let c_chk = cand.id.clone();
             let j_tr = jid.clone();
@@ -2195,6 +2624,7 @@ impl WorkspacePreview {
                                                 fail_fast: ops.cicd.config_v2.runner.fail_fast,
                                                 inputs: Vec::new(),
                                                 lanes: Vec::new(),
+                                                stages: cicd_v2::default_matrix_stages(),
                                                 jobs: Vec::new(),
                                             });
                                             ops.cicd.config_v2.active_pipeline_id = Some(id);
@@ -2353,10 +2783,15 @@ impl WorkspacePreview {
             return;
         };
         let name_in = cx.new(|cx| InputState::new(w, cx).default_value(job.name.clone()));
+        let gk_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(job.group_key.clone().unwrap_or_default())
+                .placeholder("如 backend / web（用于同组件联动与提取回填）")
+        });
         let rg_in = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(job.resource_group.clone().unwrap_or_default())
-                .placeholder("如 ssh:default 或 api:api-default")
+                .placeholder("留空默认并行；填入同名锁则强制串行")
         });
         let lane_in = cx.new(|cx| {
             InputState::new(w, cx)
@@ -2380,8 +2815,9 @@ impl WorkspacePreview {
         let coe_cell = std::rc::Rc::new(std::cell::Cell::new(job.continue_on_error));
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, _| {
-            let (ni, rgi, li, ti, ri, bi, ci) = (
+            let (ni, gki, rgi, li, ti, ri, bi, ci) = (
                 name_in.clone(),
+                gk_in.clone(),
                 rg_in.clone(),
                 lane_in.clone(),
                 timeout_in.clone(),
@@ -2400,6 +2836,7 @@ impl WorkspacePreview {
                     v_flex()
                         .gap_2()
                         .child(dialog_field("节点名称", &name_in))
+                        .child(dialog_field("逻辑组件分组 (group_key，可选)", &gk_in))
                         .child(dialog_field("并发互斥组 (resource_group)", &rg_in))
                         .child(dialog_field("视觉泳道 ID（可选）", &lane_in))
                         .child(
@@ -2439,6 +2876,7 @@ impl WorkspacePreview {
                                     if name.is_empty() {
                                         return;
                                     }
+                                    let group_key = non_empty_opt(&gki.read(cx).value());
                                     let resource_group = non_empty_opt(&rgi.read(cx).value());
                                     let lane_id = non_empty_opt(&li.read(cx).value());
                                     let timeout_secs = ti.read(cx).value().trim().parse().ok();
@@ -2455,6 +2893,7 @@ impl WorkspacePreview {
                                             && let Some(j) = p.jobs.iter_mut().find(|x| x.id == jid)
                                         {
                                             j.name = name;
+                                            j.group_key = group_key;
                                             j.resource_group = resource_group;
                                             j.lane_id = lane_id;
                                             j.timeout_secs = timeout_secs;
@@ -2953,6 +3392,15 @@ impl WorkspacePreview {
                     mk_in(w, cx, s.remote_script_args.join(" "), "{target}"),
                 ));
                 f_vec.push((
+                    "续跑回退本地制品 fallback_local_path（可选）",
+                    mk_in(
+                        w,
+                        cx,
+                        s.fallback_local_path.clone().unwrap_or_default(),
+                        "${{ jobs.<build-job>.artifacts.primary.path }}",
+                    ),
+                ));
+                f_vec.push((
                     "部署后 HTTP 健康检查 URL（可选）",
                     mk_in(
                         w,
@@ -3375,7 +3823,8 @@ impl WorkspacePreview {
                                             remote_dest_path: non_empty_opt(&fval(3)),
                                             remote_script_override: non_empty_opt(&fval(4)),
                                             remote_script_args: split_argv(&fval(5)),
-                                            post_deploy_health_url: non_empty_opt(&fval(6)),
+                                            fallback_local_path: non_empty_opt(&fval(6)),
+                                            post_deploy_health_url: non_empty_opt(&fval(7)),
                                         }),
                                         "http_request" => {
                                             let statuses = parse_u16_csv(&fval(5));

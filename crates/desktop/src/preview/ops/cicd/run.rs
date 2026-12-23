@@ -123,12 +123,21 @@ impl WorkspacePreview {
                 .unwrap_or_else(|| "api-default".into());
             let needs_repo = !matches!(
                 tpl,
-                JobTemplateKind::HttpWebhookTask | JobTemplateKind::ApprovalGate
+                JobTemplateKind::HttpWebhookTask
+                    | JobTemplateKind::ApprovalGate
+                    | JobTemplateKind::RemoteSshDeploy
+                    | JobTemplateKind::SshUploadOnly
+                    | JobTemplateKind::UniAppWgtPublish
             );
             let default_repo = needs_repo
                 .then(|| ops.cicd.choices.keys().next().cloned())
                 .flatten();
             let base_id = match tpl {
+                JobTemplateKind::BuildAndUpload => "build",
+                JobTemplateKind::RemoteSshDeploy => "deploy",
+                JobTemplateKind::SshUploadOnly => "upload",
+                JobTemplateKind::UniAppWgtBuild => "wgt-build",
+                JobTemplateKind::UniAppWgtPublish => "wgt-publish",
                 JobTemplateKind::JavaMavenService => "service",
                 JobTemplateKind::WebFrontendStatic => "web",
                 JobTemplateKind::UniAppH5 => "h5",
@@ -165,7 +174,23 @@ impl WorkspacePreview {
                     y: max_y + 124.0,
                 });
             }
+            if !pipe.stages.is_empty() {
+                let stage_hint = match tpl {
+                    JobTemplateKind::SshUploadOnly => "upload",
+                    JobTemplateKind::RemoteSshDeploy
+                    | JobTemplateKind::UniAppWgtPublish
+                    | JobTemplateKind::HttpWebhookTask
+                    | JobTemplateKind::ApprovalGate => "deploy-other",
+                    _ => "build",
+                };
+                if pipe.stages.iter().any(|s| s.id == stage_hint) {
+                    job.stage_id = Some(stage_hint.to_owned());
+                } else {
+                    job.stage_id = pipe.stages.first().map(|s| s.id.clone());
+                }
+            }
             pipe.jobs.push(job);
+            cicd_v2::auto_layout_pipeline_with_stages(&pipe.stages, &mut pipe.jobs);
             ops.cicd.selected_edge = None;
             ops.cicd.selected_job_id = Some(job_id.clone());
             ops.cicd.inspector_collapsed = false;
@@ -238,7 +263,10 @@ impl WorkspacePreview {
                         }
                     };
                     if imported.jobs.iter().any(|j| j.ui_pos.is_none()) {
-                        cicd_v2::auto_layout_pipeline(&mut imported.jobs);
+                        cicd_v2::auto_layout_pipeline_with_stages(
+                            &imported.stages,
+                            &mut imported.jobs,
+                        );
                     }
                     let msg = format!("已导入流水线「{}」({})", imported.name, imported.id);
                     if let Some(ops) = &mut v.ops {
@@ -477,7 +505,8 @@ impl WorkspacePreview {
             return;
         }
         let (pruned, _) = cicd_v2::prune_subgraph(&pipe.jobs, &selected_ids);
-        let analysis = match cicd_v2::validate_dag(&pruned) {
+        let compiled = cicd_v2::compile_effective_jobs(&pipe.stages, &pruned);
+        let analysis = match cicd_v2::validate_dag(&compiled) {
             Ok(a) => a,
             Err(e) => {
                 self.error = Some(format!("DAG 校验未通过 · {}", e.message));
@@ -581,9 +610,25 @@ impl WorkspacePreview {
         } else {
             format!("确认{} · {} · {}", mode.label(), pipe.name, env.name)
         };
+        let waves_summary = cicd_v2::format_dag_waves_summary(&compiled, &analysis);
+        let barrier_summary: Vec<String> = cicd_v2::ordered_stages(&pipe.stages)
+            .into_iter()
+            .filter(|s| s.barrier)
+            .map(|s| s.name)
+            .collect();
+        let barrier_note = if barrier_summary.is_empty() {
+            "推进模式：全流式".into()
+        } else {
+            format!("同步栅栏：{}", barrier_summary.join("、"))
+        };
+        let rc = &ops.cicd.config_v2.runner;
         let desc = format!(
-            "将按 DAG 拓扑分 {wave_count} 波调度执行 {} 个节点；启动后自动切换至「战情」视图。",
-            pruned.len()
+            "将按 DAG 拓扑分 {wave_count} 波调度执行 {} 个节点（并发池：构建 {} / 上传 {} / 部署 {} · {barrier_note}）；启动后自动切换至「战情」视图。\n{}",
+            compiled.len(),
+            rc.build_jobs.clamp(1, 8),
+            rc.upload_jobs.clamp(1, 6),
+            rc.deploy_jobs.clamp(1, 8),
+            waves_summary
         );
         let input_states: Vec<(cicd_v2::PipelineInputSpec, Entity<InputState>)> = pipe
             .inputs

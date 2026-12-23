@@ -14,6 +14,9 @@ fn default_one() -> usize {
 fn default_two() -> usize {
     2
 }
+fn default_four() -> usize {
+    4
+}
 fn default_five() -> usize {
     5
 }
@@ -122,12 +125,15 @@ impl Default for ToolchainConfigV2 {
 /// 工作区级执行器资源预算与默认策略。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerConfig {
-    /// 并行 Job 数量上限。
+    /// 本地重构建步骤（命令执行 / 归档打包）并行上限。
     #[serde(default = "default_one")]
     pub build_jobs: usize,
-    /// 并行上传数量上限（1–6）。
+    /// SSH/SCP 上传步骤独立并行上限（1–6）。
     #[serde(default = "default_two")]
     pub upload_jobs: usize,
+    /// 远端部署 / HTTP API / 本地脚本步骤独立并行上限（1–8，默认 4）。
+    #[serde(default = "default_four")]
+    pub deploy_jobs: usize,
     /// 单个构建任务内部工作线程数。
     #[serde(default = "default_two")]
     pub build_workers: usize,
@@ -181,6 +187,7 @@ impl Default for RunnerConfig {
         Self {
             build_jobs: 1,
             upload_jobs: 2,
+            deploy_jobs: default_four(),
             build_workers: 2,
             node_heap_mb: default_node_heap(),
             jvm_heap_mb: default_jvm_heap(),
@@ -535,6 +542,54 @@ pub struct PipelineLane {
     /// 视觉排序序号。
     #[serde(default)]
     pub order: i32,
+}
+
+/// 流水线阶段列定义（驱动二维「服务泳道 × 阶段列」矩阵编排与列级同步栅栏调度）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageSpec {
+    /// 流水线内唯一阶段 ID（如 `build`、`upload`、`deploy-backend`、`deploy-other`）。
+    pub id: String,
+    /// 中文阶段名称（如 `1. 构建`、`2. 上传`、`3. 后端部署`、`4. 其他端部署`）。
+    pub name: String,
+    /// 从左到右列排序号。
+    #[serde(default)]
+    pub order: i32,
+    /// 列级同步栅栏开关（方案 C）：
+    /// `true` 表示本列所有节点必须等待前面各列全部已启用节点成功后才执行；
+    /// `false` 表示流式推进（各服务行仅按自身显式 `needs` 独立推进）。
+    #[serde(default)]
+    pub barrier: bool,
+}
+
+/// 返回方案 C 标准 4 列矩阵阶段定义：
+/// `1. 构建 (流式)` → `2. 上传 (流式)` → `3. 后端部署 (栅栏)` → `4. 其他端部署 (栅栏)`。
+pub fn default_matrix_stages() -> Vec<StageSpec> {
+    vec![
+        StageSpec {
+            id: "build".into(),
+            name: "1. 构建".into(),
+            order: 0,
+            barrier: false,
+        },
+        StageSpec {
+            id: "upload".into(),
+            name: "2. 上传".into(),
+            order: 1,
+            barrier: false,
+        },
+        StageSpec {
+            id: "deploy-backend".into(),
+            name: "3. 后端部署".into(),
+            order: 2,
+            barrier: true,
+        },
+        StageSpec {
+            id: "deploy-other".into(),
+            name: "4. 其他端部署".into(),
+            order: 3,
+            barrier: true,
+        },
+    ]
 }
 
 /// 画布节点左上角二维坐标（单位：逻辑像素）。
@@ -969,6 +1024,9 @@ pub struct SshExecStep {
     /// 可选单步远端脚本参数模板覆写。
     #[serde(default)]
     pub remote_script_args: Vec<String>,
+    /// 可选续跑回退本地制品路径模板（当引用的远端暂存来自历史运行且已被清理时自动快速补传）。
+    #[serde(default)]
+    pub fallback_local_path: Option<String>,
     /// 可选部署后 HTTP 健康检查 URL。
     #[serde(default)]
     pub post_deploy_health_url: Option<String>,
@@ -1095,6 +1153,19 @@ pub enum StepKind {
     LocalScript(LocalScriptStep),
 }
 
+/// 步骤执行所属的独立资源并发池（避免慢部署占用本机构建名额）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepConcurrencyPool {
+    /// 轻量步骤，不占重资源池（检出、版本读写、制品校验、审批闸门）。
+    None,
+    /// 本机重构建池（受 `RunnerConfig.build_jobs` 限制）。
+    Build,
+    /// 网络上传池（受 `RunnerConfig.upload_jobs` 限制）。
+    Upload,
+    /// 远端部署 / HTTP API / 脚本池（受 `RunnerConfig.deploy_jobs` 限制）。
+    Deploy,
+}
+
 impl StepKind {
     /// 中文步骤类型名称。
     pub fn label(&self) -> &'static str {
@@ -1126,6 +1197,21 @@ impl StepKind {
             | Self::HttpRequest(_)
             | Self::ApprovalGate(_)
             | Self::LocalScript(_) => StepPhase::Deploy,
+        }
+    }
+
+    /// 返回本步骤应受控的并发资源池类型。
+    pub fn concurrency_pool(&self) -> StepConcurrencyPool {
+        match self {
+            Self::Command(_) | Self::ArchivePack(_) => StepConcurrencyPool::Build,
+            Self::SshUpload(_) => StepConcurrencyPool::Upload,
+            Self::SshExec(_) | Self::HttpRequest(_) | Self::LocalScript(_) => {
+                StepConcurrencyPool::Deploy
+            }
+            Self::GitCheckout(_)
+            | Self::VersionBump(_)
+            | Self::ArtifactVerify(_)
+            | Self::ApprovalGate(_) => StepConcurrencyPool::None,
         }
     }
 }
@@ -1166,9 +1252,15 @@ pub struct JobSpec {
     /// 是否勾选参与运行。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 可选所属阶段列 ID（对应 `PipelineSpec.stages` 中的 `id`）。
+    #[serde(default)]
+    pub stage_id: Option<String>,
     /// 可选视觉分组泳道 ID。
     #[serde(default)]
     pub lane_id: Option<String>,
+    /// 可选逻辑组件/服务分组键（用于关联同一服务的构建/上传/部署节点、联动勾选与部署提取回填）。
+    #[serde(default)]
+    pub group_key: Option<String>,
     /// 画布坐标（`None` 时由分层自动布局计算）。
     #[serde(default)]
     pub ui_pos: Option<CanvasPos>,
@@ -1220,6 +1312,9 @@ pub struct PipelineSpec {
     /// 视觉分组泳道列表。
     #[serde(default)]
     pub lanes: Vec<PipelineLane>,
+    /// 二维矩阵阶段列定义（含列级同步栅栏开关；为空时按纯 DAG 模式兼容调度）。
+    #[serde(default)]
+    pub stages: Vec<StageSpec>,
     /// DAG 节点集合。
     #[serde(default)]
     pub jobs: Vec<JobSpec>,
@@ -1262,6 +1357,7 @@ impl Default for CicdWorkspaceConfigV2 {
                 fail_fast: true,
                 inputs: Vec::new(),
                 lanes: Vec::new(),
+                stages: default_matrix_stages(),
                 jobs: Vec::new(),
             }],
             active_pipeline_id: Some("main".into()),

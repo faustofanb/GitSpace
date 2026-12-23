@@ -4,6 +4,7 @@
 
 mod canvas;
 mod inspector;
+mod matrix;
 
 use super::*;
 
@@ -104,6 +105,59 @@ pub(super) fn job_icon_name(job: &JobSpec) -> &'static str {
     }
 }
 
+/// 推导节点在细粒度编排画布上的阶段角色标签与语义色调。
+pub(super) fn job_role_badge(job: &JobSpec) -> (&'static str, shell::Tone) {
+    let has_cmd = job
+        .steps
+        .iter()
+        .any(|s| matches!(s.kind, StepKind::Command(_)));
+    let has_wgt = job.steps.iter().any(|s| {
+        matches!(s.kind, StepKind::ArchivePack(ref p) if p.format == cicd_v2::ArchiveFormat::Wgt)
+    });
+    let has_upload = job
+        .steps
+        .iter()
+        .any(|s| matches!(s.kind, StepKind::SshUpload(_)));
+    let has_exec = job
+        .steps
+        .iter()
+        .any(|s| matches!(s.kind, StepKind::SshExec(_)));
+    let has_http = job
+        .steps
+        .iter()
+        .any(|s| matches!(s.kind, StepKind::HttpRequest(_)));
+    let has_gate = job
+        .steps
+        .iter()
+        .any(|s| matches!(s.kind, StepKind::ApprovalGate(_)));
+
+    if has_gate {
+        ("审批闸门", shell::Tone::Warning)
+    } else if has_wgt && has_http {
+        ("WGT 复合", shell::Tone::Warning)
+    } else if has_wgt {
+        ("WGT 打包", shell::Tone::Primary)
+    } else if has_http && !has_cmd && job.repo_binding.is_none() {
+        if job.lane_id.as_deref().is_some_and(|l| l.contains("wgt")) {
+            ("WGT 发布", shell::Tone::Success)
+        } else {
+            ("HTTP 发布", shell::Tone::Success)
+        }
+    } else if has_cmd && has_upload && has_exec {
+        ("复合节点", shell::Tone::Warning)
+    } else if has_cmd && has_upload {
+        ("构建上传", shell::Tone::Primary)
+    } else if has_upload && !has_cmd && !has_exec {
+        ("独立上传", shell::Tone::Neutral)
+    } else if has_exec && !has_cmd {
+        ("远端部署", shell::Tone::Success)
+    } else if has_cmd {
+        ("仅构建", shell::Tone::Primary)
+    } else {
+        ("自定义", shell::Tone::Neutral)
+    }
+}
+
 impl WorkspacePreview {
     /// 渲染「编排」视图主体（画布 + 右侧可折叠 Inspector，绝不包含日志）。
     pub(super) fn render_cicd_studio(
@@ -113,7 +167,10 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &ops.cicd;
-        let canvas_pane = self.render_dag_canvas(ops, window, cx);
+        let canvas_pane = match state.studio_layout {
+            StudioLayoutMode::Matrix => self.render_matrix_canvas(ops, window, cx),
+            StudioLayoutMode::Graph => self.render_dag_canvas(ops, window, cx),
+        };
         let inspector_w = if state.inspector_collapsed {
             0.0
         } else {

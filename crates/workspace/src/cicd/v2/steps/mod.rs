@@ -16,12 +16,71 @@ use super::JobSourceBinding;
 use gitspace_domain::cicd::*;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
+
+/// 可感知取消与快速失败的轻量级计数信号量（用于 Build / Upload / Deploy 三池并发控制）。
+pub struct CountingSemaphore {
+    available: Mutex<usize>,
+    cv: Condvar,
+}
+
+/// 计数信号量的 RAII 许可（离开作用域自动归还配额并唤醒等待线程）。
+pub struct SemaphorePermit<'a> {
+    sem: &'a CountingSemaphore,
+}
+
+impl CountingSemaphore {
+    /// 创建具备指定并发上限的信号量（最小为 1）。
+    pub fn new(limit: usize) -> Self {
+        Self {
+            available: Mutex::new(limit.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 阻塞等待获取一个配额；等待期间若收到取消或快速失败信号则立即返回 `None`。
+    pub fn acquire(
+        &self,
+        cancel: &AtomicBool,
+        fail_abort: Option<&AtomicBool>,
+    ) -> Option<SemaphorePermit<'_>> {
+        let mut guard = self.available.lock().ok()?;
+        loop {
+            if cancel.load(Ordering::Acquire)
+                || fail_abort.is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                return None;
+            }
+            if *guard > 0 {
+                *guard -= 1;
+                return Some(SemaphorePermit { sem: self });
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, Duration::from_millis(80))
+                .ok()?;
+            guard = next;
+        }
+    }
+}
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sem.available.lock() {
+            *guard += 1;
+            self.sem.cv.notify_one();
+        }
+    }
+}
 
 /// 单个步骤执行器共享的运行时上下文。
 pub struct StepExecCtx<'a> {
@@ -71,6 +130,10 @@ pub struct StepExecCtx<'a> {
     pub secret_bag: &'a Arc<Mutex<Vec<String>>>,
     /// 按 `connection_id` 复用的远端暂存清理守卫映射。
     pub staging_guards: &'a Arc<Mutex<BTreeMap<String, Arc<RemoteStagingGuard>>>>,
+    /// 本次运行内已确认上传成功的远端暂存路径集合（用于续跑时判断是否需补传）。
+    pub live_staged_paths: &'a Arc<Mutex<BTreeSet<String>>>,
+    /// 网络上传并发池信号量（供 `SshExec` 续跑补传时受 `upload_jobs` 限流）。
+    pub upload_sem: &'a Arc<CountingSemaphore>,
     /// 用户取消标志。
     pub cancel: &'a Arc<AtomicBool>,
     /// 快速失败中止标志。

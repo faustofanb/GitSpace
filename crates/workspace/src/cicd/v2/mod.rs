@@ -63,8 +63,8 @@ pub struct CicdRunContextV2 {
 pub use migrate::{migrate_v1_to_v2, project_run_v1_to_v2, project_run_v2_to_v1, project_v2_to_v1};
 pub use scheduler::execute_pipeline_run;
 pub use templates::{
-    JobTemplateKind, build_job_from_template, extract_v2_from_deploy_dir, reconcile_v2_config,
-    seed_v2_config,
+    JobTemplateKind, build_job_from_template, build_wgt_split_steps, extract_v2_from_deploy_dir,
+    reconcile_v2_config, seed_v2_config,
 };
 
 /// 便于调用方直接引用领域事件与运行记录类型。

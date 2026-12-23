@@ -12,13 +12,23 @@ use std::{
 /// 可新建的通用 DAG 节点模板类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobTemplateKind {
-    /// Java Maven 后端服务（JAR 上传与远端部署）。
+    /// 细粒度：构建与 SSH 上传（CI + 上传暂存，推荐第 1 波并行）。
+    BuildAndUpload,
+    /// 细粒度：远端 SSH 部署（CD + 健康检查，无仓节点）。
+    RemoteSshDeploy,
+    /// 细粒度：独立 SSH 上传（3 段式中间节点，无仓节点）。
+    SshUploadOnly,
+    /// 细粒度：WGT 打包与校验（步骤 1–5，第 1 波并行）。
+    UniAppWgtBuild,
+    /// 细粒度：WGT 鉴权上传通知发布（步骤 6–9，无仓节点，第 3 波并行）。
+    UniAppWgtPublish,
+    /// Java Maven 后端服务（单节点复合：JAR 上传与远端部署）。
     JavaMavenService,
-    /// Web 静态前端（构建、打 ZIP、校验 `index.html` 与远端部署）。
+    /// Web 静态前端（单节点复合：构建、打 ZIP、校验 `index.html` 与远端部署）。
     WebFrontendStatic,
-    /// uni-app 移动端 H5（构建 `dist.zip`、校验与远端部署）。
+    /// uni-app 移动端 H5（单节点复合：构建 `dist.zip`、校验与远端部署）。
     UniAppH5,
-    /// uni-app 移动端 WGT 热更新包（完整 9 步闭环，默认关闭版本升位与自动推送）。
+    /// uni-app 移动端 WGT 热更新包（单节点 9 步闭环，默认关闭版本升位与自动推送）。
     UniAppWgtOta,
     /// Rust / Go 二进制构建与部署。
     NativeBinary,
@@ -32,7 +42,12 @@ pub enum JobTemplateKind {
 
 impl JobTemplateKind {
     /// 全部可选模板清单（供画布「+ 添加节点」下拉菜单使用）。
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 13] = [
+        Self::BuildAndUpload,
+        Self::RemoteSshDeploy,
+        Self::SshUploadOnly,
+        Self::UniAppWgtBuild,
+        Self::UniAppWgtPublish,
         Self::JavaMavenService,
         Self::WebFrontendStatic,
         Self::UniAppH5,
@@ -46,6 +61,11 @@ impl JobTemplateKind {
     /// 中文模板名称。
     pub fn label(self) -> &'static str {
         match self {
+            Self::BuildAndUpload => "构建与上传 (CI + SSH 上传)",
+            Self::RemoteSshDeploy => "远端 SSH 部署 (CD)",
+            Self::SshUploadOnly => "SSH 独立上传 (3段式)",
+            Self::UniAppWgtBuild => "WGT 打包校验 (5步)",
+            Self::UniAppWgtPublish => "WGT 接口发布 (4步)",
             Self::JavaMavenService => "后端服务 (Maven/JAR)",
             Self::WebFrontendStatic => "Web 前端静态包",
             Self::UniAppH5 => "移动端 H5 (uni-app)",
@@ -60,6 +80,11 @@ impl JobTemplateKind {
     /// 短说明。
     pub fn description(self) -> &'static str {
         match self {
+            Self::BuildAndUpload => "检出 → 构建 → 校验 → SSH 上传（第 1 波并行执行）",
+            Self::RemoteSshDeploy => "无仓独立节点，读取上游 remote_staged 执行远端部署与健康检查",
+            Self::SshUploadOnly => "无仓独立节点，仅将上游构建产物上传至远端暂存目录",
+            Self::UniAppWgtBuild => "检出 → 可选升位(默认关) → App 构建 → manifest 清洗打包 → 校验",
+            Self::UniAppWgtPublish => "无仓独立节点，等待网关就绪并执行鉴权/上传/通知/发布回查",
             Self::JavaMavenService => "检出 → Maven 打包 → JAR 校验 → SSH 上传与重启部署",
             Self::WebFrontendStatic => "检出 → 前端构建 → ZIP 打包 → index.html 校验 → SSH 部署",
             Self::UniAppH5 => "检出 → H5 构建 → ZIP 校验 → SSH 上传与部署",
@@ -127,23 +152,193 @@ pub fn build_job_from_template(
         pull_before_build: None,
         dirty_policy: None,
     });
-    let ssh_group = if ssh_conn_id.is_empty() {
-        None
-    } else {
-        Some(format!("ssh:{ssh_conn_id}"))
-    };
     let deploy_key = repo_rel.map(safe_id).unwrap_or_else(|| id.clone());
+    let group_key = Some(id.clone());
 
     match template {
+        JobTemplateKind::BuildAndUpload => JobSpec {
+            id,
+            name: job_name.into(),
+            enabled: true,
+            stage_id: Some("build".into()),
+            lane_id: Some("build".into()),
+            group_key,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: binding,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![
+                step(
+                    "checkout",
+                    "Git 检出",
+                    true,
+                    StepPhase::Preflight,
+                    StepKind::GitCheckout(GitCheckoutStep::default()),
+                ),
+                step(
+                    "build",
+                    "构建",
+                    true,
+                    StepPhase::Build,
+                    StepKind::Command(CommandStep {
+                        argv: vec!["pnpm".into(), "run".into(), "build".into()],
+                        ..Default::default()
+                    }),
+                ),
+                step(
+                    "verify",
+                    "制品校验",
+                    true,
+                    StepPhase::Verify,
+                    StepKind::ArtifactVerify(ArtifactVerifyStep {
+                        artifact_path: "dist/build/dist.zip".into(),
+                        check_archive: true,
+                        artifact_name: Some("primary".into()),
+                        ..Default::default()
+                    }),
+                ),
+                step(
+                    "upload",
+                    "SSH 上传制品",
+                    true,
+                    StepPhase::Deploy,
+                    StepKind::SshUpload(SshUploadStep {
+                        connection_id: ssh_conn_id.into(),
+                        local_path: "${{ steps.verify.artifacts.primary.path }}".into(),
+                        remote_staging_name: None,
+                    }),
+                ),
+            ],
+            artifacts: vec![ArtifactExportSpec {
+                name: "primary".into(),
+                path: "dist/build/dist.zip".into(),
+            }],
+        },
+        JobTemplateKind::RemoteSshDeploy => JobSpec {
+            id,
+            name: job_name.into(),
+            enabled: true,
+            stage_id: Some("deploy-other".into()),
+            lane_id: Some("deploy-frontend".into()),
+            group_key,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: None,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![step(
+                "deploy",
+                "远端部署与健康检查",
+                true,
+                StepPhase::Deploy,
+                StepKind::SshExec(SshExecStep {
+                    connection_id: ssh_conn_id.into(),
+                    target_key: deploy_key,
+                    remote_staged_path: "${{ jobs.<upstream-build>.outputs.remote_staged }}".into(),
+                    remote_dest_path: None,
+                    remote_script_override: None,
+                    remote_script_args: Vec::new(),
+                    fallback_local_path: None,
+                    post_deploy_health_url: None,
+                }),
+            )],
+            artifacts: Vec::new(),
+        },
+        JobTemplateKind::SshUploadOnly => JobSpec {
+            id,
+            name: job_name.into(),
+            enabled: true,
+            stage_id: Some("upload".into()),
+            lane_id: Some("upload".into()),
+            group_key,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: None,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![step(
+                "upload",
+                "SSH 上传制品",
+                true,
+                StepPhase::Deploy,
+                StepKind::SshUpload(SshUploadStep {
+                    connection_id: ssh_conn_id.into(),
+                    local_path: "${{ jobs.<upstream-build>.artifacts.primary.path }}".into(),
+                    remote_staging_name: None,
+                }),
+            )],
+            artifacts: Vec::new(),
+        },
+        JobTemplateKind::UniAppWgtBuild => {
+            let api_conn = (!http_conn_id.is_empty()).then_some(http_conn_id);
+            let (build_steps, _) = build_wgt_split_steps(&id, &id, job_name, api_conn);
+            JobSpec {
+                id,
+                name: job_name.into(),
+                enabled: false,
+                stage_id: Some("build".into()),
+                lane_id: Some("wgt-build".into()),
+                group_key,
+                ui_pos: None,
+                needs: Vec::new(),
+                repo_binding: binding,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: build_steps,
+                artifacts: vec![ArtifactExportSpec {
+                    name: "wgt".into(),
+                    path: "${{ env.vars.ARTIFACT_OUT_DIR }}/${{ job.id }}-${{ version.name }}.wgt"
+                        .into(),
+                }],
+            }
+        }
+        JobTemplateKind::UniAppWgtPublish => {
+            let api_conn = (!http_conn_id.is_empty()).then_some(http_conn_id);
+            let (_, publish_steps) =
+                build_wgt_split_steps("<upstream-wgt-build>", &id, job_name, api_conn);
+            JobSpec {
+                id,
+                name: job_name.into(),
+                enabled: false,
+                stage_id: Some("deploy-other".into()),
+                lane_id: Some("wgt-publish".into()),
+                group_key,
+                ui_pos: None,
+                needs: Vec::new(),
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: publish_steps,
+                artifacts: Vec::new(),
+            }
+        }
         JobTemplateKind::JavaMavenService => JobSpec {
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("build".into()),
             lane_id: Some("backend".into()),
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: binding,
-            resource_group: ssh_group,
+            resource_group: None,
             condition: None,
             timeout_secs: None,
             retry: RetryPolicy::default(),
@@ -210,6 +405,7 @@ pub fn build_job_from_template(
                         remote_dest_path: None,
                         remote_script_override: None,
                         remote_script_args: Vec::new(),
+                        fallback_local_path: None,
                         post_deploy_health_url: None,
                     }),
                 ),
@@ -223,11 +419,13 @@ pub fn build_job_from_template(
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("build".into()),
             lane_id: Some("frontend".into()),
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: binding,
-            resource_group: ssh_group,
+            resource_group: None,
             condition: None,
             timeout_secs: None,
             retry: RetryPolicy::default(),
@@ -303,6 +501,7 @@ pub fn build_job_from_template(
                         remote_dest_path: None,
                         remote_script_override: None,
                         remote_script_args: Vec::new(),
+                        fallback_local_path: None,
                         post_deploy_health_url: None,
                     }),
                 ),
@@ -316,11 +515,13 @@ pub fn build_job_from_template(
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("build".into()),
             lane_id: Some("frontend".into()),
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: binding,
-            resource_group: ssh_group,
+            resource_group: None,
             condition: None,
             timeout_secs: None,
             retry: RetryPolicy::default(),
@@ -378,6 +579,7 @@ pub fn build_job_from_template(
                         remote_dest_path: None,
                         remote_script_override: None,
                         remote_script_args: Vec::new(),
+                        fallback_local_path: None,
                         post_deploy_health_url: None,
                     }),
                 ),
@@ -393,21 +595,18 @@ pub fn build_job_from_template(
             } else {
                 Some(http_conn_id.to_owned())
             };
-            let api_group = if http_conn_id.is_empty() {
-                Some("ota:default".into())
-            } else {
-                Some(format!("api:{http_conn_id}"))
-            };
             JobSpec {
                 id: id.clone(),
                 name: job_name.into(),
                 // WGT 默认需要显式勾选启用或由用户配置 API 连接后运行。
                 enabled: false,
+                stage_id: Some("build".into()),
                 lane_id: Some("mobile-ota".into()),
+                group_key,
                 ui_pos: None,
                 needs: Vec::new(),
                 repo_binding: binding,
-                resource_group: api_group,
+                resource_group: None,
                 condition: None,
                 timeout_secs: None,
                 retry: RetryPolicy::default(),
@@ -424,11 +623,13 @@ pub fn build_job_from_template(
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("build".into()),
             lane_id: Some("backend".into()),
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: binding,
-            resource_group: ssh_group,
+            resource_group: None,
             condition: None,
             timeout_secs: None,
             retry: RetryPolicy::default(),
@@ -470,7 +671,9 @@ pub fn build_job_from_template(
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("deploy-other".into()),
             lane_id: Some("post".into()),
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -501,7 +704,9 @@ pub fn build_job_from_template(
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("build".into()),
             lane_id: None,
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: binding,
@@ -526,7 +731,9 @@ pub fn build_job_from_template(
             id,
             name: job_name.into(),
             enabled: true,
+            stage_id: Some("deploy-other".into()),
             lane_id: Some("gate".into()),
+            group_key,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -782,6 +989,36 @@ pub fn build_wgt_9_steps(
     ]
 }
 
+/// 构造拆分为 2 段的 WGT 流程步骤：`(构建打包校验 1..=5, 鉴权上传通知发布 6..=9)`。
+/// 发布段自动引用 `build_job_id` 导出的具名产物与版本号。
+pub fn build_wgt_split_steps(
+    build_job_id: &str,
+    target_key: &str,
+    target_label: &str,
+    api_conn_id: Option<&str>,
+) -> (Vec<StepSpec>, Vec<StepSpec>) {
+    let all = build_wgt_9_steps(target_key, target_label, api_conn_id);
+    let build_steps = all[..5].to_vec();
+    let mut publish_steps = all[5..].to_vec();
+    let ver_name_ref = format!("jobs.{build_job_id}.outputs.version_name");
+    let ver_code_ref = format!("jobs.{build_job_id}.outputs.version_code");
+    let art_ref = format!("jobs.{build_job_id}.artifacts.wgt.");
+    for st in &mut publish_steps {
+        if let StepKind::HttpRequest(ref mut req) = st.kind {
+            if let Some(ref mut body) = req.body_json {
+                *body = body
+                    .replace("steps.verify.artifacts.wgt.", &art_ref)
+                    .replace("version.name", &ver_name_ref)
+                    .replace("version.code", &ver_code_ref);
+            }
+            for mf in &mut req.multipart_files {
+                mf.path = mf.path.replace("steps.verify.artifacts.wgt.", &art_ref);
+            }
+        }
+    }
+    (build_steps, publish_steps)
+}
+
 /// 通过探测工作区仓库清单初始化 v2 配置（复用原有 v1 探测并自动转换为 DAG）。
 pub fn seed_v2_config(
     workspace_root: &Path,
@@ -810,6 +1047,7 @@ pub fn reconcile_v2_config(
             fail_fast: existing.runner.fail_fast,
             inputs: Vec::new(),
             lanes: Vec::new(),
+            stages: default_matrix_stages(),
             jobs: Vec::new(),
         });
         existing.active_pipeline_id = Some("main".into());
@@ -825,6 +1063,18 @@ pub fn reconcile_v2_config(
         .pipelines
         .iter()
         .flat_map(|p| p.jobs.iter().map(|j| j.id.clone()))
+        .collect();
+    let existing_groups: BTreeSet<String> = existing
+        .pipelines
+        .iter()
+        .flat_map(|p| {
+            p.jobs.iter().flat_map(|j| {
+                j.group_key
+                    .clone()
+                    .into_iter()
+                    .chain(std::iter::once(j.id.clone()))
+            })
+        })
         .collect();
 
     if let Some(active) = existing.active_pipeline_mut()
@@ -842,8 +1092,15 @@ pub fn reconcile_v2_config(
         for sjob in &seed_pipe.jobs {
             let repo_rel = sjob.repo_binding.as_ref().map(|b| b.repo_rel.as_str());
             let already_has_repo = repo_rel.is_some_and(|r| existing_repos.contains(r));
-            if !already_has_repo && !existing_ids.contains(&sjob.id) {
+            let already_has_group = sjob
+                .group_key
+                .as_deref()
+                .is_some_and(|g| existing_groups.contains(g));
+            if !already_has_repo && !already_has_group && !existing_ids.contains(&sjob.id) {
                 let mut new_job = sjob.clone();
+                if active.stages.is_empty() {
+                    new_job.stage_id = None;
+                }
                 if had_existing_jobs {
                     new_job.ui_pos = Some(CanvasPos { x: 48.0, y: next_y });
                     next_y += 124.0;
@@ -853,7 +1110,7 @@ pub fn reconcile_v2_config(
             }
         }
         if added && !had_existing_jobs && active.jobs.iter().any(|j| j.ui_pos.is_none()) {
-            auto_layout_pipeline(&mut active.jobs);
+            auto_layout_pipeline_with_stages(&active.stages, &mut active.jobs);
         }
     }
     existing
@@ -920,7 +1177,12 @@ pub fn extract_v2_from_deploy_dir(
     for t in &tmp_v1.targets {
         for p in &mut cfg.pipelines {
             for j in &mut p.jobs {
-                if j.id == t.id {
+                let matched = j.id == t.id
+                    || j.group_key.as_deref() == Some(t.id.as_str())
+                    || j.id == format!("{}-build", t.id)
+                    || j.id == format!("{}-upload", t.id)
+                    || j.id == format!("{}-deploy", t.id);
+                if matched {
                     if let Some(ref mut rb) = j.repo_binding {
                         if rb.dev_branch.is_none() && t.dev_branch.is_some() {
                             rb.dev_branch = t.dev_branch.clone();
