@@ -1590,46 +1590,47 @@ pub fn read_commit_context(
     cancel: Option<&CancelToken>,
 ) -> io::Result<CommitContextRaw> {
     check_filters_cancellable(root, cancel)?;
-    let read_text = |args: &[&str]| -> String {
-        run_cancellable(root, args, &[], false, cancel)
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default()
+    let read_text = |args: &[&str]| -> io::Result<String> {
+        match run_cancellable(root, args, &[], false, cancel) {
+            Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+            Err(_) => Ok(String::new()),
+        }
     };
-    let staged_stat = read_text(&["diff", "--cached", "--stat", "--"]);
-    let staged_diff = read_text(&["diff", "--cached", "--no-color", "--"]);
+    let staged_stat = read_text(&["diff", "--cached", "--stat", "--"])?;
+    let staged_diff = read_text(&["diff", "--cached", "--no-color", "--"])?;
     let (working_stat, working_diff, untracked_paths) = if staged_diff.trim().is_empty() {
-        let st = read_text(&["status", "--short"]);
-        let wt_diff = read_text(&["diff", "--no-color", "--"]);
-        let untracked = run_cancellable(
+        let st = read_text(&["status", "--short"])?;
+        let wt_diff = read_text(&["diff", "--no-color", "--"])?;
+        let untracked = match run_cancellable(
             root,
             &["ls-files", "--others", "--exclude-standard", "-z", "--"],
             &[],
             false,
             cancel,
-        )
-        .ok()
-        .map(|raw| {
-            raw.split(|b| *b == 0)
+        ) {
+            Ok(raw) => raw
+                .split(|b| *b == 0)
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| decode_path(s).ok())
                 .filter(|p| work_path(p))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+                .collect::<Vec<_>>(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+            Err(_) => Vec::new(),
+        };
         (st, wt_diff, untracked)
     } else {
         (String::new(), String::new(), Vec::new())
     };
     let limit = recent_limit.clamp(1, 32);
     let max_arg = format!("-n{limit}");
-    let recent_subjects = read_text(&["log", &max_arg, "--no-notes", "--format=%s"])
+    let recent_subjects = read_text(&["log", &max_arg, "--no-notes", "--format=%s"])?
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
-    let head_message = read_text(&["log", "-n1", "--no-notes", "--format=%B"])
+    let head_message = read_text(&["log", "-n1", "--no-notes", "--format=%B"])?
         .trim()
         .to_owned();
     Ok(CommitContextRaw {

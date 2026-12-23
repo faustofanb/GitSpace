@@ -1416,6 +1416,9 @@ impl WorkspacePreview {
                                                         cx.notify();
                                                     });
                                                     let _ = o_cb.update(cx, |v, cx| {
+                                                        if v.ticket != ticket {
+                                                            return;
+                                                        }
                                                         v.ui_state.git_pull_strategy = strategy;
                                                         v.persist_ui_state(cx);
                                                     });
@@ -1451,6 +1454,9 @@ impl WorkspacePreview {
                                                         cx.notify();
                                                     });
                                                     let _ = o_cb.update(cx, |v, cx| {
+                                                        if v.ticket != ticket {
+                                                            return;
+                                                        }
                                                         v.ui_state.git_pull_all_branches = all;
                                                         v.persist_ui_state(cx);
                                                     });

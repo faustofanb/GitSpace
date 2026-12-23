@@ -1049,11 +1049,18 @@ pub fn execute_with_all_options(
                 .split_once('|')
                 .ok_or_else(|| action_err("新建工作树参数格式无效（应为 路径|分支）"))?;
             let rel = rel.trim();
-            if !gitspace_domain::history::work_path(Path::new(rel)) {
+            if rel.ends_with('/')
+                || rel.ends_with("/.")
+                || !gitspace_domain::history::work_path(Path::new(rel))
+            {
+                return Err(action_err("工作树目标路径无效或越界"));
+            }
+            let rel_clean: PathBuf = Path::new(rel).components().collect();
+            if !gitspace_domain::history::work_path(&rel_clean) {
                 return Err(action_err("工作树目标路径无效或越界"));
             }
             let root_canon = root.canonicalize()?;
-            let target = root.join(rel);
+            let target = root.join(&rel_clean);
             let mut cur = target.parent();
             while let Some(dir) = cur {
                 if !dir.starts_with(root) {
@@ -1079,10 +1086,13 @@ pub fn execute_with_all_options(
                     Err(e) => return Err(e),
                 }
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&target)
-                && meta.file_type().is_symlink()
-            {
-                return Err(action_err("工作树目标路径已存在符号链接"));
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    return Err(action_err("工作树目标路径已存在符号链接"));
+                }
+                if !target.canonicalize()?.starts_with(&root_canon) {
+                    return Err(action_err("工作树目标路径超出仓库根目录"));
+                }
             }
             let mut wt_cmd = checked_command_with_path(root, false, false, extra_path)?;
             let target_str = target
@@ -1439,6 +1449,7 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
     let rel = path
         .to_str()
         .ok_or_else(|| action_err("冲突文件路径不是有效的 UTF-8"))?;
+    let stages = super::review::unmerged(root, path)?;
     match mode {
         "delete" => perform(
             checked_command_with_path(root, false, false, None)?
@@ -1446,7 +1457,6 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
                 .arg(path),
         ),
         "ours" | "theirs" => {
-            let stages = super::review::unmerged(root, path)?;
             let (stage_idx, flag) = if mode == "ours" {
                 (1, "--ours")
             } else {
@@ -1470,7 +1480,19 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
         }
         "mark" => {
             let full = root.join(path);
-            let bytes = std::fs::read(&full)?;
+            let meta = std::fs::symlink_metadata(&full)?;
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(io::Error::other("冲突目标不是普通文件或为符号链接"));
+            }
+            if meta.len() > 2 * 1024 * 1024 {
+                return Err(io::Error::other("文件超过 2 MiB，请人工确认"));
+            }
+            let root_canon = root.canonicalize()?;
+            let full_canon = full.canonicalize()?;
+            if !full_canon.starts_with(&root_canon) {
+                return Err(io::Error::other("冲突文件路径逃逸出仓库边界"));
+            }
+            let bytes = std::fs::read(&full_canon)?;
             if bytes.len() > 2 * 1024 * 1024 {
                 return Err(io::Error::other("文件超过 2 MiB，请人工确认"));
             }
@@ -1506,8 +1528,19 @@ pub fn quick_index(
     let conflict_err = "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决";
     match action {
         Stage | Unstage => {
-            if change.is_some_and(|c| c.side == gitspace_domain::history::Side::Conflict) {
-                return Err(action_err(conflict_err));
+            if let Some(c) = change {
+                if c.side == gitspace_domain::history::Side::Conflict {
+                    return Err(action_err(conflict_err));
+                }
+                if super::review::is_unmerged_path(root, &c.path)?
+                    || c.previous
+                        .as_deref()
+                        .map(|p| super::review::is_unmerged_path(root, p))
+                        .transpose()?
+                        .unwrap_or(false)
+                {
+                    return Err(action_err(conflict_err));
+                }
             }
         }
         StageAll | UnstageAll => {
@@ -3170,5 +3203,75 @@ mod tests {
             Some("head custom".to_owned())
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_guards_reject_trailing_slash_symlink_and_non_conflict_delete() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("gitspace-r2-git-{}-{nanos}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gitspace-r2-out-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&outside)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<bool> {
+                let st = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .status()?;
+                Ok(st.success())
+            };
+            assert!(run_git(&["init", "-b", "main"])?);
+            std::fs::write(root.join("tracked.txt"), "hello\n")?;
+            assert!(run_git(&["add", "tracked.txt"])?);
+            assert!(run_git(&["commit", "-m", "init"])?);
+            let canon = root.canonicalize()?;
+            let git_dir = canon.join(".git");
+            let co = gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: gitspace_domain::WorkspaceKey::fresh(),
+                    common: gitspace_domain::DirectoryIdentity {
+                        path: git_dir,
+                        inode: 0,
+                        created: None,
+                    },
+                },
+                git_dir: canon.join(".git"),
+                relative_path: PathBuf::from("."),
+            };
+            let hist = super::super::history::read(&canon, &co, None, 16)?;
+
+            // 未冲突的普通已跟踪文件不得通过 resolve_conflict("delete") 被强删，is_unmerged_path 须为 false。
+            assert!(!super::super::review::is_unmerged_path(&canon, Path::new("tracked.txt"))?);
+            assert!(resolve_conflict(&canon, Path::new("tracked.txt"), "delete").is_err());
+            assert!(canon.join("tracked.txt").is_file());
+
+            // 带尾部 `/` 的符号链接不得逃逸仓库根目录创建工作树。
+            std::os::unix::fs::symlink(&outside, canon.join("evil_link"))?;
+            let intent = Intent {
+                action: GitAction::WorktreeAdd,
+                parameter: "evil_link/|feat/escape".into(),
+                commit: None,
+            };
+            assert!(execute(&canon, &hist, &intent, None, &[]).is_err());
+            let intent_dot = Intent {
+                action: GitAction::WorktreeAdd,
+                parameter: "evil_link/.|feat/escape2".into(),
+                commit: None,
+            };
+            assert!(execute(&canon, &hist, &intent_dot, None, &[]).is_err());
+            assert!(!outside.join(".git").exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        res
     }
 }

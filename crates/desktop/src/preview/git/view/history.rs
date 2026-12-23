@@ -113,6 +113,8 @@ fn append_commit_meta_cols(
                 div()
                     .flex_shrink_0()
                     .w(cols.date_w)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_features(shell::tabular_figures())
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(date_str),
@@ -123,11 +125,12 @@ fn append_commit_meta_cols(
             .child(div().w(px(7.)).flex_shrink_0())
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .w(cols.sha_w)
                     .flex_shrink_0()
                     .text_right()
                     .font_family(cx.theme().mono_font_family.clone())
+                    .font_features(shell::tabular_figures())
                     .text_color(cx.theme().muted_foreground)
                     .child(c.oid.short().to_owned()),
             );
@@ -167,13 +170,21 @@ impl WorkspacePreview {
             return uniform_list(
                 "full-search-commits",
                 count,
-                cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
+                cx.processor(move |v, range: std::ops::Range<usize>, w, cx| {
                     let Some(p) = &v.git else { return vec![] };
                     let Some(fs) = &p.full_search else {
                         return vec![];
                     };
                     let is_dark = cx.theme().is_dark();
                     let sel_accent = shell::selection_accent(cx);
+                    let list_focused =
+                        p.layout.list_focus.is_focused(w) || v.focus.is_focused(w);
+                    let list_focus_cb = p.layout.list_focus.clone();
+                    let sel_bg = if list_focused {
+                        cx.theme().list_active
+                    } else {
+                        crate::themes::list_active_unfocused(cx)
+                    };
                     range
                         .filter_map(|row| {
                             let c = fs.commits.get(row)?;
@@ -220,25 +231,30 @@ impl WorkspacePreview {
                                 .gap(px(4.))
                                 .rounded(px(5.))
                                 .border_1()
-                                .text_size(px(12.))
+                                .text_size(crate::themes::type_scale(cx).compact)
                                 .cursor_pointer()
                                 .when(selected, |e| {
-                                    e.bg(cx.theme().list_active)
-                                        .border_color(sel_accent.opacity(if is_dark {
-                                            0.40
-                                        } else {
-                                            0.32
-                                        }))
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(5.))
-                                                .bottom(px(5.))
-                                                .w(px(3.))
-                                                .rounded_r(px(2.))
-                                                .bg(sel_accent),
-                                        )
+                                    e.bg(sel_bg)
+                                        .when(list_focused, |e| {
+                                            e.border_color(sel_accent.opacity(if is_dark {
+                                                0.40
+                                            } else {
+                                                0.32
+                                            }))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top(px(5.))
+                                                    .bottom(px(5.))
+                                                    .w(px(3.))
+                                                    .rounded_r(px(2.))
+                                                    .bg(sel_accent),
+                                            )
+                                        })
+                                        .when(!list_focused, |e| {
+                                            e.border_color(transparent_black())
+                                        })
                                 })
                                 .when(!selected, |e| {
                                     e.border_color(transparent_black())
@@ -268,7 +284,7 @@ impl WorkspacePreview {
                                             .h(px(18.))
                                             .line_height(px(18.))
                                             .bg(cx.theme().muted)
-                                            .text_size(px(10.))
+                                            .text_size(crate::themes::type_scale(cx).micro)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!("+{extra}")),
                                     );
@@ -288,8 +304,12 @@ impl WorkspacePreview {
                             Some(
                                 append_commit_meta_cols(line, c, cols, rel_time, is_dark, cx)
                                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.select_full_search_commit(row, w, cx);
+                                    .on_click(cx.listener({
+                                        let list_focus_row = list_focus_cb.clone();
+                                        move |v, _, w, cx| {
+                                            w.focus(&list_focus_row, cx);
+                                            v.select_full_search_commit(row, w, cx);
+                                        }
                                     }))
                                     .context_menu(move |menu, _, cx| {
                                         super::commands::object_menu(
@@ -762,7 +782,14 @@ impl WorkspacePreview {
                                         );
                                         move |w, cx| Tooltip::new(status_tip.clone()).build(w, cx)
                                     })
-                                    .on_click(cx.listener(move |v, _, w, cx| v.git_patch(i, w, cx)))
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        if let Some(fh) =
+                                            v.git.as_ref().map(|p| p.layout.detail_focus.clone())
+                                        {
+                                            w.focus(&fh, cx);
+                                        }
+                                        v.git_patch(i, w, cx);
+                                    }))
                                     .context_menu(move |mut menu, w, cx| {
                                         let _ = &rel_copy;
                                         let hp = hist_path.clone();

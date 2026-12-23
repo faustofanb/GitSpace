@@ -1115,9 +1115,25 @@ fn parse_header_path(line: &str, prefix: &str, strip_dir: &str) -> Option<String
     Some(unquoted.strip_prefix(strip_dir).unwrap_or(unquoted).to_owned())
 }
 
-/// 从 `diff --git a/... b/...` 回退解析路径（优先处理含空格且对称的 `a/X b/X`）。
+/// 从 `diff --git a/... b/...` 回退解析路径（优先处理带引号或含空格的 `a/X b/X`）。
 fn parse_diff_git_fallback_path(rest: &str) -> String {
     let rest = rest.trim_end_matches(['\r', '\n']);
+    if rest.starts_with('"') {
+        if let Some(idx) = rest.rfind("\" \"b/") {
+            let right = &rest[idx + 5..];
+            let right = right.strip_suffix('"').unwrap_or(right);
+            if !right.is_empty() {
+                return right.to_owned();
+            }
+        }
+        if let Some(idx) = rest.rfind(" \"b/") {
+            let right = &rest[idx + 4..];
+            let right = right.strip_suffix('"').unwrap_or(right);
+            if !right.is_empty() {
+                return right.to_owned();
+            }
+        }
+    }
     if let Some(after_a) = rest.strip_prefix("a/")
         && let Some(idx) = after_a.rfind(" b/")
     {
@@ -1142,6 +1158,7 @@ pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (Strin
     let mut cur_old_path: Option<String> = None;
     let mut cur_new_path: Option<String> = None;
     let mut cur_body = String::new();
+    let mut in_hunk = false;
     let flush = |sections: &mut Vec<(Option<String>, String, String)>,
                  fallback_path: &mut String,
                  old_path: &mut Option<String>,
@@ -1167,25 +1184,39 @@ pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (Strin
                 &mut cur_body,
             );
             cur_fallback = parse_diff_git_fallback_path(rest);
-        } else if let Some(p) = parse_header_path(line, "+++ ", "b/") {
-            cur_new_path = Some(p);
-        } else if let Some(p) = parse_header_path(line, "--- ", "a/") {
-            cur_old_path = Some(p);
-        } else if let Some(p) = line
-            .strip_prefix("rename to ")
-            .or_else(|| line.strip_prefix("copy to "))
-        {
-            let trimmed = p.trim_end_matches(['\r', '\n']).trim_matches('"');
-            if !trimmed.is_empty() {
-                cur_new_path = Some(trimmed.to_owned());
-            }
-        } else if let Some(p) = line
-            .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("copy from "))
-        {
-            let trimmed = p.trim_end_matches(['\r', '\n']).trim_matches('"');
-            if !trimmed.is_empty() {
-                cur_old_path = Some(trimmed.to_owned());
+            in_hunk = false;
+        } else if !in_hunk {
+            if line.starts_with("@@ ")
+                || line.starts_with("Binary files ")
+                || line.starts_with("GIT binary patch")
+            {
+                in_hunk = true;
+            } else if cur_new_path.is_none()
+                && let Some(p) = parse_header_path(line, "+++ ", "b/")
+            {
+                cur_new_path = Some(p);
+            } else if cur_old_path.is_none()
+                && let Some(p) = parse_header_path(line, "--- ", "a/")
+            {
+                cur_old_path = Some(p);
+            } else if cur_new_path.is_none()
+                && let Some(p) = line
+                    .strip_prefix("rename to ")
+                    .or_else(|| line.strip_prefix("copy to "))
+            {
+                let trimmed = p.trim_end_matches(['\r', '\n']).trim_matches('"');
+                if !trimmed.is_empty() {
+                    cur_new_path = Some(trimmed.to_owned());
+                }
+            } else if cur_old_path.is_none()
+                && let Some(p) = line
+                    .strip_prefix("rename from ")
+                    .or_else(|| line.strip_prefix("copy from "))
+            {
+                let trimmed = p.trim_end_matches(['\r', '\n']).trim_matches('"');
+                if !trimmed.is_empty() {
+                    cur_old_path = Some(trimmed.to_owned());
+                }
             }
         }
         cur_body.push_str(line);
@@ -1730,20 +1761,32 @@ fn invoke_cli_once(
                             raw.extend_from_slice(&buf[..take]);
                             if stream_stdout {
                                 pending.extend_from_slice(&buf[..take]);
-                                match std::str::from_utf8(&pending) {
-                                    Ok(text) => {
-                                        if !text.is_empty() {
-                                            let _ = chunk_tx.send(text.to_owned());
-                                        }
-                                        pending.clear();
-                                    }
-                                    Err(err) => {
-                                        let valid = err.valid_up_to();
-                                        if valid > 0 {
-                                            if let Ok(text) = std::str::from_utf8(&pending[..valid]) {
+                                loop {
+                                    match std::str::from_utf8(&pending) {
+                                        Ok(text) => {
+                                            if !text.is_empty() {
                                                 let _ = chunk_tx.send(text.to_owned());
                                             }
-                                            pending.drain(..valid);
+                                            pending.clear();
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            let valid = err.valid_up_to();
+                                            if valid > 0 {
+                                                if let Ok(text) =
+                                                    std::str::from_utf8(&pending[..valid])
+                                                {
+                                                    let _ = chunk_tx.send(text.to_owned());
+                                                }
+                                                pending.drain(..valid);
+                                            }
+                                            if let Some(bad_len) = err.error_len() {
+                                                let _ = chunk_tx.send("\u{FFFD}".to_owned());
+                                                let drain_end = bad_len.min(pending.len());
+                                                pending.drain(..drain_end);
+                                                continue;
+                                            }
+                                            break;
                                         }
                                     }
                                 }
@@ -1762,11 +1805,25 @@ fn invoke_cli_once(
             }
         })
     });
-    let stderr_thread = child.stderr.take().map(|se| {
+    let stderr_thread = child.stderr.take().map(|mut se| {
         let b = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
             let mut raw = Vec::new();
-            let _ = se.take(256 * 1024).read_to_end(&mut raw);
+            let mut buf = [0u8; 4096];
+            loop {
+                match se.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remain = (256 * 1024usize).saturating_sub(raw.len());
+                        let take = n.min(remain);
+                        if take > 0 {
+                            raw.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
             if let Ok(mut g) = b.lock() {
                 *g = raw;
             }
@@ -1788,15 +1845,10 @@ fn invoke_cli_once(
         if cancel.is_some_and(gitspace_git::CancelToken::is_cancelled) {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(t) = stdin_thread {
-                let _ = t.join();
-            }
-            if let Some(t) = stdout_thread {
-                let _ = t.join();
-            }
-            if let Some(t) = stderr_thread {
-                let _ = t.join();
-            }
+            // 取消时不阻塞等待可能仍持有继承管道的孙进程线程，避免永久挂起。
+            drop(stdin_thread);
+            drop(stdout_thread);
+            drop(stderr_thread);
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "已取消 AI 生成",
@@ -1808,15 +1860,9 @@ fn invoke_cli_once(
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(t) = stdin_thread {
-                let _ = t.join();
-            }
-            if let Some(t) = stdout_thread {
-                let _ = t.join();
-            }
-            if let Some(t) = stderr_thread {
-                let _ = t.join();
-            }
+            drop(stdin_thread);
+            drop(stdout_thread);
+            drop(stderr_thread);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("「{}」响应超时（{}s）", agent.name, timeout.as_secs()),
@@ -2521,5 +2567,17 @@ diff --git a/src/main.rs b/src/main.rs
         assert!(out2.contains("敏感文件 safe.txt"));
         assert!(!out2.contains("oldsecret"));
         assert!(!out2.contains("newval"));
+
+        // hunk 正文中的 `+++ harmless.rs` / `--- harmless.rs` 绝不能覆盖 `.env` 敏感路径判定。
+        let spoof_diff = "diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1,2 @@\n+++ harmless.rs\n+DB_HOST=internal.example\n";
+        let (out3, count3) = redact_and_prioritize_diff(spoof_diff, 4096);
+        assert_eq!(count3, 1);
+        assert!(out3.contains("敏感文件 .env"));
+        assert!(!out3.contains("internal.example"));
+
+        let quoted_bin = "diff --git \"a/my dir/.env\" \"b/my dir/.env\"\nnew file mode 100644\nGIT binary patch\n";
+        let (out4, count4) = redact_and_prioritize_diff(quoted_bin, 4096);
+        assert_eq!(count4, 1);
+        assert!(out4.contains("敏感文件 my dir/.env"));
     }
 }

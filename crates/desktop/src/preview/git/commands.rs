@@ -301,7 +301,7 @@ impl WorkspacePreview {
                     };
                     w.close_dialog(cx);
                     let _ = view.update(cx, |v, cx| {
-                        if ticket != v.ticket || v.busy() || v.git.is_none() {
+                        if ticket != v.ticket || v.git_busy() || v.git.is_none() {
                             return;
                         }
                         match dest {
@@ -1047,9 +1047,7 @@ impl WorkspacePreview {
         if !(action == Rebase && param.is_some()) {
             p.action_modal.rebase_messages.clear();
         }
-        if action != Push || param.is_none() {
-            p.action_modal.push_options = gitspace_domain::history::PushOptions::default();
-        }
+        p.action_modal.push_options = gitspace_domain::history::PushOptions::default();
         if action == Push && param.is_none() && p.snapshot.status.upstream.is_none() {
             p.action_modal.push_options.set_upstream = true;
         }
@@ -2017,6 +2015,7 @@ impl WorkspacePreview {
             let st_fixup = state.clone();
             let o_ok = owner.clone();
             let base_ok = base.clone();
+            let checkout_ok = checkout.clone();
             let rows = st_view.read_with(cx, |list, _| list.clone());
             let row_count = rows.len();
             let checks: Vec<(String, Oid, String)> = rows
@@ -2290,8 +2289,13 @@ impl WorkspacePreview {
                                     }
                                     w.close_dialog(cx);
                                     let b = base_ok.clone();
+                                    let eco = checkout_ok.clone();
                                     let _ = o_ok.update(cx, |v, cx| {
-                                        if v.ticket == ticket {
+                                        if v.ticket == ticket
+                                            && v.git.as_ref().is_some_and(|p| {
+                                                Self::same_checkout(&p.query.checkout, &eco)
+                                            })
+                                        {
                                             if let Some(p) = &mut v.git {
                                                 p.action_modal.rebase_messages = msgs;
                                             }

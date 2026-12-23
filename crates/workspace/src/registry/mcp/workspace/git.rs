@@ -246,6 +246,14 @@ impl WorkspaceMcpHandler<'_> {
                 .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
             let primary_root = ws_root.join(&primary.relative_path);
 
+            if self
+                .db
+                .manual(entry.key)
+                .map_err(|e| format!("检查人工验收保护状态失败 · {e}"))?
+            {
+                return Err("本区处于人工验收保护期，已阻止通过 MCP 创建工作树".into());
+            }
+
             // 若需求已立项且核准为研发交付，统一走受管 Layout + Journal；被拦截的受管状态禁止回退为观测树。
             match self.lookup_managed_dev_target(&entry, req_id, &repo_rel) {
                 ManagedTargetLookup::ManagedDev(page, proj, item) => {
@@ -267,13 +275,6 @@ impl WorkspaceMcpHandler<'_> {
             }
 
             let (policy, effective) = self.load_effective_policy(&entry, &repo_rel)?;
-            if self
-                .db
-                .manual(entry.key)
-                .map_err(|e| format!("检查人工验收保护状态失败 · {e}"))?
-            {
-                return Err("本区处于人工验收保护期，已阻止通过 MCP 创建工作树".into());
-            }
             let mount_eff = policy.resolve(&repo_rel, &Evidence::default(), None, &[Operation::Mount])?;
             if !mount_eff.allowed.contains(&Operation::Mount) || mount_eff.conflicted() {
                 return Err("当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into());
@@ -477,6 +478,13 @@ impl WorkspaceMcpHandler<'_> {
         base_branch_arg: Option<&str>,
         slug_arg: Option<&str>,
     ) -> Result<Value, String> {
+        if self
+            .db
+            .manual(entry.key)
+            .map_err(|e| format!("检查人工验收保护状态失败 · {e}"))?
+        {
+            return Err("本区处于人工验收保护期，已阻止通过 MCP 创建工作树".into());
+        }
         let scoped = self.db.scoped(entry.clone());
         let catalog = scoped
             .load()
@@ -497,8 +505,12 @@ impl WorkspaceMcpHandler<'_> {
                 .round
                 .ok_or_else(|| "受管需求缺少轮次字段".to_owned())?;
             let (policy, _) = self.load_effective_policy(entry, repo_rel)?;
-            let proposed =
-                policy.resolve(repo_rel, &Evidence::default(), Some(&item.overrides), &[])?;
+            let proposed = policy.resolve(
+                repo_rel,
+                &Evidence::default(),
+                Some(&item.overrides),
+                &[Operation::Mount],
+            )?;
             (
                 Task {
                     key: page.document.key.clone(),
@@ -511,6 +523,9 @@ impl WorkspaceMcpHandler<'_> {
         };
         if proposed.conflicted() {
             return Err("策略配置存在冲突，请先在桌面端核对配置".into());
+        }
+        if !proposed.allowed.contains(&Operation::Mount) {
+            return Err("当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into());
         }
         let chosen_slug = slug_arg
             .map(str::trim)

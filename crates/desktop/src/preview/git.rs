@@ -1777,12 +1777,6 @@ pub(super) enum Response {
         op_external: bool,
         three_way: Box<gitspace_workspace::ConflictThreeWay>,
     },
-    /// 异步读取暂存文件目标行上下文后写入 AI 风险批注。
-    RiskFindingNoteReady {
-        checkout: CheckoutIdentity,
-        finding: gitspace_workspace::DiffRiskFinding,
-        context: Option<(String, Option<String>, Option<String>)>,
-    },
 }
 
 impl Response {
@@ -2806,6 +2800,18 @@ impl WorkspacePreview {
                 self.publish_git_projection(&snap_for_bus);
                 self.persist_ui_state(cx);
                 self.set_active_view(PrimaryView::Git, cx);
+                let pending_mode = if self
+                    .pending_initial_mode
+                    .as_ref()
+                    .is_some_and(|(co, _)| Self::same_checkout(co, &query.checkout))
+                {
+                    self.pending_initial_mode.take().map(|(_, m)| m)
+                } else {
+                    None
+                };
+                if let Some(mode) = pending_mode {
+                    self.switch_git_mode(mode, w, cx);
+                }
                 cx.notify();
                 self.open_git_with_silence(restored_query.for_refresh(), true, w, cx);
                 return;
@@ -3055,6 +3061,18 @@ impl WorkspacePreview {
         {
             if Self::same_checkout(&p.query.checkout, &query.checkout) {
                 self.set_active_view(PrimaryView::Git, cx);
+                let pending_mode = if self
+                    .pending_initial_mode
+                    .as_ref()
+                    .is_some_and(|(co, _)| Self::same_checkout(co, &query.checkout))
+                {
+                    self.pending_initial_mode.take().map(|(_, m)| m)
+                } else {
+                    None
+                };
+                if let Some(mode) = pending_mode {
+                    self.switch_git_mode(mode, w, cx);
+                }
                 if let Some(bg_id) = self.pending_bg_run.take() {
                     let focus = self
                         .bg_run_by_id(bg_id)
@@ -4284,13 +4302,6 @@ impl WorkspacePreview {
             } => {
                 self.show_conflict_editor_dialog(checkout, path, op_external, *three_way, w, cx);
             }
-            Response::RiskFindingNoteReady {
-                checkout,
-                finding,
-                context,
-            } => {
-                self.insert_annotation_from_risk_finding(checkout, finding, context, w, cx);
-            }
         }
     }
 
@@ -5236,11 +5247,18 @@ impl WorkspacePreview {
             return;
         }
         let list_focus = p.layout.list_focus.clone();
+        let is_full_search = p.mode == GitMode::History && p.full_search.is_some();
         let (current, len) = match p.mode {
-            GitMode::History => (
-                p.visible.iter().position(|i| Some(*i) == p.detail.commit),
-                p.visible.len(),
-            ),
+            GitMode::History => {
+                if let Some(fs) = &p.full_search {
+                    (fs.selected, fs.commits.len())
+                } else {
+                    (
+                        p.visible.iter().position(|i| Some(*i) == p.detail.commit),
+                        p.visible.len(),
+                    )
+                }
+            }
             GitMode::Changes => (p.detail.row, p.detail.files.len()),
             GitMode::Files => (
                 p.repo_files
@@ -5262,7 +5280,13 @@ impl WorkspacePreview {
             w.focus(&list_focus, cx);
         }
         match p.mode {
-            GitMode::History => self.git_detail(Some(p.visible[next]), 0, w, cx),
+            GitMode::History => {
+                if is_full_search {
+                    self.select_full_search_commit(next, w, cx);
+                } else {
+                    self.git_detail(Some(p.visible[next]), 0, w, cx);
+                }
+            }
             GitMode::Changes => self.git_patch(next, w, cx),
             GitMode::Files => {
                 if let Some(path) = p.repo_files.filtered.get(next).cloned() {
@@ -5455,11 +5479,27 @@ impl WorkspacePreview {
             p.action_modal.kind = GitAction::Push;
             p.action_modal.parameter = cx.new(|cx| InputState::new(w, cx).default_value(remote));
         }
-        self.preview_action(w, cx);
+        self.preview_action_inner(true, w, cx);
     }
 
-    /// 只传送已选对象和参数。预览核验后不隐式执行任何动作。
+    /// 只传送已选对象和参数。外部触发时重置推送强推选项，避免 Esc 关闭后泄漏。
     fn preview_action(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.preview_action_inner(false, w, cx);
+    }
+
+    /// 内部预检入口；`preserve_push_opts` 仅在推送弹窗内切换选项重算时为 `true`。
+    fn preview_action_inner(
+        &mut self,
+        preserve_push_opts: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !preserve_push_opts
+            && let Some(p) = &mut self.git
+            && p.action_modal.kind == GitAction::Push
+        {
+            p.action_modal.push_options.force_with_lease = false;
+        }
         let Some(p) = &self.git else { return };
         let h = p.snapshot.clone();
         let q = p.query.clone();
@@ -7804,7 +7844,10 @@ impl WorkspacePreview {
                                 .git
                                 .as_ref()
                                 .is_some_and(|p| p.snapshot.checkout.git_dir == job_key);
-                            if is_active && v.active_view == PrimaryView::Git {
+                            if is_active
+                                && v.active_view == PrimaryView::Git
+                                && !w.has_active_dialog(cx)
+                            {
                                 v.open_risk_report_dialog(report, w, cx);
                             }
                             cx.notify();
@@ -7841,6 +7884,7 @@ impl WorkspacePreview {
         };
         let expected_ws_key = self.workspace_key();
         let owner = cx.weak_entity();
+        let added_indices = cx.new(|_| BTreeSet::<usize>::new());
         let title = format!(
             "提交前 AI 风险自检 · {}（{} 个暂存文件 · {} 项提示）",
             report.agent_name,
@@ -7959,12 +8003,20 @@ impl WorkspacePreview {
                                                 });
                                             }),
                                     )
-                                    .child(
+                                    .child({
+                                        let is_added = added_indices.read(cx).contains(&idx);
+                                        let added_cb = added_indices.clone();
                                         Button::new(SharedString::from(format!("rk-note-{idx}")))
                                             .xsmall()
                                             .primary()
-                                            .label("转为批注")
+                                            .disabled(is_added)
+                                            .label(if is_added { "已转批注" } else { "转为批注" })
                                             .on_click(move |_, w, cx| {
+                                                added_cb.update(cx, |set, cx| {
+                                                    set.insert(idx);
+                                                    cx.notify();
+                                                });
+                                                w.refresh();
                                                 let f = f_note.clone();
                                                 let eco = co_note.clone();
                                                 let _ = o_note.update(cx, |v, cx| {
@@ -7979,8 +8031,8 @@ impl WorkspacePreview {
                                                         v.add_annotation_from_risk_finding(&f, w, cx);
                                                     }
                                                 });
-                                            }),
-                                    ),
+                                            })
+                                    }),
                             ),
                     );
                 }
@@ -8064,28 +8116,32 @@ impl WorkspacePreview {
             self.insert_annotation_from_risk_finding(co, finding.clone(), in_mem_ctx, w, cx);
             return;
         }
+        let Ok(db) = self.workspace_db() else {
+            self.insert_annotation_from_risk_finding(co, finding.clone(), None, w, cx);
+            return;
+        };
+        let expected_ws_key = self.workspace_key();
         let catalog = self.session.catalog.clone();
+        let co_bg = co.clone();
         let finding_bg = finding.clone();
         let file_bg = finding.file.clone();
-        self.run_read(
-            Lane::GitLocate,
-            "读取暂存行上下文",
-            None,
-            w,
-            cx,
-            move |db, _| {
-                let ctx = LocalWorkspace::new(db, catalog)
-                    .read_staged_line_context(&co, &file_bg, line_no)
-                    .ok()
-                    .flatten();
-                Ok(Response::RiskFindingNoteReady {
-                    checkout: co,
-                    finding: finding_bg,
-                    context: ctx,
-                }
-                .outcome())
-            },
-        );
+        let task = cx.background_spawn(async move {
+            LocalWorkspace::new(db, catalog)
+                .read_staged_line_context(&co_bg, &file_bg, line_no)
+                .ok()
+                .flatten()
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let ctx = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() == expected_ws_key {
+                        v.insert_annotation_from_risk_finding(co, finding_bg, ctx, w, cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// 写入带有真实暂存锚点上下文的 AI 风险批注（受管工作树同步至 `review-notes.md`）。
@@ -8179,30 +8235,71 @@ impl WorkspacePreview {
             self.persist_git_annotations(&items);
         }
         if let Some((target_co, target_ch)) = sync {
+            let Ok(db) = self.workspace_db() else {
+                self.receipt = Some(format!("已将「{}」转为本地行级批注", finding.title));
+                cx.notify();
+                return;
+            };
+            let expected_ws_key = self.workspace_key();
             let catalog = self.session.catalog.clone();
             let co_bg = target_co.clone();
-            self.run_repo_write(&target_co, "同步 AI 自检批注", w, cx, move |db| {
+            let task = cx.background_spawn(async move {
                 let ws = LocalWorkspace::new(db, catalog);
-                match ws.sync_checkout_review_note(&co_bg, &target_ch, false, line_no, body) {
-                    Ok(Some((req_id, note_id))) => Ok(Response::AnnotationSynced {
-                        checkout: co_bg,
-                        local_id: new_local_id,
-                        req_id,
-                        note_id,
-                    }
-                    .outcome()),
-                    Ok(None) => Ok(Response::AnnotationSyncNotice {
-                        checkout: co_bg,
-                        message: "已将自检项转为本地代码批注".into(),
-                    }
-                    .outcome()),
-                    Err(err) => Ok(Response::AnnotationSyncNotice {
-                        checkout: co_bg,
-                        message: format!("本地批注已保存；需求审阅文档未同步：{err}"),
-                    }
-                    .outcome()),
-                }
+                ws.sync_checkout_review_note(&co_bg, &target_ch, false, line_no, body)
             });
+            cx.spawn_in(w, async move |owner, cx| {
+                let outcome = task.await;
+                let _ = cx.update(|_, cx| {
+                    let _ = owner.update(cx, |v, cx| {
+                        if v.workspace_key() != expected_ws_key {
+                            return;
+                        }
+                        match outcome {
+                            Ok(Some((req_id, note_id))) => {
+                                let next_items = if let Some(p) = &mut v.git
+                                    && Self::same_checkout(&p.query.checkout, &target_co)
+                                {
+                                    if let Some(slot) = p
+                                        .annotations
+                                        .items
+                                        .iter_mut()
+                                        .find(|n| n.id == new_local_id)
+                                    {
+                                        slot.linked_req_id = Some(req_id.clone());
+                                        slot.linked_note_id = Some(note_id);
+                                    }
+                                    Some(p.annotations.items.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(items) = next_items {
+                                    v.persist_git_annotations(&items);
+                                    v.receipt =
+                                        Some(format!("批注已同步至需求 {req_id} · review-notes.md"));
+                                }
+                            }
+                            Ok(None) => {
+                                if v.git.as_ref().is_some_and(|p| {
+                                    Self::same_checkout(&p.query.checkout, &target_co)
+                                }) {
+                                    v.receipt = Some("已将自检项转为本地代码批注".into());
+                                }
+                            }
+                            Err(err) => {
+                                if v.git.as_ref().is_some_and(|p| {
+                                    Self::same_checkout(&p.query.checkout, &target_co)
+                                }) {
+                                    v.receipt = Some(format!(
+                                        "本地批注已保存；需求审阅文档未同步：{err}"
+                                    ));
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
         } else {
             self.receipt = Some(format!("已将「{}」转为行级批注", finding.title));
         }

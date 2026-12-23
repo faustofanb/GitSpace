@@ -52,6 +52,21 @@ pub fn unmerged(root: &Path, path: &Path) -> io::Result<[Option<Blob>; 3]> {
     unmerged_cancellable(root, path, None)
 }
 
+/// 检查指定相对路径在当前实时索引中是否处于未合并冲突状态（无需依赖旧快照）。
+pub fn is_unmerged_path(root: &Path, path: &Path) -> io::Result<bool> {
+    if !work_path(path) {
+        return Err(io::Error::other("文件路径越界或非法"));
+    }
+    let bytes = run_cancellable(
+        root,
+        &["ls-files", "--unmerged", "-z", "--"],
+        &[path],
+        false,
+        None,
+    )?;
+    Ok(!bytes.is_empty())
+}
+
 /// 可协作取消的未合并索引三阶段读取。
 pub fn unmerged_cancellable(
     root: &Path,

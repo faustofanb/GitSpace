@@ -1508,8 +1508,8 @@ impl LocalWorkspace {
         Ok((primary_name, active_policy))
     }
 
-    /// 冲突写入共用安全守卫：活动区、人工验收保护、`git.actions` 策略与外部操作归属校验。
-    fn check_conflict_write_guard(&self, co: &CheckoutIdentity) -> io::Result<()> {
+    /// 冲突写入锁前安全守卫：活动区、人工验收保护与 `git.actions` 策略校验。
+    fn check_conflict_write_policy(&self, co: &CheckoutIdentity) -> io::Result<()> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
@@ -1522,6 +1522,11 @@ impl LocalWorkspace {
         active_policy
             .allows_git_action(&primary_name, Stage)
             .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    /// 冲突写入锁内归属守卫：必须在持有 `repo_lock` 后核对外部进行中操作归属。
+    fn check_conflict_op_ownership(&self, co: &CheckoutIdentity) -> io::Result<()> {
         if let Some(op) = gitspace_git::history::active_operation(&co.git_dir)?
             && !self.is_op_owned_by_gitspace(co, &op)
         {
@@ -2054,9 +2059,10 @@ impl LocalWorkspace {
         if content.len() > 2 * 1024 * 1024 {
             return Err(io::Error::other("内容超过 2 MiB 上限"));
         }
-        self.check_conflict_write_guard(co)?;
+        self.check_conflict_write_policy(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
+        self.check_conflict_op_ownership(co)?;
         let stages = review::unmerged(&root, rel_path)?;
         if !stages.iter().any(Option::is_some) {
             return Err(io::Error::other("目标文件当前不是未合并冲突条目"));
@@ -2163,9 +2169,10 @@ impl LocalWorkspace {
         if !gitspace_domain::history::work_path(rel_path) {
             return Err(io::Error::other("冲突文件路径越界"));
         }
-        self.check_conflict_write_guard(co)?;
+        self.check_conflict_write_policy(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
+        self.check_conflict_op_ownership(co)?;
         actions::resolve_conflict(&root, rel_path, "delete")
     }
 
@@ -2179,9 +2186,10 @@ impl LocalWorkspace {
         if !gitspace_domain::history::work_path(rel_path) {
             return Err(io::Error::other("冲突文件路径越界"));
         }
-        self.check_conflict_write_guard(co)?;
+        self.check_conflict_write_policy(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
+        self.check_conflict_op_ownership(co)?;
         actions::resolve_conflict(&root, rel_path, side)
     }
 
@@ -2631,7 +2639,15 @@ impl LocalWorkspace {
         if !gitspace_domain::policy::branch_name(branch) {
             return Err(io::Error::other("新分支名称无效"));
         }
-        if !gitspace_domain::history::work_path(target_rel) {
+        let raw_rel = target_rel.to_string_lossy();
+        if raw_rel.ends_with('/')
+            || raw_rel.ends_with("/.")
+            || !gitspace_domain::history::work_path(target_rel)
+        {
+            return Err(io::Error::other("工作树目标相对路径无效或越界"));
+        }
+        let target_clean: PathBuf = target_rel.components().collect();
+        if !gitspace_domain::history::work_path(&target_clean) {
             return Err(io::Error::other("工作树目标相对路径无效或越界"));
         }
         if self.registry.manual(co.repo.workspace)? {
@@ -2650,8 +2666,24 @@ impl LocalWorkspace {
             .allows_git_action(&primary_name, WorktreeAdd)
             .map_err(|e| io::Error::other(format!("策略不允许创建工作树：{e}")))?;
         let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前仓库存在进行中的任务步骤，请先核对后再迁移变更",
+            ));
+        }
         let ws_root = entry.root.path.clone();
-        let target_abs = ws_root.join(target_rel);
+        let target_abs = ws_root.join(&target_clean);
         let parent = target_abs
             .parent()
             .ok_or_else(|| io::Error::other("无法定位工作树父目录"))?;
@@ -2715,8 +2747,13 @@ impl LocalWorkspace {
         if !parent_canon.starts_with(&ws_canon) {
             return Err(io::Error::other("目标工作树路径超出当前工作区根目录"));
         }
-        let stash_msg = format!("gitspace-migrate:{branch}");
-        let stash_oid = actions::stash_push_with_oid(&root, &stash_msg, true, false)?
+        let raw_stash_msg = format!("gitspace-migrate:{branch}");
+        let mut msg_end = raw_stash_msg.len().min(200);
+        while !raw_stash_msg.is_char_boundary(msg_end) {
+            msg_end -= 1;
+        }
+        let stash_msg = &raw_stash_msg[..msg_end];
+        let stash_oid = actions::stash_push_with_oid(&root, stash_msg, true, false)?
             .ok_or_else(|| io::Error::other("未生成待迁移的储藏快照，请刷新后重试"))?;
         if let Err(err) = actions::worktree_add_abs(&root, branch, &target_abs) {
             let _ = actions::stash_pop_by_oid(&root, &stash_oid);
@@ -2725,7 +2762,7 @@ impl LocalWorkspace {
         let wt_git_dir = actions::resolve_git_dir(&target_abs)?;
         let new_co = CheckoutIdentity {
             repo: co.repo.clone(),
-            relative_path: target_rel.to_path_buf(),
+            relative_path: target_clean.clone(),
             git_dir: wt_git_dir,
         };
         let (popped_cleanly, message) = match actions::stash_pop_by_oid(&target_abs, &stash_oid) {
@@ -2733,14 +2770,14 @@ impl LocalWorkspace {
                 true,
                 format!(
                     "已将未提交变更迁移至新工作树 {}（分支 {branch}）",
-                    target_rel.display()
+                    target_clean.display()
                 ),
             ),
             Err(e) => (
                 false,
                 format!(
                     "已创建新工作树 {}（分支 {branch}），但恢复储藏 {} 时有冲突或异常（储藏已保留）：{e}",
-                    target_rel.display(),
+                    target_clean.display(),
                     stash_oid.short()
                 ),
             ),

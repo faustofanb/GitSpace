@@ -84,7 +84,7 @@ fn render_changes_file_row(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .text_color(cx.theme().muted_foreground)
                     .truncate()
                     .child(parent),
@@ -124,7 +124,7 @@ fn render_changes_file_row(
                 .text_center()
                 .line_height(px(16.))
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(10.))
+                .text_size(crate::themes::type_scale(cx).micro)
                 .font_weight(FontWeight::BOLD)
                 .child(f.code.to_string()),
         )
@@ -174,6 +174,8 @@ fn render_changes_file_row(
                 if let Some(p) = &mut v.git {
                     p.changes.selected.clear();
                     p.changes.anchor = Some(i);
+                    let fh = p.layout.list_focus.clone();
+                    w.focus(&fh, cx);
                 }
                 v.git_patch(i, w, cx);
             }
@@ -763,7 +765,7 @@ impl WorkspacePreview {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .line_height(px(15.))
                                     .whitespace_normal()
                                     .text_color(t.foreground.opacity(0.88))
@@ -1076,7 +1078,7 @@ impl WorkspacePreview {
                                         .pl(px(indent))
                                         .pr_1p5()
                                         .gap_1()
-                                        .text_size(px(12.))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
                                             shell::icon(if *folded {
@@ -1576,7 +1578,7 @@ impl WorkspacePreview {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(cx.theme().foreground.opacity(0.88))
                         .child(single_line),
                 )

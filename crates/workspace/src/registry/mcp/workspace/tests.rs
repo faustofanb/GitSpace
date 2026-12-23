@@ -1478,6 +1478,53 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
     let page_b = adopt_req("REQ-20261222-302")?;
     let page_c = adopt_req("REQ-20261222-303")?;
 
+    // 受管需求分支同样必须遵守 manual() 人工验收保护与 Operation::Mount 策略拦截。
+    db.protect_acceptance(ws_key, false)?;
+    let managed_manual_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-303","repo":"api","slug":"blocked_manual"}}}),
+        ],
+    )?;
+    assert_eq!(managed_manual_replies[1]["result"]["isError"], true);
+    db.protect_acceptance(ws_key, true)?;
+
+    let saved_policy = fs::read_to_string(db.policy_path(ws_key)).ok();
+    let mut no_mount_pol = Policy::default();
+    no_mount_pol.workspace.insert(
+        "permissions".into(),
+        Override::Set(vec!["git_write".into()]),
+    );
+    fs::write(db.policy_path(ws_key), LocalRegistry::format_policy(&no_mount_pol))?;
+    let cat_nomount = db.load()?;
+    let lw_nomount = LocalWorkspace::new(db.clone(), cat_nomount.clone());
+    let prev_nomount =
+        gitspace_application::policy::preview_policy(&db, &lw_nomount, &cat_nomount, Source::Draft)?;
+    gitspace_application::policy::confirm_policy(&db, &lw_nomount, prev_nomount)?;
+    let managed_pol_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-303","repo":"api","slug":"blocked_mount"}}}),
+        ],
+    )?;
+    assert_eq!(managed_pol_replies[1]["result"]["isError"], true);
+    assert!(
+        managed_pol_replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mount")
+    );
+    // 恢复默认权限策略以继续后续受管工作树创建断言。
+    let restore_pol = saved_policy.unwrap_or_else(|| LocalRegistry::format_policy(&Policy::default()));
+    fs::write(db.policy_path(ws_key), restore_pol)?;
+    let cat_restore = db.load()?;
+    let lw_restore = LocalWorkspace::new(db.clone(), cat_restore.clone());
+    let prev_restore =
+        gitspace_application::policy::preview_policy(&db, &lw_restore, &cat_restore, Source::Draft)?;
+    gitspace_application::policy::confirm_policy(&db, &lw_restore, prev_restore)?;
+
     let claim_plan = gitspace_application::trees::preview_claim_worktree(
         &port,
         page_b.clone(),

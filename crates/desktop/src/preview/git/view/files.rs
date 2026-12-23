@@ -132,6 +132,11 @@ impl WorkspacePreview {
                                             Tooltip::new(display.clone()).build(w, cx)
                                         })
                                         .on_click(cx.listener(move |v, _, w, cx| {
+                                            if let Some(fh) =
+                                                v.git.as_ref().map(|p| p.layout.list_focus.clone())
+                                            {
+                                                w.focus(&fh, cx);
+                                            }
                                             v.load_repo_file_preview(path.clone(), w, cx);
                                         }))
                                         .context_menu(move |menu, w, cx| {
