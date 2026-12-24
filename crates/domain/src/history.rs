@@ -471,7 +471,9 @@ impl Status {
         let has_staged = self
             .operation_detail
             .as_ref()
-            .map_or(has_index_change, |d| d.has_staged_changes || has_index_change);
+            .map_or(has_index_change, |d| {
+                d.has_staged_changes || has_index_change
+            });
         if !has_staged {
             GitOperationPhase::EmptyResult
         } else {

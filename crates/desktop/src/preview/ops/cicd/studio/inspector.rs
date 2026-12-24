@@ -233,7 +233,7 @@ fn format_json_assertions(items: &[cicd_v2::JsonAssertion]) -> String {
         .join("\n")
 }
 
-/// 解析 HTTP 提取规则行：`output_key=json.path` 或 `output_key=secret:json.path`。
+/// 解析 HTTP 提取行，非敏感输出可追加环境缺省值。重复环境和无效输入由行数检查阻止保存。
 fn parse_extract_outputs(raw: &str) -> Vec<cicd_v2::HttpExtractOutput> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -251,10 +251,25 @@ fn parse_extract_outputs(raw: &str) -> Vec<cicd_v2::HttpExtractOutput> {
         } else {
             (false, val)
         };
-        if !json_path.is_empty() {
+        let mut fields = json_path.split(" | ");
+        let json_path = fields.next().unwrap_or_default().trim();
+        let mut fallback_by_env = std::collections::BTreeMap::new();
+        let valid = fields.all(|field| {
+            let Some((env, value)) = field.split_once('=') else {
+                return false;
+            };
+            !secret
+                && !env.trim().is_empty()
+                && !value.trim().is_empty()
+                && fallback_by_env
+                    .insert(env.trim().to_owned(), value.trim().to_owned())
+                    .is_none()
+        });
+        if valid && !json_path.is_empty() {
             out.push(cicd_v2::HttpExtractOutput {
                 output_key: key.to_owned(),
                 json_path: json_path.to_owned(),
+                fallback_by_env,
                 secret,
             });
         }
@@ -270,7 +285,11 @@ fn format_extract_outputs(items: &[cicd_v2::HttpExtractOutput]) -> String {
             if x.secret {
                 format!("{}=secret:{}", x.output_key, x.json_path)
             } else {
-                format!("{}={}", x.output_key, x.json_path)
+                let mut line = format!("{}={}", x.output_key, x.json_path);
+                for (env, value) in &x.fallback_by_env {
+                    line.push_str(&format!(" | {env}={value}"));
+                }
+                line
             }
         })
         .collect::<Vec<_>>()
@@ -3608,7 +3627,7 @@ impl WorkspacePreview {
                     ),
                 ));
                 f_vec.push((
-                    "提取输出（每行：key=json.path 或 key=secret:json.path）",
+                    "提取输出（key=json.path | 环境ID=缺省值，敏感项用 key=secret:json.path）",
                     mk_ml(
                         w,
                         cx,

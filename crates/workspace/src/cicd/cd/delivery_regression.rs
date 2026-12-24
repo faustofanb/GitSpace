@@ -115,6 +115,66 @@ eval "$cmd"
     Ok(())
 }
 
+/// 旧版公共上传入口与 v2 共用占位。遇到历史文件时，不得启动复制或交给守卫删除。
+#[test]
+fn existing_stage_never_becomes_owned_by_uploader() -> io::Result<()> {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = dir.path();
+    let ssh = root.join("transport");
+    let scp = root.join("upload");
+    fixture(&ssh, "for cmd do :; done\nexec /bin/sh -c \"$cmd\"")?;
+    fixture(&scp, &format!("touch '{}'", root.join("started").display()))?;
+    let tools = CdToolOverrides {
+        ssh_bin: Some(ssh),
+        scp_bin: Some(scp),
+        ..Default::default()
+    };
+    let server = ServerSshConfig {
+        user: "tester".into(),
+        host: "fixture.invalid".into(),
+        remote_upload_dir: root.display().to_string(),
+        ..Default::default()
+    };
+    let guard = RemoteStagingGuard::new(
+        server.clone(),
+        Default::default(),
+        tools.clone(),
+        Arc::default(),
+        false,
+    );
+    let source = root.join("source");
+    let old = root.join("gitspace-existing");
+    fs::write(&source, "new")?;
+    fs::write(&old, "existing")?;
+    let item = UploadItem {
+        idx: 0,
+        target_id: "test".into(),
+        repo_rel: ".".into(),
+        local_artifact: source,
+        remote_staged_path: old.display().to_string(),
+        upload_log_path: None,
+    };
+    let (ok, cancelled, paths) = upload_artifacts_parallel(
+        &[item],
+        1,
+        false,
+        &server,
+        &Default::default(),
+        &tools,
+        &Default::default(),
+        &guard,
+        &Arc::default(),
+        &|_, _| {},
+        &|_, _, _| {},
+        &|_| {},
+    );
+    guard.cleanup_now();
+    assert!(!ok && !cancelled && paths.is_empty());
+    assert!(!root.join("started").exists());
+    assert_eq!(fs::read_to_string(old)?, "existing");
+    Ok(())
+}
+
 /// 主流程与双重清理同时失败时必须保留所有证据，且历史同名文件不被复用。
 #[test]
 fn failed_move_releases_only_own_temporary_file() -> io::Result<()> {

@@ -893,6 +893,7 @@ pub fn build_wgt_9_steps(
                 extract_outputs: vec![HttpExtractOutput {
                     output_key: "token".into(),
                     json_path: "data.token".into(),
+                    fallback_by_env: Default::default(),
                     secret: true,
                 }],
                 wait_until_ready: Some(HttpWaitPolicy {
@@ -937,11 +938,13 @@ pub fn build_wgt_9_steps(
                     HttpExtractOutput {
                         output_key: "file_id".into(),
                         json_path: "data.id".into(),
+                        fallback_by_env: Default::default(),
                         secret: false,
                     },
                     HttpExtractOutput {
                         output_key: "file_url".into(),
                         json_path: "data.url".into(),
+                        fallback_by_env: Default::default(),
                         secret: false,
                     },
                 ],
@@ -967,6 +970,7 @@ pub fn build_wgt_9_steps(
                 extract_outputs: vec![HttpExtractOutput {
                     output_key: "notice_id".into(),
                     json_path: "data.id".into(),
+                    fallback_by_env: Default::default(),
                     secret: false,
                 }],
                 ..Default::default()

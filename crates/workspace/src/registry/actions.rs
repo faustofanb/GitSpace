@@ -74,11 +74,23 @@ fn compatible_kind(
 
 /// 判断归属记录（含历史中文标签记录）与当前 `.git` 中观测到的进行中操作类型是否兼容。
 fn compatible_provenance(
+    git_dir: &Path,
     entry: &OpProvenanceEntry,
     active_kind: gitspace_domain::history::GitOperationKind,
 ) -> bool {
     use gitspace_domain::history::GitOperationKind::*;
     if let Some(recorded_kind) = entry.kind {
+        // 单次操作来源稳定。序列执行和变基可能推进提交，不以第一笔来源判断整个序列。
+        if matches!(active_kind, CherryPick | Revert | Merge)
+            && !git_dir.join("sequencer").is_dir()
+            && let Some(expected) = entry.source_oid.as_deref()
+            && gitspace_git::history::single_operation_source(git_dir, active_kind)
+                .as_ref()
+                .map(Oid::as_str)
+                != Some(expected)
+        {
+            return false;
+        }
         return compatible_kind(recorded_kind, active_kind);
     }
     match entry.operation.trim() {
@@ -110,7 +122,11 @@ fn operation_kind_to_git_action(
                         .map(|l| l == "revert" || l.starts_with("revert "))
                 })
                 .unwrap_or(false);
-            if is_revert { Revert } else { Pick }
+            if is_revert {
+                gitspace_domain::history::GitAction::Revert
+            } else {
+                Pick
+            }
         }
         Bisect => Switch,
     }
@@ -1144,7 +1160,10 @@ impl LocalWorkspace {
         };
         write_json(&file, &receipt, false)?;
         let provenance_spec = match old.intent.action {
-            Merge => Some(("merge", Some(gitspace_domain::history::GitOperationKind::Merge))),
+            Merge => Some((
+                "merge",
+                Some(gitspace_domain::history::GitOperationKind::Merge),
+            )),
             Pull => Some(("pull", None)),
             Pick => Some((
                 "cherry_pick",
@@ -1547,7 +1566,7 @@ impl LocalWorkspace {
         active_kind: gitspace_domain::history::GitOperationKind,
     ) -> bool {
         self.provenance_entry(co)
-            .is_some_and(|entry| compatible_provenance(&entry, active_kind))
+            .is_some_and(|entry| compatible_provenance(&co.git_dir, &entry, active_kind))
     }
 
     /// 核对当前检测到的进行中操作状态标签是否确由 GitSpace 发起（`index.lock` 恒视为外部占用）。
@@ -1580,7 +1599,7 @@ impl LocalWorkspace {
                 return;
             }
             if let Some(entry) = self.provenance_entry(co)
-                && compatible_provenance(&entry, kind)
+                && compatible_provenance(&co.git_dir, &entry, kind)
             {
                 status.operation_external = false;
                 if let Some(detail) = status.operation_detail.as_mut() {
@@ -1926,7 +1945,9 @@ impl LocalWorkspace {
                     let cur_cmp = Comparison::text(&cur_sides.left, &cur_sides.right)
                         .ok_or_else(|| io::Error::other("锁内无法安全切分该文件的文本差异"))?;
                     if cur_sides.identity(Some(&cur_cmp))? != *evidence {
-                        return Err(io::Error::other("锁内核对发现文件已变化，原索引保留，请刷新后再试"));
+                        return Err(io::Error::other(
+                            "锁内核对发现文件已变化，原索引保留，请刷新后再试",
+                        ));
                     }
                     Ok(())
                 })?;
@@ -1971,13 +1992,17 @@ impl LocalWorkspace {
                         .1
                         .and_then(|s| Oid::parse(&s));
                     if cur_head != head_oid {
-                        return Err(io::Error::other("锁内核对发现 HEAD 已变化，原索引保留，请刷新后再试"));
+                        return Err(io::Error::other(
+                            "锁内核对发现 HEAD 已变化，原索引保留，请刷新后再试",
+                        ));
                     }
                     let cur_sides = self.checkout_sides(co, cur_head.as_ref(), change)?;
                     let cur_cmp = Comparison::text(&cur_sides.left, &cur_sides.right)
                         .ok_or_else(|| io::Error::other("锁内无法安全切分该文件的文本差异"))?;
                     if cur_sides.identity(Some(&cur_cmp))? != *evidence {
-                        return Err(io::Error::other("锁内核对发现文件已变化，原索引保留，请刷新后再试"));
+                        return Err(io::Error::other(
+                            "锁内核对发现文件已变化，原索引保留，请刷新后再试",
+                        ));
                     }
                     Ok(())
                 })?;
@@ -2142,9 +2167,21 @@ impl LocalWorkspace {
                 }
             }
         };
-        let base = decode_stage(has_base, has_base.then(|| iter.next()).flatten(), &mut binary_or_oversize);
-        let ours = decode_stage(has_ours, has_ours.then(|| iter.next()).flatten(), &mut binary_or_oversize);
-        let theirs = decode_stage(has_theirs, has_theirs.then(|| iter.next()).flatten(), &mut binary_or_oversize);
+        let base = decode_stage(
+            has_base,
+            has_base.then(|| iter.next()).flatten(),
+            &mut binary_or_oversize,
+        );
+        let ours = decode_stage(
+            has_ours,
+            has_ours.then(|| iter.next()).flatten(),
+            &mut binary_or_oversize,
+        );
+        let theirs = decode_stage(
+            has_theirs,
+            has_theirs.then(|| iter.next()).flatten(),
+            &mut binary_or_oversize,
+        );
 
         let full = root.join(rel_path);
         let working = match std::fs::symlink_metadata(&full) {
@@ -2855,7 +2892,9 @@ impl LocalWorkspace {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
         if co.git_dir != co.repo.common.path {
-            return Err(io::Error::other("当前已位于工作树中，仅支持从主检出迁移变更"));
+            return Err(io::Error::other(
+                "当前已位于工作树中，仅支持从主检出迁移变更",
+            ));
         }
         let branch = branch.trim();
         if !gitspace_domain::policy::branch_name(branch) {
@@ -2930,7 +2969,9 @@ impl LocalWorkspace {
         }
         let refs = gitspace_git::history::current_ref_oids(&root, &co.git_dir)?;
         if refs.contains_key(&format!("refs/heads/{branch}")) {
-            return Err(io::Error::other(format!("本地分支 {branch} 已存在，请更换分支名")));
+            return Err(io::Error::other(format!(
+                "本地分支 {branch} 已存在，请更换分支名"
+            )));
         }
         if target_abs.exists() || std::fs::symlink_metadata(&target_abs).is_ok() {
             return Err(io::Error::other(format!(
@@ -2979,7 +3020,9 @@ impl LocalWorkspace {
             .ok_or_else(|| io::Error::other("未生成待迁移的储藏快照，请刷新后重试"))?;
         if let Err(err) = actions::worktree_add_abs(&root, branch, &target_abs) {
             let _ = actions::stash_pop_by_oid(&root, &stash_oid);
-            return Err(io::Error::other(format!("创建新工作树失败（已尝试恢复原改动）：{err}")));
+            return Err(io::Error::other(format!(
+                "创建新工作树失败（已尝试恢复原改动）：{err}"
+            )));
         }
         let wt_git_dir = actions::resolve_git_dir(&target_abs)?;
         let new_co = CheckoutIdentity {
@@ -3290,7 +3333,10 @@ mod tests {
         );
         let msg = lw.execute_action(&plan)?;
         assert!(msg.contains("拣选提交"), "unexpected msg: {msg}");
-        assert_eq!(std::fs::read_to_string(repo.join("picked.txt"))?, "picked\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("picked.txt"))?,
+            "picked\n"
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join("unrelated.txt"))?,
             "u-dirty\n"
@@ -3330,7 +3376,15 @@ mod tests {
         std::fs::create_dir_all(&repo)?;
         run_git(&bare, &["init", "--bare", "-b", "main"])?;
         run_git(&repo, &["init", "-b", "main"])?;
-        run_git(&repo, &["remote", "add", "origin", "https://example.invalid/org/app.git"])?;
+        run_git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/org/app.git",
+            ],
+        )?;
         std::fs::write(repo.join("base.txt"), "base\n")?;
         run_git(&repo, &["add", "-A"])?;
         run_git(&repo, &["commit", "-m", "base"])?;
@@ -3342,7 +3396,10 @@ mod tests {
         run_git(&repo, &["add", "remote.txt"])?;
         run_git(&repo, &["commit", "-m", "remote"])?;
         let remote_oid = run_git(&repo, &["rev-parse", "HEAD"])?;
-        run_git(&repo, &["update-ref", "refs/remotes/origin/main", &remote_oid])?;
+        run_git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/main", &remote_oid],
+        )?;
 
         // 本地分叉提交
         run_git(&repo, &["checkout", "main"])?;
@@ -3568,21 +3625,45 @@ mod tests {
         // 5. 策略禁止 Stage 时应拦截冲突写入
         let deny_raw = r#"{"schema_version":1,"workspace":{"git.actions":{"set":["fetch"]}}}"#;
         std::fs::write(db.policy_path(ws_key), deny_raw)?;
-        let preview = gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
+        let preview =
+            gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
         gitspace_application::policy::confirm_policy(&db, &lw, preview)?;
-        assert!(lw.save_conflict_file(&primary_co, Path::new("shared.txt"), "x\n", false).is_err());
-        assert!(lw.resolve_conflict_side(&primary_co, Path::new("shared.txt"), "ours").is_err());
+        assert!(
+            lw.save_conflict_file(&primary_co, Path::new("shared.txt"), "x\n", false)
+                .is_err()
+        );
+        assert!(
+            lw.resolve_conflict_side(&primary_co, Path::new("shared.txt"), "ours")
+                .is_err()
+        );
         // 恢复默认策略
         let allow_raw = r#"{"schema_version":1}"#;
         std::fs::write(db.policy_path(ws_key), allow_raw)?;
-        let preview2 = gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
+        let preview2 =
+            gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
         gitspace_application::policy::confirm_policy(&db, &lw, preview2)?;
+
+        // 同一仓内被外部替换的同类型操作不应继承旧登记。
+        lw.record_op_provenance_entry(
+            &primary_co,
+            "merge",
+            Some(gitspace_domain::history::GitOperationKind::Merge),
+            None,
+            Some("0000000000000000000000000000000000000000"),
+            false,
+        )?;
+        assert!(lw.read_checkout_status(&primary_co)?.operation_external);
+        assert!(
+            lw.control_git_operation(&primary_co, actions::OperationAction::Abort, None)
+                .is_err()
+        );
 
         // 6. 模拟 GitSpace 登记归属后，Abort 可正常执行并清理归属记录
         lw.record_op_provenance(&primary_co, "合并")?;
         let st_owned = lw.read_checkout_status(&primary_co)?;
         assert!(!st_owned.operation_external);
-        let abort_msg = lw.control_git_operation(&primary_co, actions::OperationAction::Abort, None)?;
+        let abort_msg =
+            lw.control_git_operation(&primary_co, actions::OperationAction::Abort, None)?;
         assert!(abort_msg.contains("已放弃") || abort_msg.contains("已中止"));
         assert!(lw.read_checkout_status(&primary_co)?.operation.is_none());
 
@@ -3833,7 +3914,11 @@ mod tests {
             },
             BTreeMap::new(),
         )?;
-        assert!(plan_stash.preview().reasons.is_empty(), "{:?}", plan_stash.preview().reasons);
+        assert!(
+            plan_stash.preview().reasons.is_empty(),
+            "{:?}",
+            plan_stash.preview().reasons
+        );
         let _ = lw.execute_action(&plan_stash)?;
         assert!(!repo.join("only-new.txt").exists());
         assert!(run_git(&repo, &["stash", "list"])?.contains("wip-untracked"));
@@ -3878,7 +3963,12 @@ mod tests {
         assert_eq!(three_way.base.as_deref(), Some("base\n"));
         assert_eq!(three_way.ours.as_deref(), Some("ours\n"));
         assert_eq!(three_way.theirs.as_deref(), Some("theirs\n"));
-        assert!(three_way.working.as_deref().is_some_and(|w| w.contains("<<<<<<<")));
+        assert!(
+            three_way
+                .working
+                .as_deref()
+                .is_some_and(|w| w.contains("<<<<<<<"))
+        );
         Ok(())
     }
 }

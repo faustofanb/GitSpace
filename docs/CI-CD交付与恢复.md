@@ -14,6 +14,12 @@
 5. 对 WGT，优先选分开的构建、发布节点。按应用设置源码、版本文件、输出名称、制品校验和依赖。构建输出版本名、版本码、文件大小及摘要。发布节点从对应构建节点取版本和制品。旧复合模板仍可编辑。拆分依据生效阶段，内置模板仍有原协议和默认字段，使用其他平台前要修改接口。
 6. HTTP 步骤按接口配置方法、连接、路径、请求头、JSON 或 multipart、成功状态码、业务断言及提取。行式断言可写 `code in 0,200`，响应中的凭据用 `token=secret:data.token`，后续同节点引用 `${{ steps.login.outputs.token }}`。文本用 `{"title":"${{ inputs.title }}"}`，非文本用 `{"size":${{ jobs.pack.artifacts.bundle.bytes }}}`。后者必须为完整 JSON 值。仅安全方法自动轮询。原模板中的 POST 重试字段不会自动重放写请求。
 
+### 处理成功响应中的可选字段
+
+未配置缺省值时，字段缺失仍会中断该步骤。若发布协议明确允许缺省值，在 GET 步骤先设置业务码等值或集合断言，再于「提取输出」填写 `region=data.profile.region | staging=west`。接口有值时优先使用接口返回值。仅在指定环境、响应容器有效且字段缺失、为 null 或为空白时使用缺省值，并记录告警。其他环境、敏感输出、写入请求以及 HTTP 或业务校验失败均不回退。
+
+MCP 可通过 `cicd_change_plan` 预览单个输出的改动。指定流水线、节点和步骤，设置 `field` 为 `http_fallback`，`value` 为 `{"environment":"staging","output_key":"region","default":"west"}`。将 `default` 设为 null 可移除此环境的回退。核对计划后使用同一会话和版本通过 `cicd_change_apply` 保存。保存不会发送 HTTP 请求。
+
 ### 提取步骤组并在三个应用使用
 
 打开节点检查器的「步骤组」。以下为合成请求，ID 替换为当前流水线中实际存在的 ID。先预览范围，再确认保存。

@@ -53,7 +53,7 @@ impl CommandOrigin {
             CommandOrigin::Workspace => "工作区配置",
             CommandOrigin::Repo => "仓库配置",
             CommandOrigin::Auto => "自动识别",
-            CommandOrigin::Ai => "MCP 创建",
+            CommandOrigin::Ai => "AI 新增",
         }
     }
 }
@@ -102,7 +102,9 @@ pub struct RepoCommandMeta {
 impl RepoCommandMeta {
     /// 是否不包含任何有效元数据字段（全空时自动从持久化文件中移除）。
     pub fn is_empty(&self) -> bool {
-        self.display_name.as_deref().is_none_or(|s| s.trim().is_empty())
+        self.display_name
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
             && self.cwd.as_deref().is_none_or(|s| s.trim().is_empty())
             && self.env.is_empty()
             && self.timeout_secs.is_none()
@@ -230,7 +232,7 @@ pub struct DeleteRepoCommandOutcome {
 }
 
 /// 单条可配置或自动装配的仓库命令。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoCommand {
     /// 策略键（如 `job.compile`、`job.test`、`service.dev`、`terminal.shell`）。
     pub key: String,
@@ -252,7 +254,7 @@ pub struct RepoCommand {
     /// 可选默认超时秒数。
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`、`MCP 创建（单仓）`）。
+    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`、`AI 新增（单仓）`）。
     pub source: String,
     /// 结构化来源分类。
     pub origin: CommandOrigin,
@@ -288,6 +290,7 @@ pub struct RepoCommand {
     pub auto_origin_file: Option<String>,
 }
 
+/// 旧版仓库命令未存快捷栏标记时沿用原有可见行为。
 fn default_true() -> bool {
     true
 }
@@ -658,7 +661,13 @@ pub fn assemble_repo_commands(
                     };
                     let (prev_ws, prev_auto, prev_auto_file) = map
                         .get(k)
-                        .map(|old| (old.ws_override, old.has_auto_default, old.auto_origin_file.clone()))
+                        .map(|old| {
+                            (
+                                old.ws_override,
+                                old.has_auto_default,
+                                old.auto_origin_file.clone(),
+                            )
+                        })
                         .unwrap_or((false, false, None));
                     let entry = RepoCommand {
                         key: k.clone(),
@@ -818,11 +827,7 @@ pub fn normalize_repo_command_spec(
 }
 
 /// 将持久化记录的显式扩展元数据应用到已装配命令（保留自动识别隐藏配置，并将临时命令默认后置）。
-pub fn apply_command_metas(
-    commands: &mut [RepoCommand],
-    repo_rel: &str,
-    metas: &CommandMetas,
-) {
+pub fn apply_command_metas(commands: &mut [RepoCommand], repo_rel: &str, metas: &CommandMetas) {
     let ws_map = metas.get("");
     let repo_map = metas.get(repo_rel);
     for cmd in commands.iter_mut() {
@@ -1009,7 +1014,10 @@ pub fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
             continue;
         }
         let Some((k, v)) = trimmed.split_once('=') else {
-            return Err(format!("环境变量第 {} 行格式无效（应为 KEY=VALUE）", idx + 1));
+            return Err(format!(
+                "环境变量第 {} 行格式无效（应为 KEY=VALUE）",
+                idx + 1
+            ));
         };
         let key = k.trim();
         validate_env_entry(key, v)?;
@@ -1026,9 +1034,7 @@ pub fn validate_env_entry(key: &str, val: &str) -> Result<(), String> {
             .as_bytes()
             .first()
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     if !valid_key {
         return Err(format!("环境变量名无效：{key}"));
     }
@@ -1056,19 +1062,20 @@ pub fn validate_env_entry(key: &str, val: &str) -> Result<(), String> {
 
 /// 校验并规范化命令扩展元数据。
 pub fn validate_command_meta(meta: &RepoCommandMeta) -> Result<RepoCommandMeta, String> {
-    let clean_opt = |opt: &Option<String>, max_len: usize, field: &str| -> Result<Option<String>, String> {
-        let Some(s) = opt.as_deref() else {
-            return Ok(None);
+    let clean_opt =
+        |opt: &Option<String>, max_len: usize, field: &str| -> Result<Option<String>, String> {
+            let Some(s) = opt.as_deref() else {
+                return Ok(None);
+            };
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if t.chars().count() > max_len || t.chars().any(char::is_control) {
+                return Err(format!("{field} 长度不能超过 {max_len} 且不能包含控制字符"));
+            }
+            Ok(Some(t.to_owned()))
         };
-        let t = s.trim();
-        if t.is_empty() {
-            return Ok(None);
-        }
-        if t.chars().count() > max_len || t.chars().any(char::is_control) {
-            return Err(format!("{field} 长度不能超过 {max_len} 且不能包含控制字符"));
-        }
-        Ok(Some(t.to_owned()))
-    };
     let cwd = clean_opt(&meta.cwd, 240, "工作目录")?;
     if let Some(ref rel) = cwd
         && !gitspace_domain::history::work_path(Path::new(rel))
@@ -1137,7 +1144,10 @@ fn apply_meta_patch(mut base: RepoCommandMeta, patch: RepoCommandMetaPatch) -> R
 }
 
 /// 安全解析命令执行工作目录（支持相对仓库/工作树根的子目录，严格防越界）。
-pub fn resolve_command_cwd(checkout_root: &Path, relative_cwd: Option<&str>) -> io::Result<PathBuf> {
+pub fn resolve_command_cwd(
+    checkout_root: &Path,
+    relative_cwd: Option<&str>,
+) -> io::Result<PathBuf> {
     let base_canon = checkout_root.canonicalize()?;
     let Some(rel_raw) = relative_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(base_canon);
@@ -1383,7 +1393,11 @@ pub fn save_repo_command(
     };
     let merged_meta = validate_command_meta(&apply_meta_patch(existing_meta, req.meta_patch))?;
     let existing_origin = req.old_target.as_ref().and_then(|(old_scope, old_key)| {
-        let sk = if *old_scope { req.repo_rel.as_str() } else { "" };
+        let sk = if *old_scope {
+            req.repo_rel.as_str()
+        } else {
+            ""
+        };
         db.load_command_origins(ws_key)
             .ok()
             .and_then(|m| m.get(sk).and_then(|sm| sm.get(old_key).copied()))
@@ -1526,7 +1540,9 @@ pub fn set_repo_command_state(
     action: CommandStateAction,
 ) -> Result<bool, String> {
     let scope_key = if repo_scope { repo_rel } else { "" };
-    let mut metas = db.load_command_metas(ws_key).unwrap_or_default();
+    let metas = db
+        .load_command_metas(ws_key)
+        .map_err(|e| format!("读取命令元数据失败 · {e}"))?;
     let mut meta = metas
         .get(scope_key)
         .and_then(|m| m.get(policy_key))
@@ -1534,7 +1550,9 @@ pub fn set_repo_command_state(
         .unwrap_or_default();
     let pol = load_ops_policy(db, ws_key);
     let entry = if repo_scope {
-        pol.repositories.get(repo_rel).and_then(|l| l.get(policy_key))
+        pol.repositories
+            .get(repo_rel)
+            .and_then(|l| l.get(policy_key))
     } else {
         pol.workspace.get(policy_key)
     };
@@ -2470,20 +2488,37 @@ mod tests {
         Ok(())
     }
 
-    /// 验证自定义命令顺序按已知键稳定置前，未收录的新增命令保持原顺序追加在后，空顺序不改动列表。
-    #[test]
-    fn apply_repo_command_order_sorts_known_and_appends_new() {
-        let mk = |key: &str| RepoCommand {
+    /// 构造默认可见的自动检测命令，排序和来源测试仅覆写所关注的字段。
+    fn test_command(key: &str) -> RepoCommand {
+        RepoCommand {
             key: key.to_owned(),
             name: key.split_once('.').map_or(key, |(_, n)| n).to_owned(),
+            display_name: None,
             kind_key: "check".into(),
             args: vec!["echo".into(), key.to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_secs: None,
             source: "测试".into(),
             origin: CommandOrigin::Auto,
             disabled: false,
+            hidden: false,
+            show_in_shortcuts: true,
+            temporary: false,
+            requirement_id: None,
+            worktree_path: None,
+            notes: None,
             repo_override: false,
             ws_override: false,
-        };
+            has_auto_default: true,
+            auto_origin_file: None,
+        }
+    }
+
+    /// 验证自定义命令顺序按已知键稳定置前，未收录的新增命令保持原顺序追加在后，空顺序不改动列表。
+    #[test]
+    fn apply_repo_command_order_sorts_known_and_appends_new() {
+        let mk = test_command;
         let mut cmds = vec![
             mk("job.build"),
             mk("service.dev"),
@@ -2495,7 +2530,13 @@ mod tests {
         let keys: Vec<&str> = cmds.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(
             keys,
-            vec!["job.build", "service.dev", "job.lint", "job.test", "job.extra"]
+            vec![
+                "job.build",
+                "service.dev",
+                "job.lint",
+                "job.test",
+                "job.extra"
+            ]
         );
 
         let order = vec![
@@ -2507,7 +2548,13 @@ mod tests {
         let keys: Vec<&str> = cmds.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(
             keys,
-            vec!["job.test", "service.dev", "job.build", "job.lint", "job.extra"]
+            vec![
+                "job.test",
+                "service.dev",
+                "job.build",
+                "job.lint",
+                "job.extra"
+            ]
         );
     }
 
@@ -2516,15 +2563,11 @@ mod tests {
     fn apply_command_origins_classifies_and_defers_ai_commands() {
         let mk = |key: &str, repo_override: bool, ws_override: bool, origin: CommandOrigin| {
             RepoCommand {
-                key: key.to_owned(),
-                name: key.split_once('.').map_or(key, |(_, n)| n).to_owned(),
-                kind_key: "check".into(),
-                args: vec!["echo".into(), key.to_owned()],
                 source: origin.label().into(),
                 origin,
-                disabled: false,
                 repo_override,
                 ws_override,
+                ..test_command(key)
             }
         };
         let mut cmds = vec![
@@ -2550,7 +2593,12 @@ mod tests {
         let keys: Vec<&str> = cmds.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(
             keys,
-            vec!["job.manual-build", "job.ws-lint", "job.auto-test", "job.ai-check"]
+            vec![
+                "job.manual-build",
+                "job.ws-lint",
+                "job.auto-test",
+                "job.ai-check"
+            ]
         );
         assert_eq!(cmds[0].origin, CommandOrigin::Manual);
         assert_eq!(cmds[0].source, "手动维护（单仓）");

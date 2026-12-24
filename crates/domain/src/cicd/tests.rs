@@ -241,6 +241,7 @@ fn yaml_roundtrip_preserves_steps_and_rejects_inline_secrets() -> Result<(), Str
             extract_outputs: vec![HttpExtractOutput {
                 output_key: "file_id".into(),
                 json_path: "data.id".into(),
+                fallback_by_env: Default::default(),
                 secret: false,
             }],
             ..Default::default()

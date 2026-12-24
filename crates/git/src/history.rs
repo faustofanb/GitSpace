@@ -65,14 +65,8 @@ pub(crate) fn capture_cancellable(
     no_index: bool,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<u8>> {
-    let output = super::run_child_captured(
-        cmd,
-        name,
-        MAX_OUTPUT,
-        super::READ_TIMEOUT,
-        cancel,
-        None,
-    )?;
+    let output =
+        super::run_child_captured(cmd, name, MAX_OUTPUT, super::READ_TIMEOUT, cancel, None)?;
     if !(output.status.success() || no_index && output.status.code() == Some(1)) {
         return Err(io::Error::other(super::format_git_failure(
             &format!("Git {name} 查询"),
@@ -90,7 +84,10 @@ pub(crate) fn check_filters(root: &Path) -> io::Result<()> {
 }
 
 /// 可协作取消的仓级内容过滤器检查。
-pub(crate) fn check_filters_cancellable(root: &Path, cancel: Option<&CancelToken>) -> io::Result<()> {
+pub(crate) fn check_filters_cancellable(
+    root: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<()> {
     let config = super::query_cancellable(
         root,
         &[
@@ -315,7 +312,12 @@ pub fn active_operation(git_dir: &Path) -> io::Result<Option<String>> {
 /// 只读检查常见 Git 锁文件是否存在，并结合修改时间与本机 `git` 进程判定活跃或疑似残留（绝不删除锁）。
 pub fn detect_lock_info(root: &Path, git_dir: &Path) -> io::Result<Option<GitLockInfo>> {
     let mut found: Option<(String, u64)> = None;
-    for name in ["index.lock", "HEAD.lock", "shallow.lock", "packed-refs.lock"] {
+    for name in [
+        "index.lock",
+        "HEAD.lock",
+        "shallow.lock",
+        "packed-refs.lock",
+    ] {
         let p = git_dir.join(name);
         if p.try_exists()? {
             let age_secs = p
@@ -332,12 +334,9 @@ pub fn detect_lock_info(root: &Path, git_dir: &Path) -> io::Result<Option<GitLoc
         return Ok(None);
     };
     let active_processes = find_active_git_processes(root, git_dir);
-    let root_hint = root.to_string_lossy();
-    let git_hint = git_dir.to_string_lossy();
-    let matched_repo = active_processes.iter().any(|line| {
-        (!root_hint.is_empty() && line.contains(root_hint.as_ref()))
-            || (!git_hint.is_empty() && line.contains(git_hint.as_ref()))
-    });
+    let matched_repo = active_processes
+        .iter()
+        .any(|line| line.ends_with(" [当前仓库]"));
     let status = if age_secs < 10 || matched_repo || (!active_processes.is_empty() && age_secs < 60)
     {
         GitLockStatus::ActiveProcess
@@ -383,26 +382,14 @@ fn find_active_git_processes(root: &Path, git_dir: &Path) -> Vec<String> {
             if !base.eq_ignore_ascii_case("git") {
                 continue;
             }
-            let args_preview: String = parts.take(6).collect::<Vec<_>>().join(" ");
+            // argv 可含访问凭证、远端 URL 和提交内容，绝不返回给桌面、记录或 MCP。
             let is_related = (!root_s.is_empty() && trimmed.contains(root_s.as_ref()))
                 || (!git_s.is_empty() && trimmed.contains(git_s.as_ref()));
-            let summary = format!(
-                "PID {pid} · git {}{}",
-                if args_preview.is_empty() {
-                    "(运行中)"
-                } else {
-                    args_preview.as_str()
-                },
-                if is_related { " [当前仓库]" } else { "" }
-            );
-            let clipped: String = summary.chars().take(120).collect();
             if is_related {
-                items.insert(0, clipped);
+                items.insert(0, format!("PID {pid} · git [当前仓库]"));
+                items.truncate(6);
             } else if items.len() < 6 {
-                items.push(clipped);
-            }
-            if items.len() >= 6 {
-                break;
+                items.push(format!("PID {pid} · git"));
             }
         }
         items
@@ -412,6 +399,17 @@ fn find_active_git_processes(root: &Path, git_dir: &Path) -> Vec<String> {
         let _ = (root, git_dir);
         Vec::new()
     }
+}
+
+/// 当单次操作在外部结束后，不能将同类型的下一次冲突误认成旧操作。
+pub fn single_operation_source(git_dir: &Path, kind: GitOperationKind) -> Option<Oid> {
+    let marker = match kind {
+        GitOperationKind::CherryPick => "CHERRY_PICK_HEAD",
+        GitOperationKind::Revert => "REVERT_HEAD",
+        GitOperationKind::Merge => "MERGE_HEAD",
+        _ => return None,
+    };
+    read_oid_file(&git_dir.join(marker))
 }
 
 /// 读取操作标记文件内的首个有效对象号。
@@ -482,7 +480,7 @@ pub fn inspect_operation_detail(
     if let Some(k) = kind {
         match k {
             GitOperationKind::CherryPick => {
-                source_oid = read_oid_file(&git_dir.join("CHERRY_PICK_HEAD"));
+                source_oid = single_operation_source(git_dir, k);
                 source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
                 let todo = count_sequencer_todo_lines(git_dir);
                 if todo > 0 {
@@ -491,11 +489,11 @@ pub fn inspect_operation_detail(
                 }
             }
             GitOperationKind::Merge => {
-                source_oid = read_oid_file(&git_dir.join("MERGE_HEAD"));
+                source_oid = single_operation_source(git_dir, k);
                 source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
             }
             GitOperationKind::Revert => {
-                source_oid = read_oid_file(&git_dir.join("REVERT_HEAD"));
+                source_oid = single_operation_source(git_dir, k);
                 source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
                 let todo = count_sequencer_todo_lines(git_dir);
                 if todo > 0 {
@@ -552,10 +550,9 @@ pub fn inspect_operation_detail(
             )
         )
         && let Ok(out) = query(root, &["diff", "--cached", "--quiet"])
+        && out.status.code() == Some(1)
     {
-        if out.status.code() == Some(1) {
-            has_staged_changes = true;
-        }
+        has_staged_changes = true;
     }
 
     Ok(Some(GitOperationDetail {
@@ -587,7 +584,10 @@ fn parse_upstream_track(has_upstream: bool, track: &str) -> (Option<(u64, u64)>,
     let mut recognized = false;
     for part in trimmed.split(',') {
         let seg = part.trim();
-        if let Some(n) = seg.strip_prefix("ahead ").and_then(|v| v.trim().parse::<u64>().ok()) {
+        if let Some(n) = seg
+            .strip_prefix("ahead ")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
             ahead = n;
             recognized = true;
         } else if let Some(n) = seg
@@ -610,7 +610,17 @@ fn references(data: &[u8]) -> io::Result<Vec<Reference>> {
     let mut refs = vec![];
     for line in data.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let f = line.split(|b| *b == 0).collect::<Vec<_>>();
-        let [name, object, kind, peeled, peeled_kind, upstream, sym, track] = f.as_slice() else {
+        let [
+            name,
+            object,
+            kind,
+            peeled,
+            peeled_kind,
+            upstream,
+            sym,
+            track,
+        ] = f.as_slice()
+        else {
             return Err(malformed());
         };
         let object = oid(object)?;
@@ -627,8 +637,7 @@ fn references(data: &[u8]) -> io::Result<Vec<Reference>> {
                 .transpose()
         };
         let upstream = optional(upstream)?;
-        let (ahead_behind, upstream_gone) =
-            parse_upstream_track(upstream.is_some(), text(track)?);
+        let (ahead_behind, upstream_gone) = parse_upstream_track(upstream.is_some(), text(track)?);
         refs.push(Reference {
             name: text(name)?.to_owned(),
             oid: object,
@@ -804,11 +813,8 @@ pub fn read_tips_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    let before = inspect_checkout_cancellable(
-        root,
-        checkout.git_dir == checkout.repo.common.path,
-        cancel,
-    )?;
+    let before =
+        inspect_checkout_cancellable(root, checkout.git_dir == checkout.repo.common.path, cancel)?;
     let state = read_status_cancellable(root, &checkout.git_dir, cancel)?;
     let refs = references(&run_cancellable(
         root,
@@ -919,11 +925,8 @@ pub fn read_page_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    let before = inspect_checkout_cancellable(
-        root,
-        checkout.git_dir == checkout.repo.common.path,
-        cancel,
-    )?;
+    let before =
+        inspect_checkout_cancellable(root, checkout.git_dir == checkout.repo.common.path, cancel)?;
     if before.oid.as_deref() != expected_head.map(Oid::as_str) {
         return Err(io::Error::other("引用或 HEAD 已变化，请按 ⌘R 刷新"));
     }
@@ -1785,7 +1788,10 @@ fn parse_diff_numstat_z(data: &[u8]) -> io::Result<Vec<DiffNumstatEntry>> {
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let mut parts = data.strip_suffix(&[0]).ok_or_else(malformed)?.split(|b| *b == 0);
+    let mut parts = data
+        .strip_suffix(&[0])
+        .ok_or_else(malformed)?
+        .split(|b| *b == 0);
     let mut entries = Vec::new();
     while let Some(rec) = parts.next() {
         if rec.is_empty() {

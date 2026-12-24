@@ -176,8 +176,7 @@ fn transmit(
     }
     let net_args = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"];
     if !push {
-        let branch = if i.action == GitAction::Fetch
-            && fetch_scope == FetchScope::AllRemoteBranches
+        let branch = if i.action == GitAction::Fetch && fetch_scope == FetchScope::AllRemoteBranches
         {
             None
         } else {
@@ -255,9 +254,7 @@ fn transmit(
             ],
         )?;
         if !local_check.status.success() || super::output_line(&local_check.stdout)? != oid {
-            return Err(io::Error::other(
-                "本地分支在推送前发生变化，请刷新后重试",
-            ));
+            return Err(io::Error::other("本地分支在推送前发生变化，请刷新后重试"));
         }
         cmd.args([
             "-u",
@@ -383,17 +380,12 @@ pub fn parse_rebase_plan(input: &str, ids: &[Oid]) -> io::Result<Vec<(String, Oi
                 )));
             }
             if !seen.insert(oid.clone()) {
-                return Err(action_err(format!(
-                    "变基计划包含重复提交：{}",
-                    oid.short()
-                )));
+                return Err(action_err(format!("变基计划包含重复提交：{}", oid.short())));
             }
             plan.push((op.to_owned(), oid));
         }
         if plan.len() != ids.len() || !(1..=32).contains(&plan.len()) {
-            return Err(action_err(
-                "变基计划必须覆盖全部待处理提交（1 至 32 笔）",
-            ));
+            return Err(action_err("变基计划必须覆盖全部待处理提交（1 至 32 笔）"));
         }
         let first_kept = plan.iter().find(|(op, _)| op != "drop");
         if first_kept.is_none()
@@ -512,9 +504,7 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
         || !allowed.symlink_metadata()?.is_file()
         || !git_dir.join("rebase-merge/orig-head").is_file()
     {
-        return Err(action_err(
-            "交互式变基清单路径或现场校验未通过，已拒绝改写",
-        ));
+        return Err(action_err("交互式变基清单路径或现场校验未通过，已拒绝改写"));
     }
     let plan = std::env::var("GITSPACE_SEQUENCE")
         .map_err(|_| action_err("缺少已批准的交互式变基计划环境变量"))?
@@ -598,8 +588,7 @@ fn decode_commit_msgs(raw: &str) -> io::Result<Vec<(Oid, String)>> {
             bytes.push((hi << 4) | lo);
             idx += 2;
         }
-        let msg = String::from_utf8(bytes)
-            .map_err(|_| action_err("变基提交说明不是有效 UTF-8"))?;
+        let msg = String::from_utf8(bytes).map_err(|_| action_err("变基提交说明不是有效 UTF-8"))?;
         if msg.len() > 4096 || msg.chars().any(|c| c.is_control() && c != '\n') {
             return Err(action_err("变基提交说明含非法控制字符或超过 4096 字节"));
         }
@@ -619,7 +608,9 @@ pub fn commit_msg_editor(path: &Path) -> io::Result<()> {
         || !allowed.symlink_metadata()?.is_file()
         || !git_dir.join("rebase-merge/orig-head").is_file()
     {
-        return Err(action_err("提交说明编辑目标或变基现场校验未通过，已拒绝改写"));
+        return Err(action_err(
+            "提交说明编辑目标或变基现场校验未通过，已拒绝改写",
+        ));
     }
     let meta = std::fs::symlink_metadata(&allowed)?;
     if !meta.is_file()
@@ -1311,9 +1302,13 @@ pub fn control_operation(
                 ));
             }
             let mut commit_cmd = checked_command_with_path(root, true, true, extra_path)?;
-            commit_cmd
-                .env("GIT_EDITOR", "true")
-                .args(["-c", "core.editor=true", "commit", "--allow-empty", "--no-edit"]);
+            commit_cmd.env("GIT_EDITOR", "true").args([
+                "-c",
+                "core.editor=true",
+                "commit",
+                "--allow-empty",
+                "--no-edit",
+            ]);
             perform(&mut commit_cmd)?;
             if let Some(next_kind) = super::history::active_operation_kind(git_dir)? {
                 let subcmd = match next_kind {
@@ -1324,9 +1319,12 @@ pub fn control_operation(
                     _ => "cherry-pick",
                 };
                 let mut cont_cmd = checked_command_with_path(root, true, true, extra_path)?;
-                cont_cmd
-                    .env("GIT_EDITOR", "true")
-                    .args(["-c", "core.editor=true", subcmd, "--continue"]);
+                cont_cmd.env("GIT_EDITOR", "true").args([
+                    "-c",
+                    "core.editor=true",
+                    subcmd,
+                    "--continue",
+                ]);
                 perform(&mut cont_cmd)?;
             }
             let remaining = super::history::active_operation_kind(git_dir)?;
@@ -1517,19 +1515,11 @@ pub fn stash_pop_by_oid(root: &Path, target: &Oid) -> io::Result<()> {
             (Oid::parse(oid.trim()).as_ref() == Some(target)).then(|| sel.trim().to_owned())
         })
         .ok_or_else(|| action_err("未找到本次自动创建的储藏对象"))?;
-    perform(checked_command_with_path(root, false, false, None)?.args([
-        "stash",
-        "pop",
-        &selector,
-    ]))
+    perform(checked_command_with_path(root, false, false, None)?.args(["stash", "pop", &selector]))
 }
 
 /// 按绝对目标目录创建新工作树与分支（供主检出未提交变更迁移使用）。
-pub fn worktree_add_abs(
-    primary_root: &Path,
-    branch: &str,
-    target_abs: &Path,
-) -> io::Result<()> {
+pub fn worktree_add_abs(primary_root: &Path, branch: &str, target_abs: &Path) -> io::Result<()> {
     if !branch_name(branch) {
         return Err(action_err("新分支名称无效"));
     }
@@ -1537,14 +1527,8 @@ pub fn worktree_add_abs(
         .to_str()
         .ok_or_else(|| action_err("工作树目标路径不是有效的 UTF-8"))?;
     perform(
-        checked_command_with_path(primary_root, false, false, None)?.args([
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            "--",
-            target_str,
-        ]),
+        checked_command_with_path(primary_root, false, false, None)?
+            .args(["worktree", "add", "-b", branch, "--", target_str]),
     )
 }
 
@@ -2638,7 +2622,10 @@ mod tests {
 
             // 模拟 fetch 更新远端跟踪引用，ahead_behind 由 (0,0) 变为 (0,1)
             let spec = fetch_refspec("origin", Some("main"), FetchScope::CurrentBranch)?;
-            run_git(&canon, &["fetch", "--no-tags", "--refmap=", "origin", &spec])?;
+            run_git(
+                &canon,
+                &["fetch", "--no-tags", "--refmap=", "origin", &spec],
+            )?;
             let now = super::super::inspect_checkout(&canon, true)?;
             let now_status = super::super::history::read_status(&canon, &co.git_dir)?;
             assert_eq!(now_status.ahead_behind, Some((0, 1)));
@@ -2842,7 +2829,10 @@ mod tests {
                 false,
                 FetchScope::CurrentBranch,
             )?;
-            assert_eq!(std::fs::read_to_string(canon.join("picked.txt"))?, "picked\n");
+            assert_eq!(
+                std::fs::read_to_string(canon.join("picked.txt"))?,
+                "picked\n"
+            );
             assert_eq!(
                 std::fs::read_to_string(canon.join("unrelated.txt"))?,
                 "u-dirty\n"
@@ -3092,8 +3082,7 @@ mod tests {
 
             // 6. 二分定位拒绝 Quit（与 operation_capabilities 一致）
             std::fs::write(git_dir.join("BISECT_START"), "main\n")?;
-            let bisect_quit_err =
-                control_operation(&canon, &git_dir, OperationAction::Quit, None);
+            let bisect_quit_err = control_operation(&canon, &git_dir, OperationAction::Quit, None);
             assert!(bisect_quit_err.is_err());
             let _ = std::fs::remove_file(git_dir.join("BISECT_START"));
             Ok(())
@@ -3277,16 +3266,23 @@ mod tests {
         let a = Oid::parse(&"1".repeat(40)).ok_or_else(|| action_err("oid a"))?;
         let b = Oid::parse(&"2".repeat(40)).ok_or_else(|| action_err("oid b"))?;
         let raw = format!("pick {} first\npick {} second\n", a.short(), b.short());
-        let parsed = parse_rebase_plan(&format!("reword:{},squash:{}", a.as_str(), b.as_str()), &[a.clone(), b.clone()])?;
+        let parsed = parse_rebase_plan(
+            &format!("reword:{},squash:{}", a.as_str(), b.as_str()),
+            &[a.clone(), b.clone()],
+        )?;
         let rewritten = todo_plan(&raw, &parsed)?;
-        assert_eq!(rewritten, format!("reword {}\nsquash {}\n", a.as_str(), b.as_str()));
+        assert_eq!(
+            rewritten,
+            format!("reword {}\nsquash {}\n", a.as_str(), b.as_str())
+        );
 
         // 非合法 COMMIT_EDITMSG 路径必须被拒绝
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("gitspace-msg-guard-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("gitspace-msg-guard-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let bogus = dir.join("not-editmsg.txt");
         std::fs::write(&bogus, "old\n")?;
@@ -3341,8 +3337,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("gitspace-r2-git-{}-{nanos}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("gitspace-r2-out-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("gitspace-r2-git-{}-{nanos}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("gitspace-r2-out-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&root)?;
         std::fs::create_dir_all(&outside)?;
         let res = (|| -> io::Result<()> {
@@ -3378,7 +3376,10 @@ mod tests {
             let hist = super::super::history::read(&canon, &co, None, 16)?;
 
             // 未冲突的普通已跟踪文件不得通过 resolve_conflict("delete") 被强删，is_unmerged_path 须为 false。
-            assert!(!super::super::review::is_unmerged_path(&canon, Path::new("tracked.txt"))?);
+            assert!(!super::super::review::is_unmerged_path(
+                &canon,
+                Path::new("tracked.txt")
+            )?);
             assert!(resolve_conflict(&canon, Path::new("tracked.txt"), "delete").is_err());
             assert!(canon.join("tracked.txt").is_file());
 

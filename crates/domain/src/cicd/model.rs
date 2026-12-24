@@ -799,6 +799,9 @@ pub struct HttpExtractOutput {
     pub output_key: String,
     /// 点分隔 JSON 字段路径（如 `data.id`、`data.token`）。
     pub json_path: String,
+    /// 仅用于通过业务校验的只读请求。按环境 ID 设置非敏感标量，旧配置默认严格提取。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fallback_by_env: BTreeMap<String, String>,
     /// 是否为敏感字段（为 `true` 时不落盘不展示并立即加入全局脱敏器）。
     #[serde(default)]
     pub secret: bool,

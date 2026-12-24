@@ -6578,6 +6578,7 @@ impl WorkspacePreview {
         let toolchain = self.load_workspace_toolchain();
         let label: &'static str = match action {
             gitspace_workspace::OperationAction::Continue => "继续进行中的 Git 操作",
+            gitspace_workspace::OperationAction::ContinueAllowEmpty => "保留空提交并继续",
             gitspace_workspace::OperationAction::Skip => "跳过当前提交",
             gitspace_workspace::OperationAction::Abort => {
                 if op_label == "二分定位" {

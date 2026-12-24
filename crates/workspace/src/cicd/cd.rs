@@ -182,7 +182,6 @@ fn build_scp_args(
     creds: &EnvServerCredentials,
     local_path: &Path,
     remote_path: &str,
-    recursive: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-o".into(),
@@ -217,9 +216,6 @@ fn build_scp_args(
             args.push("-o".into());
             args.push("PubkeyAuthentication=no".into());
         }
-    }
-    if recursive {
-        args.push("-r".into());
     }
     args.push("-P".into());
     args.push(server.port.to_string());
@@ -650,7 +646,7 @@ impl RemoteStagingGuard {
         }
     }
 
-    /// v2 在上传前以登录用户排他占位，碰到已有文件或符号链接一律拒绝。
+    /// 所有上传在复制前以登录用户排他占位，碰到已有文件或符号链接一律拒绝。
     pub(crate) fn reserve(&self, item: &UploadItem, cancel: &Arc<AtomicBool>) -> io::Result<()> {
         let remote = &item.remote_staged_path;
         validate_posix_remote_path(remote, "暂存文件")?;
@@ -887,36 +883,36 @@ pub(crate) fn upload_artifacts_parallel_with_policy(
                         continue;
                     }
                     let started = Instant::now();
-                    staging_guard.register(item.remote_staged_path.clone());
-                    on_start(item.idx, &item.remote_staged_path);
-                    on_log(format!(
-                        "[{}] 开始上传产物 → {}:{}",
-                        item.repo_rel,
-                        server.host.trim(),
-                        item.remote_staged_path
-                    ));
-                    let recursive = item.local_artifact.is_dir();
-                    let scp_args = build_scp_args(
-                        server,
-                        creds,
-                        &item.local_artifact,
-                        &item.remote_staged_path,
-                        recursive,
-                    );
-                    let res = run_remote_transport_cmd(
-                        &tools.scp(),
-                        &scp_args,
-                        server,
-                        creds,
-                        tools,
-                        scrubber,
-                        item.upload_log_path.as_deref(),
-                        background_nice,
-                        false,
-                        cancel,
-                        fail_abort_ref,
-                        &|line| on_log(format!("[{}][上传] {line}", item.repo_rel)),
-                    );
+                    // 仅成功独占后才登记清理权，旧版上传与续跑补传均不能认领历史残留。
+                    let res = staging_guard.reserve(item, cancel).and_then(|()| {
+                        on_start(item.idx, &item.remote_staged_path);
+                        on_log(format!(
+                            "[{}] 开始上传产物 → {}:{}",
+                            item.repo_rel,
+                            server.host.trim(),
+                            item.remote_staged_path
+                        ));
+                        let scp_args = build_scp_args(
+                            server,
+                            creds,
+                            &item.local_artifact,
+                            &item.remote_staged_path,
+                        );
+                        run_remote_transport_cmd(
+                            &tools.scp(),
+                            &scp_args,
+                            server,
+                            creds,
+                            tools,
+                            scrubber,
+                            item.upload_log_path.as_deref(),
+                            background_nice,
+                            false,
+                            cancel,
+                            fail_abort_ref,
+                            &|line| on_log(format!("[{}][上传] {line}", item.repo_rel)),
+                        )
+                    });
                     let elapsed = started.elapsed().as_millis() as u64;
                     match res {
                         Ok((0, _)) => {
@@ -947,7 +943,9 @@ pub(crate) fn upload_artifacts_parallel_with_policy(
                                     fail_abort.store(true, Ordering::SeqCst);
                                 }
                             }
-                            on_done(item.idx, Err(e.to_string()), elapsed);
+                            let reason = scrubber.scrub(&e.to_string());
+                            on_log(format!("[{}][上传] {reason}", item.repo_rel));
+                            on_done(item.idx, Err(reason), elapsed);
                         }
                     }
                 }

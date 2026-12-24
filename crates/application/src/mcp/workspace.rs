@@ -788,7 +788,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("workspace", "工作区 UUID 或路径", true),
             p_body(
                 "changes_json",
-                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（null 清空）、remote_script_args（[] 显式空参数，null 恢复继承）、connection_id、pre_cmd（受限安装参数）和 composition（capture、attach、upgrade、detach，执行步骤变动须桌面确认）。"#,
+                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（null 清空）、remote_script_args（[] 显式空参数，null 恢复继承）、connection_id、pre_cmd（受限安装参数）、http_fallback（value 含 environment、output_key、default，null 移除该环境缺省值）和 composition（capture、attach、upgrade、detach，执行步骤变动须桌面确认）。"#,
                 true,
             ),
         ],
@@ -801,7 +801,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("workspace", "工作区 UUID 或路径", true),
             p_body(
                 "changes_json",
-                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（含 null）、remote_script_args、connection_id。"#,
+                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（含 null）、remote_script_args、connection_id、http_fallback。"#,
                 true,
             ),
             p_str("plan_id", "同客户端变更计划标识", true),
@@ -1321,7 +1321,13 @@ mod tests {
             .map(Vec::len);
         let names = tool_names();
         assert_eq!(count, Some(names.len()));
-        assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), names.len());
+        assert_eq!(
+            names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            names.len()
+        );
         assert!(names.contains(&"workflow_guide_get"));
         assert!(names.contains(&"cicd_change_plan"));
         assert!(!WorkspaceSession::is_write_tool("workflow_guide_get"));

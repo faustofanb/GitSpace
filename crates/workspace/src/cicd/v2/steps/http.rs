@@ -333,6 +333,41 @@ fn delivery_regression_json_values() -> io::Result<()> {
     Ok(())
 }
 
+/// 业务断言通过后优先采用真实响应。仅可选叶子或中间对象缺失时使用本环境显式缺省值。
+fn extract_response(
+    root: &Value,
+    ext: &gitspace_domain::cicd::HttpExtractOutput,
+    env_id: &str,
+) -> io::Result<(String, bool)> {
+    let val = json_get_path(root, &ext.json_path)
+        .map(json_value_to_string)
+        .unwrap_or_default();
+    if !val.trim().is_empty() {
+        return Ok((val, false));
+    }
+    if !ext.secret
+        && let Some(v) = ext.fallback_by_env.get(env_id)
+    {
+        // 响应外壳也缺失时拒绝使用缺省值，避免接口变更后静默发布。
+        let path = ext.json_path.trim().trim_start_matches("$.");
+        if let Some((first, _)) = path.split_once('.')
+            && !json_get_path(root, first).is_some_and(|x| x.is_object() || x.is_array())
+        {
+            return Err(io::Error::other(format!(
+                "HTTP 响应缺少有效的 {first} 容器，禁止使用缺省值"
+            )));
+        }
+        return Ok((v.clone(), true));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "HTTP 响应缺少待提取字段 `{}`（输出键 `{}`），当前环境未配置可用的缺省值",
+            ext.json_path, ext.output_key
+        ),
+    ))
+}
+
 /// 执行 `HttpRequest` 步骤：支持轮询等待、HTTP 状态码校验、JSON 业务断言与输出提取。
 pub(super) fn run_http_request(
     ctx: &mut StepExecCtx<'_>,
@@ -495,16 +530,11 @@ pub(super) fn run_http_request(
         // 严格校验业务码与全部自定义断言（防 HTTP 200 但业务体失败假阳性）
         evaluate_json_assertions(&json, &spec.json_assertions, &|tpl| ctx.eval_str(tpl))?;
         for ext in &spec.extract_outputs {
-            let val = json_get_path(&json, &ext.json_path)
-                .map(json_value_to_string)
-                .unwrap_or_default();
-            if val.trim().is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "HTTP 响应缺少待提取字段 `{}`（输出键 `{}`）",
-                        ext.json_path, ext.output_key
-                    ),
+            let (val, used_default) = extract_response(&json, ext, &ctx.env.id)?;
+            if used_default {
+                ctx.emit(format!(
+                    "[WARN] HTTP 响应缺少 {}，输出 {} 使用环境 {} 的已配置缺省值",
+                    ext.json_path, ext.output_key, ctx.env.id
                 ));
             }
             if ext.secret {
@@ -522,4 +552,54 @@ pub(super) fn run_http_request(
         exit_code: Some(status_code as i32),
         ..Default::default()
     })
+}
+
+/// 非敏感可选字段在指定环境回退，缺失外壳、其他环境、敏感字段和写入回执仍严格校验。
+#[test]
+fn delivery_regression_http_fallback() -> io::Result<()> {
+    use serde_json::json;
+    let mut spec = HttpRequestStep {
+        method: "GET".into(),
+        json_assertions: serde_json::from_value(
+            json!([{"path":"code","op":"equals","value":"0"}]),
+        )?,
+        extract_outputs: serde_json::from_value(json!([{
+            "output_key":"app","json_path":"data.default.id","fallback_by_env":{"blue":"123456789012345678"}
+        }]))?,
+        ..Default::default()
+    };
+    super::super::settings::validate_http(&spec)?;
+    let ext = &spec.extract_outputs[0];
+    for data in [
+        json!({}),
+        json!({"default":null}),
+        json!({"default":{"id":" "}}),
+    ] {
+        let body = json!({"code":0,"data":data});
+        assert_eq!(
+            extract_response(&body, ext, "blue")?,
+            ("123456789012345678".into(), true)
+        );
+        assert!(extract_response(&body, ext, "green").is_err());
+    }
+    let real = json!({"data":{"default":{"id":42}}});
+    assert_eq!(extract_response(&real, ext, "blue")?, ("42".into(), false));
+    assert!(extract_response(&json!({"code":0}), ext, "blue").is_err());
+    assert!(
+        evaluate_json_assertions(
+            &json!({"code":9,"data":{}}),
+            &spec.json_assertions,
+            &|s| Ok(s.to_owned())
+        )
+        .is_err()
+    );
+    spec.extract_outputs[0].secret = true;
+    assert!(super::super::settings::validate_http(&spec).is_err());
+    spec.extract_outputs[0].secret = false;
+    spec.method = "POST".into();
+    assert!(super::super::settings::validate_http(&spec).is_err());
+    spec.method = "GET".into();
+    spec.json_assertions.clear();
+    assert!(super::super::settings::validate_http(&spec).is_err());
+    Ok(())
 }

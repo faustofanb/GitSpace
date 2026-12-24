@@ -108,7 +108,6 @@ pub(super) fn run_ssh_upload(
         remote_staged_path: remote_staged.clone(),
         upload_log_path: None,
     };
-    guard.reserve(&item, ctx.cancel)?;
     let (ok, cancelled, _map) = upload_artifacts_parallel_with_policy(
         &[item],
         1,
@@ -374,7 +373,6 @@ pub(super) fn run_ssh_exec(
             remote_staged_path: new_staged.clone(),
             upload_log_path: None,
         };
-        guard.reserve(&item, ctx.cancel)?;
         let (ok, cancelled, _map) = upload_artifacts_parallel_with_policy(
             &[item],
             1,

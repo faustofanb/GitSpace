@@ -141,9 +141,7 @@ impl WorkspaceMcpHandler<'_> {
             );
         }
         if proj.workflow != Workflow::Development || proj.closure.is_some() {
-            return ManagedTargetLookup::Blocked(
-                "只读调查或已结案需求禁止创建开发工作树".into(),
-            );
+            return ManagedTargetLookup::Blocked("只读调查或已结案需求禁止创建开发工作树".into());
         }
         match vault.approved(page) {
             Ok(true) => {}
@@ -275,9 +273,12 @@ impl WorkspaceMcpHandler<'_> {
             }
 
             let (policy, effective) = self.load_effective_policy(&entry, &repo_rel)?;
-            let mount_eff = policy.resolve(&repo_rel, &Evidence::default(), None, &[Operation::Mount])?;
+            let mount_eff =
+                policy.resolve(&repo_rel, &Evidence::default(), None, &[Operation::Mount])?;
             if !mount_eff.allowed.contains(&Operation::Mount) || mount_eff.conflicted() {
-                return Err("当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into());
+                return Err(
+                    "当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into(),
+                );
             }
             let (style, max_chars) = slug_policy(&effective)?;
             let (doc_slug, doc_title, round) = lookup_requirement_meta(self.db, &entry, req_id);
@@ -418,7 +419,8 @@ impl WorkspaceMcpHandler<'_> {
                         .map(|b| b.name().to_owned())
                 })
                 .ok_or_else(|| {
-                    "主检出处于游离 HEAD 且未配置默认基线分支，请显式传入 base_branch 参数".to_owned()
+                    "主检出处于游离 HEAD 且未配置默认基线分支，请显式传入 base_branch 参数"
+                        .to_owned()
                 })?;
             let base_oid = gitspace_git::trees::resolve(&primary_root, &base_branch)
                 .map_err(|e| format!("解析基准分支 {base_branch} 失败 · {e}"))?;
@@ -824,7 +826,12 @@ impl WorkspaceMcpHandler<'_> {
                     let dirty_count = status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
                     let conflict_count = status
                         .as_ref()
-                        .map(|s| s.changes.iter().filter(|c| c.side == Side::Conflict).count())
+                        .map(|s| {
+                            s.changes
+                                .iter()
+                                .filter(|c| c.side == Side::Conflict)
+                                .count()
+                        })
                         .unwrap_or(0);
                     let operation = status.as_ref().and_then(|s| s.operation.clone());
                     let operation_kind = status.as_ref().and_then(|s| s.operation_kind);

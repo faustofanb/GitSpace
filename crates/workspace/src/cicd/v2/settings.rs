@@ -382,6 +382,33 @@ pub fn validate_http(h: &HttpRequestStep) -> io::Result<()> {
     {
         return Err(io::Error::other("Multipart 名称、路径或 MIME 类型不合法"));
     }
+    // 缺省值可流入后续请求，只允许非敏感常量。不得跳过认证、业务断言或写入回执。
+    for x in h
+        .extract_outputs
+        .iter()
+        .filter(|x| !x.fallback_by_env.is_empty())
+    {
+        let safe = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 128
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if x.secret
+            || !h.method.eq_ignore_ascii_case("GET")
+            || !h
+                .json_assertions
+                .iter()
+                .any(|a| matches!(a.op, JsonAssertOp::Equals(_) | JsonAssertOp::In(_)))
+            || x.fallback_by_env
+                .iter()
+                .any(|(env, v)| !safe(env) || !safe(v))
+        {
+            return Err(io::Error::other(
+                "提取缺省值仅允许带业务值断言的 GET 非敏感输出，环境和常量限字母、数字、点、横线及下划线",
+            ));
+        }
+    }
     let mut outputs = BTreeSet::new();
     if h.extract_outputs.iter().any(|x| {
         x.output_key.trim().is_empty()
@@ -466,6 +493,18 @@ pub fn validate(cfg: &CicdWorkspaceConfigV2) -> io::Result<()> {
                     }
                 }
                 if let StepKind::HttpRequest(h) = &s.kind {
+                    for env in h
+                        .extract_outputs
+                        .iter()
+                        .flat_map(|x| x.fallback_by_env.keys())
+                    {
+                        if !cfg.environments.iter().any(|e| &e.id == env) {
+                            return Err(io::Error::other(format!(
+                                "{}.{} 缺省值引用了不存在的环境 {env}",
+                                j.id, s.id
+                            )));
+                        }
+                    }
                     validate_http(h)
                         .map_err(|e| io::Error::other(format!("{}.{} · {e}", j.id, s.id)))?;
                 }
@@ -534,6 +573,42 @@ pub(crate) fn plan(cfg: &mut CicdWorkspaceConfigV2, raw: &str) -> Result<Value, 
             .and_then(|j| j.steps.iter_mut().find(|s| s.id == c.step_id))
             .ok_or("流水线、节点或步骤不存在")?;
         let field = c.field.as_str();
+        // 每次只允许一个已存在输出在单个环境中的缺省值变更，不可修改提取路径或解密标志。
+        if field == "http_fallback" {
+            let StepKind::HttpRequest(h) = &mut step.kind else {
+                return Err("仅 HTTP 请求可配置缺省值".into());
+            };
+            let env = c.value["environment"].as_str().ok_or("缺少环境")?;
+            let key = c.value["output_key"].as_str().ok_or("缺少输出键")?;
+            let profile = cfg
+                .environments
+                .iter()
+                .find(|e| e.id == env)
+                .ok_or("环境不存在")?;
+            let output = h
+                .extract_outputs
+                .iter_mut()
+                .find(|x| x.output_key == key && !x.secret)
+                .ok_or("未找到指定的非敏感输出")?;
+            let before = output.fallback_by_env.get(env).cloned();
+            match c.value.get("default") {
+                Some(Value::Null) => {
+                    output.fallback_by_env.remove(env);
+                }
+                Some(Value::String(v)) => {
+                    output.fallback_by_env.insert(env.into(), v.clone());
+                }
+                _ => return Err("default 必须是字符串或 null".into()),
+            }
+            let after = output.fallback_by_env.get(env);
+            if before.as_ref() == after {
+                return Err("目标缺省值未变化".into());
+            }
+            diffs.push(json!({"pipeline_id":c.pipeline_id,"job_id":c.job_id,"step_id":c.step_id,
+                "field":field,"environment":env,"production":profile.production,"output_key":key,
+                "before":before,"after":after,"precedence":"响应非空值优先，仅业务断言通过后允许回退"}));
+            continue;
+        }
         let allowed = match &step.kind {
             StepKind::SshExec(_) => matches!(
                 field,
@@ -639,12 +714,18 @@ pub fn step_preview(kind: &StepKind, env: &EnvironmentProfile) -> String {
             "写请求不自动轮询"
         };
         return format!(
-            "{} · HTTP {} · {link} · {wait} · 断言 {} · 输出 {} · 文件 {}",
+            "{} · HTTP {} · {link} · {wait} · 断言 {} · 输出 {} · 文件 {} · 本环境缺省输出 [{}]",
             env.name,
             h.method,
             h.json_assertions.len(),
             h.extract_outputs.len(),
-            h.multipart_files.len()
+            h.multipart_files.len(),
+            h.extract_outputs
+                .iter()
+                .filter(|x| x.fallback_by_env.contains_key(&env.id))
+                .map(|x| x.output_key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     if let StepKind::Command(c) = kind {

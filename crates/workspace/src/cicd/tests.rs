@@ -1066,6 +1066,81 @@ fn server_ssh_config_validation_rejects_shell_injection() -> io::Result<()> {
     Ok(())
 }
 
+/// 在本地独立目录执行实际生成的预检、占位、交付和清理命令。只替换传输与身份切换。
+fn isolated_cd_transport(
+    root: &Path,
+    script: &str,
+    passwords: Option<(&str, &str)>,
+) -> io::Result<(ServerSshConfig, CdToolOverrides)> {
+    let root = root.canonicalize()?;
+    let ssh = root.join("fake-ssh");
+    let scp = root.join("fake-scp");
+    let deploy = root.join("deploy.sh");
+    let events = root.join("events.log");
+    let mut server = test_server_cfg(if passwords.is_some() {
+        SshAuthMode::Password
+    } else {
+        SshAuthMode::Key
+    });
+    server.remote_upload_dir = root.display().to_string();
+    server.remote_app_dir = root.display().to_string();
+    server.remote_script = deploy.display().to_string();
+    server.use_sudo = passwords.is_some();
+    let login = passwords.map_or_else(String::new, |(pw, _)| {
+        format!("printf 'Password: '\nIFS= read -r pw\ntest \"$pw\" = '{pw}' || exit 5\necho 'SSH_OK {pw}'")
+    });
+    let elevate = passwords.map_or_else(String::new, |(pw, sudo)| {
+        format!(
+            r#"case "$last" in
+  *GITSPACE_SUDO_PROMPT:*)
+    printf 'GITSPACE_SUDO_PROMPT:'
+    IFS= read -r spw
+    test "$spw" = '{sudo}' || exit 6
+    echo 'SSH_SUDO_OK {pw} {sudo}' ;;
+esac
+sudo() {{ shift 3; "$@"; }}"#
+        )
+    });
+    write_exec_script(
+        &ssh,
+        &format!("#!/bin/sh\nset -e\n{login}\nfor last do :; done\n{elevate}\neval \"$last\"\n"),
+    )?;
+    write_exec_script(
+        &scp,
+        &format!(
+            r#"#!/bin/sh
+set -e
+{login}
+while [ "$#" -gt 2 ]; do shift; done
+dest=${{2#*:}}
+case "$dest" in '{root}/gitspace-'*) ;; *) exit 2 ;; esac
+echo "UPLOAD_START $dest" >> '{events}'
+sleep 0.15
+cp "$1" "$dest"
+echo "UPLOAD_END $dest" >> '{events}'
+"#,
+            root = root.display(),
+            events = events.display(),
+        ),
+    )?;
+    write_exec_script(
+        &deploy,
+        &format!(
+            "#!/bin/sh\nset -e\ntest -f \"$3\"\necho \"DEPLOY_START $2\" >> '{0}'\nsleep 0.05\necho \"DEPLOY_END $2\" >> '{0}'\n{script}\n",
+            events.display(),
+        ),
+    )?;
+    Ok((
+        server,
+        CdToolOverrides {
+            ssh_bin: Some(ssh),
+            scp_bin: Some(scp),
+            curl_bin: None,
+            expect_bin: passwords.map(|_| PathBuf::from("/usr/bin/expect")),
+        },
+    ))
+}
+
 #[test]
 fn native_cd_parallel_upload_barrier_and_sequential_remote_deploy() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -1074,32 +1149,11 @@ fn native_cd_parallel_upload_barrier_and_sequential_remote_deploy() -> io::Resul
     commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
 
     let events_log = temp.path().join("events.log");
-    let fake_scp = temp.path().join("fake-scp");
-    write_exec_script(
-        &fake_scp,
-        &format!(
-            "#!/bin/sh\nset -e\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\nname=\"$(basename \"$last\")\"\necho \"UPLOAD_START $name\" >> \"{ev}\"\nsleep 0.15\necho \"UPLOAD_END $name\" >> \"{ev}\"\necho \"uploaded $name\"\n",
-            ev = events_log.display()
-        ),
-    )?;
-    let fake_ssh = temp.path().join("fake-ssh");
-    write_exec_script(
-        &fake_ssh,
-        &format!(
-            "#!/bin/sh\nset -e\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *\"test -d \"*) echo \"preflight-ok\"; exit 0 ;;\n  *\"deploy.sh\"*)\n    echo \"DEPLOY_START $last\" >> \"{ev}\"\n    sleep 0.05\n    echo \"DEPLOY_END $last\" >> \"{ev}\"\n    echo \"deploy-ok\"\n    exit 0 ;;\n  *\"rm -f --\"*) echo \"CLEANUP $last\" >> \"{ev}\"; exit 0 ;;\nesac\nexit 0\n",
-            ev = events_log.display()
-        ),
-    )?;
-
     let mut ctx = test_ctx(temp.path());
-    ctx.cd_tools = CdToolOverrides {
-        ssh_bin: Some(fake_ssh),
-        scp_bin: Some(fake_scp),
-        curl_bin: None,
-        expect_bin: None,
-    };
     let mut env = test_env(None);
-    env.server = Some(test_server_cfg(SshAuthMode::Key));
+    let (server, tools) = isolated_cd_transport(temp.path(), "exit 0", None)?;
+    ctx.cd_tools = tools;
+    env.server = Some(server);
 
     let make_req = |id: &str| CicdTargetRequest {
         config: CicdTargetConfig {
@@ -1260,8 +1314,7 @@ fn native_cd_password_mode_uses_expect_env_and_scrubs_secrets() -> io::Result<()
     let ssh_secret = "test-ssh-secret-99";
     let sudo_secret = "test-sudo-secret-77";
     let conf_path = temp.path().join("deploy.conf");
-    let mut srv = test_server_cfg(SshAuthMode::Password);
-    srv.use_sudo = true;
+    let (srv, tools) = isolated_cd_transport(temp.path(), "exit 0", Some((ssh_secret, sudo_secret)))?;
     sync_env_to_conf(
         &conf_path,
         "TEST",
@@ -1274,28 +1327,8 @@ fn native_cd_password_mode_uses_expect_env_and_scrubs_secrets() -> io::Result<()
         false,
     )?;
 
-    let fake_scp = temp.path().join("fake-scp");
-    write_exec_script(
-        &fake_scp,
-        &format!(
-            "#!/bin/sh\nprintf 'Password: '\nIFS= read -r pw\nif [ \"$pw\" != '{ssh_secret}' ]; then\n  echo 'Permission denied'\n  exit 5\nfi\necho \"SCP_DONE {ssh_secret}\"\nexit 0\n"
-        ),
-    )?;
-    let fake_ssh = temp.path().join("fake-ssh");
-    write_exec_script(
-        &fake_ssh,
-        &format!(
-            "#!/bin/sh\nprintf 'Password: '\nIFS= read -r pw\nif [ \"$pw\" != '{ssh_secret}' ]; then\n  echo 'Permission denied'\n  exit 5\nfi\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *GITSPACE_SUDO_PROMPT:*)\n    printf 'GITSPACE_SUDO_PROMPT:'\n    IFS= read -r spw\n    if [ \"$spw\" != '{sudo_secret}' ]; then\n      echo 'sudo denied'\n      exit 6\n    fi\n    echo \"SSH_SUDO_OK {ssh_secret} {sudo_secret}\"\n    exit 0 ;;\nesac\necho \"SSH_OK {ssh_secret}\"\nexit 0\n"
-        ),
-    )?;
-
     let mut ctx = test_ctx(temp.path());
-    ctx.cd_tools = CdToolOverrides {
-        ssh_bin: Some(fake_ssh),
-        scp_bin: Some(fake_scp),
-        curl_bin: None,
-        expect_bin: Some(PathBuf::from("/usr/bin/expect")),
-    };
+    ctx.cd_tools = tools;
     let mut env = test_env(None);
     env.config_path = Some(conf_path.display().to_string());
     env.require_0600 = true;
@@ -1374,20 +1407,11 @@ fn deploy_only_mode_skips_build_verifies_explicit_artifact_and_deploys() -> io::
     let explicit = temp.path().join("prebuilt.bin");
     fs::write(&explicit, "prebuilt-payload")?;
 
-    let fake_scp = temp.path().join("fake-scp");
-    write_exec_script(&fake_scp, "#!/bin/sh\necho scp-ok\nexit 0\n")?;
-    let fake_ssh = temp.path().join("fake-ssh");
-    write_exec_script(&fake_ssh, "#!/bin/sh\necho ssh-ok\nexit 0\n")?;
-
     let mut ctx = test_ctx(temp.path());
-    ctx.cd_tools = CdToolOverrides {
-        ssh_bin: Some(fake_ssh),
-        scp_bin: Some(fake_scp),
-        curl_bin: None,
-        expect_bin: None,
-    };
     let mut env = test_env(None);
-    env.server = Some(test_server_cfg(SshAuthMode::Key));
+    let (server, tools) = isolated_cd_transport(temp.path(), "exit 0", None)?;
+    ctx.cd_tools = tools;
+    env.server = Some(server);
 
     let req = CicdTargetRequest {
         config: CicdTargetConfig {
@@ -3182,23 +3206,11 @@ fn native_cd_stage5b_failure_marks_remaining_uploaded_targets_skipped_and_record
     commit_file(&repo, "init.txt", "ok\n", "init")?;
     commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
 
-    let fake_scp = temp.path().join("fake-scp");
-    write_exec_script(&fake_scp, "#!/bin/sh\necho uploaded\nexit 0\n")?;
-    let fake_ssh = temp.path().join("fake-ssh");
-    write_exec_script(
-        &fake_ssh,
-        "#!/bin/sh\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *\"test -d \"*) echo preflight-ok; exit 0 ;;\n  *\"deploy.sh\"*)\n    echo '[ERROR] 未知模块: deploy'\n    echo './deploy.sh -y jar deploy'\n    exit 1 ;;\n  *\"rm -f --\"*) echo cleaned; exit 0 ;;\nesac\nexit 0\n",
-    )?;
-
     let mut ctx = test_ctx(temp.path());
-    ctx.cd_tools = CdToolOverrides {
-        ssh_bin: Some(fake_ssh),
-        scp_bin: Some(fake_scp),
-        curl_bin: None,
-        expect_bin: None,
-    };
     let mut env = test_env(None);
-    env.server = Some(test_server_cfg(SshAuthMode::Key));
+    let (server, tools) = isolated_cd_transport(temp.path(), "echo '[ERROR] 未知模块: deploy'\necho './deploy.sh -y jar deploy'\nexit 1", None)?;
+    ctx.cd_tools = tools;
+    env.server = Some(server);
 
     let make_req = |id: &str| CicdTargetRequest {
         config: CicdTargetConfig {
