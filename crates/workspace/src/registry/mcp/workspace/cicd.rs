@@ -1,4 +1,4 @@
-//! 工作区级 MCP 只读 CI/CD 状态与日志查询工具。
+//! 工作区级 MCP 的 CI/CD 诊断和受策略保护的配置维护。
 
 use super::{WorkspaceMcpHandler, helpers::parse_args};
 use gitspace_domain::{
@@ -8,6 +8,97 @@ use gitspace_domain::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+/// 调用真实工作区路由，校验跨会话与重放保护。只在临时注册表中写配置。
+#[test]
+fn delivery_regression_mcp_apply() -> std::io::Result<()> {
+    use super::{LocalRegistry, Registry, WorkspaceHandler, WorkspaceRef};
+    use crate::cicd::v2::{JobTemplateKind, build_job_from_template};
+    use gitspace_domain::cicd::*;
+    use std::{fs, io};
+    use uuid::Uuid;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root)?;
+    let db = LocalRegistry::at(temp.path().join("data"));
+    let key = WorkspaceKey::fresh();
+    let entry = WorkspaceRef {
+        key,
+        root: crate::identity(&root)?,
+        version: Uuid::new_v4(),
+    };
+    let catalog = gitspace_application::Catalog {
+        active: Some(key),
+        workspaces: vec![entry.clone()],
+    };
+    let git_dir = entry.root.path.join(".git");
+    fs::create_dir(&git_dir)?;
+    let repo = gitspace_domain::CheckoutIdentity {
+        repo: gitspace_domain::RepoKey {
+            workspace: key,
+            common: crate::identity(&git_dir)?,
+        },
+        git_dir,
+        relative_path: ".".into(),
+    };
+    db.publish(
+        &Default::default(),
+        &catalog,
+        Some(&gitspace_application::Registration {
+            workspace: entry,
+            repositories: vec![repo],
+        }),
+    )?;
+    let mut cfg = CicdWorkspaceConfigV2::default();
+    let mut job = build_job_from_template(
+        JobTemplateKind::RemoteSshDeploy,
+        "release",
+        "Release",
+        None,
+        "ssh",
+        "",
+    );
+    let id = job.steps[0].id.clone();
+    if let StepKind::SshExec(s) = &mut job.steps[0].kind {
+        s.remote_dest_path = Some("/app/release".into());
+        s.remote_script_override = Some("/app/install".into());
+        s.remote_staged_path = "/cache/file".into();
+    }
+    cfg.pipelines[0].jobs.push(job);
+    db.save_cicd_config_v2(key, &cfg)?;
+    let h = WorkspaceMcpHandler { db: &db };
+    let client = Uuid::new_v4();
+    let changes = json!([{"pipeline_id":"main","job_id":"release","step_id":id,"field":"remote_dest_path","value":null}]);
+    let mut request = json!({"workspace":key.0.to_string(),"changes_json":changes.to_string()});
+    let plan = h
+        .invoke(client, "cicd_change_plan", &request)
+        .map_err(io::Error::other)?;
+    assert_eq!(
+        plan["changes"][0]["effects"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(plan["changes"][0]["before"], "/app/release");
+    assert_eq!(plan["applied"], false);
+    request["expected_version"] = plan["expected_version"].clone();
+    request["plan_id"] = plan["plan_id"].clone();
+    assert!(
+        h.invoke(Uuid::new_v4(), "cicd_change_apply", &request)
+            .is_err()
+    );
+    let applied = h
+        .invoke(client, "cicd_change_apply", &request)
+        .map_err(io::Error::other)?;
+    assert_eq!(applied["applied"], true);
+    assert!(h.invoke(client, "cicd_change_apply", &request).is_err());
+    let disk = db.load_cicd_config_v2(key)?;
+    assert!(
+        matches!(&disk.pipelines[0].jobs[0].steps[0].kind,StepKind::SshExec(s) if s.remote_dest_path.is_none())
+    );
+    assert_eq!(disk.environments, cfg.environments);
+    assert_eq!(disk.revision.as_deref(), applied["saved_version"].as_str());
+    assert!(db.load_cicd_runs_v2(key)?.is_empty());
+    Ok(())
+}
 
 #[derive(Default, Deserialize)]
 struct CicdStatusArgs {
@@ -33,6 +124,16 @@ struct CicdRunLogsArgs {
     tail: Option<u64>,
 }
 
+/// 按叶子值脱敏，避免直接替换 JSON 字节破坏转义与字段名。
+fn scrub_values(v: &mut Value, s: &crate::cicd::SecretScrubber) {
+    match v {
+        Value::String(t) => *t = s.scrub(t),
+        Value::Array(a) => a.iter_mut().for_each(|v| scrub_values(v, s)),
+        Value::Object(o) => o.values_mut().for_each(|v| scrub_values(v, s)),
+        _ => {}
+    }
+}
+
 impl WorkspaceMcpHandler<'_> {
     /// 基于 v2 配置收集全量敏感凭据（含多 SSH 前缀与 API/Token 键）及合法日志根目录白名单。
     fn collect_cicd_scrubber_and_roots(
@@ -55,7 +156,8 @@ impl WorkspaceMcpHandler<'_> {
                 for (k, v) in all_kv {
                     let upper = k.to_ascii_uppercase();
                     if !v.is_empty()
-                        && (upper.contains("PASSWORD")
+                        && (env.secret_bindings.values().any(|actual| actual == &k)
+                            || upper.contains("PASSWORD")
                             || upper.contains("PASSWD")
                             || upper.contains("SECRET")
                             || upper.contains("TOKEN")
@@ -99,13 +201,188 @@ impl WorkspaceMcpHandler<'_> {
         (crate::cicd::SecretScrubber::new(secrets), allowed_roots)
     }
 
+    /// 运行明细与计划共享工作区身份、配置版本、审计和凭据脱敏。
+    pub(super) fn tool_cicd_detail(
+        &self,
+        client: uuid::Uuid,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        use super::helpers::{opt_str, req_str};
+        use crate::cicd::v2::settings;
+        use gitspace_domain::{cicd::*, discovery::Evidence, policy::Operation};
+        let started = std::time::Instant::now();
+        let (entry, _) = self.resolve_workspace(Some(req_str(args, "workspace")?))?;
+        let key = entry.key;
+        let result = (|| {
+            let mut cfg = self
+                .db
+                .load_cicd_config_v2(key)
+                .map_err(|e| e.to_string())?;
+            let revision = cfg.revision.clone();
+            let workspace = key.0.to_string();
+            let matches = |field: &str, id: &str| opt_str(args, field).is_none_or(|s| s == id);
+            if name.starts_with("cicd_change_") {
+                let changes = req_str(args, "changes_json")?;
+                let rev = revision.ok_or("尚未保存正式配置")?;
+                let id = settings::digest(
+                    &serde_json::to_vec(&(workspace.as_str(), client, &rev, changes))
+                        .map_err(|_| "计划编码失败")?,
+                );
+                let apply = name == "cicd_change_apply";
+                if apply
+                    && (req_str(args, "expected_version")? != rev
+                        || req_str(args, "plan_id")? != id)
+                {
+                    return Err("计划失效、会话或配置版本已变化，请重新生成计划".to_owned());
+                }
+                let diff = settings::plan(&mut cfg, changes)?;
+                let mut saved = None;
+                if apply {
+                    if self.db.manual(key).map_err(|e| e.to_string())? {
+                        return Err("人工验收保护期禁止修改".into());
+                    }
+                    for row in diff.as_array().ok_or("缺少变更对象")? {
+                        if row["desktop_confirmation"] == true {
+                            return Err("改变可执行步骤组须在桌面核对并确认".into());
+                        }
+                        let repo = cfg
+                            .pipelines
+                            .iter()
+                            .find(|p| row["pipeline_id"] == p.id)
+                            .and_then(|p| p.jobs.iter().find(|j| row["job_id"] == j.id))
+                            .and_then(|j| j.repo_binding.as_ref())
+                            .map(|b| b.repo_rel.as_str())
+                            .unwrap_or(".");
+                        let (policy, _) = self.load_effective_policy(&entry, repo)?;
+                        let effective = policy.resolve(
+                            repo,
+                            &Evidence::default(),
+                            None,
+                            &[Operation::McpEdit],
+                        )?;
+                        if effective.conflicted()
+                            || !effective.allowed.contains(&Operation::McpEdit)
+                        {
+                            return Err("工作区或仓库策略禁止 MCP 修改".into());
+                        }
+                    }
+                    saved = Some(
+                        self.db
+                            .persist_cicd_checked(key, &cfg)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                return Ok(
+                    json!({"workspace":workspace,"plan_id":id,"expected_version":rev,"saved_version":saved,
+                    "changes":diff,"applied":apply,"execution":false,"history":"既有运行保留原配置证据，续跑须重新核对版本"}),
+                );
+            }
+            if name == "cicd_execution_plan" {
+                let pid = req_str(args, "pipeline_id")?;
+                let p = cfg
+                    .pipelines
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .ok_or("未找到流水线")?;
+                let scope = super::helpers::opt_str(args, "job_ids")
+                    .map(|s| temporary_scope(p, s, None))
+                    .transpose()?;
+                let omitted = scope
+                    .as_ref()
+                    .map(|s| prune_subgraph(&p.jobs, s).1)
+                    .unwrap_or_default();
+                let mut steps = vec![];
+                for j in p.jobs.iter().filter(|j| {
+                    matches("job_id", &j.id) && scope.as_ref().is_none_or(|s| s.contains(&j.id))
+                }) {
+                    for s in j.steps.iter().filter(|s| matches("step_id", &s.id)) {
+                        let views = cfg
+                            .environments
+                            .iter()
+                            .map(|env| {
+                                json!({"env":env.id,"production":env.production,
+                            "effective":settings::step_preview(&s.kind,env)})
+                            })
+                            .collect::<Vec<_>>();
+                        let parameters = match &s.kind {
+                            StepKind::SshExec(x) => {
+                                json!({"connection_id":x.connection_id,"target":x.target_key,"remote_staged_path":x.remote_staged_path,"remote_dest_path":x.remote_dest_path,"policy":x.delivery,"has_fallback":x.fallback_local_path.is_some(),"script_source":if x.delivery.disable_script{"disabled"}else if x.remote_script_override.as_ref().is_some_and(|v|!v.trim().is_empty()){"step"}else{"connection"}})
+                            }
+                            StepKind::HttpRequest(h) => {
+                                json!({"connection_id":h.connection_id,"method":h.method,"expected_statuses":h.expected_statuses,"extract":h.extract_outputs.iter().map(|e|json!({"key":e.output_key,"secret":e.secret})).collect::<Vec<_>>(),"headers":h.headers.keys().collect::<Vec<_>>()})
+                            }
+                            StepKind::SshUpload(u) => json!({"connection_id":u.connection_id}),
+                            StepKind::Command(c) => {
+                                json!({"has_preparation":!c.pre_cmd.is_empty(),"cache":c.use_cache})
+                            }
+                            StepKind::VersionBump(v) => {
+                                json!({"bump_patch":v.bump_patch,"bump_code":v.bump_code,"auto_commit_push":v.auto_commit_push})
+                            }
+                            _ => Value::Null,
+                        };
+                        steps.push(json!({"job_id":j.id,"step_id":s.id,"enabled":s.enabled&&j.enabled,"parameters":parameters,
+                            "upstream":j.needs,"resource_group":j.resource_group,
+                            "phase":s.kind.effective_phase(s.phase),"kind":s.kind.label(),"replay_sensitive":replay_sensitive(&s.kind),"views":views}));
+                    }
+                }
+                let mut response = json!({"workspace":workspace,"revision":revision,"steps":steps,
+                    "scope":scope,"missing_dependencies":omitted,"diagnostic":settings::validate(&cfg).err().map(|e|e.to_string()),"remote_verified":false});
+                let (scrubber, _) = self.collect_cicd_scrubber_and_roots(key, &cfg);
+                scrub_values(&mut response, &scrubber);
+                return Ok(response);
+            }
+            let runs = self.db.load_cicd_runs_v2(key).map_err(|e| e.to_string())?;
+            let rid = req_str(args, "run_id")?;
+            let r = runs
+                .iter()
+                .find(|r| r.run_id == rid)
+                .ok_or("未找到本区运行")?;
+            let (scrub, _) = self.collect_cicd_scrubber_and_roots(key, &cfg);
+            let jobs=r.jobs.iter().filter(|j|matches("job_id",&j.id)).map(|j|{
+                let steps=j.steps.iter().filter(|s|matches("step_id",&s.id)).map(|s|json!({
+                    "id":s.id,"status":s.status,"elapsed_ms":s.elapsed_ms,"exit_code":s.exit_code,
+                    "error":s.error,"delivery":s.delivery,"verdict":s.delivery.as_ref().map(DeliveryReceipt::verdict)
+                })).collect::<Vec<_>>();
+                json!({"id":j.id,"status":j.status,"commit":j.commit_oid,"error":j.error,"steps":steps,"artifacts":j.artifacts})
+            }).collect::<Vec<_>>();
+            let recovery = cfg
+                .pipelines
+                .iter()
+                .find(|p| p.id == r.pipeline_id)
+                .map(|p| recovery_plan(p, r, &runs));
+            let mut response = json!({"workspace":workspace,"revision":revision,"run_id":rid,"pipeline":r.pipeline_id,"environment":r.env_id,
+                "parent":r.origin.parent,"root":r.origin.root,"reviews":r.origin.reviewed,"reuse":r.origin.reused.iter().map(|j|json!({"id":j.id,"commit":j.commit_oid,"artifacts":j.artifacts})).collect::<Vec<_>>(),"jobs":jobs,"recovery":recovery,"external_verified":false});
+            scrub_values(&mut response, &scrub);
+            Ok(response)
+        })();
+        if name == "cicd_change_apply" {
+            crate::registry::mcp::audit::record_workspace_event(
+                self.db,
+                key,
+                client,
+                "cicd_change_apply",
+                if result.is_ok() { "ok" } else { "error" },
+                started.elapsed().as_millis(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        result
+    }
+
     pub(super) fn tool_cicd_status(&self, args: &Value) -> Result<Value, String> {
         let params: CicdStatusArgs = parse_args(args)?;
         let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
-        let cfg_v2 = self.db.load_cicd_config_v2(entry.key).unwrap_or_default();
+        let cfg_v2 = self
+            .db
+            .load_cicd_config_v2(entry.key)
+            .map_err(|e| e.to_string())?;
         let cfg = crate::cicd::v2::project_v2_to_v1(&cfg_v2);
         let runs = self.db.load_cicd_runs(entry.key).unwrap_or_default();
-        let runs_v2 = self.db.load_cicd_runs_v2(entry.key).unwrap_or_default();
+        let runs_v2 = self
+            .db
+            .load_cicd_runs_v2(entry.key)
+            .map_err(|e| e.to_string())?;
         // 严格剥离任何凭据/密码字段，仅返回非敏感配置摘要。
         let pipelines: Vec<Value> = cfg_v2
             .pipelines
@@ -188,7 +465,7 @@ impl WorkspaceMcpHandler<'_> {
                     "repo_rel": t.repo_rel,
                     "enabled": t.enabled,
                     "artifact_path": t.artifact_path,
-                    "pre_build_cmd": t.pre_build_cmd,
+                    "pre_build_arg_count": t.pre_build_cmd.len(),
                     "pull_before_primary_build": t.pull_before_primary_build,
                     "dirty_branch_policy": t.dirty_branch_policy,
                 })
@@ -215,7 +492,8 @@ impl WorkspaceMcpHandler<'_> {
                 })
             })
             .collect();
-        Ok(json!({
+        let (scrubber, _) = self.collect_cicd_scrubber_and_roots(entry.key, &cfg_v2);
+        let mut response = json!({
             "workspace": entry.key.0.to_string(),
             "schema_version": cfg_v2.schema_version,
             "allow_ci_git_push": cfg_v2.runner.allow_ci_git_push,
@@ -230,6 +508,8 @@ impl WorkspaceMcpHandler<'_> {
             },
             "environments": envs,
             "targets": targets,
+            "library":cfg_v2.library.inventory(),
+            "revision": cfg_v2.revision,
             "pipelines": pipelines,
             "active_pipeline_id": cfg_v2.active_pipeline_id,
             "recent_runs": recent_runs,
@@ -250,15 +530,23 @@ impl WorkspaceMcpHandler<'_> {
                     "error": j.error,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
-        }))
+        });
+        scrub_values(&mut response, &scrubber);
+        Ok(response)
     }
 
     pub(super) fn tool_cicd_run_logs(&self, args: &Value) -> Result<Value, String> {
         let params: CicdRunLogsArgs = parse_args(args)?;
         let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
-        let cfg_v2 = self.db.load_cicd_config_v2(entry.key).unwrap_or_default();
+        let cfg_v2 = self
+            .db
+            .load_cicd_config_v2(entry.key)
+            .map_err(|e| e.to_string())?;
         let runs = self.db.load_cicd_runs(entry.key).unwrap_or_default();
-        let runs_v2 = self.db.load_cicd_runs_v2(entry.key).unwrap_or_default();
+        let runs_v2 = self
+            .db
+            .load_cicd_runs_v2(entry.key)
+            .map_err(|e| e.to_string())?;
         let (scrubber, allowed_roots) = self.collect_cicd_scrubber_and_roots(entry.key, &cfg_v2);
         if let Some(jid) = params
             .job_id

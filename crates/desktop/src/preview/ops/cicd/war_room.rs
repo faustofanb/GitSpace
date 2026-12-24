@@ -91,7 +91,10 @@ impl WorkspacePreview {
                 if busy {
                     shell::badge("执行中", shell::Tone::Primary, cx)
                 } else if let Some(ref run) = state.active_run_v2 {
-                    if run.passed {
+                    let warnings=run.jobs.iter().flat_map(|j| &j.steps).filter_map(|s|s.delivery.as_ref()).map(|d|d.warnings.len()).sum::<usize>();
+                    if run.passed && warnings>0 {
+                        shell::badge(format!("通过 · {warnings} 条告警"),shell::Tone::Warning,cx)
+                    } else if run.passed {
                         shell::badge("已通过", shell::Tone::Success, cx)
                     } else if run.cancelled {
                         shell::badge("已中止", shell::Tone::Warning, cx)
@@ -128,13 +131,23 @@ impl WorkspacePreview {
                     "deploy_only" => CicdRunMode::DeployOnly,
                     _ => CicdRunMode::BuildAndDeploy,
                 };
+                let mut row=row;
+                if prior_run.passed && prior_run.mode_key=="build_only" && prior_run.successful_jobs().any(|j|!j.artifacts.is_empty() && j.artifacts.iter().all(|a|a.sha256.is_some())) {
+                    let previous=prior_run.clone();
+                    let selected=resume_set.clone();
+                    row=row.child(Button::new("war-release-artifact").xsmall().outline()
+                        .label("仅发布历史制品").tooltip("核对当前环境、制品摘要、未执行的发布节点和版本风险。不会重新构建")
+                        .on_click(cx.listener(move|v,_,w,cx|{
+                            v.confirm_cicd_run_v2(CicdRunMode::DeployOnly,Some(selected.clone()),Some(previous.clone()),w,cx);
+                        })));
+                }
                 row.child(
                     Button::new("war-resume-btn")
                         .xsmall()
                         .outline()
                         .icon(shell::icon("rotate-ccw").size(px(11.)))
-                        .label(format!("从失败点续跑 ({cnt})"))
-                        .tooltip("复用上次已通过节点的制品与输出，仅重跑失败及其下游节点")
+                        .label(format!("恢复计划 ({cnt})"))
+                        .tooltip("查看复用结果、局部恢复与风险，确认前不执行")
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.confirm_cicd_run_v2(
                                 mode,
@@ -455,8 +468,28 @@ impl WorkspacePreview {
                                                             .child(jr.name.clone()),
                                                     )
                                                     .child(shell::badge(
-                                                        jr.status.label(),
-                                                        job_status_tone(jr.status),
+                                                        if jr.status == JobStatus::Passed
+                                                            && jr.steps.iter().any(|s| {
+                                                                s.delivery.as_ref().is_some_and(
+                                                                    |r| !r.warnings.is_empty(),
+                                                                )
+                                                            })
+                                                        {
+                                                            "成功，有警告"
+                                                        } else {
+                                                            jr.status.label()
+                                                        },
+                                                        if jr.status == JobStatus::Passed
+                                                            && jr.steps.iter().any(|s| {
+                                                                s.delivery.as_ref().is_some_and(
+                                                                    |r| !r.warnings.is_empty(),
+                                                                )
+                                                            })
+                                                        {
+                                                            shell::Tone::Warning
+                                                        } else {
+                                                            job_status_tone(jr.status)
+                                                        },
                                                         cx,
                                                     )),
                                             )
@@ -728,6 +761,79 @@ impl WorkspacePreview {
                                             )
                                         }),
                                     ))
+                                })
+                                .when_some(st.delivery.as_ref(), |c, r| {
+                                    let mut detail = v_flex()
+                                        .gap_1()
+                                        .child(shell::badge(
+                                            r.label(),
+                                            if !r.allows_downstream() {
+                                                shell::Tone::Danger
+                                            } else if !r.warnings.is_empty() {
+                                                shell::Tone::Warning
+                                            } else {
+                                                shell::Tone::Success
+                                            },
+                                            cx,
+                                        ))
+                                        .child(div().text_xs().whitespace_normal().child(format!(
+                                            "{} · {} · 主码 {:?} · SSH {:?} · {}",
+                                            r.target,
+                                            r.mode,
+                                            r.main_code,
+                                            r.transport_code,
+                                            if r.health_required {
+                                                "已配置独立健康检查"
+                                            } else {
+                                                "未配置独立健康检查"
+                                            }
+                                        )));
+                                    if let Some(ref source) = r.artifact_sha256 {
+                                        let state = match &r.remote_sha256 {
+                                            Some(hash) if hash == source => "远端暂存摘要一致",
+                                            Some(_) => "远端暂存摘要不一致",
+                                            None => "远端暂存摘要未核验",
+                                        };
+                                        detail = detail.child(
+                                            div()
+                                                .text_xs()
+                                                .whitespace_normal()
+                                                .child(format!("{state} · SHA-256 {source}")),
+                                        );
+                                    }
+                                    for p in &r.phases {
+                                        detail = detail.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(match p.code {
+                                                    Some(0) => t.foreground,
+                                                    Some(_)
+                                                        if p.name.starts_with("cleanup")
+                                                            || p.name == "unlock" =>
+                                                    {
+                                                        t.warning
+                                                    }
+                                                    _ => t.danger,
+                                                })
+                                                .whitespace_normal()
+                                                .child(format!(
+                                                    "{} · {} · {} · {}",
+                                                    p.name,
+                                                    p.identity,
+                                                    fmt_elapsed(p.elapsed_ms),
+                                                    p.code.map_or_else(
+                                                        || "待核验".into(),
+                                                        |c| format!("退出码 {c}")
+                                                    )
+                                                )),
+                                        );
+                                    }
+                                    for line in r.progress.iter().chain(&r.warnings) {
+                                        detail = detail.child(
+                                            div().text_xs().whitespace_normal().child(line.clone()),
+                                        );
+                                    }
+                                    c.child(detail)
                                 })
                                 .when_some(st.error.as_ref(), |c, err| {
                                     c.child(

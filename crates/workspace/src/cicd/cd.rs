@@ -22,6 +22,10 @@ use std::{
 /// 远端 `sudo -S -p` 专用提示符（供 Expect 精确识别，避免误匹配业务日志）。
 pub const SUDO_PROMPT_MARKER: &str = "GITSPACE_SUDO_PROMPT:";
 
+pub(crate) mod delivery;
+#[cfg(all(test, unix))]
+mod delivery_regression;
+
 /// CD 底层命令行工具路径覆写（主要用于无网协议桩测试，避免修改进程级 `PATH`）。
 #[derive(Clone, Debug, Default)]
 pub struct CdToolOverrides {
@@ -107,14 +111,6 @@ expect {
         }
         send -- "$ssh_pw\r"
         exp_continue
-    }
-    -re "(?i)permission denied" {
-        set timeout -1
-        expect eof
-        catch wait result
-        set code [lindex $result 3]
-        if {$code == 0} { exit 255 }
-        exit $code
     }
     timeout {
         set timeout -1
@@ -509,6 +505,19 @@ pub fn preflight_remote_server(
     cancel: &Arc<AtomicBool>,
     on_line: &dyn Fn(String),
 ) -> io::Result<()> {
+    preflight_delivery(server, creds, tools, scrubber, cancel, on_line, None)
+}
+
+/// 仅检查已有父目录的写入与遍历能力，不创建探测文件。
+pub(crate) fn preflight_delivery(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    cancel: &Arc<AtomicBool>,
+    on_line: &dyn Fn(String),
+    dest: Option<&str>,
+) -> io::Result<()> {
     validate_server_ssh_config(server)?;
     if server.auth_mode == SshAuthMode::Password
         && creds
@@ -531,9 +540,10 @@ pub fn preflight_remote_server(
         custom.to_owned()
     } else {
         let mut checks = vec!["set -e".to_owned()];
+        let sp = sudo_prefix(server, creds);
         let upload_q = shell_quote(server.remote_upload_dir.trim());
         checks.push(format!(
-            "test -d {upload_q} && test -w {upload_q} || {{ echo '上传目录不存在或不可写' >&2; exit 21; }}"
+            "test -d {upload_q} && test -x {upload_q} && test -w {upload_q} || {{ echo '上传目录不存在或不可写' >&2; exit 21; }}"
         ));
         if !server.remote_app_dir.trim().is_empty() {
             let app_q = shell_quote(server.remote_app_dir.trim());
@@ -544,17 +554,28 @@ pub fn preflight_remote_server(
         if !server.remote_script.trim().is_empty() {
             let script_q = shell_quote(server.remote_script.trim());
             checks.push(format!(
-                "test -f {script_q} || {{ echo '远端部署脚本不存在' >&2; exit 23; }}"
+                "{sp}test -f {script_q} || {{ echo '远端部署脚本不存在' >&2; exit 23; }}"
             ));
             checks.push(format!(
-                "test -x {script_q} || {{ echo '远端部署脚本缺少可执行权限' >&2; exit 24; }}"
+                "{sp}test -x {script_q} || {{ echo '远端部署脚本缺少可执行权限' >&2; exit 24; }}"
             ));
         }
         if server.use_sudo {
-            let sp = sudo_prefix(server, creds);
             checks.push(format!(
                 "{sp}true || {{ echo 'sudo 权限校验失败' >&2; exit 12; }}"
             ));
+        }
+        if let Some(d) = dest {
+            let resolved =
+                resolve_remote_dest_path(d, "env", "target", &server.remote_app_dir, "artifact")?;
+            let mut parent = Path::new(&resolved).parent().unwrap_or(Path::new("/"));
+            if d.contains("{target}") || d.contains("{env}") || d.contains("{artifact_name}") {
+                parent = Path::new(server.remote_app_dir.trim());
+            }
+            if !parent.as_os_str().is_empty() {
+                let q = shell_quote(&parent.display().to_string());
+                checks.push(format!("dir={q}; while ! {sp}test -d \"$dir\"; do test \"$dir\" != / || exit 25; dir=$(dirname \"$dir\"); done; {sp}test -x \"$dir\" && {sp}test -w \"$dir\" || {{ echo '目标父目录不可遍历或写入' >&2; exit 25; }}; command -v mktemp >/dev/null"));
+            }
         }
         checks.join("; ")
     };
@@ -594,6 +615,8 @@ pub struct RemoteStagingGuard {
     succeeded: AtomicBool,
     cleaned: AtomicBool,
     paths: Mutex<Vec<String>>,
+    /// 本次上传确认前的源文件名、摘要，按连接隔离。
+    sources: Mutex<BTreeMap<String, (String, String)>>,
 }
 
 impl RemoteStagingGuard {
@@ -614,6 +637,7 @@ impl RemoteStagingGuard {
             succeeded: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             paths: Mutex::new(Vec::new()),
+            sources: Mutex::default(),
         }
     }
 
@@ -626,6 +650,72 @@ impl RemoteStagingGuard {
         }
     }
 
+    /// v2 在上传前以登录用户排他占位，碰到已有文件或符号链接一律拒绝。
+    pub(crate) fn reserve(&self, item: &UploadItem, cancel: &Arc<AtomicBool>) -> io::Result<()> {
+        let remote = &item.remote_staged_path;
+        validate_posix_remote_path(remote, "暂存文件")?;
+        if !item.local_artifact.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("请先打包为独立普通文件"));
+        }
+        let digest = super::archive::file_sha256(&item.local_artifact)?;
+        let name = item
+            .local_artifact
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::other("本地制品名无效"))?;
+        let q = shell_quote(remote);
+        let cmd = format!("set -e; umask 077; test ! -e {q}; test ! -L {q}; set -C; : > {q}");
+        let (code, tail) = run_remote_transport_cmd(
+            &self.tools.ssh(),
+            &build_ssh_args(&self.server, &self.creds, &cmd),
+            &self.server,
+            &self.creds,
+            &self.tools,
+            &self.scrubber,
+            None,
+            false,
+            false,
+            cancel,
+            None,
+            &|_| {},
+        )?;
+        if code != 0 {
+            return Err(io::Error::other(describe_remote_failure(
+                "创建独占暂存",
+                code,
+                &tail,
+            )));
+        }
+        self.register(remote.clone());
+        self.sources
+            .lock()
+            .map_err(|_| io::Error::other("上传摘要不可用"))?
+            .insert(remote.clone(), (name.to_owned(), digest));
+        Ok(())
+    }
+
+    /// 来源只能在同一连接内读取。
+    pub(crate) fn source(&self, path: &str) -> Option<(String, String)> {
+        self.sources.lock().ok()?.get(path).cloned()
+    }
+
+    /// 原子移交本次已登记路径，避免守卫在脚本消费后重复删除。
+    pub(crate) fn take(&self, path: &str) -> bool {
+        let Ok(mut paths) = self.paths.lock() else {
+            return false;
+        };
+        let Some(pos) = paths.iter().position(|p| p == path) else {
+            return false;
+        };
+        paths.swap_remove(pos);
+        true
+    }
+
+    /// 收尾时是否按已有连接设置保留上传暂存。
+    pub(crate) fn keep_on_success(&self) -> bool {
+        self.keep_on_success
+    }
+
     /// 标记全部部署已成功结束。
     pub fn mark_succeeded(&self) {
         self.succeeded.store(true, Ordering::Relaxed);
@@ -633,6 +723,11 @@ impl RemoteStagingGuard {
 
     /// 立即清理已登记的全部远端暂存路径。
     pub fn cleanup_now(&self) {
+        self.cleanup_with_log(&|_| {});
+    }
+
+    /// 未交接的上传残留逐项独立处理，正常收尾时把失败原因写入运行日志。
+    pub(crate) fn cleanup_with_log(&self, log: &dyn Fn(String)) {
         if self.cleaned.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -643,24 +738,40 @@ impl RemoteStagingGuard {
         if targets.is_empty() {
             return;
         }
-        let quoted: Vec<String> = targets.iter().map(|p| shell_quote(p)).collect();
-        let rm_cmd = format!("rm -f -- {}", quoted.join(" "));
-        let ssh_args = build_ssh_args(&self.server, &self.creds, &rm_cmd);
         let never_cancel = Arc::new(AtomicBool::new(false));
-        let _ = run_remote_transport_cmd(
-            &self.tools.ssh(),
-            &ssh_args,
-            &self.server,
-            &self.creds,
-            &self.tools,
-            &self.scrubber,
-            None,
-            false,
-            false,
-            &never_cancel,
-            None,
-            &|_| {},
-        );
+        for path in targets {
+            let label = self.scrubber.scrub(&path);
+            if validate_posix_remote_path(&path, "上传暂存").is_err() {
+                log("[WARN] 暂存路径异常，已跳过自动清理".into());
+                continue;
+            }
+            let rm_cmd = format!("rm -f -- {}", shell_quote(&path));
+            let ssh_args = build_ssh_args(&self.server, &self.creds, &rm_cmd);
+            let result = run_remote_transport_cmd(
+                &self.tools.ssh(),
+                &ssh_args,
+                &self.server,
+                &self.creds,
+                &self.tools,
+                &self.scrubber,
+                None,
+                false,
+                false,
+                &never_cancel,
+                None,
+                &|_| {},
+            );
+            let reason = match result {
+                Ok((0, _)) => continue,
+                Ok((status, tail)) => {
+                    describe_remote_failure("清理未交接的上传暂存", status, &tail)
+                }
+                Err(e) => self.scrubber.scrub(&e.to_string()),
+            };
+            log(format!(
+                "[WARN] SSH 上传用户清理 {label} 失败，残留待核验 · {reason}"
+            ));
+        }
     }
 }
 
@@ -1156,122 +1267,40 @@ pub fn deploy_remote_target_with_tail(
     cancel: &Arc<AtomicBool>,
     on_line: &dyn Fn(String),
 ) -> io::Result<(i32, Vec<String>)> {
-    validate_server_ssh_config(server)?;
-    let artifact_name = Path::new(staged_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("artifact");
-    let resolved_dest = remote_dest_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|tpl| {
-            resolve_remote_dest_path(
-                tpl,
-                env_id,
-                target_key,
-                &server.remote_app_dir,
-                artifact_name,
-            )
-        })
-        .transpose()?;
-    let script = remote_script_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let s = server.remote_script.trim();
-            (!s.is_empty()).then_some(s)
-        });
-    if let Some(s) = script {
-        validate_posix_remote_path(s, "目标远端部署脚本")?;
-    }
-    if resolved_dest.is_none() && script.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "未配置远端部署脚本或目标落盘路径，无法执行远端发布",
-        ));
-    }
-
-    let sp = sudo_prefix(server, creds);
-    let mut parts: Vec<String> = vec!["set -e".into()];
-    let tmp_dest = resolved_dest
-        .as_deref()
-        .map(|d| format!("{d}.gitspace-tmp"));
-    let mut cleanup_items: Vec<String> = Vec::new();
-    if !server.keep_uploaded_artifact {
-        cleanup_items.push(shell_quote(staged_path));
-    }
-    if let Some(ref td) = tmp_dest {
-        cleanup_items.push(shell_quote(td));
-    }
-    if !cleanup_items.is_empty() {
-        parts.push(format!("trap 'rm -f -- {}' EXIT", cleanup_items.join(" ")));
-    }
-    let effective_artifact = if let Some(ref d) = resolved_dest {
-        let parent = Path::new(d)
-            .parent()
-            .and_then(|p| p.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/");
-        let td = tmp_dest.as_deref().unwrap_or(d.as_str());
-        parts.push(format!("{sp}mkdir -p -- {}", shell_quote(parent)));
-        parts.push(format!(
-            "{sp}cp -f -- {} {}",
-            shell_quote(staged_path),
-            shell_quote(td)
-        ));
-        parts.push(format!(
-            "{sp}mv -f -- {} {}",
-            shell_quote(td),
-            shell_quote(d)
-        ));
-        d.as_str()
-    } else {
-        staged_path
-    };
-
-    if let Some(script_path) = script {
-        let raw_args = if !remote_args_override.is_empty() {
-            remote_args_override
-        } else {
-            &server.remote_script_args
-        };
-        let quoted_args = expand_remote_args(
-            raw_args,
-            env_id,
-            target_key,
-            effective_artifact,
-            staged_path,
-            server.remote_app_dir.trim(),
-            artifact_name,
-            branch,
-            commit,
-            false,
-        );
-        let mut invoke = format!("{sp}{}", shell_quote(script_path));
-        if !quoted_args.is_empty() {
-            invoke.push(' ');
-            invoke.push_str(&quoted_args.join(" "));
-        }
-        parts.push(invoke);
-    }
-
-    let remote_cmd = parts.join("; ");
-    let ssh_args = build_ssh_args(server, creds, &remote_cmd);
-    run_remote_transport_cmd(
-        &tools.ssh(),
-        &ssh_args,
+    // 兼容入口无上传守卫，调用方提供的外部文件不得自动删除。
+    let (receipt, tail) = delivery::deliver(
         server,
         creds,
         tools,
         scrubber,
+        env_id,
+        target_key,
+        staged_path,
+        remote_dest_path,
+        remote_script_override,
+        remote_args_override,
+        branch,
+        commit,
         cd_log_path,
-        false,
-        server.use_sudo,
         cancel,
-        None,
         on_line,
-    )
+        delivery::DeliveryOptions {
+            policy: &Default::default(),
+            owner: None,
+            connection: "",
+            artifact_name: None,
+        },
+    )?;
+    if receipt.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "远端执行已中断，结果待核验",
+        ));
+    }
+    receipt
+        .main_code
+        .map(|code| (code, tail))
+        .ok_or_else(|| io::Error::other(receipt.error.unwrap_or_else(|| "远端结果待核验".into())))
 }
 
 /// 轮询 HTTP 健康检查地址，直至返回 `2xx` 或超时/取消。

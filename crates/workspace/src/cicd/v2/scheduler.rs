@@ -204,8 +204,22 @@ pub fn execute_pipeline_run(
     on_event: &(dyn Fn(CicdRunEventV2) + Send + Sync),
 ) -> RunRecordV2 {
     let (run_id, started_at) = now_stamp();
-    let _ = prune_old_entries(&ctx.log_root, ctx.keep_logs.max(1), "run-");
-    let _ = prune_old_entries(&ctx.artifact_root, ctx.keep_runs.max(1), "run-");
+    let fingerprint = super::execution_fingerprint(&pipeline, &env, &ctx.inputs);
+    let mut origin = RunOrigin {
+        fingerprint: Some(fingerprint.clone()),
+        ..Default::default()
+    };
+    if let Some(prior) = &ctx.prior_run {
+        origin.parent = Some(prior.run_id.clone());
+        origin.reviewed = prior.origin.reviewed.clone();
+        origin.root = Some(
+            prior
+                .origin
+                .root
+                .clone()
+                .unwrap_or_else(|| prior.run_id.clone()),
+        );
+    }
     let run_log_dir = ctx.log_root.join(&run_id);
     let jobs_log_dir = run_log_dir.join("jobs");
     let steps_log_dir = run_log_dir.join("steps");
@@ -247,6 +261,45 @@ pub fn execute_pipeline_run(
             .map(|j| j.id.clone())
             .collect(),
     };
+    if let Some(prior) = &ctx.prior_run {
+        origin.reused = prior
+            .successful_jobs()
+            .filter(|j| !selected_ids.contains(&j.id))
+            .cloned()
+            .collect();
+    }
+    // 人工核验只允许跳过已在外部核对的未知部署，不能把它作为本轮成功步骤注入。
+    let mut review_error = false;
+    if let Some(prior) = &ctx.prior_run {
+        let mut reviewed = Vec::new();
+        for old in &prior.jobs {
+            let Some(spec) = pipeline.jobs.iter().find(|j| j.id == old.id) else {
+                continue;
+            };
+            if old.status == JobStatus::Passed
+                || !replay_risk(spec, old)
+                || selected_ids.contains(&old.id)
+            {
+                continue;
+            }
+            if ctx.approval_granted
+                && manual_review_candidate(spec, old)
+                && ctx
+                    .review_reference
+                    .as_deref()
+                    .is_some_and(valid_review_reference)
+            {
+                reviewed.push(format!("{}/{}", prior.run_id, old.id));
+            } else {
+                review_error = true;
+            }
+        }
+        if !review_error && let Some(reference) = &ctx.review_reference {
+            for id in reviewed {
+                origin.reviewed.insert(id, reference.clone());
+            }
+        }
+    }
     let (pruned_jobs, ignored_deps) = prune_subgraph(&pipeline.jobs, &selected_ids);
     let active_jobs = compile_effective_jobs(&pipeline.stages, &pruned_jobs);
 
@@ -284,7 +337,31 @@ pub fn execute_pipeline_run(
     let finish = |passed: bool, cancelled: bool| -> RunRecordV2 {
         let jobs = job_records.lock().map(|g| g.clone()).unwrap_or_default();
         let tail = logs_tail.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut lineage = origin.clone();
+        if let Some(prior) = &ctx.prior_run {
+            // 核验或预检中断时，不能让下一轮用空步骤记录绕过上轮的防重放判断。
+            lineage.review_required = prior.origin.review_required
+                || prior.origin.fingerprint.as_ref() != Some(&fingerprint)
+                || prior.pipeline_id != pipeline.id
+                || prior.env_id != env.id
+                || prior.mode_key == "dry_run" && mode != CicdRunMode::DryRun
+                || pipeline.jobs.iter().any(|spec| {
+                    prior.jobs.iter().any(|old| {
+                        old.id == spec.id
+                            && old.status != JobStatus::Passed
+                            && !origin
+                                .reviewed
+                                .contains_key(&format!("{}/{}", prior.run_id, old.id))
+                            && replay_risk(spec, old)
+                    }) && !jobs.iter().any(|new| {
+                        new.id == spec.id
+                            && (new.status == JobStatus::Passed
+                                || recoverable_delivery(spec, new).is_some())
+                    })
+                });
+        }
         let rec = RunRecordV2 {
+            origin: lineage,
             schema_version: 2,
             run_id: run_id.clone(),
             pipeline_id: pipeline.id.clone(),
@@ -328,13 +405,77 @@ pub fn execute_pipeline_run(
         Err(e) => return fail_all(e.to_string()),
     };
 
+    if let Some(prior) = ctx.prior_run.as_ref() {
+        if review_error {
+            return fail_all("不能跳过未核验的历史副作用，请核对部署回执及外部工单".into());
+        }
+        if prior.origin.review_required
+            || prior.pipeline_id != pipeline.id
+            || prior.env_id != env.id
+            || prior.origin.fingerprint.as_ref() != Some(&fingerprint)
+            || prior.mode_key == "dry_run" && mode != CicdRunMode::DryRun
+        {
+            return fail_all("历史配置、环境或输入不一致，或缺少原始证据，须人工复核".into());
+        }
+        if prior.successful_jobs().any(|j| {
+            selected_ids.contains(&j.id)
+                && active_jobs
+                    .iter()
+                    .any(|spec| spec.id == j.id && replay_risk(spec, j))
+        }) {
+            return fail_all("已执行成功的发布不能通过续跑重复执行".into());
+        }
+        for job in &active_jobs {
+            if let Some(prev) = prior.jobs.iter().find(|p| p.id == job.id)
+                && replay_risk(job, prev)
+                && recoverable_delivery(job, prev).is_none()
+            {
+                return fail_all(format!(
+                    "{} 已执行有副作用的步骤，禁止整节点续跑，须核验后恢复",
+                    job.name
+                ));
+            }
+        }
+        let conflicts = super::check_local_versions(&pipeline, prior, &job_sources);
+        if !conflicts.is_empty() {
+            return fail_all(conflicts.join(" · "));
+        }
+        if mode == CicdRunMode::DeployOnly
+            && active_jobs.iter().any(|j| {
+                j.steps.iter().any(|s| {
+                    s.enabled
+                        && matches!(s.kind, StepKind::VersionBump(_))
+                        && step_runs_in_mode(s, mode)
+                })
+            })
+        {
+            return fail_all("历史仅发布不能再次升位，请核对阶段与执行范围".into());
+        }
+        for j in &origin.reused {
+            for a in &j.artifacts {
+                if let Err(e) = super::verify_history_artifact(a) {
+                    return fail_all(e.to_string());
+                }
+            }
+        }
+    } else {
+        let _ = prune_old_entries(&ctx.log_root, ctx.keep_logs.max(1), "run-");
+        let _ = prune_old_entries(&ctx.artifact_root, ctx.keep_runs.max(1), "run-");
+    }
+
     // 2. 基础预检：节点非空、DAG 无环、人工验收保护拦截真实发布
     if active_jobs.is_empty() {
         return fail_all("未选中任何可执行的流水线节点".into());
     }
     let is_real_deploy = matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly);
+    if is_real_deploy && (env.production || env.require_approval) && !ctx.approval_granted {
+        return fail_all("目标环境要求本次独立审批".into());
+    }
     if is_real_deploy && ctx.manual_protected {
         return fail_all("当前处于人工验收保护期，已拦截真实发布（可使用预演或仅构建）".into());
+    }
+    if let Err(reason) = dag::validate_step_references(&pipeline) {
+        return fail_all(reason);
     }
     let analysis = match validate_dag(&active_jobs) {
         Ok(a) => a,
@@ -518,6 +659,90 @@ pub fn execute_pipeline_run(
         }
     }
 
+    if !env.secret_bindings.is_empty() {
+        let original = secrets_map.clone();
+        for (alias, key) in &env.secret_bindings {
+            let Some(value) = original.get(key).filter(|v| !v.is_empty()) else {
+                return fail_all(format!("环境 {} 缺少逻辑凭据 {alias} 的映射来源", env.name));
+            };
+            secrets_map.insert(alias.clone(), value.clone());
+            if let Ok(mut bag) = secret_bag.lock() {
+                bag.push(value.clone());
+            }
+        }
+        if let (Ok(bag), Ok(mut sc)) = (secret_bag.lock(), scrubber.lock()) {
+            *sc = SecretScrubber::new(bag.iter().cloned());
+        }
+    }
+
+    // 只在已确认的真实交付中进行权限检查。预演、仅构建和局部恢复不调用远端预检脚本。
+    if is_real_deploy {
+        for job in &active_jobs {
+            if ctx
+                .prior_run
+                .as_ref()
+                .and_then(|p| p.jobs.iter().find(|r| r.id == job.id))
+                .and_then(|r| recoverable_delivery(job, r))
+                .is_some()
+            {
+                continue;
+            }
+            for step in job
+                .steps
+                .iter()
+                .filter(|s| s.enabled && step_runs_in_mode(s, mode) && s.condition.is_none())
+            {
+                let StepKind::SshExec(x) = &step.kind else {
+                    continue;
+                };
+                let conn = if x.connection_id.is_empty() {
+                    env.first_ssh().map(|(c, _)| c)
+                } else {
+                    env.find_connection(&x.connection_id)
+                };
+                let Some(ConnectionProfile {
+                    id,
+                    kind: ConnectionKind::SshHost(host),
+                    ..
+                }) = conn
+                else {
+                    return fail_all("SSH 连接不可用".into());
+                };
+                let mut server = super::migrate::ssh_v2_to_v1(host);
+                if x.delivery.disable_script {
+                    server.remote_script.clear();
+                } else if let Some(s) = x
+                    .remote_script_override
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if s.contains("${{") {
+                        continue;
+                    }
+                    server.remote_script = s.clone();
+                }
+                // 现有自定义命令只在原入口执行。这里仅构造只读检查。
+                server.preflight_cmd = None;
+                let creds = ssh_creds_by_conn.get(id).cloned().unwrap_or_default();
+                let sc = scrubber.lock().map(|s| s.clone()).unwrap_or_default();
+                let dest = x
+                    .remote_dest_path
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty() && !d.contains("${{"));
+                if let Err(e) = crate::cicd::cd::preflight_delivery(
+                    &server,
+                    &creds,
+                    &ctx.cd_tools,
+                    &sc,
+                    &cancel,
+                    &emit_log,
+                    dest,
+                ) {
+                    return fail_all(format!("{} / {} 远端预检未通过 · {e}", job.name, step.name));
+                }
+            }
+        }
+    }
     emit_log(format!(
         "=== 流水线「{}」· 环境「{}」· {} · 共 {} 个节点（{} 波） ===",
         pipeline.name,
@@ -549,10 +774,10 @@ pub fn execute_pipeline_run(
         BTreeMap<String, ArtifactExprValue>,
     >::new()));
     if let Some(ref prior) = ctx.prior_run {
-        for pj in &prior.jobs {
-            if pj.status != JobStatus::Passed {
-                continue;
-            }
+        for pj in prior
+            .successful_jobs()
+            .filter(|p| !selected_ids.contains(&p.id))
+        {
             if !pj.outputs_public.is_empty()
                 && let Ok(mut g) = shared_outputs.lock()
             {
@@ -1010,6 +1235,7 @@ pub fn execute_pipeline_run(
                             generated_files: job_gen_files,
                             work_dir: initial_work_dir,
                             job_log_path: Some(job_log_path.clone()),
+                            recovery:ctx_ref.prior_run.as_ref().and_then(|p|p.jobs.iter().find(|r|r.id==job.id)).and_then(|r|recoverable_delivery(&job,r)),
                             step_log_path: None,
                             expr_ctx: &mut expr_ctx,
                             scrubber: scrubber_ref,
@@ -1310,6 +1536,7 @@ pub fn execute_pipeline_run(
                                     let exec_res = {
                                         let mut per_step_ctx = StepExecCtx {
                                             run_id: step_ctx.run_id,
+                                            recovery:step_ctx.recovery,
                                             mode: step_ctx.mode,
                                             env: step_ctx.env,
                                             runner: step_ctx.runner,
@@ -1345,6 +1572,17 @@ pub fn execute_pipeline_run(
                                     };
                                     let timed_out = watchdog.is_timed_out();
                                     drop(watchdog);
+                                    // 在错误分支之前接收回执，脚本非零、失联和策略阻断均需保留独立证据。
+                                    let exec_res=exec_res.and_then(|mut out|{
+                                        if let Some(r)=out.delivery.take() {
+                                            let allowed=r.allows_downstream();
+                                            let msg=format!("{} · {}",r.label(),r.error.as_deref().unwrap_or("请核验清理与恢复条件"));
+                                            let kind=if r.cancelled {io::ErrorKind::Interrupted} else {io::ErrorKind::Other};
+                                            if let Some(sr)=rec.steps.get_mut(sidx){sr.exit_code=r.main_code;sr.delivery=Some(r);}
+                                            if !allowed {return Err(io::Error::new(kind,msg));}
+                                        }
+                                        Ok(out)
+                                    });
                                     match exec_res {
                                         Ok(outcome) => {
                                             let elapsed = st_started.elapsed().as_millis() as u64;
@@ -1473,7 +1711,7 @@ pub fn execute_pipeline_run(
                                                     step: Box::new(sr.clone()),
                                                 });
                                             }
-                                            if !step.continue_on_error || is_int || is_timeout {
+                                            if !step.continue_on_error || is_int || is_timeout || replay_sensitive(&step.kind) {
                                                 if is_int {
                                                     job_cancelled = true;
                                                 } else {
@@ -1581,7 +1819,7 @@ pub fn execute_pipeline_run(
                             let _ = delete_temp_release_branch_safe(&repo_root, &branch);
                         }
 
-                        let can_retry = job_failed
+                        let can_retry = job_failed && !replay_risk(&job,&rec)
                             && !job_cancelled
                             && !attempt_permission_denied
                             && !(fail_fast && fail_abort_ref.load(Ordering::Acquire))
@@ -1627,7 +1865,7 @@ pub fn execute_pipeline_run(
                             any_cancelled_ref.store(true, Ordering::SeqCst);
                             JobStatus::Cancelled
                         } else if job_failed {
-                            if !job.continue_on_error {
+                            if !job.continue_on_error || replay_risk(&job,&rec) {
                                 any_failed_ref.store(true, Ordering::SeqCst);
                                 if fail_fast {
                                     fail_abort_ref.store(true, Ordering::SeqCst);
@@ -1731,8 +1969,9 @@ pub fn execute_pipeline_run(
         for g in guards.values() {
             if all_ok && !cancelled {
                 g.mark_succeeded();
-            } else {
-                g.cleanup_now();
+            }
+            if !all_ok || cancelled || !g.keep_on_success() {
+                g.cleanup_with_log(&emit_log);
             }
         }
     }

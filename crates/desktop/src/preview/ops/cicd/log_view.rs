@@ -24,6 +24,8 @@ pub(in crate::preview::ops) struct CicdLogView {
     repo_log_stages: BTreeMap<String, Option<RepoLogStage>>,
     log_scroll: ScrollHandle,
     log_follow: bool,
+    /// 全部、错误、告警、阶段和首尾错误上下文。
+    severity_view: usize,
     log_just_jumped: bool,
     log_maximized: bool,
     running: bool,
@@ -53,6 +55,7 @@ impl CicdLogView {
             log_scroll: ScrollHandle::new(),
             log_follow: true,
             log_just_jumped: false,
+            severity_view: 0,
             log_maximized: false,
             running: false,
             active_run_header,
@@ -422,6 +425,33 @@ impl CicdLogView {
     }
 }
 
+/// 只着色明确的错误行，阶段失败不改变其他业务输出的严重度。
+fn severity(line: &str) -> usize {
+    let lower = line.to_ascii_lowercase();
+    if ["[warn", "warning:", "清理告警"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        2
+    } else if [
+        "[error",
+        "error:",
+        "[步骤失败]",
+        "[预检拦截]",
+        "permission denied",
+        "fatal:",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        1
+    } else if lower.contains("[子阶段]") {
+        3
+    } else {
+        0
+    }
+}
+
 impl Render for CicdLogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown_logs = if self.override_file.is_some() {
@@ -432,6 +462,21 @@ impl Render for CicdLogView {
             &self.tab_log_lines
         };
         let copy_logs = shown_logs.join("\n");
+        let focus = match self.severity_view {
+            4 => shown_logs.iter().position(|s| severity(s) == 1),
+            5 => shown_logs.iter().rposition(|s| severity(s) == 1),
+            _ => None,
+        };
+        let shown_logs: Vec<_> = shown_logs
+            .iter()
+            .enumerate()
+            .filter(|(idx, line)| match self.severity_view {
+                0 => true,
+                4 | 5 => focus.is_some_and(|n| n.abs_diff(*idx) <= 4),
+                v => severity(line) == v,
+            })
+            .map(|(_, line)| line)
+            .collect();
         let has_summary_split =
             (!self.targets.is_empty() || self.override_file.is_some()) && !self.log_maximized;
         let header_title = self
@@ -448,6 +493,26 @@ impl Render for CicdLogView {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.6))
+            .child(
+                Button::new("cicd-severity")
+                    .xsmall()
+                    .outline()
+                    .label(
+                        [
+                            "全部",
+                            "错误",
+                            "警告",
+                            "子阶段",
+                            "首次错误 ±4",
+                            "末次错误 ±4",
+                        ][self.severity_view],
+                    )
+                    .tooltip("切换日志筛选，复制仍保留完整日志")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.severity_view = (v.severity_view + 1) % 6;
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .text_xs()
@@ -1023,7 +1088,16 @@ impl Render for CicdLogView {
             );
         } else {
             for line in shown_logs {
-                log_el = log_el.child(div().whitespace_normal().child(line.clone()));
+                log_el = log_el.child(
+                    div()
+                        .text_color(match severity(line) {
+                            1 => cx.theme().danger,
+                            2 => cx.theme().warning,
+                            _ => cx.theme().foreground,
+                        })
+                        .whitespace_normal()
+                        .child(line.to_owned()),
+                );
             }
         }
         v_flex()

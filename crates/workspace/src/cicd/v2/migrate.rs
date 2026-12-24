@@ -148,6 +148,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
             });
         }
         environments.push(EnvironmentProfile {
+            secret_bindings: BTreeMap::new(),
             id: env.id.clone(),
             name: env.name.clone(),
             production: env.production,
@@ -423,6 +424,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
                     continue_on_error: false,
                     timeout_secs: None,
                     kind: StepKind::SshExec(SshExecStep {
+                        delivery: Default::default(),
                         connection_id: ssh_conn_ref.clone(),
                         target_key: t.deploy_target_key.clone(),
                         remote_staged_path: format!(
@@ -660,6 +662,8 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
     ];
 
     CicdWorkspaceConfigV2 {
+        revision: None,
+        library: Default::default(),
         schema_version: 2,
         runner: RunnerConfig {
             build_jobs: v1.resources.build_jobs,
@@ -805,7 +809,14 @@ pub fn project_v2_to_v1(v2: &CicdWorkspaceConfigV2) -> CicdWorkspaceConfig {
                 for st in &j.steps {
                     match &st.kind {
                         StepKind::Command(c) => {
-                            if build_cmd.is_empty() {
+                            if !st.enabled {
+                                continue;
+                            }
+                            // 显式依赖安装与构建分步时，兼容摘要优先保留真正构建的参数和缓存。
+                            if build_cmd.is_empty()
+                                || (super::super::process::is_install(&build_cmd)
+                                    && !super::super::process::is_install(&c.argv))
+                            {
                                 build_cmd = c.argv.clone();
                                 pre_build_cmd = c.pre_cmd.clone();
                                 use_build_cache = c.use_cache;
@@ -960,6 +971,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
             let mut steps = Vec::new();
             if let Some(ref lp) = t.build_log_path {
                 steps.push(StepRunRecord {
+                    delivery: None,
                     id: "build".into(),
                     name: "构建".into(),
                     kind_label: "命令执行".into(),
@@ -981,6 +993,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
             }
             if let Some(ref lp) = t.upload_log_path {
                 steps.push(StepRunRecord {
+                    delivery: None,
                     id: "upload".into(),
                     name: "SSH 上传".into(),
                     kind_label: "SSH 上传".into(),
@@ -1002,6 +1015,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
             }
             if let Some(ref lp) = t.cd_log_path {
                 steps.push(StepRunRecord {
+                    delivery: None,
                     id: "deploy".into(),
                     name: "远端部署".into(),
                     kind_label: "SSH 执行".into(),
@@ -1072,6 +1086,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
         })
         .collect();
     RunRecordV2 {
+        origin: Default::default(),
         schema_version: 2,
         run_id: r.run_id.clone(),
         pipeline_id: "main".into(),
@@ -1173,62 +1188,88 @@ pub fn project_run_v2_to_v1(r: &RunRecordV2) -> CicdRunRecord {
 }
 
 impl LocalRegistry {
-    /// 读取本区 CI/CD v2 配置；若磁盘仍为 v1 格式则一次性自动备份至 `cicd-config.v1.bak.json` 并无损迁移。
+    /// 纯读取。仅文件确实不存在时允许首次初始化，不在查询或预览中备份或迁移落盘。
     pub fn load_cicd_config_v2(&self, key: WorkspaceKey) -> io::Result<CicdWorkspaceConfigV2> {
         self.check_scope(key)?;
         let dir = self.folder(key);
-        if require_directory(&dir).is_err() {
-            return Ok(CicdWorkspaceConfigV2::default());
+        require_directory(&dir)?;
+        let path = dir.join("cicd-config.json");
+        if !path.try_exists()? && !path.is_symlink() {
+            return Ok(Default::default());
         }
-        let cfg_path = dir.join("cicd-config.json");
-        if !cfg_path.is_file() {
-            return Ok(CicdWorkspaceConfigV2::default());
+        if !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("CI/CD 配置不是普通文件"));
         }
-        let raw = fs::read_to_string(&cfg_path)?;
-        let val: serde_json::Value = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(_) => return Ok(CicdWorkspaceConfigV2::default()),
-        };
-        let version = val
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1);
-        if version == 2
-            && let Ok(mut cfg) = serde_json::from_value::<CicdWorkspaceConfigV2>(val.clone())
-        {
-            if cfg.environments.is_empty() {
-                cfg.environments = default_environments_v2();
-            }
-            if cfg.runner.keep_runs == 0 {
-                cfg.runner.keep_runs = 5;
-            }
-            if cfg.runner.keep_logs == 0 {
-                cfg.runner.keep_logs = 30;
-            }
-            return Ok(cfg);
-        }
-        if let Ok(v1) = serde_json::from_value::<CicdWorkspaceConfig>(val) {
-            let bak_path = dir.join("cicd-config.v1.bak.json");
-            if !bak_path.exists() {
-                let _ = fs::write(&bak_path, &raw);
-            }
-            return Ok(migrate_v1_to_v2(&v1));
-        }
-        Ok(CicdWorkspaceConfigV2::default())
+        let raw = fs::read(&path)?;
+        let mut cfg = super::settings::decode(&raw)?;
+        cfg.revision = Some(super::settings::digest(&raw));
+        Ok(cfg)
     }
 
-    /// 原子保存本区 CI/CD v2 配置（`schema_version = 2`）。
+    /// 兼容旧入口，写入同样执行版本比较与原子保存。
     pub fn save_cicd_config_v2(
         &self,
         key: WorkspaceKey,
         cfg: &CicdWorkspaceConfigV2,
     ) -> io::Result<()> {
+        self.persist_cicd_checked(key, cfg).map(|_| ())
+    }
+
+    /// 桌面与 MCP 共享的写入入口。持锁复核磁盘前像，提交后重新读取。
+    pub fn persist_cicd_checked(
+        &self,
+        key: WorkspaceKey,
+        cfg: &CicdWorkspaceConfigV2,
+    ) -> io::Result<String> {
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
-        let mut clean = cfg.clone();
-        clean.schema_version = 2;
-        write_json(&dir.join("cicd-config.json"), &clean, true)
+        let _guard = crate::cicd::DirLockGuard::acquire(dir.join("cicd-config.lock"))?;
+        let old = self.load_cicd_config_v2(key)?;
+        if old.revision != cfg.revision {
+            return Err(io::Error::other(
+                "CI/CD 配置已变化，请保留草稿并重新载入比对",
+            ));
+        }
+        super::settings::validate(cfg)?;
+        let path = dir.join("cicd-config.json");
+        let mut new = serde_json::to_value(cfg).map_err(io::Error::other)?;
+        if let Some(rev) = &old.revision {
+            let raw = fs::read(&path)?;
+            if super::settings::digest(&raw) != *rev {
+                return Err(io::Error::other("保存时检测到外部变更"));
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&raw).map_err(io::Error::other)?;
+            if value["schema_version"] == 2 {
+                super::settings::retain_unknown(
+                    &value,
+                    &serde_json::to_value(&old).map_err(io::Error::other)?,
+                    &mut new,
+                );
+            }
+            let backup = if value["schema_version"] == 2 {
+                "cicd-config.previous.json"
+            } else {
+                "cicd-config.v1.bak.json"
+            };
+            write_json(&dir.join(backup), &value, true)?;
+        }
+        if self.load_cicd_config_v2(key)?.revision != cfg.revision {
+            return Err(io::Error::other("写入前版本冲突"));
+        }
+        write_json(&path, &new, old.revision.is_some())?;
+        let saved = self.load_cicd_config_v2(key)?;
+        if serde_json::to_value(&saved).map_err(io::Error::other)?
+            != serde_json::to_value(cfg).map_err(io::Error::other)?
+        {
+            return Err(io::Error::other(
+                "CI/CD 配置写后核验失败，请查看前一版本备份",
+            ));
+        }
+        saved
+            .revision
+            .ok_or_else(|| io::Error::other("缺少保存后的配置版本"))
     }
 
     /// 读取本区最近 CI/CD v2 运行记录（自动兼容并合并历史 v1 记录，最多 30 条）。
@@ -1238,8 +1279,11 @@ impl LocalRegistry {
         if require_directory(&dir).is_err() {
             return Ok(Vec::new());
         }
-        let mut v2_runs =
-            read_json::<Vec<RunRecordV2>>(&dir.join("cicd-runs-v2.json")).unwrap_or_default();
+        let mut v2_runs = if dir.join("cicd-runs-v2.json").try_exists()? {
+            read_json::<Vec<RunRecordV2>>(&dir.join("cicd-runs-v2.json"))?
+        } else {
+            Vec::new()
+        };
         let seen_ids: BTreeSet<String> = v2_runs.iter().map(|r| r.run_id.clone()).collect();
         if let Ok(v1_runs) = self.load_cicd_runs(key) {
             for r in v1_runs {
@@ -1257,12 +1301,16 @@ impl LocalRegistry {
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
+        let _guard = crate::cicd::DirLockGuard::acquire(dir.join("cicd-runs.lock"))?;
         if rec.log_tail.len() > 1000 {
             let drop_n = rec.log_tail.len() - 1000;
             rec.log_tail.drain(..drop_n);
         }
-        let mut runs =
-            read_json::<Vec<RunRecordV2>>(&dir.join("cicd-runs-v2.json")).unwrap_or_default();
+        let mut runs = if dir.join("cicd-runs-v2.json").try_exists()? {
+            read_json::<Vec<RunRecordV2>>(&dir.join("cicd-runs-v2.json"))?
+        } else {
+            Vec::new()
+        };
         runs.insert(0, rec.clone());
         runs.truncate(30);
         write_json(&dir.join("cicd-runs-v2.json"), &runs, true)?;

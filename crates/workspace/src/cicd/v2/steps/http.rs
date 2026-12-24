@@ -157,6 +157,7 @@ fn execute_single_curl(
 ) -> io::Result<(u16, String)> {
     let resp_file = write_private_temp(b"")?;
     let mut cfg = String::new();
+    cfg.push_str("proto = \"=http,https\"\n");
     cfg.push_str("silent\n");
     cfg.push_str("show-error\n");
     cfg.push_str(&format!("request = {}\n", curl_cfg_quote(method)?));
@@ -194,7 +195,7 @@ fn execute_single_curl(
     let cfg_file = write_private_temp(cfg.as_bytes())?;
 
     let mut cmd = Command::new(curl_bin);
-    cmd.arg("-K").arg(cfg_file.path());
+    cmd.arg("-q").arg("-K").arg(cfg_file.path());
     if let Some(bf) = body_file {
         cmd.arg("--data-binary").arg(format!("@{}", bf.display()));
     }
@@ -257,11 +258,87 @@ fn execute_single_curl(
     Ok((status_code, body))
 }
 
+/// 文本位置按 JSON 字符串编码，非文本位置只接受单个完整 JSON 值。
+/// 仅扫描模板原文一次，防止变量值携带表达式、引号或逗号改变请求结构。
+pub(in crate::cicd::v2) fn render_body(
+    template: &str,
+    eval: impl Fn(&str) -> io::Result<String>,
+) -> io::Result<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    let mut quoted = false;
+    let mut escaped = false;
+    while !rest.is_empty() {
+        if !escaped && let Some(after) = rest.strip_prefix("${{") {
+            let end = after
+                .find("}}")
+                .ok_or_else(|| io::Error::other("JSON 表达式缺少闭合符"))?
+                + 5;
+            let value = eval(&rest[..end])?;
+            if quoted {
+                let encoded = serde_json::to_string(&value).map_err(io::Error::other)?;
+                out.push_str(&encoded[1..encoded.len() - 1]);
+            } else {
+                let v: Value = serde_json::from_str(&value).map_err(|_| {
+                    io::Error::other("未加引号的 JSON 表达式必须解析为单个 JSON 值")
+                })?;
+                out.push_str(&v.to_string());
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    let parsed: Value = serde_json::from_str(&out).map_err(|e| {
+        io::Error::other(format!(
+            "请求 JSON 不合法，第 {} 行第 {} 列",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    Ok(parsed.to_string())
+}
+
+/// 验证 JSON 转义、类型及结构注入保护。
+#[test]
+fn delivery_regression_json_values() -> io::Result<()> {
+    let input = "引号\"\\\t\n${{ never }}";
+    let rendered = render_body(
+        r#"{"label":"pre-${{ text }}-${{ text }}","n":${{ count }},"ok":${{ flag }}}"#,
+        |s| {
+            Ok(if s.contains("count") {
+                "21"
+            } else if s.contains("flag") {
+                "true"
+            } else {
+                input
+            }
+            .to_owned())
+        },
+    )?;
+    let actual: Value = serde_json::from_str(&rendered)?;
+    assert_eq!(
+        actual,
+        serde_json::json!({"label":format!("pre-{input}-{input}"),"n":21,"ok":true})
+    );
+    assert!(render_body(r#"{"n":${{ bad }}}"#, |_| Ok("1,\"evil\":true".into())).is_err());
+    Ok(())
+}
+
 /// 执行 `HttpRequest` 步骤：支持轮询等待、HTTP 状态码校验、JSON 业务断言与输出提取。
 pub(super) fn run_http_request(
     ctx: &mut StepExecCtx<'_>,
     spec: &HttpRequestStep,
 ) -> io::Result<StepOutcome> {
+    super::super::settings::validate_http(spec)?;
     let (url, timeout_secs, verify_tls, raw_headers) = resolve_url(ctx, spec)?;
     let method = spec.method.trim().to_ascii_uppercase();
 
@@ -281,7 +358,7 @@ pub(super) fn run_http_request(
         if !has_content_type {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
-        Some(ctx.eval_str(tpl)?)
+        Some(render_body(tpl, |expr| ctx.eval_str(expr))?)
     } else {
         None
     };
@@ -308,7 +385,7 @@ pub(super) fn run_http_request(
             }
         }
         ctx.emit(format!(
-            "预演 HTTP 请求：{method} {url}（{} 条业务断言，{} 个提取输出）",
+            "预演 HTTP 请求：{method} [地址已隐藏]（{} 条业务断言，{} 个提取输出）",
             spec.json_assertions.len(),
             spec.extract_outputs.len()
         ));
@@ -350,7 +427,7 @@ pub(super) fn run_http_request(
         .map(|w| Duration::from_secs(w.interval_secs.max(1)))
         .unwrap_or_else(|| Duration::from_secs(1));
 
-    let mut attempt = 0u32;
+    let mut attempt = 0u32; // 写请求不得因轮询配置被盲目重复执行。
     let (status_code, body) = loop {
         if is_aborted(ctx.cancel, ctx.fail_abort.map(Arc::as_ref)) {
             return Err(io::Error::new(
@@ -359,7 +436,7 @@ pub(super) fn run_http_request(
             ));
         }
         attempt += 1;
-        ctx.emit(format!("[HTTP] {method} {url}（第 {attempt} 次）"));
+        ctx.emit(format!("[HTTP] {method} [地址已隐藏]（第 {attempt} 次）"));
         let (code, body) = execute_single_curl(
             &curl_bin,
             &method,
@@ -374,7 +451,9 @@ pub(super) fn run_http_request(
             ctx.fail_abort,
         )?;
         let should_retry = spec.wait_until_ready.as_ref().is_some_and(|w| {
-            w.retry_statuses.contains(&code) && deadline.is_some_and(|d| Instant::now() < d)
+            matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+                && w.retry_statuses.contains(&code)
+                && deadline.is_some_and(|d| Instant::now() < d)
         });
         if should_retry {
             ctx.emit(format!("[HTTP] 服务尚未就绪（状态 {code}），等待重试…"));
@@ -395,9 +474,9 @@ pub(super) fn run_http_request(
 
     ctx.emit(format!("[HTTP] 响应状态 {status_code}"));
     if !expected.contains(&status_code) {
-        let preview: String = body.chars().take(240).collect();
+        // 未完成提取的响应可能包含新令牌，不进入诊断与运行日志。
         return Err(io::Error::other(format!(
-            "HTTP 状态校验失败：期望 {:?}，实际 {status_code} · {preview}",
+            "HTTP 状态校验失败：期望 {:?}，实际 {status_code}，响应正文已隐藏",
             expected
         )));
     }
@@ -407,10 +486,10 @@ pub(super) fn run_http_request(
     let mut outputs_secret = BTreeMap::new();
     if need_json {
         let json: Value = serde_json::from_str(&body).map_err(|e| {
-            let preview: String = body.chars().take(200).collect();
+            let line = e.line();
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("HTTP 响应不是合法 JSON（{e}）· {preview}"),
+                format!("HTTP 响应不是合法 JSON（第 {line} 行）"),
             )
         })?;
         // 严格校验业务码与全部自定义断言（防 HTTP 200 但业务体失败假阳性）

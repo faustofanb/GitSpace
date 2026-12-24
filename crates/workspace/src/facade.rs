@@ -321,16 +321,15 @@ pub fn scan_cicd_workspace(
             },
         );
     }
-    let raw_v2 = db.load_cicd_config_v2(key).unwrap_or_default();
-    let has_jobs = raw_v2.pipelines.iter().any(|p| !p.jobs.is_empty());
-    let config_v2 = if !has_jobs {
+    let raw_v2 = db.load_cicd_config_v2(key)?;
+    let config_v2 = if raw_v2.revision.is_none() {
         crate::cicd::v2::seed_v2_config(&entry.root.path, &repo_pairs, policy.as_ref())
     } else {
-        crate::cicd::v2::reconcile_v2_config(raw_v2, &entry.root.path, &repo_pairs, policy.as_ref())
+        raw_v2
     };
     let config = crate::cicd::v2::project_v2_to_v1(&config_v2);
     let runs = db.load_cicd_runs(key).unwrap_or_default();
-    let runs_v2 = db.load_cicd_runs_v2(key).unwrap_or_default();
+    let runs_v2 = db.load_cicd_runs_v2(key)?;
     let bash_scripts =
         discover_bash_deploy_scripts(&entry.root.path, &config_v2.external_bash_scripts);
     Ok(CicdWorkspaceSnapshot {

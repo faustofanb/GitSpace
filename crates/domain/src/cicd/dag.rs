@@ -271,7 +271,7 @@ pub fn compute_resume_set(jobs: &[JobSpec], prior: &RunRecordV2) -> BTreeSet<Str
     while let Some(cur) = queue.pop_front() {
         if let Some(nexts) = dependents.get(cur) {
             for &nxt in nexts {
-                if status_map.contains_key(nxt)
+                if status_map.get(nxt).is_some_and(|s| *s != JobStatus::Passed)
                     && jobs.iter().any(|j| j.id == nxt && j.enabled)
                     && resume.insert(nxt.to_owned())
                 {
@@ -376,6 +376,59 @@ pub enum JobSplitMode {
     BuildUploadAndDeploy,
     /// 3 段式拆分：构建校验 → 独立 SSH 上传 → 远端部署（也支持将已拆 2 段的构建上传节点再拆为构建 → 上传）。
     BuildUploadDeployThreeStage,
+}
+
+/// 复用含阶段栅栏的实际依赖图，检查前向引用和无依赖的跨节点读取。
+/// 不求值凭据，也不把变量内容重新当表达式执行。
+pub fn validate_step_references(p: &PipelineSpec) -> Result<(), String> {
+    let jobs = compile_effective_jobs(&p.stages, &p.jobs);
+    let by_id: BTreeMap<_, _> = jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+    for job in &jobs {
+        let mut upstream = BTreeSet::new();
+        let mut queue = vec![job];
+        while let Some(node) = queue.pop() {
+            for edge in &node.needs {
+                if let Some(prev) = by_id.get(edge.job_id.as_str())
+                    && upstream.insert(prev.id.as_str())
+                {
+                    queue.push(*prev);
+                }
+            }
+        }
+        let mut before = BTreeSet::new();
+        for step in &job.steps {
+            let at = format!("{}.{}", job.id, step.id);
+            if job.enabled && step.enabled {
+                let raw = serde_json::to_string(step).map_err(|_| format!("{at} 步骤编码失败"))?;
+                let mut rest = raw.as_str();
+                while let Some((_, body)) = rest.split_once("${{") {
+                    let Some((key, tail)) = body.split_once("}}") else {
+                        return Err(format!("{at} 表达式未闭合"));
+                    };
+                    rest = tail;
+                    let name = key.trim();
+                    if name.is_empty() {
+                        return Err(format!("{at} 表达式为空"));
+                    }
+                    let mut parts = name.split('.');
+                    let (Some(namespace), Some(id)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    if namespace == "jobs" && !upstream.contains(id) {
+                        return Err(format!("{at} 引用的节点 {id} 未列入上游依赖"));
+                    }
+                    if namespace == "steps" && !before.contains(id) {
+                        return Err(format!("{at} 引用的步骤 {id} 不存在或尚未执行"));
+                    }
+                    if namespace == "inputs" && !p.inputs.iter().any(|i| i.key == id) {
+                        return Err(format!("{at} 引用的流水线输入 {id} 未声明"));
+                    }
+                }
+            }
+            before.insert(step.id.as_str());
+        }
+    }
+    Ok(())
 }
 
 /// 判断节点步骤参数中是否通过 `${{ jobs.<upstream_id>.* }}` 引用了指定上游节点。
@@ -516,14 +569,22 @@ fn unique_job_id(reserved: &mut BTreeSet<String>, base: &str) -> String {
 }
 
 /// 按边界安全替换表达式标识符片段（避免误改写更长前缀或带点路径）。
-fn replace_expr_token(text: &str, needle: &str, replacement: &str, check_after: bool) -> String {
+pub(super) fn replace_expr_token(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    check_after: bool,
+) -> String {
     if !text.contains(needle) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find(needle) {
-        let prev_char = out.chars().next_back();
+        let prev_char = rest[..pos]
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back());
         let after_slice = &rest[pos + needle.len()..];
         let next_char = after_slice.chars().next();
         let prev_ok =
@@ -543,7 +604,7 @@ fn replace_expr_token(text: &str, needle: &str, replacement: &str, check_after: 
 }
 
 /// 递归重写 `serde_json::Value` 中的全部字符串字段。
-fn map_json_strings(val: &mut serde_json::Value, f: &dyn Fn(&str) -> String) {
+pub(super) fn map_json_strings(val: &mut serde_json::Value, f: &dyn Fn(&str) -> String) {
     match val {
         serde_json::Value::String(s) => *s = f(s),
         serde_json::Value::Array(arr) => {

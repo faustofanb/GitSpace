@@ -40,6 +40,17 @@ impl Drop for DirLockGuard {
     }
 }
 
+/// 只识别包管理器的显式安装子命令，避免将一般脚本当作安装器。
+pub(super) fn is_install(argv: &[String]) -> bool {
+    argv.first()
+        .and_then(|s| Path::new(s).file_stem())
+        .and_then(|s| s.to_str())
+        .is_some_and(|p| matches!(p, "pnpm" | "npm" | "yarn"))
+        && argv
+            .get(1)
+            .is_some_and(|a| matches!(a.as_str(), "install" | "ci" | "i"))
+}
+
 /// RAII 临时游离工作树清理守卫。
 pub(crate) struct TempWorktreeGuard {
     pub(super) repo_root: PathBuf,
@@ -378,8 +389,17 @@ pub(crate) fn resolve_js_preflight_commands(
     let is_js_pm = matches!(prog_base, "pnpm" | "npm" | "yarn");
     let is_yarn_pnp = work_dir.join(".pnp.cjs").is_file() || work_dir.join(".pnp.mjs").is_file();
 
+    if is_install(build_cmd) {
+        return if pre_build_cmd.is_empty() {
+            Vec::new()
+        } else {
+            vec![("执行前置构建".into(), pre_build_cmd.to_vec())]
+        };
+    }
+
     // 1. 缺失或不完整 node_modules 时自动补齐依赖安装（跳过 Yarn PnP，保留显式包管理器路径）
     if is_js_pm
+        && !is_install(pre_build_cmd)
         && !is_yarn_pnp
         && work_dir.join("package.json").is_file()
         && !is_node_modules_ready(work_dir)
@@ -424,7 +444,10 @@ pub(crate) fn resolve_js_preflight_commands(
     // 2. 显式前置构建命令优先；否则探测 pnpm 单包过滤构建是否需要预构建 build:deps
     if !pre_build_cmd.is_empty() {
         steps.push(("执行前置构建".into(), pre_build_cmd.to_vec()));
-        return steps;
+        // 显式安装只替代自动安装。其他既有前置脚本保持覆盖语义。
+        if !is_install(pre_build_cmd) {
+            return steps;
+        }
     }
 
     if prog_base == "pnpm" && work_dir.join("pnpm-workspace.yaml").is_file() {

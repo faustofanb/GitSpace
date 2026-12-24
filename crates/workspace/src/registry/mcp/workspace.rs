@@ -321,6 +321,11 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "git_sync_status" => self.tool_git_sync_status(args),
             "git_diff_summary" => self.tool_git_diff_summary(args),
             "git_log_recent" => self.tool_git_log_recent(args),
+            "cicd_change_plan"
+            | "cicd_change_apply"
+            | "cicd_execution_plan"
+            | "cicd_run_get"
+            | "cicd_resume_plan" => self.tool_cicd_detail(client, name, args),
             "cicd_status" => self.tool_cicd_status(args),
             "cicd_run_logs" => self.tool_cicd_run_logs(args),
             _ => Err(format!("未知工具：{name}")),
@@ -328,6 +333,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
         if let Ok(ref val) = result {
             let scopes: Option<&[&str]> = match name {
                 "worktree_create" => Some(&["work", "git", "ops"]),
+                "cicd_change_apply" => Some(&["ops"]),
                 "ops_command_run" => Some(&["git", "ops"]),
                 "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
                 "requirement_create"

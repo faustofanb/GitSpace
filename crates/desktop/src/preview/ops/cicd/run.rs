@@ -86,19 +86,83 @@ impl WorkspacePreview {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
         };
-        ops.cicd.sync_v1_projection();
         let key = ops.key;
         let cfg = ops.cicd.config_v2.clone();
-        match db.save_cicd_config_v2(key, &cfg) {
-            Ok(()) => {
+        match db.persist_cicd_checked(key, &cfg) {
+            Ok(revision) => {
+                ops.cicd.unsaved = false;
+                ops.cicd.config_v2.revision = Some(revision);
+                ops.cicd.sync_v1_projection();
                 self.error = None;
                 self.receipt = Some(msg.to_owned());
             }
             Err(e) => {
-                self.error = Some(format!("保存 CI/CD v2 配置失败 · {e}"));
+                ops.cicd.unsaved = true;
+                self.error = Some(format!("保存 CI/CD v2 配置失败，已保留草稿 · {e}"));
             }
         }
         cx.notify();
+    }
+
+    /// 主动放弃草稿前核对工作区与编辑内容，读取失败时保持原草稿。
+    pub(super) fn confirm_discard_cicd_draft(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(ops) = &self.ops else { return };
+        let key = ops.key;
+        let draft = ops.cicd.config_v2.clone();
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let o = owner.clone();
+            let draft = draft.clone();
+            dialog
+                .title("放弃未保存的 CI/CD 草稿？")
+                .description("只重新读取该工作区磁盘中的正式版本。当前未保存修改将丢失。")
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("keep-draft")
+                                .label("保留草稿")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("reload-draft")
+                                .danger()
+                                .label("放弃并重读")
+                                .on_click(move |_, w, cx| {
+                                    let _ = o.update(cx, |v, cx| {
+                                        let (Ok(db), Some(ops)) = (v.workspace_db(), &mut v.ops)
+                                        else {
+                                            return;
+                                        };
+                                        if key != ops.key
+                                            || draft != ops.cicd.config_v2
+                                            || ops.cicd.running
+                                        {
+                                            return;
+                                        }
+                                        match db.load_cicd_config_v2(key) {
+                                            Ok(cfg) if cfg.revision.is_some() => {
+                                                ops.cicd.config_v2 = cfg;
+                                                ops.cicd.sync_v1_projection();
+                                                ops.cicd.active_env = 0;
+                                                ops.cicd.config_env_idx = 0;
+                                                ops.cicd.selected_job_id = None;
+                                                ops.cicd.selected_edge = None;
+                                                ops.cicd.unsaved = false;
+                                                v.error = None;
+                                                v.receipt = Some("已重新载入正式配置".into());
+                                            }
+                                            Ok(_) => {
+                                                v.error = Some("未找到正式配置，已保留草稿".into())
+                                            }
+                                            Err(err) => v.error = Some(err.to_string()),
+                                        }
+                                        cx.notify();
+                                    });
+                                    w.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
     }
 
     /// 从通用节点模板向当前流水线添加一个新 DAG 节点。
@@ -208,16 +272,8 @@ impl WorkspacePreview {
         let Some(pipe) = self.ops.as_ref().and_then(|o| o.cicd.active_pipeline()) else {
             return;
         };
-        let dir = ws_root.join(".gitspace").join("pipelines");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.error = Some(format!("创建导出目录失败 · {e}"));
-            cx.notify();
-            return;
-        }
-        let path = dir.join(format!("{}.yaml", pipe.id));
-        let yaml = cicd_v2::export_pipeline_yaml(pipe);
-        match std::fs::write(&path, yaml) {
-            Ok(()) => {
+        match gitspace_workspace::cicd::v2::settings::export_snapshot(&ws_root, pipe) {
+            Ok(path) => {
                 self.error = None;
                 self.receipt = Some(format!("已导出无凭据流水线 YAML · {}", path.display()));
             }
@@ -230,6 +286,10 @@ impl WorkspacePreview {
 
     /// 选择并导入 `.yaml` / `.yml` 流水线定义（自动拦截明文凭据与成环 DAG）。
     pub(super) fn import_pipeline_yaml_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, before)) = self.ops.as_ref().map(|o| (o.key, o.cicd.config_v2.clone()))
+        else {
+            return;
+        };
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -244,7 +304,7 @@ impl WorkspacePreview {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = cx.update(|_, cx| {
+            let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
                     let raw = match std::fs::read_to_string(&path) {
                         Ok(s) => s,
@@ -268,25 +328,82 @@ impl WorkspacePreview {
                             &mut imported.jobs,
                         );
                     }
-                    let msg = format!("已导入流水线「{}」({})", imported.name, imported.id);
-                    if let Some(ops) = &mut v.ops {
-                        if let Some(pos) = ops
-                            .cicd
-                            .config_v2
-                            .pipelines
-                            .iter()
-                            .position(|p| p.id == imported.id)
-                        {
-                            ops.cicd.config_v2.pipelines[pos] = imported.clone();
-                        } else {
-                            ops.cicd.config_v2.pipelines.push(imported.clone());
-                        }
-                        ops.cicd.config_v2.active_pipeline_id = Some(imported.id);
-                        ops.cicd.selected_job_id = None;
-                        ops.cicd.selected_edge = None;
-                        ops.cicd.studio_pan = (0.0, 0.0);
+                    if v.ops
+                        .as_ref()
+                        .is_none_or(|o| o.key != key || o.cicd.config_v2 != before)
+                    {
+                        v.error = Some("工作区或配置已变化，请重新导入".into());
+                        cx.notify();
+                        return;
                     }
-                    v.persist_cicd_config_v2(&msg, cx);
+                    let mut draft = before.clone();
+                    let previous = draft.pipelines.iter_mut().find(|p| p.id == imported.id);
+                    let impact = gitspace_workspace::cicd::v2::settings::import_impact(
+                        previous.as_deref(),
+                        &imported,
+                    );
+                    draft.active_pipeline_id = Some(imported.id.clone());
+                    if let Some(p) = previous {
+                        *p = imported;
+                    } else {
+                        draft.pipelines.push(imported);
+                    }
+                    if let Err(e) = gitspace_workspace::cicd::v2::settings::validate(&draft) {
+                        v.error = Some(format!("导入校验未通过 · {e}"));
+                        cx.notify();
+                        return;
+                    }
+                    let owner = cx.weak_entity();
+                    w.open_alert_dialog(cx, move |dialog, _, _| {
+                        let o = owner.clone();
+                        let draft = draft.clone();
+                        let base = before.clone();
+                        dialog
+                            .title("确认导入流水线 YAML")
+                            .width(px(640.))
+                            .description("仅替换同 ID 流水线。保存不执行构建或发布。")
+                            .child(
+                                v_flex()
+                                    .id("yaml-impact")
+                                    .max_h(px(360.))
+                                    .overflow_y_scroll()
+                                    .child(div().whitespace_normal().child(impact.clone())),
+                            )
+                            .footer(
+                                DialogFooter::new()
+                                    .child(
+                                        Button::new("cancel-import")
+                                            .label("取消")
+                                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                                    )
+                                    .child(
+                                        Button::new("apply-import")
+                                            .primary()
+                                            .label("确认保存")
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o.update(cx, |view, cx| {
+                                                    let Some(ops) = &mut view.ops else { return };
+                                                    if ops.key != key || ops.cicd.config_v2 != base
+                                                    {
+                                                        view.error =
+                                                            Some("配置已经变化，导入已中止".into());
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    ops.cicd.config_v2 = draft.clone();
+                                                    ops.cicd.selected_job_id = None;
+                                                    ops.cicd.selected_edge = None;
+                                                    ops.cicd.studio_pan = (0., 0.);
+                                                    view.persist_cicd_config_v2(
+                                                        "已导入 YAML 并回读核验",
+                                                        cx,
+                                                    );
+                                                });
+                                                w.close_dialog(cx);
+                                            }),
+                                    ),
+                            )
+                    });
                 });
             });
         })
@@ -405,6 +522,8 @@ impl WorkspacePreview {
         let fresh = seed_v2_config(&entry.root.path, &repo_pairs, policy.as_ref());
         let old = ops.cicd.config_v2.clone();
         ops.cicd.config_v2 = CicdWorkspaceConfigV2 {
+            revision: old.revision.clone(),
+            library: old.library.clone(),
             schema_version: 2,
             runner: old.runner,
             environments: if old.environments.is_empty() {
@@ -485,6 +604,26 @@ impl WorkspacePreview {
             cx.notify();
             return;
         };
+        let plan = prior_run.as_ref().map(|r| {
+            let mut plan = cicd_v2::recovery_plan(&pipe, r, &ops.cicd.runs_v2);
+            plan.blocked
+                .extend(gitspace_workspace::cicd::v2::check_local_versions(
+                    &pipe,
+                    r,
+                    &ops.cicd.build_job_sources(),
+                ));
+            if r.env_id != env.id {
+                plan.blocked.push("当前所选环境与原运行不同".into());
+            }
+            plan
+        });
+        let manual = plan.as_ref().map(|p| p.manual.clone()).unwrap_or_default();
+        let only_job_ids = only_job_ids.map(|mut set| {
+            set.retain(|id| !manual.contains(id));
+            set
+        });
+        let blocked = plan.as_ref().is_some_and(|p| !p.blocked.is_empty())
+            || prior_run.as_ref().is_some_and(|r| r.env_id != env.id);
         let selected_ids: BTreeSet<String> = match &only_job_ids {
             Some(only) => pipe
                 .jobs
@@ -500,11 +639,32 @@ impl WorkspacePreview {
                 .collect(),
         };
         if selected_ids.is_empty() {
-            self.error = Some("请至少启用一个 DAG 节点".into());
+            self.error = Some(if manual.is_empty() {
+                "请至少启用一个 DAG 节点".into()
+            } else {
+                "远端结果未知，且无待继续的下游。请在外部核验，原运行保留未知状态。".into()
+            });
             cx.notify();
             return;
         }
-        let (pruned, _) = cicd_v2::prune_subgraph(&pipe.jobs, &selected_ids);
+        let (pruned, ignored) = cicd_v2::prune_subgraph(&pipe.jobs, &selected_ids);
+        let omitted = ignored
+            .iter()
+            .filter(|(_, dep)| {
+                !manual.contains(dep)
+                    && !prior_run
+                        .as_ref()
+                        .is_some_and(|r| r.successful_jobs().any(|j| &j.id == dep))
+            })
+            .map(|(name, dep)| format!("{name} ← {dep}"))
+            .collect::<Vec<_>>();
+        let blocked = blocked
+            || !omitted.is_empty()
+            || plan
+                .as_ref()
+                .is_some_and(|p| selected_ids.iter().any(|id| !p.execute.contains(id)));
+        let initial_scope = selected_ids.iter().cloned().collect::<Vec<_>>().join(",");
+        let scope_input = cx.new(|cx| InputState::new(w, cx).default_value(initial_scope.clone()));
         let compiled = cicd_v2::compile_effective_jobs(&pipe.stages, &pruned);
         let analysis = match cicd_v2::validate_dag(&compiled) {
             Ok(a) => a,
@@ -566,7 +726,8 @@ impl WorkspacePreview {
 
         let is_prod_deploy = env.production && is_real_deploy;
         let require_approval = (is_real_deploy && (env.production || env.require_approval))
-            || !approval_gates.is_empty();
+            || !approval_gates.is_empty()
+            || !manual.is_empty();
         let allow_push = ops.cicd.config_v2.runner.allow_ci_git_push;
         let any_bump_push = pruned.iter().any(|j| {
             j.steps.iter().any(|s| {
@@ -604,7 +765,7 @@ impl WorkspacePreview {
             .map(|c| (format!("{} · {}", c.kind.label(), c.name), c.kind.summary()))
             .collect();
         let title = if prior_run.is_some() {
-            format!("确认从失败点续跑 · {} · {}", env.name, mode.label())
+            format!("核对恢复计划 · {} · {}", env.name, mode.label())
         } else if is_prod_deploy {
             format!("确认正式环境{} · {}", mode.label(), env.name)
         } else {
@@ -630,6 +791,49 @@ impl WorkspacePreview {
             rc.deploy_jobs.clamp(1, 8),
             waves_summary
         );
+        let details = compiled
+            .iter()
+            .flat_map(|j| {
+                j.steps
+                    .iter()
+                    .filter(|s| {
+                        s.enabled
+                            && match mode {
+                                CicdRunMode::DeployOnly => {
+                                    s.kind.effective_phase(s.phase) != StepPhase::Build
+                                }
+                                CicdRunMode::BuildOnly => {
+                                    s.kind.effective_phase(s.phase) != StepPhase::Deploy
+                                }
+                                _ => true,
+                            }
+                    })
+                    .map(move |s| (j, s))
+            })
+            .filter(|(_, s)| {
+                matches!(
+                    s.kind,
+                    StepKind::SshExec(_)
+                        | StepKind::HttpRequest(_)
+                        | StepKind::VersionBump(_)
+                        | StepKind::Command(_)
+                )
+            })
+            .map(|(j, s)| {
+                format!(
+                    "{} / {} · {}",
+                    j.name,
+                    s.name,
+                    gitspace_workspace::cicd::v2::settings::step_preview(&s.kind, &env)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let recovery=plan.as_ref().map(|p|format!("复用 {}\n本次范围 {}\n局部恢复 {}\n告警 {}\n须核验 {}\n历史制品 {}\n潜在操作 {}\n外部发布与线上版本未核实。确认前请核实版本与副作用。",
+            p.reuse.join("、"),initial_scope,p.verify.join("、"),p.warnings.join("、"),p.blocked.join("、"),p.sources.join("\n"),p.effects.join("\n")));
+        let review_input = (!manual.is_empty()).then(|| {
+            cx.new(|cx| InputState::new(w, cx).placeholder("填入外部核验工单号，勿填凭据"))
+        });
         let input_states: Vec<(cicd_v2::PipelineInputSpec, Entity<InputState>)> = pipe
             .inputs
             .iter()
@@ -656,6 +860,10 @@ impl WorkspacePreview {
                 .overflow_y_scroll()
                 .pr_1()
                 .gap_2p5();
+            if let Some(note)=&recovery{
+                body=body.child(div().text_sm().whitespace_normal().text_color(if blocked{cx.theme().danger}else{cx.theme().warning}).child(note.clone()));
+            }
+            if !details.is_empty(){body=body.child(div().text_xs().whitespace_normal().child(details.clone()));}
             if !approval_gates.is_empty() {
                 let detail = approval_gates
                     .iter()
@@ -709,6 +917,35 @@ impl WorkspacePreview {
                     );
                 }
                 body = body.child(conn_card);
+            }
+            let edit_scope=scope_input.clone();
+            let owner_scope=owner.clone();
+            let prior_scope=prior_run.clone();
+            let pipe_scope=pipe.clone();
+            let scope_error=input_err.clone();
+            body=body.child(div().text_xs().whitespace_normal().child("仅本次运行 · 逗号分隔节点 ID，开头加 + 包含声明的上游。栅栏在所选范围内生效。先重算范围，再填运行参数。"))
+                .child(Input::new(&scope_input).small())
+                .child(Button::new("replan-scope").small().outline().label("重算本次范围").on_click(move|_,w,cx|{
+                    let raw=edit_scope.read(cx).value().to_string();
+                    match cicd_v2::temporary_scope(&pipe_scope,&raw,prior_scope.as_ref()){
+                        Ok(ids)=>{
+                            let _=owner_scope.update(cx,|v,cx|{
+                                if v.ops.as_ref().and_then(|o|o.cicd.active_pipeline())!=Some(&pipe_scope){
+                                    *scope_error.borrow_mut()=Some("流水线已变，请重新打开计划".into());w.refresh();return;
+                                }
+                                w.close_dialog(cx);
+                                v.confirm_cicd_run_v2(mode,Some(ids),prior_scope.clone(),w,cx);
+                            });
+                        }
+                        Err(e)=>{*scope_error.borrow_mut()=Some(e);w.refresh();}
+                    }
+                }));
+            if !omitted.is_empty(){
+                body=body.child(shell::dialog_notice("shield-alert",format!("缺少依赖或可复用记录，请补齐范围 · {}",omitted.join("、")),shell::Tone::Danger,cx));
+            }
+            if let Some(ent)=&review_input {
+                body=body.child(shell::dialog_notice("shield-alert",format!("{} 缺少完整回执。仅在独立核实部署已完成、线上摘要及健康状态与本次一致、无后续发布后，填写对应工单。确认将跳过这些部署并执行下游，原记录仍为未知。",manual.join("、")),shell::Tone::Danger,cx))
+                    .child(Input::new(ent).small());
             }
             if !input_states.is_empty() {
                 let mut inputs_card = v_flex()
@@ -812,6 +1049,9 @@ impl WorkspacePreview {
             let p_c = pipe.clone();
             let only_c = only_job_ids.clone();
             let prior_c = prior_run.clone();
+            let review_c=review_input.clone();
+            let planned=initial_scope.clone();
+            let scope_c=scope_input.clone();
             let inputs_c = input_states.clone();
             let err_c = input_err.clone();
             dialog
@@ -829,6 +1069,7 @@ impl WorkspacePreview {
                         )
                         .child(
                             Button::new("cicd-v2-confirm")
+                                .disabled(blocked)
                                 .small()
                                 .when(is_prod_deploy, |b| b.danger())
                                 .when(!is_prod_deploy, |b| b.primary())
@@ -838,6 +1079,11 @@ impl WorkspacePreview {
                                     format!("开始{}", mode.label())
                                 })
                                 .on_click(move |_, w, cx| {
+                                    if blocked {return;}
+                                    if scope_c.read(cx).value().trim()!=planned {
+                                        *err_c.borrow_mut()=Some("节点范围已变化，请先重算本次范围".into());
+                                        w.refresh();return;
+                                    }
                                     let mut user_inputs = BTreeMap::new();
                                     let mut missing = Vec::new();
                                     for (spec, ent) in &inputs_c {
@@ -846,6 +1092,10 @@ impl WorkspacePreview {
                                             missing.push(spec.label.clone());
                                         }
                                         user_inputs.insert(spec.key.clone(), val);
+                                    }
+                                    let reference=review_c.as_ref().map(|input|input.read(cx).value().trim().to_string());
+                                    if reference.as_deref().is_some_and(|s|!cicd_v2::valid_review_reference(s)){
+                                        missing.push("外部核验工单号（4–64 位字母数字、短横线或下划线）".to_owned());
                                     }
                                     if !missing.is_empty() {
                                         *err_c.borrow_mut() = Some(format!(
@@ -865,6 +1115,7 @@ impl WorkspacePreview {
                                             mode,
                                             only_c.clone(),
                                             prior_c.clone(),
+                                            reference,
                                             require_approval,
                                             user_inputs,
                                             w,
@@ -886,6 +1137,7 @@ impl WorkspacePreview {
         mode: CicdRunMode,
         only_job_ids: Option<BTreeSet<String>>,
         prior_run: Option<RunRecordV2>,
+        review_reference: Option<String>,
         approval_granted: bool,
         user_inputs: BTreeMap<String, String>,
         w: &mut Window,
@@ -902,6 +1154,41 @@ impl WorkspacePreview {
             return;
         };
         let key = ops.key;
+        if ops.cicd.unsaved
+            || ops.cicd.active_pipeline() != Some(&pipeline)
+            || ops.cicd.current_env_v2() != Some(&env)
+            || db.load_cicd_config_v2(key).map_or(true, |c| {
+                c.revision != ops.cicd.config_v2.revision
+                    || c.revision.is_some() && c != ops.cicd.config_v2
+            })
+        {
+            self.error =
+                Some("当前草稿与磁盘配置、所选流水线或环境不一致，须先保存或重新载入".into());
+            cx.notify();
+            return;
+        }
+        if let Some(r) = &prior_run {
+            let history = match db.load_cicd_runs_v2(key) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let plan = cicd_v2::recovery_plan(&pipeline, r, &history);
+            if !plan.blocked.is_empty()
+                || !history.iter().any(|item| item == r)
+                || !plan.manual.is_empty()
+                    && !review_reference
+                        .as_deref()
+                        .is_some_and(cicd_v2::valid_review_reference)
+            {
+                self.error = Some("恢复依据已变化或有更新运行，请重新核对".into());
+                cx.notify();
+                return;
+            }
+        }
         let runner = ops.cicd.config_v2.runner.clone();
         let (log_root, artifact_root, cache_root) = db.resolve_cicd_dirs_v2(key, &runner);
         let job_sources = ops.cicd.build_job_sources();
@@ -941,6 +1228,7 @@ impl WorkspacePreview {
             inputs,
             only_job_ids: only_job_ids.clone(),
             prior_run,
+            review_reference,
             runner,
             generated_files_by_repo,
         };
@@ -1229,8 +1517,13 @@ impl WorkspacePreview {
                     let passed = rec.passed;
                     let _ = cx.update(|w, cx| {
                         let _ = owner.update(cx, |v, cx| {
-                            if let Ok(db) = v.workspace_db() {
-                                let _ = db.append_cicd_run_v2(key, rec);
+                            if let Ok(db) = v.workspace_db()
+                                && let Err(e) = db.append_cicd_run_v2(key, rec)
+                            {
+                                v.error = Some(format!(
+                                    "运行已结束但历史保存失败，禁止据此自动续跑 · {e}"
+                                ));
+                                cx.notify();
                             }
                             v.dispatch_domain_event(
                                 crate::preview::runtime::DomainEvent::CicdStageUpdated {

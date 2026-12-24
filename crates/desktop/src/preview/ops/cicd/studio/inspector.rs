@@ -86,6 +86,52 @@ fn parse_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// 行式字段先检查再转换，禁止通过 filter_map 静默丢弃输入。
+fn check_http_fields(get: impl Fn(usize) -> String) -> Result<(), String> {
+    for (idx, label) in [
+        (3, "请求头"),
+        (7, "响应提取"),
+        (8, "表单字段"),
+        (9, "文件字段"),
+    ] {
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, raw) in get(idx)
+            .lines()
+            .enumerate()
+            .filter(|(_, s)| !s.trim().is_empty())
+        {
+            let key = raw.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+            let normalized = if idx == 3 {
+                key.to_ascii_lowercase()
+            } else {
+                key.to_owned()
+            };
+            if key.is_empty() || !seen.insert(normalized) {
+                return Err(format!("{label} 第 {} 行缺少键值或键重复", i + 1));
+            }
+        }
+    }
+    if parse_json_assertions(&get(6)).len() != parse_lines(&get(6)).len()
+        || parse_extract_outputs(&get(7)).len() != parse_lines(&get(7)).len()
+    {
+        return Err("请核对 JSON 断言和输出路径格式".into());
+    }
+    for (idx, label) in [(5, "状态码"), (10, "轮询")] {
+        let raw = get(idx);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let count = raw
+            .split([',', '，', ' '])
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        if count == 0 || parse_u16_csv(&raw).len() != count || idx == 10 && count < 2 {
+            return Err(format!("{label} 中含无效数值或缺少时间参数"));
+        }
+    }
+    Ok(())
+}
+
 /// 解析逗号分隔的 `u16` HTTP 状态码列表。
 fn parse_u16_csv(raw: &str) -> Vec<u16> {
     raw.split([',', '，', ' '])
@@ -407,6 +453,63 @@ fn non_empty_opt(raw: &str) -> Option<String> {
 }
 
 impl WorkspacePreview {
+    /// 对当前节点提取、引用或升级步骤组。先预览后提交，旧窗口不可跨工作区写入。
+    fn edit_composition(&self, job: String, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(ops) = &self.ops else {
+            return;
+        };
+        let Some(p) = ops.cicd.active_pipeline() else {
+            return;
+        };
+        let pid = p.id.clone();
+        let key = ops.key;
+        let cfg = ops.cicd.config_v2.clone();
+        let editor = cx.new(|cx| {
+            EditorState::new(w, cx)
+                .soft_wrap(true)
+                .default_value(r#"{"action":"capture","template":"release","steps":[]}"#)
+        });
+        let msg = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let inventory = cfg.library.inventory().to_string();
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx,move|dialog,_,_|{
+            let o=owner.clone();
+            let editor=editor.clone();
+            let input=editor.clone();
+            let id=job.clone();
+            let pipeline=pid.clone();
+            let note=msg.clone();
+            let base=cfg.clone();
+            dialog.title("可复用步骤组与发布协议").width(px(720.))
+                .description("capture 保存新版本，steps 留空选全部。attach 追加、upgrade 升级、detach 解除关联需提供 scope。可指定 version、connection 和 target。")
+                .child(div().text_xs().whitespace_normal().child(inventory.clone()))
+                .child(Editor::new(&editor).h(px(115.)))
+                .child(div().text_sm().whitespace_normal().child(msg.borrow().clone()))
+                .footer(DialogFooter::new().child(Button::new("group-preview").small().primary().label("预览变更")
+                    .on_click(move|_,w,cx|{
+                        let raw=input.read(cx).value().to_string();
+                        let proposal=cicd_v2::composition::preview(&base,&pipeline,&id,&raw)
+                            .and_then(|(draft,summary)|{gitspace_workspace::cicd::v2::settings::validate(&draft).map_err(|e|e.to_string())?;Ok((draft,summary))});
+                        let (draft,summary)=match proposal{Ok(p)=>p,Err(e)=>{*note.borrow_mut()=e;w.refresh();return;}};
+                        let before=base.clone();
+                        let owner=o.clone();
+                        w.open_alert_dialog(cx,move|d,_,_|{
+                            let o=owner.clone();let old=before.clone();let next=draft.clone();
+                            d.title("确认步骤组变更").description(summary.clone())
+                            .footer(DialogFooter::new().child(Button::new("group-confirm").primary().label("保存，不执行").on_click(move|_,w,cx|{
+                                let _=o.update(cx,|v,cx|{
+                                    if let Some(ops)=&mut v.ops && ops.key==key && !ops.cicd.running && ops.cicd.config_v2==old{
+                                        ops.cicd.config_v2=next.clone();
+                                        v.persist_cicd_config_v2("已保存步骤组变更",cx);
+                                    }else{v.error=Some("工作区或草稿已变化，请重新预览".into());cx.notify();}
+                                });
+                                w.close_dialog(cx);w.close_dialog(cx);
+                            })))
+                        });
+                    })))
+        });
+    }
+
     /// 渲染「编排」视图右侧属性检查器（绝不包含日志面板）。
     pub(super) fn render_studio_inspector(
         &self,
@@ -1845,6 +1948,7 @@ impl WorkspacePreview {
         let jid = job.id.clone();
         let owner_add = cx.weak_entity();
         let jid_add = jid.clone();
+        let group_job = jid.clone();
         let total = job.steps.len();
 
         let mut col = v_flex().w_full().gap_2();
@@ -1857,6 +1961,16 @@ impl WorkspacePreview {
                         .text_size(ts.caption)
                         .text_color(t.muted_foreground)
                         .child("拖拽卡片或使用 ↑/↓ 调整步骤顺序"),
+                )
+                .child(
+                    Button::new("insp-compose")
+                        .xsmall()
+                        .outline()
+                        .label("步骤组")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.edit_composition(group_job.clone(), w, cx)
+                        })),
                 )
                 .child(
                     Button::new("insp-add-step")
@@ -3068,6 +3182,21 @@ impl WorkspacePreview {
             return;
         };
 
+        let impact = self
+            .ops
+            .as_ref()
+            .map(|o| {
+                o.cicd
+                    .config_v2
+                    .environments
+                    .iter()
+                    .map(|env| {
+                        gitspace_workspace::cicd::v2::settings::step_preview(&step.kind, env)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         let id_in = cx.new(|cx| InputState::new(w, cx).default_value(step.id.clone()));
         let name_in = cx.new(|cx| InputState::new(w, cx).default_value(step.name.clone()));
         let cond_in = cx.new(|cx| {
@@ -3375,7 +3504,7 @@ impl WorkspacePreview {
                     ),
                 ));
                 f_vec.push((
-                    "远端原子落盘路径 remote_dest_path（可选）",
+                    "交付方式 · 填路径原子落盘，清空后直接传递暂存制品",
                     mk_in(w, cx, s.remote_dest_path.clone().unwrap_or_default(), ""),
                 ));
                 f_vec.push((
@@ -3388,8 +3517,13 @@ impl WorkspacePreview {
                     ),
                 ));
                 f_vec.push((
-                    "单步远端脚本参数（空格分隔）",
-                    mk_in(w, cx, s.remote_script_args.join(" "), "{target}"),
+                    "脚本参数 JSON 数组 · [] 继承连接，显式空参请勾选下方选项",
+                    mk_ml(
+                        w,
+                        cx,
+                        cicd_v2::format_args(&s.remote_script_args),
+                        r#"["{target}", "{remote_artifact}"]"#,
+                    ),
                 ));
                 f_vec.push((
                     "续跑回退本地制品 fallback_local_path（可选）",
@@ -3409,6 +3543,15 @@ impl WorkspacePreview {
                         "https://example.invalid/health",
                     ),
                 ));
+                for (label, value) in [
+                    ("仅原子落盘，禁用继承脚本", s.delivery.disable_script),
+                    ("显式空参，不继承连接参数", s.delivery.clear_args),
+                    ("强制清理，失败时暂停下游", s.delivery.require_cleanup),
+                    ("失败时保留未消费临时资源", s.delivery.retain_on_failure),
+                    ("显示脚本结构化进度事件", s.delivery.progress_events),
+                ] {
+                    c_vec.push((label, std::rc::Rc::new(std::cell::Cell::new(value))));
+                }
                 "ssh_exec"
             }
             StepKind::HttpRequest(h) => {
@@ -3679,8 +3822,8 @@ impl WorkspacePreview {
 
             dialog
                 .title(format!("编辑步骤 · {kind_label}"))
-                .description("支持 ${{ env.vars.* }}、${{ secrets.* }}、${{ steps.*.outputs.* }} 与 ${{ version.* }} 表达式。")
-                .width(px(680.))
+                .description(if kind_tag=="ssh_exec" {format!("更改影响下列共享环境，保存不执行发布。当前配置\n{impact}\nremote_staged 为实际暂存，remote_artifact 和 artifact 为落盘或直传路径，remote_app_dir 为应用目录，target 为目标键，artifact_name 为文件名。")}else{"支持环境变量、凭据引用、步骤输出与版本表达式。".to_owned()})
+                .width(px(800.))
                 .child(form)
                 .footer(
                     DialogFooter::new()
@@ -3737,6 +3880,13 @@ impl WorkspacePreview {
                                     let cval = |i: usize| -> bool {
                                         cs.get(i).is_some_and(|(_, c)| c.get())
                                     };
+                                    let reject=|err:String,w:&mut Window,cx:&mut App| {
+                                        *err_c.borrow_mut()=Some(err);
+                                        let _=o.update(cx,|_,cx|cx.notify());w.refresh();
+                                    };
+                                    if kind_tag=="ssh_exec" && (cval(0)&&fval(3).trim().is_empty() || !fval(3).trim().is_empty() && fval(2).trim().is_empty()){
+                                        reject("请核对暂存、落盘路径与仅落盘选项".into(),w,cx);return;
+                                    }
                                     let new_kind = match kind_tag {
                                         "git_checkout" => StepKind::GitCheckout(cicd_v2::GitCheckoutStep {
                                             pull_before_build: match fval(0).trim() {
@@ -3817,16 +3967,22 @@ impl WorkspacePreview {
                                             remote_staging_name: non_empty_opt(&fval(2)),
                                         }),
                                         "ssh_exec" => StepKind::SshExec(cicd_v2::SshExecStep {
+                    delivery: cicd_v2::DeliveryPolicy{disable_script:cval(0),clear_args:cval(1),require_cleanup:cval(2),retain_on_failure:cval(3),progress_events:cval(4)},
                                             connection_id: fval(0).trim().to_owned(),
                                             target_key: fval(1).trim().to_owned(),
                                             remote_staged_path: fval(2).trim().to_owned(),
                                             remote_dest_path: non_empty_opt(&fval(3)),
                                             remote_script_override: non_empty_opt(&fval(4)),
-                                            remote_script_args: split_argv(&fval(5)),
+                                            remote_script_args: match cicd_v2::parse_args(&fval(5)){
+                                                Ok(a) if !cval(1)||a.is_empty()=>a,
+                                                Ok(_)=>{reject("显式空参时请清空参数数组".into(),w,cx);return;},
+                                                Err(e)=>{reject(e,w,cx);return;}
+                                            },
                                             fallback_local_path: non_empty_opt(&fval(6)),
                                             post_deploy_health_url: non_empty_opt(&fval(7)),
                                         }),
                                         "http_request" => {
+                                            if let Err(e)=check_http_fields(fval){reject(e,w,cx);return;}
                                             let statuses = parse_u16_csv(&fval(5));
                                             let mp_fields = parse_kv_lines(&fval(8))
                                                 .into_iter()
@@ -3910,8 +4066,15 @@ impl WorkspacePreview {
                                             mise_task: non_empty_opt(&fval(3)),
                                         }),
                                     };
+                                    if let StepKind::HttpRequest(h)=&new_kind && let Err(e)=gitspace_workspace::cicd::v2::settings::validate_http(h) {
+                                        reject(e.to_string(),w,cx);return;
+                                    }
                                     let condition = non_empty_opt(&cd_i.read(cx).value());
-                                    let timeout_secs = to_i.read(cx).value().trim().parse().ok();
+                                    let timeout=to_i.read(cx).value();
+                                    let timeout_secs = timeout.trim().parse().ok();
+                                    if !timeout.trim().is_empty() && timeout_secs.is_none_or(|n|n==0){
+                                        reject("超时秒数须为正整数或留空".into(),w,cx);return;
+                                    }
                                     let phase = p_ok.get();
                                     let continue_on_error = coe_ok.get();
                                     w.close_dialog(cx);

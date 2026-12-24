@@ -216,7 +216,25 @@ impl WorkspacePreview {
             .child(div().flex_shrink_0().child(view_switch));
 
         let mut right_actions = h_flex().flex_shrink_0().gap_1p5().items_center();
-        if busy {
+        if state.unsaved && !busy {
+            right_actions = right_actions
+                .child(
+                    Button::new("retry-config-save")
+                        .small()
+                        .primary()
+                        .label("重试保存草稿")
+                        .on_click(
+                            cx.listener(|v, _, _, cx| v.persist_cicd_config_v2("已保存草稿", cx)),
+                        ),
+                )
+                .child(
+                    Button::new("reload-config-draft")
+                        .small()
+                        .outline()
+                        .label("重读正式配置")
+                        .on_click(cx.listener(|v, _, w, cx| v.confirm_discard_cicd_draft(w, cx))),
+                );
+        } else if busy {
             right_actions = right_actions.child(Spinner::new().xsmall()).child(
                 Button::new("cicd-stop")
                     .small()
