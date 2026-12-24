@@ -118,26 +118,36 @@ fn search_and_rebuild_are_derived_only() -> io::Result<()> {
     let b = create_document(&vault, &draft("B", Kind::Knowledge, &a.wiki())).map_err(failed)?;
     let initial = vault.refresh(None, false)?;
     assert!(initial.warning.is_none(), "{:?}", initial.warning);
+    // 原始证据与可编辑正文是两份可独立定位的文档，索引丢失前后均须可查。
+    let archived = initial
+        .library
+        .requirement_docs("A")
+        .into_iter()
+        .find(|p| p.path.ends_with("原始需求.md"))
+        .ok_or_else(|| io::Error::other("missing archive"))?;
+    let hits = vec!["A".to_owned(), archived.document.key.id.clone()];
+    // 中文短词与整句的排名可不同；验证各查询精确命中两份文档及同查询重建后的次序。
     for q in ["文", "中文", "全文检索", "excel"] {
-        assert_eq!(vault.search(&initial, q)?, (vec!["A".into()], false));
+        let (mut ids, fallback) = vault.search(&initial, q)?;
+        assert!(!fallback);
+        ids.sort();
+        assert_eq!(ids, hits);
     }
-    assert_eq!(initial.library.pages.len(), 2);
+    let ranked = vault.search(&initial, "全文检索")?;
+    assert_eq!(initial.library.pages.len(), 3);
     assert_eq!(
         initial.library.links(&a.document.key, true),
         ["B".into()].into()
     );
     fs::remove_file(vault.cache_path())?;
-    assert_eq!(
-        vault.search(&initial, "全文检索")?,
-        (vec!["A".into()], true)
-    );
+    let (mut ids, fallback) = vault.search(&initial, "全文检索")?;
+    assert!(fallback);
+    ids.sort();
+    assert_eq!(ids, hits);
     let rebuilt = vault.refresh(Some(&initial), true)?;
     assert_eq!(rebuilt.revision, initial.revision);
     assert_eq!(rebuilt.library.edges, initial.library.edges);
-    assert_eq!(
-        vault.search(&rebuilt, "全文检索")?,
-        (vec!["A".into()], false)
-    );
+    assert_eq!(vault.search(&rebuilt, "全文检索")?, ranked);
     assert_eq!(
         fs::read_to_string(vault.root().join(&b.path))?,
         b.raw.as_ref()
@@ -761,12 +771,25 @@ fn append_original_requirement_copies_images_and_rejects_bad_inputs() -> io::Res
         vault.append_original_requirement("R11", Some("原始用户需求正文"), &[img_src])?;
     assert_eq!(saved.len(), 1);
     let text = fs::read_to_string(&orig_path)?;
+    assert!(text.contains("首版正文快照") && text.contains("甲区"));
     assert!(text.contains("原始用户需求正文"));
     assert!(text.contains(&format!("assets/{}", saved[0])));
     let art = vault.inspect_requirement_artifacts("R11")?;
     assert!(art.has_original);
     assert_eq!(art.assets.len(), 1);
     let shelf = vault.refresh(None, false)?;
+    let original = shelf
+        .library
+        .requirement_docs("R11")
+        .into_iter()
+        .find(|p| p.path.ends_with("原始需求.md"))
+        .ok_or_else(|| io::Error::other("missing archive"))?;
+    assert!(original.document.write_policy.is_readonly());
+    assert!(
+        gitspace_application::documents::save_raw(&vault, original.clone(), "# 覆盖".to_owned())
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&orig_path)?, text);
     assert!(
         shelf.library.issues.is_empty(),
         "unexpected vault issues after 原始需求.md: {:?}",

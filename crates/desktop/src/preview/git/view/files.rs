@@ -284,6 +284,44 @@ impl WorkspacePreview {
 
     /// 仓库文件只读代码预览面板（带等宽行号、语法高亮、选择复制、全部复制、二进制检测与截断提示）。
     pub(super) fn repo_file_panel(&self, p: &GitPage, cx: &Context<Self>) -> Div {
+        self.with_file_annotations(p, self.repo_file_content(p, cx), cx)
+    }
+
+    /// 在当前预览版本上定位选段，不复用之前打开的差异行号。
+    fn annotate_repo_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
+        if p.mode != GitMode::Files {
+            return;
+        }
+        let files = &p.repo_files;
+        let Some(path) = &files.selected else { return };
+        let Some((start, _)) = files.selection.normalized() else {
+            return;
+        };
+        let Some(snippet) = files.selection.selected_text(
+            &files.preview_lines,
+            self.ui_state.git_tab_width.clamp(2, 8) as usize,
+        ) else {
+            return;
+        };
+        let key = format!(
+            "file:{}",
+            files.loaded_oid.as_ref().map_or("working", Oid::as_str)
+        );
+        self.open_line_annotation_dialog(
+            path.display().to_string(),
+            key,
+            false,
+            start.line_idx + 1,
+            snippet,
+            None,
+            w,
+            cx,
+        );
+    }
+
+    /// 仓库浏览区保留现有只读文本、语法高亮和快捷键。
+    fn repo_file_content(&self, p: &GitPage, cx: &Context<Self>) -> Div {
         let panel = pane(cx)
             .on_mouse_up(
                 MouseButton::Left,
@@ -864,7 +902,13 @@ impl WorkspacePreview {
                                         let all_ref = raw_all_ctx.clone();
                                         let all_ref2 = raw_all_ctx.clone();
                                         if has_sel_row {
+                                            let o_note = o_ctx.clone();
                                             menu = menu
+                                                .item(PopupMenuItem::new("批注选中代码…")
+                                                    .icon(shell::menu_icon("file-pen-line"))
+                                                    .on_click(move |_,w,cx|{
+                                                        let _=o_note.update(cx,|v,cx| v.annotate_repo_selection(w,cx));
+                                                    }))
                                                 .item(
                                                     PopupMenuItem::new("复制选中内容   ⌘C")
                                                         .icon(shell::icon("copy"))

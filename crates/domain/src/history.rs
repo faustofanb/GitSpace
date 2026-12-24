@@ -42,6 +42,131 @@ pub fn work_path(path: &Path) -> bool {
         matches!(part,Component::Normal(n) if !n.as_encoded_bytes().eq_ignore_ascii_case(b".git")))
 }
 
+/// 仅用于审阅导航。分类不参与 Git 跟踪、提交门禁或生成物清理策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewFilter {
+    /// 查看全部变更。
+    #[default]
+    All,
+    /// 查看测试之外的所有变更。
+    WithoutTests,
+    /// 仅查看测试目录和符合测试命名惯例的文件。
+    Tests,
+    /// 文档目录或文档格式。
+    Docs,
+    /// 配置、清单和锁文件。
+    Config,
+    /// 其余源码与资源。
+    Other,
+}
+
+impl ReviewFilter {
+    /// 目录名按完整路径段匹配。避免把 contest、latest 等普通名称当作测试。
+    pub fn category(path: &Path) -> Self {
+        let path = path.to_string_lossy().replace('\\', "/");
+        let file = path.rsplit('/').next().unwrap_or_default();
+        let lower = file.to_ascii_lowercase();
+        let stem = lower
+            .rsplit_once('.')
+            .map_or(lower.as_str(), |(stem, _)| stem);
+        let in_dir = |names: &[&str]| {
+            path.split('/')
+                .any(|part| names.iter().any(|n| part.eq_ignore_ascii_case(n)))
+        };
+        if in_dir(&[
+            "test",
+            "tests",
+            "__tests__",
+            "androidTest",
+            "spec",
+            "e2e",
+            "testFixtures",
+        ]) || matches!(stem, "test" | "tests" | "spec")
+            || ["_test", "_tests", ".test", ".spec", "-test", "_spec"]
+                .iter()
+                .any(|end| stem.ends_with(end))
+            || lower.starts_with("test_")
+            || [
+                "Test.java",
+                "Tests.java",
+                "Test.kt",
+                "Tests.cs",
+                "Test.php",
+                "Tests.swift",
+            ]
+            .iter()
+            .any(|suffix| file.ends_with(suffix))
+        {
+            Self::Tests
+        } else if in_dir(&["doc", "docs"])
+            || [".md", ".rst", ".adoc", ".mdx"]
+                .iter()
+                .any(|s| lower.ends_with(s))
+        {
+            Self::Docs
+        } else if [
+            ".toml",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".ini",
+            ".lock",
+            ".properties",
+            ".conf",
+            ".env",
+        ]
+        .iter()
+        .any(|s| lower.ends_with(s))
+            || lower.starts_with(".env.")
+            || matches!(lower.as_str(), ".gitignore" | "dockerfile" | "makefile")
+        {
+            Self::Config
+        } else {
+            Self::Other
+        }
+    }
+
+    /// 筛选与路径关键词可叠加。冲突单独由上层保留。
+    pub fn includes(self, path: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::WithoutTests => Self::category(path) != Self::Tests,
+            category => Self::category(path) == category,
+        }
+    }
+}
+
+/// 业务源码不能因普通子串误判被跳过。
+#[test]
+fn review_filter_classifies_test_paths_and_preserves_other_changes() {
+    for name in [
+        "src/test/java/Example.java",
+        "x/ExampleTest.java",
+        "a.spec.ts",
+        "x_test.go",
+        "src/tests.rs",
+        "test_widget.py",
+        "a.test.tsx",
+        r"中文\__tests__\a.js",
+    ] {
+        assert!(ReviewFilter::Tests.includes(Path::new(name)));
+        assert!(!ReviewFilter::WithoutTests.includes(Path::new(name)));
+    }
+    for name in [
+        "src/contest.rs",
+        "latest.js",
+        "src/AUDIT.java",
+        "testimony/中文.sql",
+        "docs/notes.md",
+        "settings.yaml",
+    ] {
+        assert!(ReviewFilter::WithoutTests.includes(Path::new(name)));
+        assert!(ReviewFilter::All.includes(Path::new(name)));
+    }
+    assert!(ReviewFilter::Docs.includes(Path::new("docs/file")));
+    assert!(ReviewFilter::Config.includes(Path::new(".env.local")));
+}
+
 /// 文件对比的左右端。暂存与工作区不能相互覆盖。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Side {
@@ -430,8 +555,11 @@ impl GraphState {
             let mut parents = Vec::new();
             let mut parent_colors = Vec::new();
             for (p_idx, parent) in commit.parents.iter().enumerate() {
-                if let Some((pos, (_, target_color))) =
-                    self.active.iter().enumerate().find(|(_, (v, _))| v == parent)
+                if let Some((pos, (_, target_color))) = self
+                    .active
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (v, _))| v == parent)
                 {
                     parents.push(pos);
                     let edge_color = if p_idx == 0 {

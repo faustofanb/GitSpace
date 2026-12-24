@@ -118,6 +118,7 @@ pub(super) struct ChangesDisplayModel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChangesCacheKey {
+    category: gitspace_domain::history::ReviewFilter,
     files_version: u64,
     filter: String,
     tree_mode: bool,
@@ -508,6 +509,7 @@ struct SavedTab {
     patch_scroll: UniformListScrollHandle,
     changes_filter: Entity<InputState>,
     changes_folded_dirs: BTreeSet<String>,
+    review_options: ReviewOptions,
     staged_folded: bool,
     unstaged_folded: bool,
     generated_folded: bool,
@@ -730,7 +732,15 @@ fn format_running_ai_commit_label(jobs: &BTreeMap<PathBuf, AiCommitJobState>) ->
 }
 
 /// 「工作区变更」模式的筛选、折叠、多选与虚拟化列表缓存状态。
+#[derive(Clone, Copy, Default)]
+struct ReviewOptions {
+    category: gitspace_domain::history::ReviewFilter,
+    composer_collapsed: bool,
+}
+
+/// 当前检出独立的变更列表与审阅选项。
 pub(super) struct ChangesPaneState {
+    options: ReviewOptions,
     pub(super) filter: Entity<InputState>,
     _filter_sub: Subscription,
     pub(super) folded_dirs: BTreeSet<String>,
@@ -744,12 +754,65 @@ pub(super) struct ChangesPaneState {
     rows_cache: RefCell<Option<ChangesRowsCache>>,
 }
 
+/// 批量操作只接收匹配当前筛选的路径，已暂存与工作区两侧严格隔离。
+fn filtered_index_paths(
+    files: &[Change],
+    visible: &[usize],
+    stage: bool,
+    generated: &[String],
+) -> Vec<PathBuf> {
+    visible
+        .iter()
+        .filter_map(|&i| files.get(i))
+        .filter(|c| {
+            if stage {
+                matches!(c.side, Side::Working | Side::New)
+                    && !gitspace_domain::policy::matches_generated_file(
+                        &c.path.to_string_lossy(),
+                        generated,
+                    )
+            } else {
+                c.side == Side::Index
+            }
+        })
+        .map(|c| c.path.clone())
+        .collect()
+}
+
+/// 快捷暂存后优先选同侧下一项，列表尾部退回上一项。候选只能来自筛选结果。
+fn next_review_row(
+    files: &[Change],
+    visible: &[usize],
+    base: usize,
+    staged: Option<bool>,
+    previous: Option<&Change>,
+) -> Option<usize> {
+    let mut last = None;
+    let mut same_path = None;
+    let mut first = None;
+    for &i in visible {
+        let Some(c) = files.get(i) else { continue };
+        first.get_or_insert(i);
+        if previous.is_some_and(|prev| prev.path == c.path) {
+            same_path = Some(i);
+        }
+        if staged == Some(c.side == Side::Index) {
+            if i >= base {
+                return Some(i);
+            }
+            last = Some(i);
+        }
+    }
+    last.or(same_path).or(first)
+}
+
 impl ChangesPaneState {
     /// 构建工作区变更子状态并持有过滤输入订阅。
     fn new(filter: Entity<InputState>, sub: Subscription) -> Self {
         Self {
             filter,
             _filter_sub: sub,
+            options: ReviewOptions::default(),
             folded_dirs: BTreeSet::new(),
             folded_version: 0,
             selected: BTreeSet::new(),
@@ -792,6 +855,7 @@ impl ChangesPaneState {
     ) -> Arc<ChangesDisplayModel> {
         let filter = self.filter.read(cx).value().trim().to_lowercase();
         let key = ChangesCacheKey {
+            category: self.options.category,
             files_version,
             filter: filter.clone(),
             tree_mode,
@@ -823,6 +887,9 @@ impl ChangesPaneState {
                 all_staged_count += 1;
             } else if is_gen {
                 generated_paths.push(rel_str);
+            }
+            if c.side != Side::Conflict && !self.options.category.includes(&c.path) {
+                continue;
             }
             if !filter.is_empty()
                 && !c
@@ -1151,8 +1218,16 @@ impl DiffFindState {
 /// 行级审阅批注侧栏状态。
 pub(super) struct AnnotationPaneState {
     pub(super) items: Vec<gitspace_workspace::GitLineAnnotation>,
+    /// 最近成功读取或保存的版本，避免另一窗口更新后被当前缓存覆盖。
+    saved: Vec<gitspace_workspace::GitLineAnnotation>,
     pub(super) open: bool,
     pub(super) scope_all: bool,
+    /// 原始路径、批注正文、选段共用同一查询，状态在当前检出内隔离。
+    filter: Entity<InputState>,
+    _filter_subscription: Subscription,
+    status: usize,
+    browse_paths: bool,
+    preview_jump: Option<(PathBuf, usize)>,
     /// 待跨文件/展开折叠完成的定位目标 `(file_path, left, line_no)`。
     pub(super) pending_jump: Option<(String, bool, usize)>,
     /// 若当前检出为受管需求任务树，记录对应需求编号以启用 `review-notes.md` 同步提示。
@@ -1163,8 +1238,26 @@ pub(super) struct AnnotationPaneState {
 
 impl AnnotationPaneState {
     /// 构建批注侧栏状态。
-    fn new(items: Vec<gitspace_workspace::GitLineAnnotation>, open: bool, scope_all: bool) -> Self {
+    fn new(
+        items: Vec<gitspace_workspace::GitLineAnnotation>,
+        open: bool,
+        scope_all: bool,
+        w: &mut Window,
+        cx: &mut Context<WorkspacePreview>,
+    ) -> Self {
+        let filter = cx.new(|cx| InputState::new(w, cx).placeholder("过滤文件路径、批注或选段…"));
+        let sub = cx.subscribe(&filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
+            filter,
+            _filter_subscription: sub,
+            status: 0,
+            browse_paths: false,
+            preview_jump: None,
+            saved: items.clone(),
             items,
             open,
             scope_all,
@@ -1254,6 +1347,7 @@ struct GitPageInit {
     commit_amend: bool,
     changes_filter: Entity<InputState>,
     changes_folded_dirs: BTreeSet<String>,
+    review_options: ReviewOptions,
     staged_folded: bool,
     unstaged_folded: bool,
     generated_folded: bool,
@@ -1485,6 +1579,7 @@ impl GitPage {
             patch_scroll: self.patch_scroll,
             changes_filter: self.changes.filter,
             changes_folded_dirs: self.changes.folded_dirs,
+            review_options: self.changes.options,
             staged_folded: self.changes.staged_folded,
             unstaged_folded: self.changes.unstaged_folded,
             generated_folded: self.changes.generated_folded,
@@ -2598,6 +2693,7 @@ impl WorkspacePreview {
         let changes_filter_sub = self.subscribe_changes_filter(&init.changes_filter, cx);
         let mut changes = ChangesPaneState::new(init.changes_filter, changes_filter_sub);
         changes.folded_dirs = init.changes_folded_dirs;
+        changes.options = init.review_options;
         changes.staged_folded = init.staged_folded;
         changes.unstaged_folded = init.unstaged_folded;
         changes.generated_folded = init.generated_folded;
@@ -2941,6 +3037,7 @@ impl WorkspacePreview {
                         commit_amend: false,
                         changes_filter: target.changes_filter,
                         changes_folded_dirs: target.changes_folded_dirs,
+                        review_options: target.review_options,
                         staged_folded: target.staged_folded,
                         unstaged_folded: target.unstaged_folded,
                         generated_folded: target.generated_folded,
@@ -3023,6 +3120,7 @@ impl WorkspacePreview {
                 && src == p.changes.filter
                 && matches!(event, InputEvent::Change)
             {
+                p.changes.reset_selection();
                 cx.notify();
             }
         })
@@ -3522,6 +3620,7 @@ impl WorkspacePreview {
                         p.action_records = action_records;
                         p.nav.filter(&p.tree, cx);
                         p.badges = new_badges;
+                        p.annotations.saved = annotations.clone();
                         p.annotations.items = annotations;
                         match managed_review {
                             Some((req_id, notes)) => {
@@ -3572,6 +3671,7 @@ impl WorkspacePreview {
                     commit_amend: bool,
                     changes_filter: Entity<InputState>,
                     changes_folded_dirs: BTreeSet<String>,
+                    review_options: ReviewOptions,
                     staged_folded: bool,
                     unstaged_folded: bool,
                     generated_folded: bool,
@@ -3634,6 +3734,7 @@ impl WorkspacePreview {
                             commit_amend: keep_amend,
                             changes_filter: page.changes.filter.clone(),
                             changes_folded_dirs: std::mem::take(&mut page.changes.folded_dirs),
+                            review_options: page.changes.options,
                             staged_folded: page.changes.staged_folded,
                             unstaged_folded: page.changes.unstaged_folded,
                             generated_folded: page.changes.generated_folded,
@@ -3770,6 +3871,7 @@ impl WorkspacePreview {
                     commit_amend,
                     changes_filter,
                     changes_folded_dirs,
+                    review_options,
                     staged_folded,
                     unstaged_folded,
                     generated_folded,
@@ -3802,6 +3904,7 @@ impl WorkspacePreview {
                         keep.commit_amend,
                         keep.changes_filter,
                         keep.changes_folded_dirs,
+                        keep.review_options,
                         keep.staged_folded,
                         keep.unstaged_folded,
                         keep.generated_folded,
@@ -3839,6 +3942,7 @@ impl WorkspacePreview {
                         false,
                         cx.new(|cx| InputState::new(w, cx).placeholder("过滤变更文件…")),
                         BTreeSet::new(),
+                        ReviewOptions::default(),
                         false,
                         false,
                         true,
@@ -3955,6 +4059,7 @@ impl WorkspacePreview {
                         commit_amend,
                         changes_filter,
                         changes_folded_dirs,
+                        review_options,
                         staged_folded,
                         unstaged_folded,
                         generated_folded,
@@ -3984,6 +4089,8 @@ impl WorkspacePreview {
                                 annotations,
                                 annotations_open,
                                 annotations_scope_all,
+                                w,
+                                cx,
                             );
                             if let Some((req_id, notes)) = managed_review {
                                 st.managed_req_id = Some(req_id);
@@ -4388,9 +4495,23 @@ impl WorkspacePreview {
                 {
                     p.repo_files.set_preview(Some(preview));
                     p.repo_files.selection.clear();
-                    p.repo_files
-                        .preview_scroll
-                        .scroll_to_item(0, ScrollStrategy::Top);
+                    let row = p
+                        .annotations
+                        .preview_jump
+                        .take()
+                        .filter(|(fp, _)| fp == &path)
+                        .map_or(0, |(_, line)| {
+                            line.saturating_sub(1)
+                                .min(p.repo_files.preview_lines.len().saturating_sub(1))
+                        });
+                    p.repo_files.preview_scroll.scroll_to_item(
+                        row,
+                        if row == 0 {
+                            ScrollStrategy::Top
+                        } else {
+                            ScrollStrategy::Center
+                        },
+                    );
                 }
             }
             Response::CopiedText { text, receipt } => {
@@ -4430,11 +4551,26 @@ impl WorkspacePreview {
                         p.detail.patch.gutter_last_line = None;
                         p.detail.set_files(next_files);
                         p.changes.reset_selection();
-                        if p.detail.files.is_empty() {
+                        // 暂存后按筛选后的相邻行继续审阅，不能跳回已排除的测试或其他隐藏文件。
+                        let visible = p
+                            .changes
+                            .display_model(
+                                &p.detail.files,
+                                p.detail.files_version,
+                                p.file_tree_mode,
+                                &p.generated_files,
+                                cx,
+                            )
+                            .visible_order
+                            .clone();
+                        if visible.is_empty() {
                             p.detail.row = None;
                             p.detail.patch = Patch::default();
                         } else if let Some(prev) = &prev_change
-                            && let Some(idx) = p.detail.files.iter().position(|c| c == prev)
+                            && let Some(idx) = visible
+                                .iter()
+                                .copied()
+                                .find(|&i| &p.detail.files[i] == prev)
                         {
                             p.detail.row = Some(idx);
                             let should_reload = affected_path
@@ -4448,28 +4584,15 @@ impl WorkspacePreview {
                                 .as_ref()
                                 .map(|c| c.side == Side::Index)
                                 .or_else(|| was_staged.map(|s| !s));
-                            let same_side_near = target_staged.and_then(|want_staged| {
-                                let base = prev_row.unwrap_or(0);
-                                let candidates: Vec<usize> = p
-                                    .detail
-                                    .files
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, c)| (c.side == Side::Index) == want_staged)
-                                    .map(|(idx, _)| idx)
-                                    .collect();
-                                candidates
-                                    .iter()
-                                    .copied()
-                                    .find(|&idx| idx >= base)
-                                    .or_else(|| candidates.last().copied())
-                            });
-                            let same_path = prev_change.as_ref().and_then(|prev| {
-                                p.detail.files.iter().position(|c| c.path == prev.path)
-                            });
-                            let next_idx = same_side_near.or(same_path).unwrap_or(0);
-                            p.detail.row = Some(next_idx);
-                            reload_row = Some(next_idx);
+                            let next = next_review_row(
+                                &p.detail.files,
+                                &visible,
+                                prev_row.unwrap_or(0),
+                                target_staged,
+                                prev_change.as_ref(),
+                            );
+                            p.detail.row = next;
+                            reload_row = next;
                         }
                     }
                     cx.notify();
@@ -4519,8 +4642,9 @@ impl WorkspacePreview {
                 } else {
                     None
                 };
-                if let Some(items) = next_items {
-                    self.persist_git_annotations(&items);
+                if let Some(items) = next_items
+                    && self.persist_git_annotations(&items)
+                {
                     self.receipt = Some(format!("批注已同步至需求 {req_id} · review-notes.md"));
                 }
             }
@@ -5041,6 +5165,12 @@ impl WorkspacePreview {
     pub(super) fn load_repo_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.git else { return };
         p.mode = GitMode::Files;
+        self.request_repo_files(w, cx);
+    }
+
+    /// 批注文件列表与仓库预览共用同一只读文件树，不隐式切换当前差异视图。
+    fn request_repo_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
         let checkout = p.query.checkout.clone();
         let oid = p
             .detail
@@ -5086,6 +5216,13 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let Some(p) = &mut self.git else { return };
+        if p.annotations
+            .preview_jump
+            .as_ref()
+            .is_some_and(|(fp, _)| fp != &path)
+        {
+            p.annotations.preview_jump = None;
+        }
         p.mode = GitMode::Files;
         p.repo_files.selected = Some(path.clone());
         p.repo_files.preview = None;
@@ -7247,10 +7384,32 @@ impl WorkspacePreview {
     }
 
     /// 将当前工作区的 Git 行级批注持久化写入本地 `git-annotations.json`。
-    fn persist_git_annotations(&self, items: &[gitspace_workspace::GitLineAnnotation]) {
-        if let (Some(ws_key), Ok(db)) = (self.workspace_key(), self.workspace_db()) {
-            let _ = db.save_git_annotations(ws_key, items);
+    fn persist_git_annotations(&mut self, items: &[gitspace_workspace::GitLineAnnotation]) -> bool {
+        let (Some(ws_key), Some(page)) = (self.workspace_key(), &self.git) else {
+            return false;
+        };
+        let co = &page.query.checkout;
+        if co.repo.workspace != ws_key {
+            return false;
         }
+        let result = self.workspace_db().and_then(|db| {
+            db.save_checkout_annotations(
+                ws_key,
+                &co.relative_path.to_string_lossy(),
+                &page.annotations.saved,
+                items,
+            )
+            .map_err(|e| e.to_string())
+        });
+        if let Err(error) = result {
+            self.receipt = None;
+            self.error = Some(format!("批注未写入磁盘，请保留输入 · {error}"));
+            return false;
+        }
+        if let Some(p) = &mut self.git {
+            p.annotations.saved = items.to_vec();
+        }
+        true
     }
 
     /// 生成 `YYYY-MM-DD HH:MM` 格式时间戳（无额外外部依赖）。
@@ -7302,11 +7461,22 @@ impl WorkspacePreview {
                 self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
                     .map(|(id, _, _, _)| id)
             });
-            let (lt, cb, ca) = p
-                .detail
-                .patch
-                .anchor_context_for_line(left, line_no)
-                .unwrap_or_else(|| (snippet.clone(), None, None));
+            let (lt, cb, ca) = if side_key.starts_with("file:") {
+                let lines = &p.repo_files.preview_lines;
+                (
+                    lines
+                        .get(line_no.saturating_sub(1))
+                        .cloned()
+                        .unwrap_or_default(),
+                    line_no.checked_sub(2).and_then(|i| lines.get(i)).cloned(),
+                    lines.get(line_no).cloned(),
+                )
+            } else {
+                p.detail
+                    .patch
+                    .anchor_context_for_line(left, line_no)
+                    .unwrap_or_else(|| (snippet.clone(), None, None))
+            };
             let sync = (p.annotations.managed_req_id.is_some() && p.mode == GitMode::Changes)
                 .then(|| {
                     p.detail
@@ -7337,7 +7507,12 @@ impl WorkspacePreview {
                 .placeholder("输入代码批注内容（支持多行）")
                 .default_value(initial_body)
         });
-        let snippet_trimmed: String = snippet.trim().chars().take(160).collect();
+        // 对话框限高，保存仍使用实际选段；超限时明确标出截断边界。
+        let mut snippet_trimmed: String = snippet.chars().take(8192).collect();
+        if snippet_trimmed.len() != snippet.len() {
+            snippet_trimmed.push_str("…（选段已截断）");
+        }
+        let preview_text: String = snippet_trimmed.chars().take(480).collect();
         let side_label = if left { "左侧" } else { "右侧" };
         let header_loc = format!("{file_path} · {side_label} L{line_no}");
         let owner = cx.weak_entity();
@@ -7384,7 +7559,8 @@ impl WorkspacePreview {
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
                                     .whitespace_normal()
-                                    .child(snippet_trimmed.clone()),
+                                    .id("annotation-selection-preview").max_h(px(140.)).overflow_y_scroll()
+                                    .child(if preview_text.len() < snippet_trimmed.len() {format!("{preview_text}…")} else {preview_text.clone()}),
                             )
                         })
                         .child(Textarea::new(&body_input)),
@@ -7471,8 +7647,9 @@ impl WorkspacePreview {
                                         } else {
                                             None
                                         };
-                                        if let Some(items) = next_items {
-                                            v.persist_git_annotations(&items);
+                                        if let Some(items) = next_items && !v.persist_git_annotations(&items) {
+                                            cx.notify();
+                                            return;
                                         }
                                         if let (Some(local_id), Some((target_co, target_ch))) =
                                             (new_local_id, sync)
@@ -7552,7 +7729,10 @@ impl WorkspacePreview {
             (None, None)
         };
         if let Some(items) = next_items {
-            self.persist_git_annotations(&items);
+            if !self.persist_git_annotations(&items) {
+                cx.notify();
+                return;
+            }
             if let Some((target_co, note_id)) = resolve_sync {
                 let catalog = self.session.catalog.clone();
                 let co_bg = target_co.clone();
@@ -7639,6 +7819,26 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(page) = &mut self.git else { return };
+        if note.checkout_rel != page.query.checkout.relative_path.display().to_string() {
+            return;
+        }
+        // 文件不在本次差异时，不得将其行号误用到当前文件。
+        if page.mode == GitMode::Files
+            || note.side_key.starts_with("file:")
+            || !page
+                .detail
+                .files
+                .iter()
+                .any(|c| c.path.to_string_lossy() == note.file_path)
+        {
+            let path = PathBuf::from(&note.file_path);
+            if gitspace_domain::history::work_path(&path) {
+                page.annotations.preview_jump = Some((path.clone(), target_line_no));
+                self.open_in_repo_files(path, w, cx);
+            }
+            return;
+        }
         let switch_to = self.git.as_ref().and_then(|p| {
             let cur_file = p.detail.row.and_then(|i| p.detail.files.get(i));
             if let Some(cur) = cur_file
@@ -8559,8 +8759,11 @@ impl WorkspacePreview {
         } else {
             return;
         };
-        if let Some(items) = next_items {
-            self.persist_git_annotations(&items);
+        if let Some(items) = next_items
+            && !self.persist_git_annotations(&items)
+        {
+            cx.notify();
+            return;
         }
         if let Some((target_co, target_ch)) = sync {
             let Ok(db) = self.workspace_db() else {
@@ -8600,8 +8803,9 @@ impl WorkspacePreview {
                                 } else {
                                     None
                                 };
-                                if let Some(items) = next_items {
-                                    v.persist_git_annotations(&items);
+                                if let Some(items) = next_items
+                                    && v.persist_git_annotations(&items)
+                                {
                                     v.receipt = Some(format!(
                                         "批注已同步至需求 {req_id} · review-notes.md"
                                     ));
@@ -8739,6 +8943,49 @@ fn resolve_primary_repo_rel(repositories: &[CheckoutIdentity], co: &CheckoutIden
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 模拟筛选与暂存结果回流，不启动桌面或触碰实际 Git 索引。
+    #[::core::prelude::v1::test]
+    fn filtered_review_keeps_hidden_files_out_of_index_and_navigation() {
+        use gitspace_domain::history::ReviewFilter;
+        let change = |side, path: &str| Change {
+            side,
+            code: 'M',
+            path: PathBuf::from(path),
+            previous: None,
+        };
+        let files = [
+            change(Side::Index, "src/a.rs"),
+            change(Side::Working, "tests/file.rs"),
+            change(Side::New, "src/b.rs"),
+            change(Side::Working, "build/out.js"),
+            change(Side::Conflict, "source.rs"),
+        ];
+        let visible: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| ReviewFilter::WithoutTests.includes(&c.path))
+            .map(|(i, _)| i)
+            .collect();
+        let generated = vec!["build/out.js".to_owned()];
+        assert_eq!(
+            filtered_index_paths(&files, &visible, true, &generated),
+            vec![PathBuf::from("src/b.rs")]
+        );
+        assert_eq!(
+            filtered_index_paths(&files, &visible, false, &generated),
+            vec![PathBuf::from("src/a.rs")]
+        );
+        assert_eq!(
+            next_review_row(&files, &visible, 1, Some(false), Some(&files[0])),
+            Some(2)
+        );
+        assert_eq!(
+            next_review_row(&files, &[0], 1, Some(false), Some(&files[0])),
+            Some(0)
+        );
+        assert_eq!(next_review_row(&files, &[], 0, None, None), None);
+    }
 
     /// 验证冲突块计数、批量解决（含 diff3 与未闭合块保护）及环绕定位。
     #[::core::prelude::v1::test]

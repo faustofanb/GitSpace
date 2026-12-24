@@ -291,7 +291,7 @@ impl WorkspacePreview {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("支持 AI 客户端直接通过 GitSpace 管理需求、状态流转、会话子文档与脚本文档及隔离工作树（含全量审计，不开放自动提交/推送）。"),
+                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。受管立项须人工确认，不开放自动提交或推送。"),
                     ),
             )
             .child(
@@ -322,14 +322,14 @@ impl WorkspacePreview {
                     .primary()
                     .flex_shrink_0()
                     .icon(shell::icon("terminal").size(px(12.)))
-                    .label("一键接入客户端")
-                    .tooltip("将 --mcp-workspace 常驻配置写入本机 Antigravity / Claude Code / Codex")
+                    .label("导出项目配置")
+                    .tooltip("导出 JSON 和 TOML 到项目 .gitspace-local，供客户端按需加载")
                     .on_click(cx.listener(|v, _, _, cx| {
                         match gitspace_workspace::mcp::sync_workspace_client_configs() {
                             Ok(list) => {
                                 v.error = None;
                                 v.receipt = Some(format!(
-                                    "已将工作区级常驻 MCP 写入：{}（重载客户端即可生效）",
+                                    "常驻 MCP 已导出至 {}，请在客户端按需加载",
                                     list.join("、")
                                 ));
                             }
@@ -1073,8 +1073,8 @@ impl WorkspacePreview {
                 Button::new(("sync-mcp", i))
                     .small()
                     .outline()
-                    .label("同步客户端")
-                    .tooltip("将本次临时 MCP 凭据写入本机 Antigravity / Claude Code / Codex 配置")
+                    .label("导出临时配置")
+                    .tooltip("含临时凭据，仅写入项目 .gitspace-local，请勿分享或提交")
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(s) = v.servers.get(i).filter(|s| {
                             s.scope().workspace == key && s.scope().checkout == checkout
@@ -1083,7 +1083,7 @@ impl WorkspacePreview {
                                 Ok(list) => {
                                     v.error = None;
                                     v.receipt = Some(format!(
-                                        "已同步 MCP 配置至：{}（在客户端重载或重连即可生效）",
+                                        "含临时凭据的项目配置已导出至 {}",
                                         list.join("、")
                                     ));
                                 }

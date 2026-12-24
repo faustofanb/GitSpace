@@ -430,6 +430,8 @@ pub enum ReadOnlyReason {
     ExtraDirReadOnly,
     /// 非 Markdown 脚本文档不支持 YAML Frontmatter 属性写入。
     NonMarkdownMetadata,
+    /// 原始诉求在需求会话中仅可通过专用接口追加。
+    OriginalArchive,
 }
 
 /// 受管需求文档处于冻结状态的具体原因。
@@ -474,6 +476,9 @@ impl WritePolicy {
             }
             Self::ReadOnly(ReadOnlyReason::ExtraDirReadOnly) => {
                 "该额外挂载目录已设为只读，禁止写入"
+            }
+            Self::ReadOnly(ReadOnlyReason::OriginalArchive) => {
+                "原始需求只可追加，请使用「追加原始需求 / 图片」或 requirement_asset_attach"
             }
             Self::ReadOnly(ReadOnlyReason::NonMarkdownMetadata) => {
                 "非 Markdown 脚本文档不支持写入 Frontmatter 属性"
@@ -1237,6 +1242,19 @@ impl Layout {
                 Some(dir) if dir.writable => WritePolicy::Writable,
                 _ => WritePolicy::ReadOnly(ReadOnlyReason::ExtraDirReadOnly),
             };
+        }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("原始需求.md"))
+            && self.owner_requirement_id(path).is_some()
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .is_some_and(|dir| dir.contains("__"))
+        {
+            return WritePolicy::ReadOnly(ReadOnlyReason::OriginalArchive);
         }
         if let Some(proj) = project {
             if proj.closure.is_some() {

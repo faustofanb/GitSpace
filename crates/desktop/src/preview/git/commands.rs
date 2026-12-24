@@ -651,7 +651,33 @@ impl WorkspacePreview {
         }
         let checkout = p.query.checkout.clone();
         let has_head = p.snapshot.oid.is_some();
-        let op = if stage {
+        let filtered = p.changes.options.category != gitspace_domain::history::ReviewFilter::All
+            || !p.changes.filter.read(cx).value().trim().is_empty();
+        let op = if filtered {
+            let model = p.changes.display_model(
+                &p.detail.files,
+                p.detail.files_version,
+                p.file_tree_mode,
+                &p.generated_files,
+                cx,
+            );
+            let paths = filtered_index_paths(
+                &p.detail.files,
+                &model.visible_order,
+                stage,
+                &p.generated_files,
+            );
+            if paths.is_empty() {
+                self.receipt = Some("筛选范围内没有可操作文件".into());
+                cx.notify();
+                return;
+            }
+            if stage {
+                QuickIndexOp::StagePaths(paths)
+            } else {
+                QuickIndexOp::UnstagePaths(paths)
+            }
+        } else if stage {
             let gen_pats = &p.generated_files;
             if !gen_pats.is_empty() {
                 let non_gen: Vec<PathBuf> = p
@@ -681,7 +707,13 @@ impl WorkspacePreview {
             QuickIndexOp::UnstageAll
         };
         let catalog = self.session.catalog.clone();
-        let verb = if stage {
+        let verb = if filtered {
+            if stage {
+                "正在暂存匹配项"
+            } else {
+                "正在取消暂存匹配项"
+            }
+        } else if stage {
             "正在全部暂存"
         } else {
             "正在全部取消暂存"
