@@ -665,7 +665,12 @@ impl WorkspacePreview {
                     .map(|a| format!(" ({}/120)", a.handoff_lines))
                     .unwrap_or_default(),
                 SpecDocTab::OriginalAndAssets => artifacts
-                    .map(|a| format!(" ({})", a.assets.len()))
+                    .map(|a| match (a.has_original, a.assets.len()) {
+                        (false, 0) => "（待归档）".to_owned(),
+                        (true, 0) => "（有正文）".to_owned(),
+                        (true, n) => format!("（正文 · {n} 图）"),
+                        (false, n) => format!("（仅 {n} 图）"),
+                    })
                     .unwrap_or_default(),
                 SpecDocTab::SessionDocs => {
                     format!(" ({})", b.library().requirement_docs(id).len())

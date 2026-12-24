@@ -12,7 +12,7 @@ GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，�
 - **需求工作台（五层交付语义）** 采用 `规格（Spec）→ 计划（Plan）→ 执行（Execution）→ 核验与证据（Verification）→ 验收与交付（Acceptance）` 五层视图；默认保留平静三栏（左队列 + 中五层工作面 + 右可折检视器），工具栏支持一键切换紧凑四列状态看板（`待分诊 / 实施中 / 验收中 / 已完成`，禁止拖拽绕过门禁）；支持多维筛选、键盘导航、`⌘K` 直达、`需求.md` 正文与 `handoff.md` 五段轻量内联编辑、`原始需求.md` 与 `assets/` 挂接、双阶段外部工作树认领/安全清理桥接、以及机器核验与人工验收解耦的证据中心与多目标交付矩阵。
 - **文档库与性能** 支持语义四组侧栏树（知识库 / 需求文档 / 挂载目录 / 项目与架构只读，可切物理树或平铺，折叠与偏好持久化至 `ui-state.json`）、纯领域 `markdown_ast` 两阶段编译与悬停双链预览、GFM 表格/可折叠 Callout/安全本地图片（剪贴板粘贴落盘 `assets/`）、脚本 `uniform_list` 虚拟滚动与 Markdown 预编译块缓存、`阅读 | 分屏 | 源码` 三态与 2 秒静默分离草稿（`editor-drafts.json`）、块级三方冲突裁决、右侧四页签信息面板（大纲 / 属性 / 关联含 1-hop/2-hop 局部图谱 / 体检与一键修复）、`⌘P` 快速切换器、SQLite FTS5 v2 多字段 BM25 加权与章节切片索引、可配置 `exclude_dirs` 与 `FileStamp` 零重读复用，以及设置页「文档与知识库」/「工作流与交付」拆分与原地热重载。
 - **Git 与高级交互** 支持主仓与关联工作树交互式变基编排（实时汇总与非法计划拦截）、二路/diff3 冲突编辑器（剩余计数、批量采纳与环绕定位）、工作区变更快捷联动栏与快捷命令管理下拉、快速暂存原地刷新、美化 Blame 边栏与可配置增删行标记（颜色 + `+-` 号 / 仅颜色 / 仅 `+-` 号）、变更行级持久批注与 Markdown 导出，以及升级后的单仓内置终端（回车执行、命令历史、中止、高度切换、自动继承交互式 Shell 与 `mise` 工具链）。
-- **工作区级 MCP 与 CI/CD** 提供 `--mcp-workspace` **35 项**常驻工具（一键同步客户端配置，含运维命令、Git 只读/工作树桥接、[CI/CD 运行回执、恢复计划与配置维护](docs/CI-CD交付与恢复.md)、会话/脚本文档工具；文档工具 v2 支持 FTS5 BM25 章节切片检索、章节/行号切片读取、`expected_version` CAS 保护、`WritePolicy` 写边界校验及携带变更路径的刷新信号）、受控审批边界、运维仓库命令下拉选择器与实时流式日志、第三方 AI Agent（自动继承交互式登录 Shell 与 `mise` 工具链环境，支持 CLI / OpenAI Chat / OpenAI Responses / Anthropic Messages 与本机 `~/.codex`、`~/.claude` 只读配置导入），以及完整本地/远端 Release CI/CD 引擎（外部 `0600` `.conf` 同步、原生 SSH/SCP/sudo、内置 Bash 脚本编辑器、交互式登录 Shell + `mise` 环境装配）。
+- **工作区级 MCP 与 CI/CD** 提供 `--mcp-workspace` 常驻工具（通过 `tools/list` 发现，客户端配置仅导出到项目私有目录，含运维命令、Git 只读/工作树桥接、[CI/CD 运行回执、恢复计划与配置维护](docs/CI-CD交付与恢复.md)、会话/脚本文档工具；文档工具 v2 支持 FTS5 BM25 章节切片检索、章节/行号切片读取、`expected_version` CAS 保护、`WritePolicy` 写边界校验及携带变更路径的刷新信号）、受控审批边界、运维仓库命令下拉选择器与实时流式日志、第三方 AI Agent（自动继承交互式登录 Shell 与 `mise` 工具链环境，支持 CLI / OpenAI Chat / OpenAI Responses / Anthropic Messages 与本机 `~/.codex`、`~/.claude` 只读配置导入），以及完整本地/远端 Release CI/CD 引擎（外部 `0600` `.conf` 同步、原生 SSH/SCP/sudo、内置 Bash 脚本编辑器、交互式登录 Shell + `mise` 环境装配）。
 
 本轮合并最新 `main`（`04adfdf` / `REQ-20261222-011`）并完成 `REQ-20261222-010` 文档库与知识库系统性重构及两轮独立复核修复，已通过全仓 **388 项**单元测试（核心四库 340 项：`domain` 85 + `application` 47 + `git` 42 + `workspace` 166；桌面端 48 项）、全仓 `clippy --workspace --locked --no-deps -j 1 -- -D warnings` 零警告检查与 `cargo check-desktop -j 1`；人工 GUI 交互走查与真实多仓集成压测待另行验收，详见 [实施与验收](docs/03-实施与验收.md#27-文档库与知识库重构req-20261222-0102026-12-22)。
 
@@ -57,7 +57,19 @@ cargo desktop
 
 ### 登记文件与可选配置
 
-macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系统用户数据目录定位。全局 `index.json` 仅存切换身份、路径、快照版本及活动指针，`tabs.json` 保存窗口打开的工作区 TAB 顺序与最后活动区。各区的 `<workspace_uid>/<version>.json` 保存本次确认的 checkout，`ui-state.json` 保存本区视图、栏宽、Git 页签与显示偏好。应用保留先前版本，新索引发布前失败的孤立版本不会自动启用。没有后台同步或旧版资料导入。
+桌面端与 MCP 共用 **GitSpace 项目根下的 `.gitspace-local/`**，该目录已在本仓忽略。工作区用 UUID 隔离，切换客户不会移动数据。全局 `index.json` 仅存切换身份、路径、快照版本及活动指针，`tabs.json` 保存窗口打开的工作区 TAB 顺序与最后活动区。各区的 `<workspace_uid>/<version>.json` 保存本次确认的 checkout，`ui-state.json` 保存本区视图、栏宽、Git 页签与显示偏好。应用保留先前版本，新索引发布前失败的孤立版本不会自动启用。没有后台同步或旧版资料导入。
+
+- 源码编译和本仓 `dist/GitSpace.app` 会从可执行文件向上定位 GitSpace 工程。独立安装或用了外置构建目录时，启动进程前将 `GITSPACE_PROJECT_ROOT` 设为用户目录外已有项目根的绝对路径，确保该项目已忽略 `.gitspace-local/`。桌面和 MCP 应指向同一位置。路径异常时停止访问，不回退到用户目录或请求方的当前目录。
+- 从旧版升级时，原有 `GitSpace-Native-v1` 目录保持原状。若需沿用其中的登记、策略和历史，在首次启动新版前关闭各 GitSpace 进程，保留备份，将旧目录**复制**为目标项目根的 `.gitspace-local`，使 `index.json` 直接位于其中。保持目录仅本人可读写。目标存在时不要覆盖或拼接两个登记库。使用空目录启动不会自动发现旧登记。
+- 在「MCP」中选择「导出项目配置」，生成 `mcp-workspace.json` 和 `mcp-workspace.toml` 供客户端加载。临时授权使用独立的 `mcp-session.*` 文件，含短期凭据，禁止提交或分享。GitSpace 不再覆写用户级客户端配置。
+
+### 需求接收与代码审阅
+
+工作区 MCP 提供只读工具 `workflow_guide_get({})` 和标准提示词 `gitspace-requirement-intake`。还可传 `topic` 读取 `gitspace-handoff`、`gitspace-multi-repo-sync` 和 `gitspace-cicd-triage`。两种接口共用[仓内指引](skills/gitspace-requirement-intake/SKILL.md)。调用 `requirement_create` 时，将整理稿传给 `body`，原话和截图分别传给 `original_text`、`image_paths`。核对返回的 `archive` 和 `plan`。未传原话时只记录标明来源的首版快照。追加原话和截图用 `requirement_asset_attach`。
+
+研发默认生成待审计划。多仓时通过 `repos` 明确分工，或通过 `requirement_plan_draft` 补充。只读调查用 `workflow=investigation`，只记事用 `workflow=lightweight`。人工从需求页「审核立项草案」确认后，才进入受管流程。历史轻量需求保持原状，可按实际需求逐个提交立项草案。
+
+在「Git → 工作区变更」中点「提交说明」折叠或展开。选择「排除测试」可以跳过测试路径，分组按钮只处理匹配项。提交仍以完整索引为准。右下角按钮针对整个文件，行和块的操作仍在右键菜单。选中代码后右键选择「批注选中代码…」，在「全仓批注」搜索正文或路径，在「仓库文件」浏览已载入版本及变更文件。
 
 每区可在其 `<workspace_uid>/discovery.json` 写入发现差量。首页右栏可复制路径，保存后点「核对登记」。未配置时使用通用预设。字段、示例和限制见 [[02-架构与交互设计#3.1.1 当前版本的发现配置|发现配置]]。索引或原身份不符时先核对路径、卷及原文件，再用「重新加载登记」。不要把未知旧目录改作新版数据目录。
 

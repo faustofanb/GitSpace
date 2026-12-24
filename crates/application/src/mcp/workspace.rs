@@ -119,7 +119,41 @@ struct WsTool {
     params: &'static [ParamSpec],
 }
 
+/// 提示词与只读工具共用仓内原稿，客户端无需安装本地 Skill。
+const INTAKE_GUIDE: &str = include_str!("../../../../skills/gitspace-requirement-intake/SKILL.md");
+const INTAKE_NAME: &str = "gitspace-requirement-intake";
+
+/// 固定白名单，外部请求不能拼接本地路径。工具和标准提示词读取同一正文。
+const GUIDES: &[(&str, &str, &str)] = &[
+    (INTAKE_NAME, "需求原文、立项与交付", INTAKE_GUIDE),
+    (
+        "gitspace-handoff",
+        "滚动交接",
+        include_str!("../../../../skills/gitspace-handoff/SKILL.md"),
+    ),
+    (
+        "gitspace-multi-repo-sync",
+        "多仓状态核对",
+        include_str!("../../../../skills/gitspace-multi-repo-sync/SKILL.md"),
+    ),
+    (
+        "gitspace-cicd-triage",
+        "CI/CD 故障排查",
+        include_str!("../../../../skills/gitspace-cicd-triage/SKILL.md"),
+    ),
+];
+
 const WORKSPACE_TOOLS: &[WsTool] = &[
+    WsTool {
+        name: "workflow_guide_get",
+        description: "获取 GitSpace 内置指引，包括需求归档与立项、交接、多仓核对和 CI/CD 诊断，无需本地 Skill。",
+        write: false,
+        params: &[p_str(
+            "topic",
+            "可选 gitspace-requirement-intake（默认）、gitspace-handoff、gitspace-multi-repo-sync 或 gitspace-cicd-triage",
+            false,
+        )],
+    },
     WsTool {
         name: "workspace_list",
         description: "列出本机 GitSpace 已登记的全部工作区（ID、根路径、仓库数与当前活动标记）。",
@@ -176,7 +210,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_create",
-        description: "在工作区文档库创建规范需求文档（自动分配编号、校验 Frontmatter 与唯一一级标题）。",
+        description: "创建需求并归档。请传 original_text 原话及 image_paths 截图。研发默认提交待审立项草案，返回后检查 archive、plan，禁止自批。",
         write: true,
         params: &[
             p_str("title", "需求标题", true),
@@ -186,6 +220,24 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_body("body", "需求正文（Markdown，若无一级标题将自动补齐）", true),
+            p_body(
+                "original_text",
+                "用户逐字原话，与整理后的正文分开。未传时只归档首版正文快照。",
+                false,
+            ),
+            p_opt_str_array(
+                "image_paths",
+                "用户提交的本地截图路径，沿用 requirement_asset_attach 校验",
+            ),
+            p_str(
+                "workflow",
+                "development（默认，研发待审）/ investigation（只读调查待审）/ lightweight（明确只记事）",
+                false,
+            ),
+            p_opt_str_array(
+                "repos",
+                "已核实的研发分工，如 [\"api: 修改接口\"]。单仓可省略，多仓不猜测。",
+            ),
             p_str(
                 "id",
                 "可选自定义需求编号，留空自动按 REQ-YYYYMMDD-NNN 递增",
@@ -1094,15 +1146,26 @@ impl WorkspaceSession {
                 self.initialized = true;
                 json!({
                     "protocolVersion": negotiated,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
                     "serverInfo": {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 与 doc_config_get 确认工作区与文档规范。新建需求前请先调用 requirement_list 查看 available_tags，并在 requirement_create 时为需求打上 1–4 个简短业务标签（tags）以便后续检索与同业务需求关联（已有需求可用 requirement_set_tags 维护）。每个需求（会话）对应一个目录，请通过 requirement_doc_upsert 将调研、方案、SQL 等有价值文档/脚本按数字编号前缀存入对应需求目录（并用 requirement_doc_list 查询已有文档与 next_seq）。同时支持 requirement_*、doc_*、worktree_*、repo_status 与 ops_command_*，不提供自动提交、推送或合并。",
+                    "instructions": "先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 和 plan，缺项用 requirement_asset_attach 或 requirement_plan_draft 补齐。桌面人工确认后才是受管需求。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),
+            "prompts/list" => json!({"prompts": GUIDES.iter().map(|(name,description,_)|
+                json!({"name":name,"description":description,"arguments":[]})
+            ).collect::<Vec<_>>()}),
+            "prompts/get" => {
+                let Some((_, _, content)) =
+                    GUIDES.iter().find(|(name, _, _)| params["name"] == *name)
+                else {
+                    return err_reply(-32602, "Unknown prompt");
+                };
+                json!({"messages": [{"role":"user","content":{"type":"text","text":content}}]})
+            }
             "tools/list" => {
                 let tools: Vec<Value> = WORKSPACE_TOOLS.iter().map(|t| t.schema()).collect();
                 json!({ "tools": tools })
@@ -1128,6 +1191,13 @@ impl WorkspaceSession {
         let args = params.get("arguments").unwrap_or(&empty);
         if let Err(msg) = spec.validate_args(args) {
             return tool_error(msg);
+        }
+        if name == "workflow_guide_get" {
+            let topic = args["topic"].as_str().unwrap_or(INTAKE_NAME);
+            let Some((_, _, content)) = GUIDES.iter().find(|(name, _, _)| topic == *name) else {
+                return tool_error("未知指引，请查看 topic 参数列出的可用主题");
+            };
+            return json!({"content":[{"type":"text","text":content}], "isError":false});
         }
         match handler.invoke(self.client, name, args) {
             Ok(payload) => json!({
@@ -1207,7 +1277,40 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 30 项工具
+        // 不支持 prompts 的客户端也可调用工具取得同一份提示词。
+        let call = |method: &str, name: &str, session: &mut WorkspaceSession| {
+            session
+                .handle(
+                    &json!({"jsonrpc":"2.0","id":7,"method":method,"params":{"name":name}}),
+                    &handler,
+                )
+                .unwrap_or(Value::Null)["result"]
+                .clone()
+        };
+        assert_eq!(
+            call("prompts/list", "", &mut session)["prompts"][0]["name"],
+            INTAKE_NAME
+        );
+        let guide = call("tools/call", "workflow_guide_get", &mut session);
+        assert_eq!(guide["content"][0]["text"], INTAKE_GUIDE);
+        assert_eq!(
+            call("prompts/get", INTAKE_NAME, &mut session)["messages"][0]["content"]["text"],
+            INTAKE_GUIDE
+        );
+
+        for (name, _, guide) in GUIDES {
+            let reply = session.handle(&json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"workflow_guide_get","arguments":{"topic":name}}}),&handler);
+            assert_eq!(
+                reply.unwrap_or(Value::Null)["result"]["content"][0]["text"],
+                *guide
+            );
+            assert_eq!(
+                call("prompts/get", name, &mut session)["messages"][0]["content"]["text"],
+                *guide
+            );
+        }
+
+        // 工具表与实际注册项保持一致。
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -1216,8 +1319,12 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(35));
-        assert_eq!(tool_names().len(), 35);
+        let names = tool_names();
+        assert_eq!(count, Some(names.len()));
+        assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), names.len());
+        assert!(names.contains(&"workflow_guide_get"));
+        assert!(names.contains(&"cicd_change_plan"));
+        assert!(!WorkspaceSession::is_write_tool("workflow_guide_get"));
         assert!(WorkspaceSession::is_write_tool("cicd_change_apply"));
         assert!(!WorkspaceSession::is_write_tool("cicd_change_plan"));
         assert!(WorkspaceSession::is_write_tool("requirement_set_tags"));

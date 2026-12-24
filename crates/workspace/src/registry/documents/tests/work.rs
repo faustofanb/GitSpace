@@ -221,7 +221,15 @@ fn selected_round_and_multiple_drafts_survive_cache_loss() -> io::Result<()> {
     let VaultStatus::Ready(again) = vault.registry.inspect_vault(&vault.entry)? else {
         return Err(io::Error::other("文档根未恢复"));
     };
-    assert_eq!(again.refresh(None, true)?.library.pages.len(), 1);
+    let library = again.refresh(None, true)?.library;
+    assert_eq!(library.pages.len(), 2);
+    assert!(library.pages.contains_key(&first.id));
+    assert!(
+        library
+            .requirement_docs(&first.id)
+            .iter()
+            .any(|page| page.path.ends_with("原始需求.md"))
+    );
     let recovered = again.notebook()?;
     assert_eq!(book, recovered);
     assert_eq!(recovered.drafts[&first.token], first);

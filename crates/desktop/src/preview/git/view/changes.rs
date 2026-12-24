@@ -424,6 +424,9 @@ impl WorkspacePreview {
         let busy = self.git_busy();
         let tree_mode = p.file_tree_mode;
         let query = p.changes.filter.read(cx).value().trim().to_lowercase();
+        use gitspace_domain::history::ReviewFilter;
+        let category = p.changes.options.category;
+        let filtered = category != ReviewFilter::All || !query.is_empty();
         let total = p.detail.files.len();
         let model = p.changes.display_model(
             &p.detail.files,
@@ -874,6 +877,66 @@ impl WorkspacePreview {
                             .cleanable(true),
                     ),
             );
+            let owner = cx.weak_entity();
+            let categories = [
+                ReviewFilter::All,
+                ReviewFilter::WithoutTests,
+                ReviewFilter::Tests,
+                ReviewFilter::Docs,
+                ReviewFilter::Config,
+                ReviewFilter::Other,
+            ];
+            let current = categories.iter().position(|v| *v == category).unwrap_or(0);
+            container = container.child(h_flex().px_2().py_1().flex_shrink_0().child(
+                shell::segmented_bar(
+                    "change-review-category",
+                    &["全部", "排除测试", "测试", "文档", "配置", "其他"],
+                    current,
+                    move |ix, w, cx| {
+                        let Some(&category) = categories.get(ix) else {
+                            return;
+                        };
+                        let _ = owner.update(cx, |v, cx| {
+                            let Some(p) = &mut v.git else { return };
+                            p.changes.options.category = category;
+                            p.changes.reset_selection();
+                            let model = p.changes.display_model(
+                                &p.detail.files,
+                                p.detail.files_version,
+                                p.file_tree_mode,
+                                &p.generated_files,
+                                cx,
+                            );
+                            // 避免过滤后右栏仍停留在被隐藏的测试文件。
+                            if !p
+                                .detail
+                                .row
+                                .is_some_and(|i| model.visible_order.contains(&i))
+                            {
+                                if let Some(first) = model.visible_order.first() {
+                                    v.git_patch(*first, w, cx);
+                                } else {
+                                    p.detail.row = None;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                ),
+            ));
+            if filtered {
+                container = container.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "显示 {} / {total} · 提交仍包含全部 {all_staged_count} 个已暂存项",
+                            visible_order.len()
+                        )),
+                );
+            }
             if multi_sel.len() > 1 {
                 let n = multi_sel.len();
                 let st_paths = sel_batch.stage.clone();
@@ -1025,6 +1088,7 @@ impl WorkspacePreview {
                                         folded,
                                     } => {
                                         let is_staged = *staged;
+                                        let accent = if is_staged { cx.theme().success } else { cx.theme().warning };
                                         h_flex()
                                             .id(if is_staged {
                                                 "grp-staged"
@@ -1038,10 +1102,9 @@ impl WorkspacePreview {
                                             .gap_1p5()
                                             .items_center()
                                             .cursor_pointer()
-                                            .when(!is_staged, |e| {
-                                                e.border_t_1().border_color(cx.theme().border.opacity(0.6))
-                                            })
-                                            .bg(cx.theme().muted.opacity(0.45))
+                                            .border_l_2().border_color(accent)
+                                            .bg(accent.opacity(0.14))
+                                            .child(shell::icon(if is_staged { "check" } else { "pencil" }).size(px(13.)).text_color(accent))
                                             .hover(|s| s.bg(cx.theme().list_hover))
                                             .on_click(cx.listener(move |v, _, _, cx| {
                                                 if let Some(p) = &mut v.git {
@@ -1069,9 +1132,9 @@ impl WorkspacePreview {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(if is_staged {
-                                                        "已暂存"
+                                                        "已暂存 · 将提交"
                                                     } else {
-                                                        "未暂存与未跟踪"
+                                                        "未暂存 · 含未跟踪"
                                                     }),
                                             )
                                             .when(*all_count > 0, |bar| {
@@ -1092,10 +1155,11 @@ impl WorkspacePreview {
                                                         })
                                                         .size(px(12.)),
                                                     )
-                                                    .tooltip(if is_staged {
-                                                        "全部取消暂存"
-                                                    } else {
-                                                        "全部暂存"
+                                                    .tooltip(match (filtered,is_staged) {
+                                                        (true,true) => "仅取消暂存匹配的文件",
+                                                        (true,false) => "仅暂存匹配的文件（不含生成物和冲突）",
+                                                        (false,true) => "全部取消暂存",
+                                                        (false,false) => "全部暂存",
                                                     })
                                                     .on_click(cx.listener(move |v, _, w, cx| {
                                                         cx.stop_propagation();
@@ -1729,6 +1793,31 @@ impl WorkspacePreview {
                         .child(single_line),
                 )
         });
+        let collapsed = p.changes.options.composer_collapsed;
+        let toggle = Button::new("toggle-commit-composer")
+            .small()
+            .ghost()
+            .icon(shell::icon(if collapsed {
+                "chevron-up"
+            } else {
+                "chevron-down"
+            }))
+            .label(if collapsed && has_draft_text {
+                "提交说明 · 已保留草稿"
+            } else {
+                "提交说明"
+            })
+            .tooltip(if collapsed {
+                "展开提交说明"
+            } else {
+                "折叠并保留提交草稿"
+            })
+            .on_click(cx.listener(|v, _, _, cx| {
+                if let Some(p) = &mut v.git {
+                    p.changes.options.composer_collapsed = !p.changes.options.composer_collapsed;
+                    cx.notify();
+                }
+            }));
         let composer = v_flex()
             .flex_shrink_0()
             .p_2p5()
@@ -1736,10 +1825,18 @@ impl WorkspacePreview {
             .border_t_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted.opacity(0.24))
-            .child(prefix_bar)
-            .when_some(stream_bar, |col, bar| col.child(bar))
-            .child(Textarea::new(&msg_entity).h(px(124.)).disabled(busy))
-            .child(action_row);
+            .child(
+                h_flex()
+                    .child(toggle)
+                    .child(div().flex_1())
+                    .child(shell::count_badge(all_staged_count, cx)),
+            )
+            .when(!collapsed, |col| {
+                col.child(prefix_bar)
+                    .when_some(stream_bar, |col, bar| col.child(bar))
+                    .child(Textarea::new(&msg_entity).h(px(124.)).disabled(busy))
+                    .child(action_row)
+            });
         container = container.child(composer);
         container.into_any_element()
     }

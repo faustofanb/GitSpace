@@ -163,6 +163,8 @@ pub struct LocalVault {
     pub(super) registry: LocalRegistry,
     entry: WorkspaceRef,
     binding: Binding,
+    // 仅 requirement_create 单次创建句柄自行处理原话和附件，避免再写一份整理稿。
+    pub(crate) separate_intake: bool,
 }
 
 impl LocalRegistry {
@@ -428,6 +430,7 @@ impl LocalRegistry {
             Err(e) => return Err(e),
         }
         let vault = LocalVault {
+            separate_intake: false,
             registry: self.clone(),
             entry: entry.clone(),
             binding,
@@ -465,6 +468,7 @@ impl LocalRegistry {
                 }
                 self.check_vault_scope(entry, &binding.location.path)?;
                 let vault = LocalVault {
+                    separate_intake: false,
                     registry: self.clone(),
                     entry: entry.clone(),
                     binding,
@@ -556,6 +560,7 @@ impl LocalRegistry {
             false,
         )?;
         let vault = LocalVault {
+            separate_intake: false,
             registry: self.clone(),
             entry: plan.workspace,
             binding,
@@ -1838,6 +1843,15 @@ impl LocalVault {
     pub(crate) fn publish_locked(&self, plan: WritePlan) -> Result<(), SaveError> {
         self.check()?;
         let page = plan.proposed();
+        // 追加接口单独持锁。回写路径复核领域判定，禁止旧缓存绕过受保护原件。
+        if matches!(
+            page.document.write_policy,
+            gitspace_domain::documents::WritePolicy::ReadOnly(
+                gitspace_domain::documents::ReadOnlyReason::OriginalArchive
+            )
+        ) {
+            return Err(io::Error::other(page.document.write_policy.reason_text()).into());
+        }
         if page.document.kind == Kind::Project {
             return Err(io::Error::other("项目文档为只读发现，不能经文档库保存").into());
         }
@@ -1956,6 +1970,21 @@ impl LocalVault {
         self.check()?;
         if self.raw(&page.path)? != page.raw {
             return Err(io::Error::other("保存后原文发生变化，请核对磁盘与恢复前像").into());
+        }
+        // 仅首次写入规范目录化需求时存档，不在编辑、立项或状态变更时重写首版。
+        if !self.separate_intake
+            && plan.original().is_none()
+            && page.document.kind == Kind::Requirement
+            && dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{}__", page.document.key.id)))
+        {
+            let snapshot = format!("> 首版正文快照（未单独提供用户原话）\n\n{}", page.body());
+            self.append_original_locked(&page.document.key.id, Some(&snapshot), &[])
+                .map_err(|e| {
+                    io::Error::other(format!("需求已创建，首版归档失败，请追加原文 · {e}"))
+                })?;
         }
         Ok(())
     }
@@ -2561,7 +2590,17 @@ impl LocalVault {
     ) -> io::Result<(PathBuf, Vec<String>)> {
         let _lock = self.registry.lock_registry()?;
         let id = validate_req_id_token(req_id)?;
-        let trimmed_text = text.map(str::trim).filter(|s| !s.is_empty());
+        self.append_original_locked(id, text, image_sources)
+    }
+
+    /// 新建和后续追加共用一条持锁写入路径，保留用户给出的空格和换行。
+    fn append_original_locked(
+        &self,
+        id: &str,
+        text: Option<&str>,
+        image_sources: &[PathBuf],
+    ) -> io::Result<(PathBuf, Vec<String>)> {
+        let trimmed_text = text.filter(|s| !s.trim().is_empty());
         if trimmed_text.is_none() && image_sources.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2637,15 +2676,14 @@ impl LocalVault {
                 return Err(io::Error::other("assets 目录越出文档库边界"));
             }
             for (idx, (src, clean_name)) in validated.into_iter().enumerate() {
-                let mut candidate = format!("{ts_slug}-{clean_name}");
-                let mut dest = assets_canon.join(&candidate);
-                if dest.exists() {
-                    candidate = format!("{ts_slug}-{idx}-{clean_name}");
-                    dest = assets_canon.join(&candidate);
-                }
-                let mut bytes = Vec::new();
-                File::open(&src)?.read_to_end(&mut bytes)?;
-                atomic_write_regular(&dest, &bytes)?;
+                // 同秒同名截图不覆盖前次附件，文件增长也不能绕过读取上限。
+                let candidate = format!("{ts_slug}-{idx}-{}-{clean_name}", Uuid::new_v4().simple());
+                let dest = assets_canon.join(&candidate);
+                let bytes = read_regular(&src, MAX_ASSET_BYTES)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(&assets_canon)?;
+                tmp.write_all(&bytes)?;
+                tmp.as_file().sync_all()?;
+                tmp.persist_noclobber(&dest).map_err(|e| e.error)?;
                 saved_names.push(candidate);
             }
         }
@@ -2684,6 +2722,9 @@ impl LocalVault {
         }
         for name in &saved_names {
             next.push_str(&format!("![{name}](assets/{name})\n"));
+        }
+        if next.len() as u64 > LIMIT {
+            return Err(io::Error::other("原始需求归档将超过 4 MiB，保留已有记录"));
         }
         atomic_write_regular(&original_path, next.as_bytes())?;
         Ok((original_path, saved_names))

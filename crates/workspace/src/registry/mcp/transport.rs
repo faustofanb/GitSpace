@@ -310,88 +310,16 @@ impl Server {
         if !self.grant.live() {
             return Err(denied());
         }
-        Ok(json!({"mcpServers":{"gitspace":{"command":std::env::current_exe()?.to_str().ok_or_else(denied)?,"args":["--mcp-stdio",self.id],"env":{(TOKEN):self.grant.token}}}}).to_string())
+        Ok(json!({"mcpServers":{"gitspace":{"command":std::env::current_exe()?.to_str().ok_or_else(denied)?,"args":["--mcp-stdio",self.id],"env":{(TOKEN):self.grant.token, "GITSPACE_PROJECT_ROOT":self.grant.db.directory().parent().ok_or_else(denied)?}}}}).to_string())
     }
 
-    /// 将当前有效的临时 MCP 会话一键同步写入本机已存在的 Antigravity / Claude Code / Codex 配置。
-    /// 仅更新 `gitspace` 项，保留其余所有 MCP 服务与设置，强制原子替换并保持 Unix `0600` 权限。
+    /// 仅由用户显式导出，凭据留在本项目私有目录，不改动任何用户级客户端配置。
     pub fn sync_client_configs(&self) -> io::Result<Vec<String>> {
-        if !self.grant.live() {
-            return Err(denied());
-        }
-        let exe = std::env::current_exe()?
-            .to_str()
-            .ok_or_else(denied)?
-            .to_owned();
-        let session_id = self.id.to_string();
-        let token = self.grant.token.to_string();
-        let home = dirs::home_dir()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位用户主目录"))?;
-        let mut updated = Vec::new();
-
-        // 1. Antigravity (~/.gemini/config/mcp_config.json)
-        let agy_path = home.join(".gemini/config/mcp_config.json");
-        if agy_path.is_file() {
-            let entry = json!({
-                "command": exe,
-                "args": ["--mcp-stdio", session_id],
-                "env": { (TOKEN): token }
-            });
-            update_json_mcp_server(&agy_path, entry)?;
-            updated.push("Antigravity".to_owned());
-        }
-
-        // 2. Claude Code (~/.claude.json)
-        let claude_path = home.join(".claude.json");
-        if claude_path.is_file() {
-            let entry = json!({
-                "type": "stdio",
-                "command": exe,
-                "args": ["--mcp-stdio", session_id],
-                "env": { (TOKEN): token }
-            });
-            update_json_mcp_server(&claude_path, entry)?;
-            updated.push("Claude Code".to_owned());
-        }
-
-        // 3. Codex (~/.codex/config.toml)
-        let codex_path = home.join(".codex/config.toml");
-        if codex_path.is_file() {
-            update_codex_toml_mcp(&codex_path, &exe, &session_id, &token)?;
-            updated.push("Codex".to_owned());
-        }
-
-        if updated.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "未发现 Antigravity / Claude Code / Codex 配置文件，请使用「复制含凭据配置」",
-            ));
-        }
-        Ok(updated)
+        export_clients(&self.grant.db, &self.config()?, true)
     }
 }
 
-/// 原子更新 JSON 文件中的 `mcpServers.gitspace` 条目并保持 `0600` 权限，错误消息绝不包含凭据。
-fn update_json_mcp_server(path: &std::path::Path, entry: Value) -> io::Result<()> {
-    let raw = std::fs::read_to_string(path)?;
-    let mut root: Value = serde_json::from_str(&raw)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "客户端 JSON 配置解析失败"))?;
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "客户端配置顶层不是对象"))?;
-    let servers = obj
-        .entry("mcpServers".to_owned())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let servers_obj = servers
-        .as_object_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mcpServers 不是对象"))?;
-    servers_obj.insert("gitspace".to_owned(), entry);
-    let bytes = serde_json::to_vec_pretty(&root)
-        .map_err(|_| io::Error::other("客户端 JSON 序列化失败"))?;
-    write_private_atomic(path, &bytes)
-}
-
-/// TOML 基本字符串转义。
+/// 转义导出的 TOML 字符串，不把路径、凭据拼成未加引号的配置项。
 fn toml_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -409,55 +337,6 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
-/// 安全替换或追加 Codex `config.toml` 中的 `[mcp_servers.gitspace]` 段落。
-fn update_codex_toml_mcp(
-    path: &std::path::Path,
-    exe: &str,
-    session_id: &str,
-    token: &str,
-) -> io::Result<()> {
-    let raw = std::fs::read_to_string(path)?;
-    let block = format!(
-        "[mcp_servers.gitspace]\ncommand = {}\nargs = [\"--mcp-stdio\", {}]\n\n[mcp_servers.gitspace.env]\n{TOKEN} = {}\n",
-        toml_quote(exe),
-        toml_quote(session_id),
-        toml_quote(token),
-    );
-    let mut kept = Vec::new();
-    let mut skipping = false;
-    let mut replaced = false;
-    for line in raw.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
-            if header == "mcp_servers.gitspace" || header == "mcp_servers.gitspace.env" {
-                if !replaced {
-                    kept.push(block.clone());
-                    kept.push("\n".to_owned());
-                    replaced = true;
-                }
-                skipping = true;
-                continue;
-            }
-            skipping = false;
-        }
-        if !skipping {
-            kept.push(line.to_owned());
-        }
-    }
-    let mut out = kept.concat();
-    if !replaced {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        out.push_str(&block);
-    }
-    write_private_atomic(path, out.as_bytes())
-}
-
 /// 生成工作区级常驻 MCP 客户端配置 JSON（无需临时令牌）。
 pub fn workspace_mcp_config() -> io::Result<String> {
     let exe = std::env::current_exe()?
@@ -468,103 +347,62 @@ pub fn workspace_mcp_config() -> io::Result<String> {
         "mcpServers": {
             "gitspace": {
                 "command": exe,
-                "args": ["--mcp-workspace"]
+                "args": ["--mcp-workspace"],
+                "env": {"GITSPACE_PROJECT_ROOT":LocalRegistry::for_user()?.directory().parent().ok_or_else(denied)?}
             }
         }
     })
     .to_string())
 }
 
-/// 将常驻工作区级 MCP 配置一键写入本机已存在的 Antigravity / Claude Code / Codex 配置。
-/// 仅替换 `gitspace` 条目，保留其他所有 MCP 服务与设置，原子写入并保持 Unix `0600` 权限。
+/// 常驻和临时配置分开导出，项目外启动的客户端也能定位相同的登记目录。
 pub fn sync_workspace_client_configs() -> io::Result<Vec<String>> {
-    let exe = std::env::current_exe()?
-        .to_str()
-        .ok_or_else(denied)?
-        .to_owned();
-    let home = dirs::home_dir()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位用户主目录"))?;
-    let mut updated = Vec::new();
-
-    // 1. Antigravity (~/.gemini/config/mcp_config.json)
-    let agy_path = home.join(".gemini/config/mcp_config.json");
-    if agy_path.is_file() {
-        let entry = json!({
-            "command": exe,
-            "args": ["--mcp-workspace"]
-        });
-        update_json_mcp_server(&agy_path, entry)?;
-        updated.push("Antigravity".to_owned());
-    }
-
-    // 2. Claude Code (~/.claude.json)
-    let claude_path = home.join(".claude.json");
-    if claude_path.is_file() {
-        let entry = json!({
-            "type": "stdio",
-            "command": exe,
-            "args": ["--mcp-workspace"]
-        });
-        update_json_mcp_server(&claude_path, entry)?;
-        updated.push("Claude Code".to_owned());
-    }
-
-    // 3. Codex (~/.codex/config.toml)
-    let codex_path = home.join(".codex/config.toml");
-    if codex_path.is_file() {
-        update_codex_toml_workspace_mcp(&codex_path, &exe)?;
-        updated.push("Codex".to_owned());
-    }
-
-    if updated.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "未发现 Antigravity / Claude Code / Codex 配置文件，请使用「复制常驻配置」",
-        ));
-    }
-    Ok(updated)
+    export_clients(&LocalRegistry::for_user()?, &workspace_mcp_config()?, false)
 }
 
-/// 安全替换或追加 Codex `config.toml` 中的 `[mcp_servers.gitspace]` 为常驻工作区模式（移除旧 env 令牌段）。
-fn update_codex_toml_workspace_mcp(path: &std::path::Path, exe: &str) -> io::Result<()> {
-    let raw = std::fs::read_to_string(path)?;
-    let block = format!(
-        "[mcp_servers.gitspace]\ncommand = {}\nargs = [\"--mcp-workspace\"]\n",
+/// 同源生成 JSON 与 TOML，避免覆盖用户现有的第三方客户端偏好。
+fn export_clients(db: &LocalRegistry, config: &str, session: bool) -> io::Result<Vec<String>> {
+    let root = db.directory();
+    let meta = root.symlink_metadata()?;
+    if !meta.is_dir()
+        || meta.permissions().mode() & 0o077 != 0
+        || meta.uid() != dirs::home_dir().ok_or_else(denied)?.metadata()?.uid()
+    {
+        return Err(denied());
+    }
+    let cfg: Value = serde_json::from_str(config).map_err(|_| denied())?;
+    let server = &cfg["mcpServers"]["gitspace"];
+    let exe = server["command"].as_str().ok_or_else(denied)?;
+    let args = server["args"]
+        .as_array()
+        .ok_or_else(denied)?
+        .iter()
+        .map(|v| v.as_str().map(toml_quote).ok_or_else(denied))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut toml = format!(
+        "[mcp_servers.gitspace]\ncommand = {}\nargs = [{}]\n\n[mcp_servers.gitspace.env]\n",
         toml_quote(exe),
+        args.join(", ")
     );
-    let mut kept = Vec::new();
-    let mut skipping = false;
-    let mut replaced = false;
-    for line in raw.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
-            if header == "mcp_servers.gitspace" || header == "mcp_servers.gitspace.env" {
-                if !replaced {
-                    kept.push(block.clone());
-                    kept.push("\n".to_owned());
-                    replaced = true;
-                }
-                skipping = true;
-                continue;
-            }
-            skipping = false;
-        }
-        if !skipping {
-            kept.push(line.to_owned());
-        }
+    for (key, value) in server["env"].as_object().ok_or_else(denied)? {
+        toml.push_str(&format!(
+            "{key} = {}\n",
+            toml_quote(value.as_str().ok_or_else(denied)?)
+        ));
     }
-    let mut out = kept.concat();
-    if !replaced {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        out.push_str(&block);
-    }
-    write_private_atomic(path, out.as_bytes())
+    let stem = if session {
+        "mcp-session"
+    } else {
+        "mcp-workspace"
+    };
+    let json = root.join(format!("{stem}.json"));
+    let codex = root.join(format!("{stem}.toml"));
+    write_private_atomic(&json, config.as_bytes())?;
+    write_private_atomic(&codex, toml.as_bytes())?;
+    Ok(vec![
+        json.display().to_string(),
+        codex.display().to_string(),
+    ])
 }
 
 /// 同目录临时文件原子写入并设置 Unix `0600` 权限。
@@ -635,6 +473,27 @@ pub fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 配置导出只能落在私有项目目录，临时凭据不能泄漏到常驻配置。
+    #[test]
+    fn project_storage_exports_separate_client_configs() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(tmp.path().join(".gitspace-local"));
+        std::fs::create_dir(db.directory())?;
+        std::fs::set_permissions(db.directory(), std::fs::Permissions::from_mode(0o700))?;
+        let mut cfg = json!({"mcpServers":{"gitspace":{"command":"/tmp/app test","args":["--mcp-workspace"],"env":{"GITSPACE_PROJECT_ROOT":tmp.path()}}}});
+        let paths = export_clients(&db, &cfg.to_string(), false)?;
+        cfg["mcpServers"]["gitspace"]["env"][TOKEN] = json!("test-only");
+        let session = export_clients(&db, &cfg.to_string(), true)?;
+        for path in paths.iter().chain(&session) {
+            assert_eq!(std::path::Path::new(path).parent(), Some(db.directory()));
+            assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+            let content = std::fs::read_to_string(path)?;
+            assert!(content.contains("GITSPACE_PROJECT_ROOT"));
+            assert_eq!(content.contains("test-only"), session.contains(path));
+        }
+        Ok(())
+    }
+
     /// 不以换行后的片段挽救一条越界指令。
     #[test]
     fn bounded_lines() -> io::Result<()> {

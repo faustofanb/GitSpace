@@ -453,6 +453,21 @@ impl WorkspaceMcpHandler<'_> {
         let started = Instant::now();
         let title = req_str(args, "title")?;
         let raw_body = req_str(args, "body")?;
+        let workflow = opt_str(args, "workflow").unwrap_or("development");
+        let mut repos = opt_str_vec(args, "repos");
+        if !matches!(workflow, "development" | "investigation" | "lightweight")
+            || (workflow != "development" && !repos.is_empty())
+        {
+            return Err(
+                "workflow 仅支持 development、investigation 或 lightweight，只有研发可指定 repos"
+                    .into(),
+            );
+        }
+        let original = opt_str(args, "original_text").filter(|s| !s.trim().is_empty());
+        let images: Vec<PathBuf> = opt_str_vec(args, "image_paths")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
         let want_state = opt_str(args, "state")
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -501,9 +516,56 @@ impl WorkspaceMcpHandler<'_> {
                 tags,
                 body,
             };
-            let created = create_document(&vault, &draft).map_err(format_save_error)?;
+            if workflow == "development" && repos.is_empty() {
+                let profile = self.read_profile(&entry)?;
+                if let [only] = profile.repositories.as_slice() {
+                    repos.push(only.relative_path.display().to_string());
+                }
+            }
+            let mut intake = vault.clone();
+            intake.separate_intake = true;
+            let created = create_document(&intake, &draft).map_err(format_save_error)?;
+            // 正文已持久化。分步返回归档与分工失败，调用方可按编号补救，不重复创建。
+            let snapshot = format!("> 首版正文快照（未单独提供用户原话）\n\n{raw_body}");
+            let source = if original.is_some() {
+                "original_text"
+            } else {
+                "body_snapshot"
+            };
+            let archive = match vault.append_original_requirement(
+                &id,
+                Some(original.unwrap_or(&snapshot)),
+                &images,
+            ) {
+                Ok((path, names)) => {
+                    json!({"status":"saved", "path":path, "source":source, "images":names})
+                }
+                // 单张截图路径过期也不能丢掉已收到的原话。
+                Err(e) if !images.is_empty() => match vault.append_original_requirement(
+                    &id,
+                    Some(original.unwrap_or(&snapshot)),
+                    &[],
+                ) {
+                    Ok((path, _)) => {
+                        json!({"status":"images_pending","source":source,"path":path,"images":[],"error":e.to_string(),
+                        "next_step":"文字已存档，仅用 requirement_asset_attach 追加有效图片"})
+                    }
+                    Err(archive_error) => {
+                        json!({"status":"failed","source":source,"error":archive_error.to_string(),
+                        "next_step":"请按已创建的编号调用 requirement_asset_attach 补录原话和有效图片，不要重复创建"})
+                    }
+                },
+                Err(e) => {
+                    json!({"status":"failed", "source":source, "error":e.to_string(), "next_step":"请按已创建的编号调用 requirement_asset_attach 补录原话和有效图片，不要重复创建"})
+                }
+            };
             let final_page = if want_state != "new" {
-                set_requirement_state(&vault, created, want_state).map_err(format_save_error)?
+                set_requirement_state(&vault, created, want_state).map_err(|err| {
+                    format!(
+                        "需求 {id} 已创建，状态更新失败，请先查询记录，不要重复创建 · {}",
+                        format_save_error(err)
+                    )
+                })?
             } else {
                 created
             };
@@ -541,9 +603,18 @@ impl WorkspaceMcpHandler<'_> {
                     }
                 }
             }
+            let plan = match workflow {
+                "lightweight" => json!({"status":"lightweight"}),
+                _ if want_state == "done" => json!({"status":"already_done", "next_step":"历史完成记录仅归档，不创建待审草案"}),
+                _ => self.save_intake_plan(client, &json!({
+                    "workspace":entry.key.0.to_string(), "req_id":id, "workflow":workflow, "repos":repos,
+                }), true).unwrap_or_else(|e|json!({"status":"failed","error":e,"next_step":"按已创建的需求编号调用 requirement_plan_draft 重试"})),
+            };
             Ok(json!({
                 "workspace": entry.key.0.to_string(),
                 "id": final_page.document.key.id,
+                "archive": archive,
+                "plan": plan,
                 "title": final_page.document.title,
                 "slug": final_page.document.slug,
                 "tags": final_page.document.tags,
@@ -680,10 +751,21 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
+    /// 显式提交立项草案时要求完整分工。
     pub(super) fn tool_requirement_plan_draft(
         &self,
         client: Uuid,
         args: &Value,
+    ) -> Result<Value, String> {
+        self.save_intake_plan(client, args, false)
+    }
+
+    /// 新建阶段允许无分工的待分诊草稿，正式研发立项仍由领域层强制校验仓库。
+    fn save_intake_plan(
+        &self,
+        client: Uuid,
+        args: &Value,
+        creating: bool,
     ) -> Result<Value, String> {
         let started = Instant::now();
         let req_id = req_str(args, "req_id")?;
@@ -734,7 +816,6 @@ impl WorkspaceMcpHandler<'_> {
                 .filter(|s| !s.is_empty())
                 .collect();
             let rationale_out = draft.rationale.clone();
-            let uncertainties_out = draft.uncertainties.clone();
             draft.tasks.clear();
             let mut repos_out = Vec::with_capacity(raw_repos.len());
             for raw in &raw_repos {
@@ -766,8 +847,14 @@ impl WorkspaceMcpHandler<'_> {
                 }));
                 draft.tasks.insert(repo_rel, task);
             }
-            if workflow == Workflow::Development && draft.tasks.is_empty() {
-                return Err("研发立项草案至少需指定一个已登记仓库".into());
+            let needs_repos = workflow == Workflow::Development && draft.tasks.is_empty();
+            if needs_repos {
+                if !creating {
+                    return Err("研发立项草案至少需指定一个已登记仓库".into());
+                }
+                draft
+                    .uncertainties
+                    .push("待核实分工仓库。请在审核前补充仓库与任务。".into());
             }
             let mut book = vault
                 .notebook()
@@ -783,6 +870,10 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 "created"
             };
+            if creating && existing_token.is_some() {
+                return Err("已有待审草稿，请先核对分工，未覆盖".into());
+            }
+            let uncertainties_out = draft.uncertainties.clone();
             let draft_token = draft.token;
             book.drafts.insert(draft_token, draft);
             vault
@@ -801,8 +892,8 @@ impl WorkspaceMcpHandler<'_> {
                 "source": "external_mcp",
                 "rationale": rationale_out,
                 "uncertainties": uncertainties_out,
-                "status": "draft_pending_human_confirmation",
-                "next_step": "请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项，随后即可进入受管任务树流程。",
+                "status": if needs_repos {"needs_repos"} else {"draft_pending_human_confirmation"},
+                "next_step": if needs_repos {"请用 workspace_overview 核实仓库后调用 requirement_plan_draft 补充分工"} else {"请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项，随后即可进入受管任务树流程。"},
             }))
         })();
         let _ = record_workspace_event(

@@ -1444,8 +1444,34 @@ impl Patch {
         self.cursor = self.cursor.min(self.hunks.len().saturating_sub(1));
     }
 
+    /// 使用统一的复制语义还原制表符与软折行。反向拖动也锚定选段第一条实际源码行。
+    fn selected_annotation_target(&self) -> Option<SelectedDiffLine> {
+        let sel = self.selection.filter(|s| !s.is_empty())?;
+        let (start, end) = sel.normalized();
+        let lines = &self.diff.as_ref()?.0;
+        let index =
+            (start.line_idx..=end.line_idx.min(lines.len().saturating_sub(1))).find(|&i| {
+                lines.get(i).is_some_and(|line| {
+                    line_visible_on_side(line, sel.side)
+                        && !(i == end.line_idx && end.byte_offset == 0 && i != start.line_idx)
+                })
+            })?;
+        let line = &lines[index];
+        let left = sel.side == DiffSelSide::SplitLeft || line.new.is_none();
+        let line_no = if left { line.old? } else { line.new? };
+        Some(SelectedDiffLine {
+            index,
+            left,
+            line_no,
+            snippet: self.selected_text(false)?,
+        })
+    }
+
     /// 查找默认可批注行（优先已选中行，其次当前变更块首行，最后首个代码行）。
     fn default_annotation_target(&self) -> Option<SelectedDiffLine> {
+        if let Some(target) = self.selected_annotation_target() {
+            return Some(target);
+        }
         if let Some(sel) = &self.selected_line {
             return Some(sel.clone());
         }
@@ -2171,6 +2197,46 @@ impl Patch {
                     let sn_n = sn_row.clone();
                     let loc_copy = format!("{fp_row}:{ln}");
                     let line_copy = sn_row.clone();
+                    if has_sel_cell {
+                        let owner_selection = owner_ctx.clone();
+                        let fp = fp_row.clone();
+                        let sk = sk_row.clone();
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new("批注选中代码…")
+                                    .icon(shell::menu_icon("file-pen-line"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = owner_selection.update(cx, |v, cx| {
+                                            let Some(p) = &v.git else { return };
+                                            let Some(file) =
+                                                p.detail.row.and_then(|i| p.detail.files.get(i))
+                                            else {
+                                                return;
+                                            };
+                                            if file.path.to_string_lossy() != fp
+                                                || side_key(&file.side) != sk
+                                            {
+                                                return;
+                                            }
+                                            if let Some(sel) =
+                                                p.detail.patch.selected_annotation_target()
+                                            {
+                                                v.open_line_annotation_dialog(
+                                                    fp.clone(),
+                                                    sk.clone(),
+                                                    sel.left,
+                                                    sel.line_no,
+                                                    sel.snippet,
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            )
+                            .separator();
+                    }
                     if let Some(h) = line_hunk
                         && (can_stage_menu || can_unstage_menu)
                     {
@@ -2670,6 +2736,72 @@ impl WorkspacePreview {
 
     /// 顶栏切换单栏、双栏、折叠和换行。文件夹层级仅作提示，保留文件名可见。
     pub(super) fn diff_panel(&self, p: &GitPage, cx: &Context<Self>) -> Div {
+        let mut panel = self.diff_content(p, cx);
+        if p.detail.patch.diff.is_none() || p.detail.row.is_none() {
+            panel = self.with_file_annotations(p, panel, cx);
+        }
+        let Some((row, change)) = p
+            .detail
+            .row
+            .and_then(|i| p.detail.files.get(i).map(|c| (i, c)))
+        else {
+            return panel;
+        };
+        if p.mode != GitMode::Changes
+            || !matches!(change.side, Side::Working | Side::New | Side::Index)
+        {
+            return panel;
+        }
+        let expected = change.clone();
+        let checkout = p.query.checkout.clone();
+        let staged = change.side == Side::Index;
+        // 固定在滚动区下方，不挡住最后一行。点击时核验原检出、行和对比侧。
+        panel.child(
+            h_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .flex_shrink_0()
+                .gap_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().sidebar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(change.path.display().to_string()),
+                )
+                .child(
+                    Button::new("diff-stage-file")
+                        .small()
+                        .primary()
+                        .disabled(self.git_busy())
+                        .icon(shell::icon(if staged { "minus" } else { "plus" }))
+                        .label(if staged {
+                            "取消暂存此文件"
+                        } else {
+                            "暂存此文件"
+                        })
+                        .tooltip("作用于当前整个文件，包含未选中的变更块")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if v.git.as_ref().is_some_and(|p| {
+                                p.query.checkout == checkout
+                                    && p.detail.row == Some(row)
+                                    && p.detail.files.get(row) == Some(&expected)
+                            }) {
+                                v.stage_file_row(row, w, cx);
+                            }
+                        })),
+                ),
+        )
+    }
+
+    /// 差异正文与导航区。暂存动作由外层按当前检出统一装配。
+    fn diff_content(&self, p: &GitPage, cx: &Context<Self>) -> Div {
         let mut panel = v_flex()
             .flex_1()
             .min_w_0()
@@ -3242,6 +3374,7 @@ impl WorkspacePreview {
         let anno_map = Arc::new(anno_map_raw);
         let quick_anno_target = patch.default_annotation_target();
         let quick_anno_label = match &patch.selected_line {
+            _ if patch.has_selection() => "批注选中代码".to_owned(),
             Some(sel) => format!("写批注 L{}", sel.line_no),
             None => "写批注".to_owned(),
         };
@@ -3258,15 +3391,7 @@ impl WorkspacePreview {
         } else {
             "复制选中".to_owned()
         };
-        let linked_req_badge = p
-            .annotations
-            .managed_req_id
-            .as_ref()
-            .map(|id| (id.clone(), true))
-            .or_else(|| {
-                self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
-                    .map(|(id, _, _, _)| (id, false))
-            });
+
         let show_gutter_check = p.mode == GitMode::Changes && (patch.can_hunk || patch.can_unstage);
         let checked_count = patch.gutter_selected.len();
         let changes_mode_flag = p.mode == GitMode::Changes;
@@ -4196,8 +4321,103 @@ impl WorkspacePreview {
                     .map(|(n, st)| (n, Some(st)))
                     .collect()
             };
+        let sidebar = self.annotation_sidebar(p, visible_notes, cx);
+        panel.child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list)
+                .child(sidebar),
+        )
+    }
+
+    /// 预览模式与无差异时仍能查本检出的历史批注，不能用别的文件差异计算锚点。
+    pub(super) fn with_file_annotations(&self, p: &GitPage, panel: Div, cx: &Context<Self>) -> Div {
+        let current = if p.mode == GitMode::Files {
+            p.repo_files.selected.as_deref()
+        } else {
+            p.detail
+                .row
+                .and_then(|i| p.detail.files.get(i))
+                .map(|ch| ch.path.as_path())
+        };
+        let checkout = p.query.checkout.relative_path.to_string_lossy();
+        let mut outer = v_flex().flex_1().min_w_0().min_h_0();
+        let toggle = Button::new("file-notes-toggle")
+            .xsmall()
+            .ghost()
+            .icon(shell::icon("file-pen-line"))
+            .label(if p.annotations.open {
+                "收起批注"
+            } else {
+                "代码批注"
+            })
+            .on_click(cx.listener(|v, _, _, cx| {
+                if let Some(p) = &mut v.git {
+                    p.annotations.open = !p.annotations.open;
+                    if p.mode != GitMode::Files && p.detail.row.is_none() {
+                        p.annotations.scope_all = true;
+                    }
+                    cx.notify();
+                }
+            }));
+        outer = outer.child(h_flex().px_2().py_1().justify_end().child(toggle));
+        if !p.annotations.open {
+            return outer.child(panel);
+        }
+        let notes = p
+            .annotations
+            .items
+            .iter()
+            .filter(|n| {
+                n.checkout_rel == checkout
+                    && (p.annotations.scope_all
+                        || current.is_some_and(|path| path == Path::new(&n.file_path)))
+            })
+            .cloned()
+            .map(|n| (n, None))
+            .collect();
+        outer.child(
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(panel)
+                .child(self.annotation_sidebar(p, notes, cx)),
+        )
+    }
+
+    /// 差异与文件预览共用批注栏。文件筛选不改变行级锚点和受管审阅记录。
+    fn annotation_sidebar(
+        &self,
+        p: &GitPage,
+        mut visible_notes: Vec<(gitspace_workspace::GitLineAnnotation, Option<AnchorStatus>)>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let patch = &p.detail.patch;
+        let scope_all = p.annotations.scope_all;
+        let linked_req_badge = p
+            .annotations
+            .managed_req_id
+            .as_ref()
+            .map(|id| (id.clone(), true))
+            .or_else(|| {
+                self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
+                    .map(|(id, _, _, _)| (id, false))
+            });
+        let query = p.annotations.filter.read(cx).value().trim().to_lowercase();
+        let status = p.annotations.status;
+        visible_notes.retain(|(n, _)| {
+            (status == 0 || (status == 1 && !n.resolved) || (status == 2 && n.resolved))
+                && (query.is_empty()
+                    || [&n.file_path, &n.snippet, &n.body]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&query)))
+        });
         let side_label_for = |sk: &str| -> String {
             match sk {
+                key if key.starts_with("file:") => "仓库文件".into(),
                 "working" => "工作区".into(),
                 "index" => "暂存区".into(),
                 "new" => "未跟踪".into(),
@@ -4213,6 +4433,7 @@ impl WorkspacePreview {
                 .anchor_context_for_line(sel.left, sel.line_no)
                 .map(|(lt, cb, ca)| (sel.left, sel.line_no, lt, cb, ca))
         });
+        let note_count = visible_notes.len();
         let mut notes_list = v_flex()
             .id("diff-anno-list")
             .flex_1()
@@ -4223,8 +4444,12 @@ impl WorkspacePreview {
         if visible_notes.is_empty() {
             notes_list = notes_list.child(shell::empty(
                 "file-pen-line",
-                "暂无代码批注",
-                "点选任意代码行后点击「写批注」，或右键行直接添加批注。",
+                if !query.is_empty() || status != 0 {
+                    "没有匹配的批注"
+                } else {
+                    "暂无代码批注"
+                },
+                "可选中代码后右键添加批注，或清空筛选条件查看全部。",
                 cx,
             ));
         } else {
@@ -4469,7 +4694,7 @@ impl WorkspacePreview {
                 );
             }
         }
-        let sidebar = v_flex()
+        v_flex()
             .w(px(290.))
             .flex_shrink_0()
             .h_full()
@@ -4545,13 +4770,21 @@ impl WorkspacePreview {
                         let owner = cx.weak_entity();
                         shell::segmented_bar(
                             "anno-scope-seg",
-                            &["当前文件", "全部文件"],
-                            usize::from(scope_all),
-                            move |ix, _, cx| {
-                                let all = ix == 1;
+                            &["当前文件", "全仓批注", "仓库文件"],
+                            if p.annotations.browse_paths {
+                                2
+                            } else {
+                                usize::from(scope_all)
+                            },
+                            move |ix, w, cx| {
+                                let all = ix != 0;
                                 let _ = owner.update(cx, |v, cx| {
                                     if let Some(p) = &mut v.git {
                                         p.annotations.scope_all = all;
+                                        p.annotations.browse_paths = ix == 2;
+                                        if ix == 2 {
+                                            v.request_repo_files(w, cx);
+                                        }
                                         cx.notify();
                                     }
                                 });
@@ -4559,15 +4792,168 @@ impl WorkspacePreview {
                         )
                     }),
             )
-            .child(notes_list);
-        panel.child(
-            h_flex()
+            .child(
+                div().px_2().py_1().child(
+                    Input::new(&p.annotations.filter)
+                        .small()
+                        .cleanable(true)
+                        .prefix(shell::icon("search")),
+                ),
+            )
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child({
+                        let owner = cx.weak_entity();
+                        shell::segmented_bar(
+                            "annotation-status",
+                            &["全部", "未解决", "已解决"],
+                            status,
+                            move |i, _, cx| {
+                                let _ = owner.update(cx, |v, cx| {
+                                    if let Some(p) = &mut v.git {
+                                        p.annotations.status = i;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        )
+                    })
+                    .child(shell::count_badge(note_count, cx)),
+            )
+            .when(p.annotations.browse_paths, |col| {
+                col.child(self.annotation_files(p, &query, cx))
+            })
+            .child(notes_list)
+    }
+
+    /// 按需读取既有版本树，附上本地新增路径。只渲染窗口内的文件行。
+    fn annotation_files(&self, p: &GitPage, query: &str, cx: &Context<Self>) -> Div {
+        let co = p.query.checkout.relative_path.to_string_lossy();
+        let mut counts = BTreeMap::<PathBuf, usize>::new();
+        for n in &p.annotations.items {
+            if n.checkout_rel == co
+                && match p.annotations.status {
+                    1 => !n.resolved,
+                    2 => n.resolved,
+                    _ => true,
+                }
+            {
+                *counts.entry(PathBuf::from(&n.file_path)).or_default() += 1;
+            }
+        }
+        let files = p.repo_files.all.clone();
+        let mut extra = BTreeMap::new();
+        if p.mode == GitMode::Changes {
+            for (row, c) in p.detail.files.iter().enumerate() {
+                extra.entry(c.path.clone()).or_insert(row);
+            }
+        }
+        let matches = |path: &Path| {
+            (query.is_empty() || path.to_string_lossy().to_lowercase().contains(query))
+                && (p.annotations.status == 0 || counts.contains_key(path))
+        };
+        let indices: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| {
+                if matches(path) && !extra.contains_key(path) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let changes: Vec<_> = extra
+            .into_iter()
+            .filter(|(path, _)| matches(path))
+            .collect();
+        let total = indices.len() + changes.len();
+        let checkout = p.query.checkout.clone();
+        let title = if p.repo_files.loaded {
+            format!("文件 {total} · 点按预览")
+        } else {
+            "正在读取仓库文件…".to_owned()
+        };
+        v_flex()
+            .h(px(160.))
+            .min_h_0()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(title),
+            )
+            .child(
+                uniform_list(
+                    "annotation-files",
+                    total,
+                    cx.processor(move |_, range: Range<usize>, _, cx| {
+                        range
+                            .filter_map(|i| {
+                                let (path, change) = if let Some((path, row)) = changes.get(i) {
+                                    (path.clone(), Some(*row))
+                                } else {
+                                    (
+                                        files
+                                            .get(*indices.get(i.checked_sub(changes.len())?)?)?
+                                            .clone(),
+                                        None,
+                                    )
+                                };
+                                let count = counts.get(&path).copied().unwrap_or(0);
+                                let co = checkout.clone();
+                                Some(
+                                    h_flex()
+                                        .id(("note-file", i))
+                                        .px_2()
+                                        .gap_1()
+                                        .h(px(25.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_xs()
+                                                .child(path.display().to_string()),
+                                        )
+                                        .when(count > 0, |r| r.child(shell::count_badge(count, cx)))
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            let Some(p) = &mut v.git else { return };
+                                            if p.query.checkout != co {
+                                                return;
+                                            }
+                                            p.annotations.browse_paths = false;
+                                            p.annotations.scope_all = false;
+                                            if let Some(row) = change {
+                                                if p.detail
+                                                    .files
+                                                    .get(row)
+                                                    .is_some_and(|f| f.path == path)
+                                                {
+                                                    v.git_patch(row, w, cx);
+                                                }
+                                            } else {
+                                                v.open_in_repo_files(path.clone(), w, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
                 .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(list)
-                .child(sidebar),
-        )
+                .min_h_0(),
+            )
     }
 }
 
@@ -4743,6 +5129,12 @@ mod tests {
                 },
             });
             assert_eq!(patch.selected_text(false).as_deref(), Some("好中文\nabc"));
+            let anchor = patch.selected_annotation_target();
+            assert_eq!(anchor.as_ref().map(|a| a.index), Some(i));
+            assert_eq!(
+                anchor.as_ref().map(|a| a.snippet.as_str()),
+                Some("好中文\nabc")
+            );
             assert_eq!(patch.selected_line_count(), 2);
             // 全行跨软换行复制
             patch.selection = Some(DiffSelection {
@@ -4779,6 +5171,11 @@ mod tests {
             patch.selected_text(false).as_deref(),
             Some("new1\nkeep\nnew2")
         );
+        assert!(
+            patch
+                .selected_annotation_target()
+                .is_some_and(|n| !n.left && n.line_no == 1 && n.snippet == "new1\nkeep\nnew2")
+        );
         // 显式切到左栏全选（旧版本）
         patch.selection = Some(DiffSelection {
             side: DiffSelSide::SplitLeft,
@@ -4795,6 +5192,11 @@ mod tests {
         assert_eq!(
             patch.selected_text(false).as_deref(),
             Some("old1\nkeep\nold2")
+        );
+        assert!(
+            patch
+                .selected_annotation_target()
+                .is_some_and(|n| n.left && n.line_no == 1 && n.snippet == "old1\nkeep\nold2")
         );
     }
 

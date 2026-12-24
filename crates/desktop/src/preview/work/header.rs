@@ -72,7 +72,20 @@ impl WorkspacePreview {
                 GovernanceMode::ManagedDelivery => shell::Tone::Primary,
                 GovernanceMode::Lightweight => shell::Tone::Neutral,
             };
-            top = top.child(shell::badge(s.governance.label(), gov_tone, cx));
+            top = top.child(if let Some(draft) = &s.plan_draft {
+                let missing = draft.workflow == Workflow::Development && draft.repo_count == 0;
+                shell::badge(
+                    if missing {
+                        "待补充分工"
+                    } else {
+                        "待审核立项"
+                    },
+                    shell::Tone::Warning,
+                    cx,
+                )
+            } else {
+                shell::badge(s.governance.label(), gov_tone, cx)
+            });
             let st_tone = match s.state.as_str() {
                 "done" => shell::Tone::Success,
                 "review" => shell::Tone::Warning,

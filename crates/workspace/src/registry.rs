@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 系统用户数据目录下的独立命名空间，启动或预览不会创建文件。
+/// GitSpace 项目根目录下的独立命名空间，启动或预览不会创建文件。
 #[derive(Clone, Debug)]
 pub struct LocalRegistry {
     directory: PathBuf,
@@ -626,12 +626,47 @@ impl Index {
 }
 
 impl LocalRegistry {
-    /// 与旧版配置、数据库及业务仓完全分开。路径不可用时不退回当前目录。
+    /// 桌面与独立 MCP 按同一可执行文件定位项目，客户端的工作目录不参与选择。
     pub fn for_user() -> io::Result<Self> {
-        let base = dirs::data_local_dir()
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::other("无法定位系统用户数据目录"))?;
-        Ok(Self::at(base.join("GitSpace-Native-v1")))
+        let exe = std::env::current_exe()?;
+        let explicit = std::env::var_os("GITSPACE_PROJECT_ROOT").map(PathBuf::from);
+        let root = explicit
+            .as_deref()
+            .or_else(|| {
+                exe.ancestors().skip(1).find(|p| {
+                    p.join("Cargo.toml").is_file()
+                        && p.join("crates/workspace/Cargo.toml").is_file()
+                })
+            })
+            .ok_or_else(|| {
+                io::Error::other(
+                    "无法定位 GitSpace 项目根，请设置 GITSPACE_PROJECT_ROOT 为项目绝对路径",
+                )
+            })?;
+        Self::in_project(root, dirs::home_dir().as_deref())
+    }
+
+    /// 只接受已存在的根。解析真实位置后拒绝用户目录、卷根和指向其他位置的缓存目录。
+    fn in_project(root: &Path, home: Option<&Path>) -> io::Result<Self> {
+        if !root.is_absolute() {
+            return Err(io::Error::other("GitSpace 项目根必须为绝对路径"));
+        }
+        let root = root.canonicalize()?;
+        require_directory(&root)?;
+        let home = home
+            .ok_or_else(|| io::Error::other("无法核对用户目录边界"))?
+            .canonicalize()?;
+        if root.parent().is_none() || root.starts_with(home) {
+            return Err(io::Error::other(
+                "请将 GITSPACE_PROJECT_ROOT 指向用户目录以外的项目根",
+            ));
+        }
+        let dir = root.join(".gitspace-local");
+        match require_directory(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            other => other?,
+        }
+        Ok(Self::at(dir))
     }
 
     /// 指定独占的新版目录，供装配和隔离测试使用。
@@ -906,6 +941,35 @@ impl LocalRegistry {
             items: items.to_vec(),
         };
         write_json(&dir.join("git-annotations.json"), &file, true)
+    }
+
+    /// 在登记锁中比对当前检出的打开版。其他仓与其他工作树的较新批注原样保留。
+    pub fn save_checkout_annotations(
+        &self,
+        key: WorkspaceKey,
+        checkout: &str,
+        expected: &[GitLineAnnotation],
+        items: &[GitLineAnnotation],
+    ) -> io::Result<()> {
+        self.check_scope(key)?;
+        let _guard = self.lock_registry()?;
+        let mut current = self.load_git_annotations(key)?;
+        let here = |n: &&GitLineAnnotation| n.checkout_rel == checkout;
+        if !current.iter().filter(here).eq(expected.iter().filter(here)) {
+            return Err(io::Error::other(
+                "此检出的批注已在其他窗口更新，请保留输入并刷新",
+            ));
+        }
+        current.retain(|n| n.checkout_rel != checkout);
+        current.extend(items.iter().filter(here).cloned());
+        write_json(
+            &self.folder(key).join("git-annotations.json"),
+            &GitAnnotationsFile {
+                schema_version: 2,
+                items: current,
+            },
+            true,
+        )
     }
 
     /// 读取指定工作区的仓库命令来源标记（独立文件 `command-origins.json`）。
@@ -1569,6 +1633,27 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T, replace: bool) ->
 
 #[cfg(test)]
 mod tests {
+    /// 项目落盘不依赖进程 cwd，也不能借符号链接回写用户目录。
+    #[test]
+    fn project_storage_excludes_home_and_symlinks() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project");
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(&home)?;
+        let db = super::LocalRegistry::in_project(&root, Some(&home))?;
+        assert_eq!(db.directory(), root.canonicalize()?.join(".gitspace-local"));
+        assert!(!db.directory().exists());
+        assert!(super::LocalRegistry::in_project(&home, Some(&home)).is_err());
+        assert!(super::LocalRegistry::in_project(std::path::Path::new("."), Some(&home)).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&home, db.directory())?;
+            assert!(super::LocalRegistry::in_project(&root, Some(&home)).is_err());
+        }
+        assert_eq!(std::fs::read_dir(home)?.count(), 0);
+        Ok(())
+    }
     use super::*;
     use gitspace_application::{
         WorkspaceReader,
@@ -2005,6 +2090,28 @@ mod tests {
             vec![note.clone()]
         );
         assert!(db.load_git_annotations(b.workspace.key)?.is_empty());
+        let other = GitLineAnnotation {
+            checkout_rel: "other".to_owned(),
+            id: Uuid::new_v4(),
+            ..note.clone()
+        };
+        db.save_checkout_annotations(a.workspace.key, "other", &[], std::slice::from_ref(&other))?;
+        let mut edited = note.clone();
+        edited.snippet = "  第一行\n\t第二行".into();
+        db.save_checkout_annotations(
+            a.workspace.key,
+            ".",
+            std::slice::from_ref(&note),
+            std::slice::from_ref(&edited),
+        )?;
+        assert!(
+            db.save_checkout_annotations(a.workspace.key, ".", std::slice::from_ref(&note), &[])
+                .is_err()
+        );
+        assert_eq!(
+            db.load_git_annotations(a.workspace.key)?,
+            vec![other, edited]
+        );
         assert!(
             db.scoped(a.workspace.clone())
                 .save_git_annotations(b.workspace.key, &[note])

@@ -132,7 +132,7 @@ use std::{
         assert_eq!(replies.len(), 18);
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(30)
+            Some(gitspace_application::mcp::workspace::tool_names().len())
         );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
@@ -629,7 +629,7 @@ use std::{
         assert_eq!(sql2["action"], "updated");
 
         let list = call_payload(&replies[6]).map_err(io::Error::other)?;
-        assert_eq!(list["total"], 3);
+        assert_eq!(list["total"], 4); // 主文、首版存档、两份编号文档
         assert_eq!(list["next_seq"], 3);
 
         let search = call_payload(&replies[7]).map_err(io::Error::other)?;
@@ -714,6 +714,28 @@ use std::{
         let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","state":"active","body":"跨仓诉求"}}});
         let first_lines = send(&db, &[init_msg.clone(), create_req])?;
         let created = call_payload(&first_lines[1]).map_err(io::Error::other)?;
+        assert_eq!(created["plan"]["status"], "needs_repos");
+        assert_eq!(created["archive"]["source"], "body_snapshot");
+        let more = send(
+            &db,
+            &[
+                init_msg.clone(),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"只读调查","slug":"只读调查","body":"调查说明","workflow":"investigation","original_text":"请保留这一行","image_paths":["missing.png"]}}}),
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"简短记录","slug":"简短记录","body":"仅记事","workflow":"lightweight"}}}),
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"双仓研发","slug":"双仓研发","body":"研发说明","repos":["backend: 实现","web: 联动"]}}}),
+            ],
+        )?;
+        let investigation = call_payload(&more[1]).map_err(io::Error::other)?;
+        assert_eq!(investigation["archive"]["status"], "images_pending");
+        assert!(
+            fs::read_to_string(investigation["archive"]["path"].as_str().unwrap_or(""))?
+                .contains("请保留这一行")
+        );
+        assert_eq!(investigation["plan"]["workflow"], "investigation");
+        let brief = call_payload(&more[2]).map_err(io::Error::other)?;
+        assert_eq!(brief["plan"]["status"], "lightweight");
+        let multi = call_payload(&more[3]).map_err(io::Error::other)?;
+        assert_eq!(multi["plan"]["repos"].as_array().map(Vec::len), Some(2));
         let req_id = created["id"].as_str().unwrap_or("").to_owned();
         assert!(!req_id.is_empty());
 
@@ -722,7 +744,8 @@ use std::{
         let d_bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["nonexistent: bad"]}}});
         let lines2 = send(&db, &[init_msg, d1_msg, d2_msg, d_bad])?;
         let r1 = call_payload(&lines2[1]).map_err(io::Error::other)?;
-        assert_eq!(r1["action"], "created");
+        assert_eq!(r1["action"], "updated");
+        assert_eq!(created["plan"]["draft_token"], r1["draft_token"]);
         assert_eq!(r1["status"], "draft_pending_human_confirmation");
         assert_eq!(r1["repos"].as_array().map(Vec::len), Some(2));
         let r2 = call_payload(&lines2[2]).map_err(io::Error::other)?;
@@ -733,7 +756,8 @@ use std::{
 
         // 绝不签发审批收据或篡改原文为已立项
         let book = vault.notebook()?;
-        assert_eq!(book.drafts.len(), 1);
+        assert_eq!(book.drafts.len(), 3);
+        assert!(!book.drafts.values().any(|d| brief["id"] == d.id));
         let shelf = vault.refresh(None, false)?;
         let page = &shelf.library.pages[&req_id];
         assert!(page.document.project.is_none());
@@ -833,9 +857,20 @@ use std::{
         fs::write(&img, b"\x89PNG\r\n\x1a\nimg")?;
 
         let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
-        let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"active","body":"测试"}}});
+        let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"active","body":"测试","original_text":"  用户原文\n第二行  ","image_paths":[img.display().to_string()]}}});
         let r_init = send(&db, &[init_msg.clone(), create_req])?;
         let created = call_payload(&r_init[1]).map_err(io::Error::other)?;
+        assert_eq!(
+            created["plan"]["status"],
+            "draft_pending_human_confirmation"
+        );
+        assert_eq!(created["archive"]["source"], "original_text");
+        assert_eq!(
+            created["archive"]["images"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let raw = fs::read_to_string(created["archive"]["path"].as_str().unwrap_or(""))?;
+        assert!(raw.contains("  用户原文\n第二行  "));
         let req_id = created["id"].as_str().unwrap_or("").to_owned();
 
         let calls = vec![
@@ -1339,9 +1374,9 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-301","title":"观测桥接测试","slug":"观测桥接","tags":["桥接"],"body":"正文"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-301","repo":"api","slug":"obs_a"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":"REQ-20261222-301","repos":["api: 补充桥接"],"rationale":"先做最小可行方案","uncertainties":["待确认旧分支命名"]}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-302","title":"认领桥接测试","slug":"认领桥接","tags":["桥接"],"body":"正文"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-302","workflow":"lightweight","title":"认领桥接测试","slug":"认领桥接","tags":["桥接"],"body":"正文"}}}),
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-302","repo":"api","slug":"claim_me"}}}),
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-303","title":"受管创建测试","slug":"受管创建","tags":["受管"],"body":"正文"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-303","workflow":"lightweight","title":"受管创建测试","slug":"受管创建","tags":["受管"],"body":"正文"}}}),
         ],
     )?;
     let wt_a = call_payload(&setup_replies[2]).map_err(io::Error::other)?;
