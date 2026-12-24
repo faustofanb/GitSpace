@@ -125,6 +125,14 @@ struct CommandOriginsFile {
     scopes: crate::repo_ops::CommandOrigins,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandMetasFile {
+    schema_version: u32,
+    #[serde(default)]
+    scopes: crate::repo_ops::CommandMetas,
+}
+
 /// 外部工具（如 MCP 客户端）向桌面端发送的轻量工作区刷新信号（存储于 `<workspace_uid>/refresh-signal.json`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRefreshSignal {
@@ -969,6 +977,87 @@ impl LocalRegistry {
             scopes,
         };
         write_json(&path, &file, true)
+    }
+
+    /// 读取指定工作区的仓库命令扩展元数据（独立文件 `command-meta.json`）。
+    pub fn load_command_metas(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<crate::repo_ops::CommandMetas> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        match read_json::<CommandMetasFile>(&dir.join("command-meta.json")) {
+            Ok(file) if file.schema_version == 1 => Ok(file.scopes),
+            Ok(_) => Err(io::Error::other("不支持的命令元数据文件版本")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 原子写入或移除指定作用域（`""` 为工作区级，其余为仓库相对路径）下某条命令的扩展元数据。
+    pub fn set_command_meta(
+        &self,
+        key: WorkspaceKey,
+        scope_key: &str,
+        policy_key: &str,
+        meta: Option<crate::repo_ops::RepoCommandMeta>,
+    ) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let _guard = self.lock_registry()?;
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let path = dir.join("command-meta.json");
+        let mut scopes = match read_json::<CommandMetasFile>(&path) {
+            Ok(file) if file.schema_version == 1 => file.scopes,
+            Ok(_) => return Err(io::Error::other("不支持的命令元数据文件版本")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(e),
+        };
+        match meta.filter(|m| !m.is_empty()) {
+            Some(m) => {
+                scopes
+                    .entry(scope_key.to_owned())
+                    .or_default()
+                    .insert(policy_key.to_owned(), m);
+            }
+            None => {
+                if let Some(map) = scopes.get_mut(scope_key) {
+                    map.remove(policy_key);
+                }
+            }
+        }
+        scopes.retain(|_, m| !m.is_empty());
+        let file = CommandMetasFile {
+            schema_version: 1,
+            scopes,
+        };
+        write_json(&path, &file, true)
+    }
+
+    /// 更新 `ui-state.json` 中某仓库的命令自定义排序列表（供重命名、删除时同步维护）。
+    pub fn update_repo_command_order(
+        &self,
+        key: WorkspaceKey,
+        repo_rel: &str,
+        transform: impl FnOnce(&mut Vec<String>),
+    ) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let mut state = self.load_ui_state(key)?;
+        if let Some(order) = state.repo_command_order.get_mut(repo_rel) {
+            transform(order);
+            if order.is_empty() {
+                state.repo_command_order.remove(repo_rel);
+            }
+            self.save_ui_state(key, &state)?;
+        }
+        Ok(())
     }
 
     /// 每个工作区只读取自身的可选差量，不使用客户目录中的历史清单。

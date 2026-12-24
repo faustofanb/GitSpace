@@ -52,8 +52,8 @@ impl CommandOrigin {
             CommandOrigin::Manual => "手动维护",
             CommandOrigin::Workspace => "工作区配置",
             CommandOrigin::Repo => "仓库配置",
-            CommandOrigin::Auto => "自动装配",
-            CommandOrigin::Ai => "AI 新增",
+            CommandOrigin::Auto => "自动识别",
+            CommandOrigin::Ai => "MCP 创建",
         }
     }
 }
@@ -61,30 +61,247 @@ impl CommandOrigin {
 /// 命令来源标记表（外层键 `""` 表示工作区级，其余为仓库相对路径；内层为策略键到显式来源）。
 pub type CommandOrigins = BTreeMap<String, BTreeMap<String, CommandOrigin>>;
 
+/// 仓库命令扩展元数据（持久化于 `command-meta.json`，与 `policy.json` 策略层解耦，向后兼容）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoCommandMeta {
+    /// 可选显示名称（快捷按钮及列表优先显示，不改变稳定策略键）。
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// 可选相对工作目录（相对于当前仓库或工作树根目录）。
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// 可选追加环境变量（受安全变量名与危险加载器黑名单约束）。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// 可选默认超时秒数（`1..=3600`）。
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// 是否显式指定出现在仓库快捷命令栏（`None` 时按非临时、未隐藏、未禁用自动决定）。
+    #[serde(default)]
+    pub show_in_shortcuts: Option<bool>,
+    /// 是否隐藏（尤其用于自动识别命令，重新扫描仓库后仍保留隐藏状态）。
+    #[serde(default)]
+    pub hidden: bool,
+    /// 是否禁用自定义命令（不覆盖 `policy.json` 中已保存的 `args`，支持无损重新启用）。
+    #[serde(default)]
+    pub disabled: bool,
+    /// 是否为临时验证命令（默认不显示在快捷命令栏，便于按需求批量清理）。
+    #[serde(default)]
+    pub temporary: bool,
+    /// 可选关联的需求 ID（供临时命令分组筛选与需求结案提醒清理）。
+    #[serde(default)]
+    pub requirement_id: Option<String>,
+    /// 可选关联的工作树相对或绝对路径（供工作树清理时提醒清理）。
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// 可选备注说明。
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+impl RepoCommandMeta {
+    /// 是否不包含任何有效元数据字段（全空时自动从持久化文件中移除）。
+    pub fn is_empty(&self) -> bool {
+        self.display_name.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.cwd.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.env.is_empty()
+            && self.timeout_secs.is_none()
+            && self.show_in_shortcuts.is_none()
+            && !self.hidden
+            && !self.disabled
+            && !self.temporary
+            && self
+                .requirement_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .worktree_path
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self.notes.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+}
+
+/// 命令扩展元数据表（外层键 `""` 表示工作区级，其余为仓库相对路径；内层为策略键到元数据）。
+pub type CommandMetas = BTreeMap<String, BTreeMap<String, RepoCommandMeta>>;
+
+/// 单条命令的关联引用位置（删除或重命名阻断提示用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CommandReference {
+    /// 引用来源位置（如 `policy.json`、`CI/CD 流水线`）。
+    pub location: String,
+    /// 引用对象名称（如 `job.verify` 或流水线节点名）。
+    pub name: String,
+    /// 具体引用说明。
+    pub detail: String,
+}
+
+/// 仓库命令状态维护动作（供桌面端与 MCP 共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandStateAction {
+    /// 禁用命令（自定义命令保留原参数以便无损启用）。
+    Disable,
+    /// 启用命令（同时解除隐藏与禁用标记）。
+    Enable,
+    /// 隐藏命令（持久化于元数据，重扫自动识别命令后保留）。
+    Hide,
+    /// 取消隐藏。
+    Show,
+    /// 移除当前作用域覆写与元数据，恢复自动识别或工作区继承默认配置。
+    Reset,
+    /// 将临时命令转为长期命令（清除需求/工作树临时绑定并恢复默认快捷栏策略）。
+    Promote,
+    /// 显式设置是否显示在仓库快捷命令栏。
+    SetShortcut(bool),
+}
+
+/// 创建或编辑仓库命令的统一业务请求（桌面端与 MCP 共用）。
+#[derive(Clone, Debug)]
+pub struct SaveRepoCommandRequest {
+    /// 目标仓库相对路径键（工作区作用域时仍可传当前仓用于引用检查）。
+    pub repo_rel: String,
+    /// 是否保存到单仓作用域（`false` 表示工作区默认）。
+    pub repo_scope: bool,
+    /// 编辑前的原作用域与策略键（新建或复制时为 `None`）。
+    pub old_target: Option<(bool, String)>,
+    /// 命令标识短名或带匹配前缀的完整策略键。
+    pub name: String,
+    /// 命令类别（`compile` / `check` / `test` / `package` / `service`）。
+    pub kind: String,
+    /// 可执行程序与参数数组。
+    pub args: Vec<String>,
+    /// 显式来源标记（桌面端 `Manual`，MCP `Ai`；`None` 保持现有来源）。
+    pub origin: Option<CommandOrigin>,
+    /// 是否允许创建时直接覆盖已存在同名键（MCP upsert 为 `true`，桌面端新建为 `false`）。
+    pub allow_overwrite: bool,
+    /// 待合并或替换的扩展元数据。
+    pub meta_patch: RepoCommandMetaPatch,
+}
+
+/// 扩展元数据差量补丁（`None` 保留原字段，`Some(None)` 清空字段，`Some(Some(v))` 写入字段）。
+#[derive(Clone, Debug, Default)]
+pub struct RepoCommandMetaPatch {
+    /// 显示名称补丁。
+    pub display_name: Option<Option<String>>,
+    /// 相对工作目录补丁。
+    pub cwd: Option<Option<String>>,
+    /// 环境变量全量替换（`None` 保留原值）。
+    pub env: Option<BTreeMap<String, String>>,
+    /// 超时秒数补丁。
+    pub timeout_secs: Option<Option<u64>>,
+    /// 快捷栏显隐补丁。
+    pub show_in_shortcuts: Option<Option<bool>>,
+    /// 隐藏标记补丁。
+    pub hidden: Option<bool>,
+    /// 禁用标记补丁。
+    pub disabled: Option<bool>,
+    /// 临时标记补丁。
+    pub temporary: Option<bool>,
+    /// 关联需求 ID 补丁。
+    pub requirement_id: Option<Option<String>>,
+    /// 关联工作树路径补丁。
+    pub worktree_path: Option<Option<String>>,
+    /// 备注补丁。
+    pub notes: Option<Option<String>>,
+}
+
+/// 保存命令结果摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveRepoCommandOutcome {
+    /// 规范化后的最终策略键。
+    pub policy_key: String,
+    /// 保存前目标键是否已存在。
+    pub updated: bool,
+    /// 是否发生了重命名或作用域迁移。
+    pub relocated: bool,
+}
+
+/// 删除命令结果摘要。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeleteRepoCommandOutcome {
+    /// 已移除的策略键。
+    pub policy_key: String,
+    /// 是否移除了策略层覆写或自定义定义。
+    pub deleted_override: bool,
+    /// 删除覆写后是否恢复显示自动识别默认值。
+    pub restored_auto: bool,
+    /// 命令是否已从该仓命令列表中完全移除。
+    pub removed_completely: bool,
+}
+
 /// 单条可配置或自动装配的仓库命令。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RepoCommand {
     /// 策略键（如 `job.compile`、`job.test`、`service.dev`、`terminal.shell`）。
     pub key: String,
-    /// 显示名（键的短名）。
+    /// 显示短名（策略键去除前缀后的稳定标识）。
     pub name: String,
+    /// 可选用户自定义显示名称。
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// 类别键（`compile` / `check` / `test` / `package` / `service` / `terminal`）。
     pub kind_key: String,
     /// 实际可执行程序与参数列表。
     pub args: Vec<String>,
-    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`、`AI 新增（单仓）`）。
+    /// 可选相对工作目录。
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// 可选附加环境变量。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// 可选默认超时秒数。
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`、`MCP 创建（单仓）`）。
     pub source: String,
     /// 结构化来源分类。
     pub origin: CommandOrigin,
     /// 是否已在当前作用域被显式禁用。
     pub disabled: bool,
+    /// 是否已隐藏（自动识别命令重扫后保留隐藏）。
+    #[serde(default)]
+    pub hidden: bool,
+    /// 是否显示在仓库快捷命令栏。
+    #[serde(default = "default_true")]
+    pub show_in_shortcuts: bool,
+    /// 是否为临时验证命令。
+    #[serde(default)]
+    pub temporary: bool,
+    /// 可选关联需求 ID。
+    #[serde(default)]
+    pub requirement_id: Option<String>,
+    /// 可选关联工作树路径。
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// 可选备注说明。
+    #[serde(default)]
+    pub notes: Option<String>,
     /// 是否存在单仓级覆写。
     pub repo_override: bool,
     /// 是否存在工作区级覆写。
     pub ws_override: bool,
+    /// 该策略键在当前仓库下是否具备清单自动识别默认实现。
+    #[serde(default)]
+    pub has_auto_default: bool,
+    /// 自动识别默认实现来源文件（如 `package.json` / `pom.xml`）。
+    #[serde(default)]
+    pub auto_origin_file: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl RepoCommand {
+    /// 面向界面按钮与列表展示的名称（优先使用 `display_name`，否则回退 `name`）。
+    pub fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     /// 中文类别标签。
     pub fn kind_label(&self) -> &'static str {
         match self.kind_key.as_str() {
@@ -244,13 +461,25 @@ pub fn assemble_repo_commands(
             RepoCommand {
                 key: key.to_owned(),
                 name,
+                display_name: None,
                 kind_key: kind_key.to_owned(),
                 args: args.iter().map(|s| (*s).to_owned()).collect(),
-                source: format!("自动装配 · {origin}"),
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_secs: None,
+                source: format!("自动识别 · {origin}"),
                 origin: CommandOrigin::Auto,
                 disabled: false,
+                hidden: false,
+                show_in_shortcuts: true,
+                temporary: false,
+                requirement_id: None,
+                worktree_path: None,
+                notes: None,
                 repo_override: false,
                 ws_override: false,
+                has_auto_default: true,
+                auto_origin_file: Some(origin.to_owned()),
             },
         );
     };
@@ -349,6 +578,7 @@ pub fn assemble_repo_commands(
                     let entry = map.entry(k.clone()).or_insert_with(|| RepoCommand {
                         key: k.clone(),
                         name,
+                        display_name: None,
                         kind_key: if k.starts_with("service.") {
                             "service".into()
                         } else if k.starts_with("terminal.") {
@@ -357,6 +587,9 @@ pub fn assemble_repo_commands(
                             "check".into()
                         },
                         args: vec![],
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_secs: None,
                         source: src_label.into(),
                         origin: if is_repo {
                             CommandOrigin::Repo
@@ -364,8 +597,16 @@ pub fn assemble_repo_commands(
                             CommandOrigin::Workspace
                         },
                         disabled: true,
+                        hidden: false,
+                        show_in_shortcuts: false,
+                        temporary: false,
+                        requirement_id: None,
+                        worktree_path: None,
+                        notes: None,
                         repo_override: false,
                         ws_override: false,
+                        has_auto_default: false,
+                        auto_origin_file: None,
                     });
                     entry.disabled = true;
                     entry.origin = if is_repo {
@@ -415,11 +656,19 @@ pub fn assemble_repo_commands(
                     } else {
                         ("check".into(), list.clone())
                     };
+                    let (prev_ws, prev_auto, prev_auto_file) = map
+                        .get(k)
+                        .map(|old| (old.ws_override, old.has_auto_default, old.auto_origin_file.clone()))
+                        .unwrap_or((false, false, None));
                     let entry = RepoCommand {
                         key: k.clone(),
                         name,
+                        display_name: None,
                         kind_key,
                         args,
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_secs: None,
                         source: src_label.into(),
                         origin: if is_repo {
                             CommandOrigin::Repo
@@ -427,8 +676,16 @@ pub fn assemble_repo_commands(
                             CommandOrigin::Workspace
                         },
                         disabled: false,
+                        hidden: false,
+                        show_in_shortcuts: true,
+                        temporary: false,
+                        requirement_id: None,
+                        worktree_path: None,
+                        notes: None,
                         repo_override: is_repo,
-                        ws_override: !is_repo || map.get(k).is_some_and(|old| old.ws_override),
+                        ws_override: !is_repo || prev_ws,
+                        has_auto_default: prev_auto,
+                        auto_origin_file: prev_auto_file,
                     };
                     if !is_repo && !command_matches_repo_stack(&entry.args, &detected) {
                         continue;
@@ -560,7 +817,355 @@ pub fn normalize_repo_command_spec(
     Ok((policy_key, values))
 }
 
-/// 原子写入或移除单条仓库命令覆写到 `policy.json` 草稿；返回操作前该作用域是否已存在该键。
+/// 将持久化记录的显式扩展元数据应用到已装配命令（保留自动识别隐藏配置，并将临时命令默认后置）。
+pub fn apply_command_metas(
+    commands: &mut [RepoCommand],
+    repo_rel: &str,
+    metas: &CommandMetas,
+) {
+    let ws_map = metas.get("");
+    let repo_map = metas.get(repo_rel);
+    for cmd in commands.iter_mut() {
+        let mut merged = ws_map
+            .and_then(|m| m.get(&cmd.key))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(rm) = repo_map.and_then(|m| m.get(&cmd.key)) {
+            if rm.display_name.is_some() {
+                merged.display_name = rm.display_name.clone();
+            }
+            if rm.cwd.is_some() {
+                merged.cwd = rm.cwd.clone();
+            }
+            if !rm.env.is_empty() {
+                merged.env = rm.env.clone();
+            }
+            if rm.timeout_secs.is_some() {
+                merged.timeout_secs = rm.timeout_secs;
+            }
+            if rm.show_in_shortcuts.is_some() {
+                merged.show_in_shortcuts = rm.show_in_shortcuts;
+            }
+            merged.hidden = merged.hidden || rm.hidden;
+            merged.disabled = merged.disabled || rm.disabled;
+            merged.temporary = merged.temporary || rm.temporary;
+            if rm.requirement_id.is_some() {
+                merged.requirement_id = rm.requirement_id.clone();
+            }
+            if rm.worktree_path.is_some() {
+                merged.worktree_path = rm.worktree_path.clone();
+            }
+            if rm.notes.is_some() {
+                merged.notes = rm.notes.clone();
+            }
+        }
+        cmd.display_name = merged.display_name;
+        cmd.cwd = merged.cwd;
+        cmd.env = merged.env;
+        cmd.timeout_secs = merged.timeout_secs;
+        cmd.hidden = merged.hidden;
+        cmd.disabled = cmd.disabled || merged.disabled;
+        cmd.temporary = merged.temporary;
+        cmd.requirement_id = merged.requirement_id;
+        cmd.worktree_path = merged.worktree_path;
+        cmd.notes = merged.notes;
+        cmd.show_in_shortcuts = merged
+            .show_in_shortcuts
+            .unwrap_or(!cmd.temporary && !cmd.hidden && !cmd.disabled);
+        if cmd.disabled && !cmd.source.contains("已禁用") {
+            cmd.source.push_str("（已禁用）");
+        }
+    }
+    commands.sort_by_key(|c| u8::from(c.temporary || c.origin == CommandOrigin::Ai));
+}
+
+/// 统一读取工作区运维命令策略（草稿 `policy.json` 优先；草稿缺失时回退已启用策略，消除桌面端与 MCP 状态分裂）。
+pub fn load_ops_policy(db: &LocalRegistry, ws_key: WorkspaceKey) -> Policy {
+    if db.policy_path(ws_key).is_file()
+        && let Ok(raw) = db.read_policy_draft_text(ws_key)
+        && let Ok(pol) = LocalRegistry::parse_policy(&raw)
+    {
+        return pol;
+    }
+    db.load_effective_policy(ws_key)
+}
+
+/// 统一装配某仓库完整命令清单（自动识别 + 策略层 + 来源标记 + 扩展元数据 + 用户排序）。
+pub fn assemble_repo_commands_full(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    root: &Path,
+    repo_rel: &str,
+    policy: &Policy,
+) -> (Vec<RepoCommand>, Vec<String>) {
+    let (mut commands, detected) = assemble_repo_commands(root, repo_rel, policy);
+    let origins = db.load_command_origins(ws_key).unwrap_or_default();
+    let metas = db.load_command_metas(ws_key).unwrap_or_default();
+    apply_command_origins(&mut commands, repo_rel, &origins);
+    apply_command_metas(&mut commands, repo_rel, &metas);
+    if let Ok(ui_state) = db.load_ui_state(ws_key)
+        && let Some(order) = ui_state.repo_command_order.get(repo_rel)
+    {
+        apply_repo_command_order(&mut commands, order);
+    }
+    (commands, detected)
+}
+
+/// 将用户输入的命令行文本安全拆分为参数数组（支持单引号、双引号与反斜杠转义，绝不经 shell 执行）。
+pub fn parse_command_args_input(raw: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            },
+            Some(_) => {}
+            None => match ch {
+                '\\' => {
+                    escaped = true;
+                    in_token = true;
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if escaped {
+        return Err("命令参数末尾存在未完成的转义符 '\\'".into());
+    }
+    if quote.is_some() {
+        return Err("命令参数存在未闭合的引号".into());
+    }
+    if in_token {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
+/// 将参数数组格式化为可回显编辑的字符串（含空格或引号的参数自动加引号）。
+pub fn format_command_args_input(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && !arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
+            {
+                arg.clone()
+            } else {
+                let mut escaped = String::with_capacity(arg.len() + 2);
+                escaped.push('"');
+                for ch in arg.chars() {
+                    if matches!(ch, '"' | '\\') {
+                        escaped.push('\\');
+                    }
+                    escaped.push(ch);
+                }
+                escaped.push('"');
+                escaped
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 解析并校验环境变量文本（每行 `KEY=VALUE`，忽略空行与 `#` 注释）。
+pub fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!("环境变量第 {} 行格式无效（应为 KEY=VALUE）", idx + 1));
+        };
+        let key = k.trim();
+        validate_env_entry(key, v)?;
+        env.insert(key.to_owned(), v.to_owned());
+    }
+    Ok(env)
+}
+
+/// 校验单个环境变量名与值（阻止注入动态库劫持或 shell 启动钩子变量）。
+pub fn validate_env_entry(key: &str, val: &str) -> Result<(), String> {
+    let valid_key = !key.is_empty()
+        && key.len() <= 64
+        && key
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_key {
+        return Err(format!("环境变量名无效：{key}"));
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "DYLD_FRAMEWORK_PATH"
+            | "BASH_ENV"
+            | "ENV"
+            | "IFS"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+    ) {
+        return Err(format!("出于安全保护，禁止在命令中覆盖环境变量 {key}"));
+    }
+    if val.len() > 4096 || val.contains('\0') {
+        return Err(format!("环境变量 {key} 的值过长或包含非法 NUL 字符"));
+    }
+    Ok(())
+}
+
+/// 校验并规范化命令扩展元数据。
+pub fn validate_command_meta(meta: &RepoCommandMeta) -> Result<RepoCommandMeta, String> {
+    let clean_opt = |opt: &Option<String>, max_len: usize, field: &str| -> Result<Option<String>, String> {
+        let Some(s) = opt.as_deref() else {
+            return Ok(None);
+        };
+        let t = s.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        if t.chars().count() > max_len || t.chars().any(char::is_control) {
+            return Err(format!("{field} 长度不能超过 {max_len} 且不能包含控制字符"));
+        }
+        Ok(Some(t.to_owned()))
+    };
+    let cwd = clean_opt(&meta.cwd, 240, "工作目录")?;
+    if let Some(ref rel) = cwd
+        && !gitspace_domain::history::work_path(Path::new(rel))
+    {
+        return Err("工作目录必须是仓库或工作树内的相对路径（不能包含 .. 或越界）".into());
+    }
+    for (k, v) in &meta.env {
+        validate_env_entry(k, v)?;
+    }
+    if let Some(secs) = meta.timeout_secs
+        && !(1..=3600).contains(&secs)
+    {
+        return Err("超时时间需在 1 至 3600 秒之间".into());
+    }
+    Ok(RepoCommandMeta {
+        display_name: clean_opt(&meta.display_name, 80, "显示名称")?,
+        cwd,
+        env: meta.env.clone(),
+        timeout_secs: meta.timeout_secs,
+        show_in_shortcuts: meta.show_in_shortcuts,
+        hidden: meta.hidden,
+        disabled: meta.disabled,
+        temporary: meta.temporary,
+        requirement_id: clean_opt(&meta.requirement_id, 64, "关联需求 ID")?,
+        worktree_path: clean_opt(&meta.worktree_path, 240, "关联工作树路径")?,
+        notes: clean_opt(&meta.notes, 500, "备注")?,
+    })
+}
+
+/// 将元数据补丁合并到已有元数据，确保编辑部分字段时完整保留未修改项。
+fn apply_meta_patch(mut base: RepoCommandMeta, patch: RepoCommandMetaPatch) -> RepoCommandMeta {
+    if let Some(v) = patch.display_name {
+        base.display_name = v;
+    }
+    if let Some(v) = patch.cwd {
+        base.cwd = v;
+    }
+    if let Some(v) = patch.env {
+        base.env = v;
+    }
+    if let Some(v) = patch.timeout_secs {
+        base.timeout_secs = v;
+    }
+    if let Some(v) = patch.show_in_shortcuts {
+        base.show_in_shortcuts = v;
+    }
+    if let Some(v) = patch.hidden {
+        base.hidden = v;
+    }
+    if let Some(v) = patch.disabled {
+        base.disabled = v;
+    }
+    if let Some(v) = patch.temporary {
+        base.temporary = v;
+    }
+    if let Some(v) = patch.requirement_id {
+        base.requirement_id = v;
+    }
+    if let Some(v) = patch.worktree_path {
+        base.worktree_path = v;
+    }
+    if let Some(v) = patch.notes {
+        base.notes = v;
+    }
+    base
+}
+
+/// 安全解析命令执行工作目录（支持相对仓库/工作树根的子目录，严格防越界）。
+pub fn resolve_command_cwd(checkout_root: &Path, relative_cwd: Option<&str>) -> io::Result<PathBuf> {
+    let base_canon = checkout_root.canonicalize()?;
+    let Some(rel_raw) = relative_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(base_canon);
+    };
+    let rel = Path::new(rel_raw);
+    if !gitspace_domain::history::work_path(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("命令工作目录越界或非法：{rel_raw}"),
+        ));
+    }
+    let target = base_canon.join(rel);
+    let target_canon = target.canonicalize().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("命令工作目录不存在：{rel_raw} · {e}"),
+        )
+    })?;
+    if !target_canon.is_dir() || !target_canon.starts_with(&base_canon) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("命令工作目录超出检出边界：{rel_raw}"),
+        ));
+    }
+    Ok(target_canon)
+}
+
+/// 原子写入或移除单条仓库命令覆写到 `policy.json` 草稿；草稿不存在时继承当前生效策略。
 pub fn upsert_repo_command_policy(
     db: &LocalRegistry,
     ws_key: WorkspaceKey,
@@ -569,8 +1174,7 @@ pub fn upsert_repo_command_policy(
     policy_key: &str,
     value: Option<Override>,
 ) -> io::Result<bool> {
-    let raw = db.read_policy_draft_text(ws_key)?;
-    let mut pol = LocalRegistry::parse_policy(&raw)?;
+    let mut pol = load_ops_policy(db, ws_key);
     let existed = if repo_scope {
         pol.repositories
             .get(repo_rel)
@@ -595,6 +1199,475 @@ pub fn upsert_repo_command_policy(
     let formatted = LocalRegistry::format_policy(&pol);
     db.save_policy_draft_text(ws_key, &formatted)?;
     Ok(existed)
+}
+
+/// 检查某条命令是否被策略依赖、交付门禁、服务辅助配置或 CI/CD 流水线引用。
+pub fn find_command_references(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    repo_rel: &str,
+    policy_key: &str,
+    repo_scope: bool,
+) -> io::Result<Vec<CommandReference>> {
+    let short_name = policy_key
+        .split_once('.')
+        .map_or(policy_key, |(_, tail)| tail);
+    let is_service = policy_key.starts_with("service.") || policy_key.starts_with("terminal.");
+    let mut refs = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_ref = |location: &str, name: &str, detail: String| {
+        let key = (location.to_owned(), name.to_owned(), detail.clone());
+        if seen.insert(key) {
+            refs.push(CommandReference {
+                location: location.to_owned(),
+                name: name.to_owned(),
+                detail,
+            });
+        }
+    };
+
+    let policies = [
+        ("策略草稿", load_ops_policy(db, ws_key)),
+        ("生效策略", db.load_effective_policy(ws_key)),
+    ];
+    let inspect_layer = |loc: &str,
+                         layer_owner: &str,
+                         layer: &gitspace_domain::discovery::Layer,
+                         push: &mut dyn FnMut(&str, &str, String)| {
+        let same_repo = layer_owner == repo_rel;
+        for (k, v) in layer {
+            let vals: Vec<&str> = match v {
+                Override::Set(list) => list.iter().map(String::as_str).collect(),
+                Override::Use(s) => vec![s.as_str()],
+                _ => continue,
+            };
+            if k.starts_with("needs.") {
+                for dep in &vals {
+                    let hit = if let Some((dep_repo, dep_name)) = dep.split_once("::") {
+                        dep_name == short_name && (!repo_scope || dep_repo == repo_rel)
+                    } else {
+                        dep == &short_name && (!repo_scope || same_repo || layer_owner.is_empty())
+                    };
+                    if hit {
+                        let owner_lbl = if layer_owner.is_empty() {
+                            "workspace".to_owned()
+                        } else {
+                            layer_owner.to_owned()
+                        };
+                        push(
+                            loc,
+                            &format!("{owner_lbl} · {k}"),
+                            format!("任务依赖引用了 {dep}"),
+                        );
+                    }
+                }
+            } else if k == "delivery.requires" && vals.contains(&policy_key) {
+                let owner_lbl = if layer_owner.is_empty() {
+                    "workspace".to_owned()
+                } else {
+                    layer_owner.to_owned()
+                };
+                push(
+                    loc,
+                    &format!("{owner_lbl} · delivery.requires"),
+                    format!("交付门禁必选检查引用了 {policy_key}"),
+                );
+            } else if is_service
+                && (!repo_scope || same_repo || layer_owner.is_empty())
+                && (k == &format!("port.{short_name}")
+                    || k == &format!("probe.{short_name}")
+                    || k == &format!("endpoint.{short_name}"))
+            {
+                let owner_lbl = if layer_owner.is_empty() {
+                    "workspace".to_owned()
+                } else {
+                    layer_owner.to_owned()
+                };
+                push(
+                    loc,
+                    &format!("{owner_lbl} · {k}"),
+                    format!("服务附属配置引用了 {policy_key}"),
+                );
+            }
+        }
+    };
+
+    for (loc, pol) in &policies {
+        inspect_layer(loc, "", &pol.workspace, &mut push_ref);
+        for (owner, layer) in &pol.repositories {
+            inspect_layer(loc, owner, layer, &mut push_ref);
+        }
+    }
+
+    if let Ok(cicd) = db.load_cicd_config_v2(ws_key) {
+        let needles = [policy_key, &format!("${{{policy_key}}}")];
+        for pipe in &cicd.pipelines {
+            for job in &pipe.jobs {
+                if let Ok(raw_job) = serde_json::to_string(job)
+                    && needles.iter().any(|n| raw_job.contains(n))
+                {
+                    push_ref(
+                        "CI/CD 流水线",
+                        &format!("{} / {}", pipe.name, job.name),
+                        format!("节点配置中引用了 {policy_key}"),
+                    );
+                }
+            }
+        }
+    }
+    Ok(refs)
+}
+
+/// 统一新增、编辑、复制、重命名或迁移作用域的仓库命令持久化入口（桌面端与 MCP 共用）。
+pub fn save_repo_command(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    req: SaveRepoCommandRequest,
+) -> Result<SaveRepoCommandOutcome, String> {
+    let (new_key, values) = normalize_repo_command_spec(&req.name, &req.kind, &req.args)?;
+    let pol = load_ops_policy(db, ws_key);
+    let target_layer_has = |repo_scope: bool, key: &str| {
+        if repo_scope {
+            pol.repositories
+                .get(&req.repo_rel)
+                .is_some_and(|l| l.contains_key(key))
+        } else {
+            pol.workspace.contains_key(key)
+        }
+    };
+
+    let relocated = req
+        .old_target
+        .as_ref()
+        .is_some_and(|(old_scope, old_key)| *old_scope != req.repo_scope || old_key != &new_key);
+
+    if let Some((old_scope, ref old_key)) = req.old_target {
+        if relocated {
+            if target_layer_has(req.repo_scope, &new_key) {
+                return Err(format!(
+                    "目标作用域已存在命令标识「{new_key}」，请更换标识或直接编辑目标命令"
+                ));
+            }
+            let refs = find_command_references(db, ws_key, &req.repo_rel, old_key, old_scope)
+                .map_err(|e| format!("检查命令引用失败 · {e}"))?;
+            if !refs.is_empty() {
+                let sample: Vec<String> = refs
+                    .iter()
+                    .take(4)
+                    .map(|r| format!("{}（{}）", r.name, r.location))
+                    .collect();
+                return Err(format!(
+                    "命令「{old_key}」正被 {} 处配置引用（{}），请保持标识稳定或先解除引用",
+                    refs.len(),
+                    sample.join("、")
+                ));
+            }
+        }
+    } else if !req.allow_overwrite && target_layer_has(req.repo_scope, &new_key) {
+        return Err(format!(
+            "命令标识「{new_key}」在当前作用域已存在，请更换标识或编辑现有命令"
+        ));
+    }
+
+    let existing_meta = {
+        let metas = db.load_command_metas(ws_key).unwrap_or_default();
+        let read_from = |scope: bool, key: &str| {
+            let sk = if scope { req.repo_rel.as_str() } else { "" };
+            metas.get(sk).and_then(|m| m.get(key)).cloned()
+        };
+        if let Some((old_scope, ref old_key)) = req.old_target {
+            read_from(old_scope, old_key).unwrap_or_default()
+        } else {
+            read_from(req.repo_scope, &new_key).unwrap_or_default()
+        }
+    };
+    let merged_meta = validate_command_meta(&apply_meta_patch(existing_meta, req.meta_patch))?;
+    let existing_origin = req.old_target.as_ref().and_then(|(old_scope, old_key)| {
+        let sk = if *old_scope { req.repo_rel.as_str() } else { "" };
+        db.load_command_origins(ws_key)
+            .ok()
+            .and_then(|m| m.get(sk).and_then(|sm| sm.get(old_key).copied()))
+    });
+
+    let updated = upsert_repo_command_policy(
+        db,
+        ws_key,
+        &req.repo_rel,
+        req.repo_scope,
+        &new_key,
+        Some(Override::Set(values)),
+    )
+    .map_err(|e| format!("写入策略草稿失败 · {e}"))?;
+
+    let new_scope_key = if req.repo_scope {
+        req.repo_rel.as_str()
+    } else {
+        ""
+    };
+    if let Some(origin) = req.origin.or(existing_origin) {
+        let _ = db.set_command_origin(ws_key, new_scope_key, &new_key, Some(origin));
+    }
+    db.set_command_meta(
+        ws_key,
+        new_scope_key,
+        &new_key,
+        (!merged_meta.is_empty()).then_some(merged_meta),
+    )
+    .map_err(|e| format!("保存命令扩展元数据失败 · {e}"))?;
+
+    if relocated && let Some((old_scope, ref old_key)) = req.old_target {
+        let old_scope_key = if old_scope { req.repo_rel.as_str() } else { "" };
+        let _ = upsert_repo_command_policy(db, ws_key, &req.repo_rel, old_scope, old_key, None);
+        let _ = db.set_command_origin(ws_key, old_scope_key, old_key, None);
+        let _ = db.set_command_meta(ws_key, old_scope_key, old_key, None);
+        if old_key != &new_key {
+            let _ = db.update_repo_command_order(ws_key, &req.repo_rel, |order| {
+                for item in order.iter_mut() {
+                    if item == old_key {
+                        *item = new_key.clone();
+                    }
+                }
+                order.dedup();
+            });
+        }
+    }
+
+    Ok(SaveRepoCommandOutcome {
+        policy_key: new_key,
+        updated,
+        relocated,
+    })
+}
+
+/// 统一删除自定义命令或移除覆写（校验引用保护、自动识别保护，绝不修改仓库文件与运行历史）。
+pub fn delete_repo_command(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    repo_rel: &str,
+    repo_scope: bool,
+    policy_key: &str,
+    checkout_root: Option<&Path>,
+) -> Result<DeleteRepoCommandOutcome, String> {
+    let refs = find_command_references(db, ws_key, repo_rel, policy_key, repo_scope)
+        .map_err(|e| format!("检查命令引用失败 · {e}"))?;
+    if !refs.is_empty() {
+        let sample: Vec<String> = refs
+            .iter()
+            .take(5)
+            .map(|r| format!("{} · {}", r.location, r.name))
+            .collect();
+        return Err(format!(
+            "命令「{policy_key}」被 {} 处配置引用，禁止静默删除：{}",
+            refs.len(),
+            sample.join("；")
+        ));
+    }
+
+    let pol = load_ops_policy(db, ws_key);
+    let has_policy_entry = if repo_scope {
+        pol.repositories
+            .get(repo_rel)
+            .is_some_and(|l| l.contains_key(policy_key))
+    } else {
+        pol.workspace.contains_key(policy_key)
+    };
+    let scope_key = if repo_scope { repo_rel } else { "" };
+    let has_meta_entry = db
+        .load_command_metas(ws_key)
+        .ok()
+        .and_then(|m| m.get(scope_key).map(|sm| sm.contains_key(policy_key)))
+        .unwrap_or(false);
+    let has_auto = checkout_root.is_some_and(|root| {
+        let (auto_cmds, _) = assemble_repo_commands(root, repo_rel, &Policy::default());
+        auto_cmds.iter().any(|c| c.key == policy_key)
+    });
+
+    if !has_policy_entry && !has_meta_entry {
+        if has_auto {
+            return Err(format!(
+                "「{policy_key}」为仓库清单自动识别命令，不能直接删除；如需移出列表与快捷栏，请使用「隐藏」"
+            ));
+        }
+        return Err(format!("当前作用域未找到可删除的命令覆写：{policy_key}"));
+    }
+
+    let deleted_override =
+        upsert_repo_command_policy(db, ws_key, repo_rel, repo_scope, policy_key, None)
+            .map_err(|e| format!("移除命令策略失败 · {e}"))?;
+    let _ = db.set_command_origin(ws_key, scope_key, policy_key, None);
+    let _ = db.set_command_meta(ws_key, scope_key, policy_key, None);
+
+    let still_exists = checkout_root.is_some_and(|root| {
+        let next_pol = load_ops_policy(db, ws_key);
+        let (next_cmds, _) = assemble_repo_commands(root, repo_rel, &next_pol);
+        next_cmds.iter().any(|c| c.key == policy_key)
+    });
+    if !still_exists {
+        let _ = db.update_repo_command_order(ws_key, repo_rel, |order| {
+            order.retain(|k| k != policy_key);
+        });
+    }
+
+    Ok(DeleteRepoCommandOutcome {
+        policy_key: policy_key.to_owned(),
+        deleted_override: deleted_override || has_meta_entry,
+        restored_auto: has_auto && still_exists,
+        removed_completely: !still_exists,
+    })
+}
+
+/// 统一更新仓库命令状态（禁用/启用/隐藏/显示/恢复默认/转为长期命令/快捷栏开关）。
+pub fn set_repo_command_state(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    repo_rel: &str,
+    repo_scope: bool,
+    policy_key: &str,
+    action: CommandStateAction,
+) -> Result<bool, String> {
+    let scope_key = if repo_scope { repo_rel } else { "" };
+    let mut metas = db.load_command_metas(ws_key).unwrap_or_default();
+    let mut meta = metas
+        .get(scope_key)
+        .and_then(|m| m.get(policy_key))
+        .cloned()
+        .unwrap_or_default();
+    let pol = load_ops_policy(db, ws_key);
+    let entry = if repo_scope {
+        pol.repositories.get(repo_rel).and_then(|l| l.get(policy_key))
+    } else {
+        pol.workspace.get(policy_key)
+    };
+    let has_custom_args = matches!(entry, Some(Override::Set(v)) if !v.is_empty());
+
+    match action {
+        CommandStateAction::Disable => {
+            if has_custom_args {
+                meta.disabled = true;
+                db.set_command_meta(ws_key, scope_key, policy_key, Some(meta))
+                    .map_err(|e| format!("更新命令禁用状态失败 · {e}"))?;
+            } else {
+                upsert_repo_command_policy(
+                    db,
+                    ws_key,
+                    repo_rel,
+                    repo_scope,
+                    policy_key,
+                    Some(Override::Disable),
+                )
+                .map_err(|e| format!("更新策略草稿失败 · {e}"))?;
+            }
+            Ok(true)
+        }
+        CommandStateAction::Enable => {
+            let mut changed = false;
+            if matches!(entry, Some(Override::Disable)) {
+                upsert_repo_command_policy(db, ws_key, repo_rel, repo_scope, policy_key, None)
+                    .map_err(|e| format!("恢复命令启用状态失败 · {e}"))?;
+                changed = true;
+            }
+            if meta.disabled || meta.hidden {
+                meta.disabled = false;
+                meta.hidden = false;
+                db.set_command_meta(
+                    ws_key,
+                    scope_key,
+                    policy_key,
+                    (!meta.is_empty()).then_some(meta),
+                )
+                .map_err(|e| format!("更新命令元数据失败 · {e}"))?;
+                changed = true;
+            }
+            Ok(changed)
+        }
+        CommandStateAction::Hide => {
+            meta.hidden = true;
+            meta.show_in_shortcuts = Some(false);
+            db.set_command_meta(ws_key, scope_key, policy_key, Some(meta))
+                .map_err(|e| format!("隐藏命令失败 · {e}"))?;
+            Ok(true)
+        }
+        CommandStateAction::Show => {
+            let changed = meta.hidden || meta.show_in_shortcuts == Some(false);
+            meta.hidden = false;
+            if meta.show_in_shortcuts == Some(false) && !meta.temporary {
+                meta.show_in_shortcuts = None;
+            }
+            db.set_command_meta(
+                ws_key,
+                scope_key,
+                policy_key,
+                (!meta.is_empty()).then_some(meta),
+            )
+            .map_err(|e| format!("恢复显示命令失败 · {e}"))?;
+            Ok(changed)
+        }
+        CommandStateAction::Reset => {
+            let existed =
+                upsert_repo_command_policy(db, ws_key, repo_rel, repo_scope, policy_key, None)
+                    .map_err(|e| format!("重置策略草稿失败 · {e}"))?;
+            let _ = db.set_command_origin(ws_key, scope_key, policy_key, None);
+            let had_meta = !meta.is_empty();
+            let _ = db.set_command_meta(ws_key, scope_key, policy_key, None);
+            Ok(existed || had_meta)
+        }
+        CommandStateAction::Promote => {
+            let changed =
+                meta.temporary || meta.requirement_id.is_some() || meta.worktree_path.is_some();
+            meta.temporary = false;
+            meta.requirement_id = None;
+            meta.worktree_path = None;
+            if meta.show_in_shortcuts == Some(false) && !meta.hidden {
+                meta.show_in_shortcuts = None;
+            }
+            db.set_command_meta(
+                ws_key,
+                scope_key,
+                policy_key,
+                (!meta.is_empty()).then_some(meta),
+            )
+            .map_err(|e| format!("转为长期命令失败 · {e}"))?;
+            Ok(changed)
+        }
+        CommandStateAction::SetShortcut(show) => {
+            meta.show_in_shortcuts = Some(show);
+            db.set_command_meta(ws_key, scope_key, policy_key, Some(meta))
+                .map_err(|e| format!("更新快捷栏设置失败 · {e}"))?;
+            Ok(true)
+        }
+    }
+}
+
+/// 查询绑定到指定需求 ID 或工作树路径的临时命令列表（用于结案/删树时提示清理）。
+pub fn find_temporary_commands(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    req_id: Option<&str>,
+    worktree_path: Option<&str>,
+) -> Vec<(String, String, RepoCommandMeta)> {
+    let Ok(metas) = db.load_command_metas(ws_key) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (scope_key, map) in metas {
+        for (policy_key, meta) in map {
+            if !meta.temporary {
+                continue;
+            }
+            let match_req = req_id.is_some_and(|r| meta.requirement_id.as_deref() == Some(r));
+            let match_wt = worktree_path.is_some_and(|w| {
+                meta.worktree_path.as_deref() == Some(w)
+                    || meta
+                        .worktree_path
+                        .as_deref()
+                        .is_some_and(|mw| w.ends_with(mw) || mw.ends_with(w))
+            });
+            if match_req || match_wt {
+                out.push((scope_key.clone(), policy_key, meta));
+            }
+        }
+    }
+    out
 }
 
 /// 线程安全的有界实时日志缓冲区，供后台子进程流式写入与界面定时拉取。

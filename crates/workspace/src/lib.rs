@@ -67,7 +67,7 @@ use gitspace_domain::{
 pub use gitspace_git::CancelToken;
 pub use gitspace_git::actions::{
     OperationAction, OperationCapabilities, commit_msg_editor, operation_capabilities,
-    resolve_git_dir, sequence_editor,
+    operation_capabilities_for_kind, resolve_git_dir, sequence_editor,
 };
 pub use gitspace_git::cicd::{
     BranchCompareReport, CommitBrief, CommitCompareItem, CommitDeployStatus, restore_tracked_paths,

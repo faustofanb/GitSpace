@@ -993,7 +993,15 @@ pub fn execute_with_all_options(
         ResetSoft => vec!["reset", "--soft", selected()?],
         ResetMixed => vec!["reset", "--mixed", selected()?],
         ResetHard => vec!["reset", "--hard", selected()?],
-        Pick => vec!["cherry-pick", "--no-edit", selected()?],
+        Pick => {
+            if order.is_empty() {
+                vec!["cherry-pick", "--no-edit", selected()?]
+            } else {
+                let mut cp_args = vec!["cherry-pick", "--no-edit"];
+                cp_args.extend(order.iter().map(Oid::as_str));
+                cp_args
+            }
+        }
         DropCommit => {
             let target_str = selected()?;
             let commit = h
@@ -1158,16 +1166,18 @@ pub fn execute_with_all_options(
     perform(cmd.args(args))
 }
 
-/// 进行中 Git 操作（变基/合并/优选/反做/序列/二分）的受控恢复动作。
+/// 进行中 Git 操作（变基/合并/拣选/还原/序列/二分）的受控恢复动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationAction {
     /// 继续完成当前进行中的操作（要求已无未解决冲突）。
     Continue,
-    /// 跳过当前阻塞或空变更提交（适用于变基、优选、反做、应用补丁与序列操作）。
+    /// 在拣选/还原结果为空时显式保留空提交并继续（若队列仍有后续提交则一并推进）。
+    ContinueAllowEmpty,
+    /// 跳过当前阻塞或空变更提交（适用于变基、拣选、还原、应用补丁与序列操作）。
     Skip,
     /// 中止当前操作并还原到操作前现场（二分定位为退出二分）。
     Abort,
-    /// 仅清理残留的操作状态标记，保留当前提交与工作区改动（`--quit`）。
+    /// 退出操作状态标记并保留当前工作区与暂存区内容（`--quit`）。
     Quit,
 }
 
@@ -1176,37 +1186,60 @@ pub enum OperationAction {
 pub struct OperationCapabilities {
     /// 是否支持继续（`--continue`）。
     pub can_continue: bool,
+    /// 在结果为空时是否支持保留空提交继续（`git commit --allow-empty`）。
+    pub can_allow_empty: bool,
     /// 是否支持跳过当前提交（`--skip`）。
     pub can_skip: bool,
     /// 是否支持中止/退出（`--abort` / `bisect reset`）。
     pub can_abort: bool,
-    /// 是否支持仅清理状态标记（`--quit`）。
+    /// 是否支持仅清理状态标记并保留修改（`--quit`）。
     pub can_quit: bool,
 }
 
-/// 返回指定进行中 Git 操作类型（来自 `Status::operation`）支持的恢复动作集合。
-pub fn operation_capabilities(op: &str) -> OperationCapabilities {
-    match op {
-        "变基" | "变基或应用补丁" | "优选" | "反做" | "序列操作" => OperationCapabilities {
+/// 按稳定操作枚举返回支持的恢复动作集合。
+pub fn operation_capabilities_for_kind(
+    kind: gitspace_domain::history::GitOperationKind,
+) -> OperationCapabilities {
+    use gitspace_domain::history::GitOperationKind::*;
+    match kind {
+        CherryPick | Revert | Sequencer => OperationCapabilities {
             can_continue: true,
+            can_allow_empty: true,
             can_skip: true,
             can_abort: true,
             can_quit: true,
         },
-        "合并" => OperationCapabilities {
+        Rebase | RebaseApply => OperationCapabilities {
             can_continue: true,
+            can_allow_empty: false,
+            can_skip: true,
+            can_abort: true,
+            can_quit: true,
+        },
+        Merge => OperationCapabilities {
+            can_continue: true,
+            can_allow_empty: false,
             can_skip: false,
             can_abort: true,
             can_quit: true,
         },
-        "二分定位" => OperationCapabilities {
+        Bisect => OperationCapabilities {
             can_continue: false,
+            can_allow_empty: false,
             can_skip: false,
             can_abort: true,
             can_quit: false,
         },
-        _ => OperationCapabilities {
+    }
+}
+
+/// 返回指定进行中 Git 操作类型（兼容新旧中文标签及机器键名）支持的恢复动作集合。
+pub fn operation_capabilities(op: &str) -> OperationCapabilities {
+    match gitspace_domain::history::GitOperationKind::from_legacy_label(op) {
+        Some(kind) => operation_capabilities_for_kind(kind),
+        None => OperationCapabilities {
             can_continue: false,
+            can_allow_empty: false,
             can_skip: false,
             can_abort: false,
             can_quit: false,
@@ -1214,22 +1247,44 @@ pub fn operation_capabilities(op: &str) -> OperationCapabilities {
     }
 }
 
-/// 受控执行进行中 Git 操作的继续、跳过、中止或仅清理状态标记。
+/// 根据 `sequencer/todo` 判定当前序列操作属于 `revert` 还是 `cherry-pick`。
+fn sequencer_subcommand(git_dir: &Path) -> &'static str {
+    let todo_path = git_dir.join("sequencer/todo");
+    let is_revert = std::fs::read_to_string(&todo_path)
+        .ok()
+        .and_then(|txt| {
+            txt.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| l == "revert" || l.starts_with("revert "))
+        })
+        .unwrap_or(false);
+    if is_revert { "revert" } else { "cherry-pick" }
+}
+
+/// 受控执行进行中 Git 操作的继续、保留空提交继续、跳过、放弃或保留修改并退出。
 pub fn control_operation(
     root: &Path,
     git_dir: &Path,
     action: OperationAction,
     extra_path: Option<&str>,
 ) -> io::Result<String> {
-    let Some(op) = super::history::active_operation(git_dir)? else {
+    if let Some(lock) = super::history::detect_lock_info(root, git_dir)? {
+        return Err(action_err(format!(
+            "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再处理（GitSpace 不会自动删除锁文件）",
+            lock.file_name
+        )));
+    }
+    let Some(kind) = super::history::active_operation_kind(git_dir)? else {
         return Ok("当前仓库已无进行中的 Git 操作".into());
     };
-    if op == "索引被锁定" {
-        return Err(action_err(
-            "仓库存在 index.lock 锁文件，请确认没有其他 Git 进程在运行后再处理",
-        ));
-    }
-    if action == OperationAction::Continue {
+    let op = kind.label();
+    let caps = operation_capabilities_for_kind(kind);
+
+    if matches!(
+        action,
+        OperationAction::Continue | OperationAction::ContinueAllowEmpty
+    ) {
         let status = super::history::read_status(root, git_dir)?;
         if status
             .changes
@@ -1238,60 +1293,90 @@ pub fn control_operation(
         {
             return Err(action_err("尚有未解决的代码冲突，请先逐个解决后再继续"));
         }
+        if action == OperationAction::ContinueAllowEmpty {
+            if !caps.can_allow_empty {
+                return Err(action_err(format!("{op}操作不支持「保留空提交」")));
+            }
+            if status
+                .operation_detail
+                .as_ref()
+                .is_some_and(|d| d.has_staged_changes)
+                || status
+                    .changes
+                    .iter()
+                    .any(|c| c.side == gitspace_domain::history::Side::Index)
+            {
+                return Err(action_err(
+                    "暂存区已有变更，请直接使用「继续」而非「保留空提交」",
+                ));
+            }
+            let mut commit_cmd = checked_command_with_path(root, true, true, extra_path)?;
+            commit_cmd
+                .env("GIT_EDITOR", "true")
+                .args(["-c", "core.editor=true", "commit", "--allow-empty", "--no-edit"]);
+            perform(&mut commit_cmd)?;
+            if let Some(next_kind) = super::history::active_operation_kind(git_dir)? {
+                let subcmd = match next_kind {
+                    gitspace_domain::history::GitOperationKind::Revert => "revert",
+                    gitspace_domain::history::GitOperationKind::Sequencer => {
+                        sequencer_subcommand(git_dir)
+                    }
+                    _ => "cherry-pick",
+                };
+                let mut cont_cmd = checked_command_with_path(root, true, true, extra_path)?;
+                cont_cmd
+                    .env("GIT_EDITOR", "true")
+                    .args(["-c", "core.editor=true", subcmd, "--continue"]);
+                perform(&mut cont_cmd)?;
+            }
+            let remaining = super::history::active_operation_kind(git_dir)?;
+            return Ok(match remaining {
+                None => format!("已保留空提交并完成{op}"),
+                Some(next) => format!(
+                    "已保留空提交并继续{op}，当前仍处于{}中，请继续处理下一笔提交",
+                    next.label()
+                ),
+            });
+        }
     }
 
     let flag = match action {
         OperationAction::Continue => "--continue",
+        OperationAction::ContinueAllowEmpty => "--continue",
         OperationAction::Skip => "--skip",
         OperationAction::Abort => "--abort",
         OperationAction::Quit => "--quit",
     };
 
-    let args: Vec<&str> = if git_dir.join("rebase-merge").try_exists()? {
-        vec!["rebase", flag]
-    } else if git_dir.join("rebase-apply").try_exists()? {
-        let is_am = git_dir.join("rebase-apply/applying").try_exists()?;
-        if is_am {
-            vec!["am", flag]
-        } else {
-            vec!["rebase", flag]
+    let args: Vec<&str> = match kind {
+        gitspace_domain::history::GitOperationKind::Rebase => vec!["rebase", flag],
+        gitspace_domain::history::GitOperationKind::RebaseApply => {
+            let is_am = git_dir.join("rebase-apply/applying").try_exists()?;
+            if is_am {
+                vec!["am", flag]
+            } else {
+                vec!["rebase", flag]
+            }
         }
-    } else if git_dir.join("MERGE_HEAD").try_exists()? {
-        if action == OperationAction::Skip {
-            return Err(action_err(
-                "合并操作不支持「跳过」，请选择继续、中止或清理状态",
-            ));
+        gitspace_domain::history::GitOperationKind::Merge => {
+            if action == OperationAction::Skip {
+                return Err(action_err(
+                    "合并操作不支持「跳过」，请选择继续、放弃或保留修改并退出",
+                ));
+            }
+            vec!["merge", flag]
         }
-        vec!["merge", flag]
-    } else if git_dir.join("CHERRY_PICK_HEAD").try_exists()? {
-        vec!["cherry-pick", flag]
-    } else if git_dir.join("REVERT_HEAD").try_exists()? {
-        vec!["revert", flag]
-    } else if git_dir.join("sequencer/todo").try_exists()?
-        || git_dir.join("sequencer/head").try_exists()?
-    {
-        let todo_path = git_dir.join("sequencer/todo");
-        let is_revert = std::fs::read_to_string(&todo_path)
-            .ok()
-            .and_then(|txt| {
-                txt.lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|l| l == "revert" || l.starts_with("revert "))
-            })
-            .unwrap_or(false);
-        if is_revert {
-            vec!["revert", flag]
-        } else {
-            vec!["cherry-pick", flag]
+        gitspace_domain::history::GitOperationKind::CherryPick => vec!["cherry-pick", flag],
+        gitspace_domain::history::GitOperationKind::Revert => vec!["revert", flag],
+        gitspace_domain::history::GitOperationKind::Sequencer => {
+            vec![sequencer_subcommand(git_dir), flag]
         }
-    } else if git_dir.join("BISECT_START").try_exists()? {
-        if action != OperationAction::Abort {
-            return Err(action_err("二分定位仅支持「退出二分」"));
+        gitspace_domain::history::GitOperationKind::Bisect => {
+            if action != OperationAction::Abort {
+                return Err(action_err("二分定位仅支持「退出二分」"));
+            }
+            vec!["bisect", "reset"]
         }
-        vec!["bisect", "reset"]
-    } else {
-        return Err(action_err(format!("未识别的进行中 Git 操作：{op}")));
     };
 
     let is_forward = matches!(action, OperationAction::Continue | OperationAction::Skip);
@@ -1302,31 +1387,53 @@ pub fn control_operation(
     } else {
         checked_command_with_path(root, false, false, None)?
     };
-    perform(cmd.args(args))?;
+    if let Err(err) = perform(cmd.args(args)) {
+        if action == OperationAction::Continue {
+            let raw = err.to_string();
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("previous cherry-pick is now empty")
+                || lower.contains("nothing to commit")
+                || lower.contains("empty") && caps.can_allow_empty
+            {
+                return Err(action_err(format!(
+                    "当前{op}提交没有新增变更（结果为空），可选择「跳过当前提交」或「保留空提交」。原始信息：{raw}"
+                )));
+            }
+        }
+        return Err(err);
+    }
 
-    let remaining = super::history::active_operation(git_dir)?;
+    let remaining = super::history::active_operation_kind(git_dir)?;
     let msg = match (action, remaining) {
-        (OperationAction::Continue, None) => format!("已完成{op}"),
-        (OperationAction::Continue, Some(next)) => {
-            format!("已继续{op}，当前仍处于{next}中，请继续处理下一笔提交")
+        (OperationAction::Continue | OperationAction::ContinueAllowEmpty, None) => {
+            format!("已完成{op}")
+        }
+        (OperationAction::Continue | OperationAction::ContinueAllowEmpty, Some(next)) => {
+            format!(
+                "已继续{op}，当前仍处于{}中，请继续处理下一笔提交",
+                next.label()
+            )
         }
         (OperationAction::Skip, None) => format!("已跳过当前{op}提交，操作已结束"),
         (OperationAction::Skip, Some(next)) => {
-            format!("已跳过当前{op}提交，当前仍处于{next}中，请继续处理下一笔提交")
+            format!(
+                "已跳过当前{op}提交，当前仍处于{}中，请继续处理下一笔提交",
+                next.label()
+            )
         }
         (OperationAction::Abort, None) => {
-            if op == "二分定位" {
+            if kind == gitspace_domain::history::GitOperationKind::Bisect {
                 "已退出二分定位".to_owned()
             } else {
-                format!("已中止{op}并恢复仓库状态")
+                format!("已放弃{op}并恢复操作前状态")
             }
         }
         (OperationAction::Abort, Some(next)) => {
-            format!("已执行中止，当前仍处于{next}中")
+            format!("已执行放弃，当前仍处于{}中", next.label())
         }
-        (OperationAction::Quit, None) => format!("已清理{op}残留状态标记"),
+        (OperationAction::Quit, None) => format!("已保留当前修改并退出{op}"),
         (OperationAction::Quit, Some(next)) => {
-            format!("已执行清理，当前仍处于{next}中")
+            format!("已执行退出，当前仍处于{}中", next.label())
         }
     };
     Ok(msg)
@@ -1518,12 +1625,16 @@ pub fn quick_index(
     change: Option<&gitspace_domain::history::Change>,
 ) -> io::Result<gitspace_domain::history::Status> {
     use GitAction::*;
-    if let Some(op) = super::history::active_operation(git_dir)?
-        && matches!(op.as_str(), "索引被锁定" | "二分定位")
-    {
+    if let Some(lock) = super::history::detect_lock_info(root, git_dir)? {
         return Err(io::Error::other(format!(
-            "仓库正处于 {op} 中，请先处理当前操作"
+            "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再操作",
+            lock.file_name
         )));
+    }
+    if super::history::active_operation_kind(git_dir)?
+        == Some(gitspace_domain::history::GitOperationKind::Bisect)
+    {
+        return Err(io::Error::other("仓库正处于二分定位中，请先处理当前操作"));
     }
     let conflict_err = "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决";
     match action {
@@ -1614,12 +1725,16 @@ pub fn quick_index_paths(
     if paths.is_empty() {
         return super::history::read_status_after_filter_check(root, git_dir, None);
     }
-    if let Some(op) = super::history::active_operation(git_dir)?
-        && matches!(op.as_str(), "索引被锁定" | "二分定位")
-    {
+    if let Some(lock) = super::history::detect_lock_info(root, git_dir)? {
         return Err(io::Error::other(format!(
-            "仓库正处于 {op} 中，请先处理当前操作"
+            "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再操作",
+            lock.file_name
         )));
+    }
+    if super::history::active_operation_kind(git_dir)?
+        == Some(gitspace_domain::history::GitOperationKind::Bisect)
+    {
+        return Err(io::Error::other("仓库正处于二分定位中，请先处理当前操作"));
     }
     if matches!(action, Stage | Unstage | DiscardFile) {
         let st = super::history::read_status(root, git_dir)?;
@@ -1668,9 +1783,16 @@ pub fn delete_untracked_paths(
     git_dir: &Path,
     paths: &[PathBuf],
 ) -> io::Result<gitspace_domain::history::Status> {
-    if let Some(op) = super::history::active_operation(git_dir)? {
+    if let Some(lock) = super::history::detect_lock_info(root, git_dir)? {
         return Err(io::Error::other(format!(
-            "仓库正处于 {op} 中，请先处理当前操作"
+            "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再处理",
+            lock.file_name
+        )));
+    }
+    if let Some(kind) = super::history::active_operation_kind(git_dir)? {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {} 中，请先处理当前操作",
+            kind.label()
         )));
     }
     if paths.is_empty() {
@@ -1729,9 +1851,16 @@ pub fn append_gitignore(
     rel_path: &Path,
 ) -> io::Result<gitspace_domain::history::Status> {
     use std::path::Component;
-    if let Some(op) = super::history::active_operation(git_dir)? {
+    if let Some(lock) = super::history::detect_lock_info(root, git_dir)? {
         return Err(io::Error::other(format!(
-            "仓库正处于 {op} 中，请先处理当前操作"
+            "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再处理",
+            lock.file_name
+        )));
+    }
+    if let Some(kind) = super::history::active_operation_kind(git_dir)? {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {} 中，请先处理当前操作",
+            kind.label()
         )));
     }
     if !gitspace_domain::history::work_path(rel_path) || rel_path == Path::new(".gitignore") {
@@ -2819,7 +2948,7 @@ mod tests {
             start_empty_pick()?;
             assert_eq!(
                 super::super::history::active_operation(&git_dir)?.as_deref(),
-                Some("优选")
+                Some("拣选")
             );
             let cont_err = control_operation(&canon, &git_dir, OperationAction::Continue, None);
             assert!(cont_err.is_err());
@@ -2851,10 +2980,10 @@ mod tests {
             assert!(!cp.status.success());
             assert_eq!(
                 super::super::history::active_operation(&git_dir)?.as_deref(),
-                Some("优选")
+                Some("拣选")
             );
             assert!(control_operation(&canon, &git_dir, OperationAction::Continue, None).is_err());
-            // 优选冲突期间允许暂存普通文件、拒绝直接暂存冲突文件
+            // 拣选冲突期间允许暂存普通文件、拒绝直接暂存冲突文件
             std::fs::write(canon.join("other.txt"), "o2\n")?;
             let _ = quick_index(
                 &canon,

@@ -694,8 +694,43 @@ impl WorkspaceMcpHandler<'_> {
             .map_err(|e| format!("读取仓库状态失败 · {e}"))?;
         let (_, git_dir) = gitspace_git::inspect_linked(&target_dir)
             .map_err(|e| format!("定位 Git 管理目录失败 · {e}"))?;
-        let status = gitspace_git::history::read_status(&target_dir, &git_dir)
+        let mut status = gitspace_git::history::read_status(&target_dir, &git_dir)
             .map_err(|e| format!("读取文件变更失败 · {e}"))?;
+        let scoped = self.db.scoped(entry.clone());
+        let catalog = scoped
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(scoped, catalog);
+        let co_opt = profile
+            .repositories
+            .iter()
+            .find(|r| r.relative_path.display().to_string() == repo_rel)
+            .and_then(|primary| {
+                let primary_dir = entry.root.path.join(&primary.relative_path);
+                if primary_dir.canonicalize().ok() == target_dir.canonicalize().ok() {
+                    Some(primary.clone())
+                } else {
+                    port.resolve_worktree(primary, &target_dir).ok()
+                }
+            });
+        if let Some(co) = co_opt.as_ref() {
+            port.annotate_operation_ownership(co, &mut status);
+        }
+        let conflict_count = status
+            .changes
+            .iter()
+            .filter(|c| c.side == Side::Conflict)
+            .count();
+        let staged_count = status
+            .changes
+            .iter()
+            .filter(|c| c.side == Side::Index)
+            .count();
+        let index_locked = status
+            .operation_detail
+            .as_ref()
+            .is_some_and(|d| d.lock.is_some());
+        let operation_phase = status.operation_phase();
         let branch = match &snap.head {
             Head::Branch(name) => Some(name.clone()),
             Head::Detached(_) => None,
@@ -730,6 +765,13 @@ impl WorkspaceMcpHandler<'_> {
             "ahead": ahead,
             "behind": behind,
             "operation": status.operation,
+            "operation_kind": status.operation_kind,
+            "operation_phase": operation_phase,
+            "operation_external": status.operation_external,
+            "index_locked": index_locked,
+            "operation_detail": status.operation_detail,
+            "conflict_count": conflict_count,
+            "staged_count": staged_count,
             "change_count": status.changes.len(),
             "changes": changes,
             "truncated": status.changes.len() > MAX_STATUS_CHANGES,
@@ -767,7 +809,10 @@ impl WorkspaceMcpHandler<'_> {
                 gitspace_git::inspect_linked(&target_dir),
             ) {
                 (Ok(snap), Ok((_, git_dir))) => {
-                    let status = gitspace_git::history::read_status(&target_dir, &git_dir).ok();
+                    let mut status = gitspace_git::history::read_status(&target_dir, &git_dir).ok();
+                    if let Some(st) = status.as_mut() {
+                        port.annotate_operation_ownership(co, st);
+                    }
                     let branch = match &snap.head {
                         Head::Branch(name) => Some(name.clone()),
                         Head::Detached(_) => None,
@@ -777,12 +822,23 @@ impl WorkspaceMcpHandler<'_> {
                         .and_then(|s| s.ahead_behind)
                         .unwrap_or((0, 0));
                     let dirty_count = status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
+                    let conflict_count = status
+                        .as_ref()
+                        .map(|s| s.changes.iter().filter(|c| c.side == Side::Conflict).count())
+                        .unwrap_or(0);
+                    let operation = status.as_ref().and_then(|s| s.operation.clone());
+                    let operation_kind = status.as_ref().and_then(|s| s.operation_kind);
+                    let operation_phase = status.as_ref().map(|s| s.operation_phase());
                     repos_out.push(json!({
                         "repo": rel,
                         "branch": branch,
                         "dirty_count": dirty_count,
+                        "conflict_count": conflict_count,
                         "ahead": ahead,
                         "behind": behind,
+                        "operation": operation,
+                        "operation_kind": operation_kind,
+                        "operation_phase": operation_phase,
                         "worktree_count": wt_count,
                     }));
                 }

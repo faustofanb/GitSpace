@@ -981,7 +981,7 @@ pub fn preview_observed_cleanup(
     let blocked_reason = if state.is_managed {
         Some("受管工作树请通过「交付与清理」执行受控收尾，确保写入收据与轮次记录".into())
     } else if state.has_operation {
-        Some("存在未完成的 Git 操作（如合并/变基/优选）".into())
+        Some("存在未完成的 Git 操作（如合并/变基/拣选）".into())
     } else if state.dirty_count > 0 {
         Some(format!("仍有 {} 处未提交改动", state.dirty_count))
     } else if state.untracked_count > 0 {

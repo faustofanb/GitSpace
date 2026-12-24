@@ -268,7 +268,7 @@ fn classify_event_path(
     }
 }
 
-/// 仅响应高信号 Git 状态文件（含关联工作树 `worktrees/<name>/*` 锚点），过滤临时锁与无关对象写入。
+/// 仅响应高信号 Git 状态文件（含进行中操作标记与关联工作树 `worktrees/<name>/*` 锚点），过滤临时锁与无关对象写入。
 fn is_high_signal_git_path(rel: &Path) -> bool {
     let s = rel.to_string_lossy();
     if s.ends_with(".lock") {
@@ -276,9 +276,25 @@ fn is_high_signal_git_path(rel: &Path) -> bool {
     }
     if matches!(
         s.as_ref(),
-        "HEAD" | "index" | "FETCH_HEAD" | "packed-refs" | "MERGE_HEAD" | "CHERRY_PICK_HEAD"
+        "HEAD"
+            | "index"
+            | "FETCH_HEAD"
+            | "packed-refs"
+            | "MERGE_HEAD"
+            | "CHERRY_PICK_HEAD"
+            | "REVERT_HEAD"
+            | "REBASE_HEAD"
+            | "BISECT_START"
+            | "MERGE_MSG"
+            | "AUTO_MERGE"
+            | "rebase-merge"
+            | "rebase-apply"
+            | "sequencer"
     ) || s.starts_with("refs/heads")
         || s.starts_with("refs/remotes")
+        || s.starts_with("rebase-merge/")
+        || s.starts_with("rebase-apply/")
+        || s.starts_with("sequencer/")
     {
         return true;
     }
@@ -287,8 +303,22 @@ fn is_high_signal_git_path(rel: &Path) -> bool {
     {
         return matches!(
             leaf,
-            "HEAD" | "index" | "FETCH_HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD"
-        );
+            "HEAD"
+                | "index"
+                | "FETCH_HEAD"
+                | "MERGE_HEAD"
+                | "CHERRY_PICK_HEAD"
+                | "REVERT_HEAD"
+                | "REBASE_HEAD"
+                | "BISECT_START"
+                | "MERGE_MSG"
+                | "AUTO_MERGE"
+                | "rebase-merge"
+                | "rebase-apply"
+                | "sequencer"
+        ) || leaf.starts_with("rebase-merge/")
+            || leaf.starts_with("rebase-apply/")
+            || leaf.starts_with("sequencer/");
     }
     false
 }

@@ -152,6 +152,145 @@ impl LineOrigin {
     }
 }
 
+/// 进行中 Git 操作的稳定机器标识（避免通过本地化展示文本推断业务语义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOperationKind {
+    /// 交互式或普通变基（`rebase-merge`）。
+    Rebase,
+    /// 应用补丁或老式变基（`rebase-apply`）。
+    RebaseApply,
+    /// 合并提交（`MERGE_HEAD`）。
+    Merge,
+    /// 拣选提交（`CHERRY_PICK_HEAD`）。
+    CherryPick,
+    /// 还原提交（`REVERT_HEAD`）。
+    Revert,
+    /// 多提交序列操作（`sequencer/todo` 或 `sequencer/head`）。
+    Sequencer,
+    /// 二分定位（`BISECT_START`）。
+    Bisect,
+}
+
+impl GitOperationKind {
+    /// 稳定的机器标识键，用于持久化、MCP 与状态判定。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::RebaseApply => "rebase_apply",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry_pick",
+            Self::Revert => "revert",
+            Self::Sequencer => "sequencer",
+            Self::Bisect => "bisect",
+        }
+    }
+
+    /// 面向界面的统一中文展示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rebase => "变基",
+            Self::RebaseApply => "变基或应用补丁",
+            Self::Merge => "合并",
+            Self::CherryPick => "拣选",
+            Self::Revert => "还原",
+            Self::Sequencer => "序列操作",
+            Self::Bisect => "二分定位",
+        }
+    }
+
+    /// 兼容新旧中文标签及机器键名（供历史归属记录迁移与旧调用方复用）。
+    pub fn from_legacy_label(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "优选" | "优选提交" | "拣选" | "拣选提交" | "cherry_pick" => {
+                Some(Self::CherryPick)
+            }
+            "反做" | "还原" | "还原提交" | "revert" => Some(Self::Revert),
+            "变基" | "交互式变基" | "删除提交" | "rebase" | "commit.drop" => {
+                Some(Self::Rebase)
+            }
+            "变基或应用补丁" | "rebase_apply" => Some(Self::RebaseApply),
+            "合并" | "merge" => Some(Self::Merge),
+            "序列操作" | "sequencer" => Some(Self::Sequencer),
+            "二分定位" | "bisect" => Some(Self::Bisect),
+            _ => None,
+        }
+    }
+}
+
+/// 锁文件活跃状态判定结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitLockStatus {
+    /// 锁文件较新或检测到相关 Git 进程正在运行。
+    ActiveProcess,
+    /// 未检测到活跃 Git 进程且锁文件存在时间较长，疑似残留。
+    SuspectedStale,
+}
+
+/// 仓库 Git 锁文件只读诊断信息（绝不自动删除锁文件）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GitLockInfo {
+    /// 锁文件名（如 `index.lock`）。
+    pub file_name: String,
+    /// 锁文件存在时长（秒）。
+    pub age_secs: u64,
+    /// 锁状态分类。
+    pub status: GitLockStatus,
+    /// 检测到的相关活跃 Git 进程摘要（最多 6 条，已脱敏裁剪）。
+    #[serde(default)]
+    pub active_processes: Vec<String>,
+}
+
+/// 工作区 Git 操作与锁状态机阶段（供桌面端与 MCP 共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOperationPhase {
+    /// 无进行中操作且无锁文件。
+    Idle,
+    /// 存在未解决冲突文件。
+    Conflicts,
+    /// 冲突已全部解决且存在可继续提交的变更（或二分定位待退出）。
+    ReadyToContinue,
+    /// 无冲突且无已暂存变更（典型于拣选/还原空结果提交）。
+    EmptyResult,
+    /// 检测到非 GitSpace 发起且尚未接管的未完成外部操作。
+    ExternalPending,
+    /// 检测到活跃进程持有的锁文件。
+    LockedActive,
+    /// 检测到疑似残留的锁文件。
+    LockedStale,
+}
+
+/// 进行中 Git 操作的只读结构化上下文。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GitOperationDetail {
+    /// 当前操作类型（仅存在锁文件时为 `None`）。
+    #[serde(default)]
+    pub kind: Option<GitOperationKind>,
+    /// 来源提交对象号（如 `CHERRY_PICK_HEAD` / `MERGE_HEAD` / `REVERT_HEAD`）。
+    #[serde(default)]
+    pub source_oid: Option<Oid>,
+    /// 来源提交主题或 `MERGE_MSG` 首行。
+    #[serde(default)]
+    pub source_subject: Option<String>,
+    /// 暂存区是否仍存在相对 HEAD 的已暂存变更。
+    #[serde(default)]
+    pub has_staged_changes: bool,
+    /// 队列中当前提交之后尚待处理的提交数。
+    #[serde(default)]
+    pub remaining_steps: usize,
+    /// 是否属于多提交连续操作（退出时会一并退出后续队列）。
+    #[serde(default)]
+    pub is_multi_step: bool,
+    /// 检测到的 Git 锁文件诊断（若存在）。
+    #[serde(default)]
+    pub lock: Option<GitLockInfo>,
+    /// 当前操作是否由用户确认后从外部接管。
+    #[serde(default)]
+    pub taken_over: bool,
+}
+
 /// 工作区状态和已配置的本地上游跟踪差距，无网络查询。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Status {
@@ -161,11 +300,59 @@ pub struct Status {
     pub upstream: Option<String>,
     /// 相对已知上游的领先、落后数量。
     pub ahead_behind: Option<(u64, u64)>,
-    /// 正在进行的合并、变基或其他流程。
+    /// 正在进行的合并、变基或其他流程（中文展示名，保留兼容旧消费方）。
     pub operation: Option<String>,
     /// 进行中操作是否归属不明或由外部进程发起（为 `true` 时仅提示占用，禁止自动接管或清理）。
     #[serde(default)]
     pub operation_external: bool,
+    /// 正在进行的 Git 操作稳定枚举标识。
+    #[serde(default)]
+    pub operation_kind: Option<GitOperationKind>,
+    /// 进行中操作或锁文件的结构化只读详情。
+    #[serde(default)]
+    pub operation_detail: Option<GitOperationDetail>,
+}
+
+impl Status {
+    /// 计算当前工作区 Git 操作与锁状态的统一阶段（供桌面端与 MCP 共用）。
+    pub fn operation_phase(&self) -> GitOperationPhase {
+        if let Some(lock) = self.operation_detail.as_ref().and_then(|d| d.lock.as_ref()) {
+            return match lock.status {
+                GitLockStatus::ActiveProcess => GitOperationPhase::LockedActive,
+                GitLockStatus::SuspectedStale => GitOperationPhase::LockedStale,
+            };
+        }
+        if self.operation.as_deref() == Some("索引被锁定") {
+            return GitOperationPhase::LockedActive;
+        }
+        let kind = self.operation_kind.or_else(|| {
+            self.operation
+                .as_deref()
+                .and_then(GitOperationKind::from_legacy_label)
+        });
+        if kind.is_none() && self.operation.is_none() {
+            return GitOperationPhase::Idle;
+        }
+        if self.operation_external {
+            return GitOperationPhase::ExternalPending;
+        }
+        if self.changes.iter().any(|c| c.side == Side::Conflict) {
+            return GitOperationPhase::Conflicts;
+        }
+        if kind == Some(GitOperationKind::Bisect) {
+            return GitOperationPhase::ReadyToContinue;
+        }
+        let has_index_change = self.changes.iter().any(|c| c.side == Side::Index);
+        let has_staged = self
+            .operation_detail
+            .as_ref()
+            .map_or(has_index_change, |d| d.has_staged_changes || has_index_change);
+        if !has_staged {
+            GitOperationPhase::EmptyResult
+        } else {
+            GitOperationPhase::ReadyToContinue
+        }
+    }
 }
 
 /// 引用与解引用后的提交分开，标签可能指向非提交对象。
@@ -611,7 +798,7 @@ pub enum GitAction {
     ResetHard,
     /// 反做提交。
     Revert,
-    /// 优选提交。
+    /// 拣选提交。
     Pick,
     /// 删除未推送的本地提交。
     DropCommit,
@@ -728,7 +915,7 @@ impl GitAction {
             Self::ResetMixed => "混合重置",
             Self::ResetHard => "硬重置",
             Self::Revert => "还原提交",
-            Self::Pick => "优选提交",
+            Self::Pick => "拣选提交",
             Self::DropCommit => "删除提交",
             Self::SaveStash => "储藏修改",
             Self::ApplyStash => "应用储藏",
@@ -868,9 +1055,18 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     if matches!(action, Fetch | Pull | Push) && !matches!(&history.head, Head::Branch(_)) {
         block("远端操作需要明确的本地分支")
     }
-    if let Some(op) = &status.operation {
+    if let Some(lock) = status
+        .operation_detail
+        .as_ref()
+        .and_then(|d| d.lock.as_ref())
+    {
         block(&format!(
-            "存在未完成的 Git 操作：{op}中，请先继续、跳过或中止该操作"
+            "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后刷新",
+            lock.file_name
+        ));
+    } else if let Some(op) = &status.operation {
+        block(&format!(
+            "存在未完成的 Git 操作：{op}中，请先继续、跳过或放弃该操作"
         ));
     } else if status.changes.iter().any(|c| c.side == Side::Conflict) {
         block("存在未合并的代码冲突，请先解决冲突");
@@ -893,7 +1089,7 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
         block(DIRTY_WORKTREE_REASON);
     }
     if action == Pick && status.changes.iter().any(|c| c.side == Side::Index) {
-        block("暂存区有未提交变更，优选提交前请先取消暂存、提交或储藏");
+        block("暂存区有未提交变更，拣选提交前请先取消暂存、提交或储藏");
     }
     if matches!(
         action,

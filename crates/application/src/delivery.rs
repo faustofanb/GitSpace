@@ -279,10 +279,10 @@ impl Event {
             Self::Target(..) => "增加交付目标",
             Self::Local(_) => "确认仅本地交付",
             Self::Verify(..) => "核实目标内容",
-            Self::Pick(..) => "优选这一笔",
+            Self::Pick(..) => "拣选这一笔",
             Self::Resolve(..) => "解决冲突文件",
-            Self::Continue(..) => "继续本次优选",
-            Self::Abort(..) => "中止本次优选",
+            Self::Continue(..) => "继续本次拣选",
+            Self::Abort(..) => "放弃本次拣选",
             Self::Finish(true, _) => "删树保分支",
             Self::Finish(false, _) => "确认保留工作树",
         }
@@ -448,7 +448,7 @@ impl Plan {
                 r.actual.head.as_str()
             ),
             Some(cmd) => format!(
-                "{cmd:?}\n将操作主目录，选边会覆盖当前冲突文件，中止会放弃本次解决结果。继续或优选可能运行钩子 {}",
+                "{cmd:?}\n将操作主目录，选边会覆盖当前冲突文件，放弃会放弃本次解决结果。继续或拣选可能运行钩子 {}",
                 r.actual.hooks[0].display()
             ),
             None => match &self.event {
@@ -588,7 +588,7 @@ impl Plan {
                         source: source.clone(),
                         applied: Some(tip.clone()),
                         checked: tip.clone(),
-                        reason: "本次优选已回读".into(),
+                        reason: "本次拣选已回读".into(),
                         at,
                     });
                 }

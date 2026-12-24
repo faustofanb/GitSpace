@@ -261,21 +261,31 @@ pub(crate) fn read_status_after_filter_check(
         false,
         cancel,
     )?)?;
-    state.operation = active_operation(git_dir)?;
+    state.operation_kind = active_operation_kind(git_dir)?;
+    state.operation_detail = inspect_operation_detail(root, git_dir, &state.changes)?;
+    state.operation = state
+        .operation_kind
+        .map(|k| k.label().to_owned())
+        .or_else(|| {
+            state
+                .operation_detail
+                .as_ref()
+                .and_then(|d| d.lock.as_ref())
+                .map(|_| "索引被锁定".to_owned())
+        });
     Ok(state)
 }
 
-/// 检查 Git 目录中是否存在未结束的进行中操作标记。
-pub fn active_operation(git_dir: &Path) -> io::Result<Option<String>> {
+/// 识别 Git 目录中未结束的操作类型（不包含瞬时锁文件 `index.lock`）。
+pub fn active_operation_kind(git_dir: &Path) -> io::Result<Option<GitOperationKind>> {
     for (file, kind) in [
-        ("rebase-merge", "变基"),
-        ("rebase-apply", "变基或应用补丁"),
-        ("MERGE_HEAD", "合并"),
-        ("CHERRY_PICK_HEAD", "优选"),
-        ("REVERT_HEAD", "反做"),
-        ("sequencer", "序列操作"),
-        ("BISECT_START", "二分定位"),
-        ("index.lock", "索引被锁定"),
+        ("rebase-merge", GitOperationKind::Rebase),
+        ("rebase-apply", GitOperationKind::RebaseApply),
+        ("MERGE_HEAD", GitOperationKind::Merge),
+        ("CHERRY_PICK_HEAD", GitOperationKind::CherryPick),
+        ("REVERT_HEAD", GitOperationKind::Revert),
+        ("sequencer", GitOperationKind::Sequencer),
+        ("BISECT_START", GitOperationKind::Bisect),
     ] {
         if git_dir.join(file).try_exists()? {
             if file == "sequencer" {
@@ -285,10 +295,279 @@ pub fn active_operation(git_dir: &Path) -> io::Result<Option<String>> {
                     continue;
                 }
             }
-            return Ok(Some(kind.into()));
+            return Ok(Some(kind));
         }
     }
     Ok(None)
+}
+
+/// 检查 Git 目录中是否存在未结束的进行中操作标记或索引锁（保留 `publish_index` 锁判定契约）。
+pub fn active_operation(git_dir: &Path) -> io::Result<Option<String>> {
+    if let Some(kind) = active_operation_kind(git_dir)? {
+        return Ok(Some(kind.label().to_owned()));
+    }
+    if git_dir.join("index.lock").try_exists()? {
+        return Ok(Some("索引被锁定".to_owned()));
+    }
+    Ok(None)
+}
+
+/// 只读检查常见 Git 锁文件是否存在，并结合修改时间与本机 `git` 进程判定活跃或疑似残留（绝不删除锁）。
+pub fn detect_lock_info(root: &Path, git_dir: &Path) -> io::Result<Option<GitLockInfo>> {
+    let mut found: Option<(String, u64)> = None;
+    for name in ["index.lock", "HEAD.lock", "shallow.lock", "packed-refs.lock"] {
+        let p = git_dir.join(name);
+        if p.try_exists()? {
+            let age_secs = p
+                .symlink_metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map_or(0, |d| d.as_secs());
+            found = Some((name.to_owned(), age_secs));
+            break;
+        }
+    }
+    let Some((file_name, age_secs)) = found else {
+        return Ok(None);
+    };
+    let active_processes = find_active_git_processes(root, git_dir);
+    let root_hint = root.to_string_lossy();
+    let git_hint = git_dir.to_string_lossy();
+    let matched_repo = active_processes.iter().any(|line| {
+        (!root_hint.is_empty() && line.contains(root_hint.as_ref()))
+            || (!git_hint.is_empty() && line.contains(git_hint.as_ref()))
+    });
+    let status = if age_secs < 10 || matched_repo || (!active_processes.is_empty() && age_secs < 60)
+    {
+        GitLockStatus::ActiveProcess
+    } else {
+        GitLockStatus::SuspectedStale
+    };
+    Ok(Some(GitLockInfo {
+        file_name,
+        age_secs,
+        status,
+        active_processes,
+    }))
+}
+
+/// 尽力采集当前运行中的 `git` 进程摘要（仅用于锁占用诊断，失败时返回空列表）。
+fn find_active_git_processes(root: &Path, git_dir: &Path) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-eo", "pid=,comm=,args="])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let self_pid = std::process::id().to_string();
+        let root_s = root.to_string_lossy();
+        let git_s = git_dir.to_string_lossy();
+        let mut items = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            let mut parts = trimmed.split_whitespace();
+            let (Some(pid), Some(comm)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let base = comm.rsplit('/').next().unwrap_or(comm);
+            if !base.eq_ignore_ascii_case("git") {
+                continue;
+            }
+            let args_preview: String = parts.take(6).collect::<Vec<_>>().join(" ");
+            let is_related = (!root_s.is_empty() && trimmed.contains(root_s.as_ref()))
+                || (!git_s.is_empty() && trimmed.contains(git_s.as_ref()));
+            let summary = format!(
+                "PID {pid} · git {}{}",
+                if args_preview.is_empty() {
+                    "(运行中)"
+                } else {
+                    args_preview.as_str()
+                },
+                if is_related { " [当前仓库]" } else { "" }
+            );
+            let clipped: String = summary.chars().take(120).collect();
+            if is_related {
+                items.insert(0, clipped);
+            } else if items.len() < 6 {
+                items.push(clipped);
+            }
+            if items.len() >= 6 {
+                break;
+            }
+        }
+        items
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, git_dir);
+        Vec::new()
+    }
+}
+
+/// 读取操作标记文件内的首个有效对象号。
+fn read_oid_file(path: &Path) -> Option<Oid> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Oid::parse(line)
+}
+
+/// 读取 `MERGE_MSG` 首行有效提交说明。
+fn read_merge_msg_subject(git_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(git_dir.join("MERGE_MSG")).ok()?;
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    Some(line.chars().take(120).collect())
+}
+
+/// 查询指定提交的对象主题（失败时回退到 `MERGE_MSG`）。
+fn read_source_subject(root: &Path, git_dir: &Path, oid: Option<&Oid>) -> Option<String> {
+    if let Some(id) = oid
+        && let Ok(out) = query(root, &["log", "-1", "--format=%s", id.as_str()])
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !s.is_empty() {
+            return Some(s.chars().take(120).collect());
+        }
+    }
+    read_merge_msg_subject(git_dir)
+}
+
+/// 统计 `sequencer/todo` 中的有效待处理提交条目数量。
+fn count_sequencer_todo_lines(git_dir: &Path) -> usize {
+    std::fs::read_to_string(git_dir.join("sequencer/todo"))
+        .ok()
+        .map(|txt| {
+            txt.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 解析 `rebase-merge` / `rebase-apply` 的正整数步骤文件。
+fn read_usize_file(path: &Path) -> Option<usize> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// 采集进行中 Git 操作与锁文件的只读结构化详情（无操作且无锁时返回 `Ok(None)`）。
+pub fn inspect_operation_detail(
+    root: &Path,
+    git_dir: &Path,
+    changes: &[Change],
+) -> io::Result<Option<GitOperationDetail>> {
+    let kind = active_operation_kind(git_dir)?;
+    let lock = detect_lock_info(root, git_dir)?;
+    if kind.is_none() && lock.is_none() {
+        return Ok(None);
+    }
+    let mut source_oid: Option<Oid> = None;
+    let mut source_subject: Option<String> = None;
+    let mut remaining_steps = 0usize;
+    let mut is_multi_step = false;
+
+    if let Some(k) = kind {
+        match k {
+            GitOperationKind::CherryPick => {
+                source_oid = read_oid_file(&git_dir.join("CHERRY_PICK_HEAD"));
+                source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
+                let todo = count_sequencer_todo_lines(git_dir);
+                if todo > 0 {
+                    remaining_steps = todo;
+                    is_multi_step = true;
+                }
+            }
+            GitOperationKind::Merge => {
+                source_oid = read_oid_file(&git_dir.join("MERGE_HEAD"));
+                source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
+            }
+            GitOperationKind::Revert => {
+                source_oid = read_oid_file(&git_dir.join("REVERT_HEAD"));
+                source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
+                let todo = count_sequencer_todo_lines(git_dir);
+                if todo > 0 {
+                    remaining_steps = todo;
+                    is_multi_step = true;
+                }
+            }
+            GitOperationKind::Rebase => {
+                source_oid = read_oid_file(&git_dir.join("rebase-merge/stopped-sha"))
+                    .or_else(|| read_oid_file(&git_dir.join("REBASE_HEAD")));
+                source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
+                let msgnum = read_usize_file(&git_dir.join("rebase-merge/msgnum")).unwrap_or(0);
+                let end = read_usize_file(&git_dir.join("rebase-merge/end")).unwrap_or(0);
+                if end > 0 {
+                    remaining_steps = end.saturating_sub(msgnum);
+                    is_multi_step = end > 1;
+                }
+            }
+            GitOperationKind::RebaseApply => {
+                source_oid = read_oid_file(&git_dir.join("REBASE_HEAD"));
+                source_subject = read_source_subject(root, git_dir, source_oid.as_ref());
+                let next = read_usize_file(&git_dir.join("rebase-apply/next")).unwrap_or(0);
+                let last = read_usize_file(&git_dir.join("rebase-apply/last")).unwrap_or(0);
+                if last > 0 {
+                    remaining_steps = last.saturating_sub(next);
+                    is_multi_step = last > 1;
+                }
+            }
+            GitOperationKind::Sequencer => {
+                source_oid = read_oid_file(&git_dir.join("sequencer/head"));
+                source_subject = read_merge_msg_subject(git_dir);
+                let todo = count_sequencer_todo_lines(git_dir);
+                remaining_steps = todo.saturating_sub(1);
+                is_multi_step = todo > 1;
+            }
+            GitOperationKind::Bisect => {}
+        }
+    }
+
+    let mut has_staged_changes = changes.iter().any(|c| c.side == Side::Index);
+    let has_conflicts = changes.iter().any(|c| c.side == Side::Conflict);
+    if !has_staged_changes
+        && !has_conflicts
+        && lock.is_none()
+        && matches!(
+            kind,
+            Some(
+                GitOperationKind::CherryPick
+                    | GitOperationKind::Revert
+                    | GitOperationKind::Merge
+                    | GitOperationKind::Rebase
+                    | GitOperationKind::RebaseApply
+                    | GitOperationKind::Sequencer
+            )
+        )
+        && let Ok(out) = query(root, &["diff", "--cached", "--quiet"])
+    {
+        if out.status.code() == Some(1) {
+            has_staged_changes = true;
+        }
+    }
+
+    Ok(Some(GitOperationDetail {
+        kind,
+        source_oid,
+        source_subject,
+        has_staged_changes,
+        remaining_steps,
+        is_multi_step,
+        lock,
+        taken_over: false,
+    }))
 }
 
 /// 解析 `%(upstream:track,nobracket)` 输出为 `(ahead_behind, upstream_gone)`。

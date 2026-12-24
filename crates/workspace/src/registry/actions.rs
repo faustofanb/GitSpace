@@ -26,10 +26,18 @@ use std::{
 };
 use uuid::Uuid;
 
-/// 单个检出由 GitSpace 发起的进行中操作归属登记（存放在应用数据目录，绝不写入仓库或 `.git`）。
+/// 单个检出由 GitSpace 发起或用户确认接管的进行中操作归属登记（存放在应用数据目录，绝不写入仓库或 `.git`）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OpProvenanceEntry {
     operation: String,
+    #[serde(default)]
+    kind: Option<gitspace_domain::history::GitOperationKind>,
+    #[serde(default)]
+    head_oid: Option<String>,
+    #[serde(default)]
+    source_oid: Option<String>,
+    #[serde(default)]
+    taken_over: bool,
     started_at: u64,
 }
 
@@ -48,26 +56,50 @@ pub(in crate::registry) fn canonical_git_dir(git_dir: &Path) -> PathBuf {
         .unwrap_or_else(|_| git_dir.to_path_buf())
 }
 
-/// 判断 GitSpace 登记的操作动作与当前 `.git` 中观测到的进行中状态是否兼容。
-fn compatible_provenance(recorded: &str, active_op: &str) -> bool {
+/// 判断已登记的操作类型与实际观测到的 Git 进行中操作类型是否兼容。
+fn compatible_kind(
+    recorded: gitspace_domain::history::GitOperationKind,
+    active: gitspace_domain::history::GitOperationKind,
+) -> bool {
+    use gitspace_domain::history::GitOperationKind::*;
     match recorded {
-        "拉取" => matches!(active_op, "变基" | "变基或应用补丁" | "合并"),
-        "变基" | "删除提交" => matches!(active_op, "变基" | "变基或应用补丁"),
-        "合并" => active_op == "合并",
-        "优选" => matches!(active_op, "优选" | "序列操作"),
-        "反做" => matches!(active_op, "反做" | "序列操作"),
-        other => other == active_op,
+        Rebase | RebaseApply => matches!(active, Rebase | RebaseApply),
+        Merge => active == Merge,
+        CherryPick => matches!(active, CherryPick | Sequencer),
+        Revert => matches!(active, Revert | Sequencer),
+        Sequencer => matches!(active, Sequencer | CherryPick | Revert),
+        Bisect => active == Bisect,
     }
 }
 
-/// 将 `Status::operation` 映射为用于策略白名单校验的 `GitAction`。
-fn operation_to_git_action(git_dir: &Path, op: &str) -> gitspace_domain::history::GitAction {
-    match op {
-        "变基" | "变基或应用补丁" => Rebase,
-        "合并" => Merge,
-        "反做" => Revert,
-        "优选" => Pick,
-        "序列操作" => {
+/// 判断归属记录（含历史中文标签记录）与当前 `.git` 中观测到的进行中操作类型是否兼容。
+fn compatible_provenance(
+    entry: &OpProvenanceEntry,
+    active_kind: gitspace_domain::history::GitOperationKind,
+) -> bool {
+    use gitspace_domain::history::GitOperationKind::*;
+    if let Some(recorded_kind) = entry.kind {
+        return compatible_kind(recorded_kind, active_kind);
+    }
+    match entry.operation.trim() {
+        "pull" | "拉取" => matches!(active_kind, Rebase | RebaseApply | Merge),
+        other => gitspace_domain::history::GitOperationKind::from_legacy_label(other)
+            .is_some_and(|k| compatible_kind(k, active_kind)),
+    }
+}
+
+/// 将稳定操作枚举映射为用于策略白名单校验的 `GitAction`。
+fn operation_kind_to_git_action(
+    git_dir: &Path,
+    kind: gitspace_domain::history::GitOperationKind,
+) -> gitspace_domain::history::GitAction {
+    use gitspace_domain::history::GitOperationKind::*;
+    match kind {
+        Rebase | RebaseApply => gitspace_domain::history::GitAction::Rebase,
+        Merge => gitspace_domain::history::GitAction::Merge,
+        Revert => gitspace_domain::history::GitAction::Revert,
+        CherryPick => gitspace_domain::history::GitAction::Pick,
+        Sequencer => {
             let todo = git_dir.join("sequencer/todo");
             let is_revert = std::fs::read_to_string(&todo)
                 .ok()
@@ -80,8 +112,7 @@ fn operation_to_git_action(git_dir: &Path, op: &str) -> gitspace_domain::history
                 .unwrap_or(false);
             if is_revert { Revert } else { Pick }
         }
-        "二分定位" => Switch,
-        _ => Rebase,
+        Bisect => Switch,
     }
 }
 
@@ -794,7 +825,7 @@ impl LocalWorkspace {
                         String::new()
                     };
                     preview.reasons.push(format!(
-                        "目标提交改动路径与本地忽略文件冲突：{sample}{more}，请先备份后再优选"
+                        "目标提交改动路径与本地忽略文件冲突：{sample}{more}，请先备份后再拣选"
                     ));
                 } else {
                     detail.push("未发现与本地忽略文件的路径碰撞，无关忽略目录（如 target/node_modules）将原样保留".into());
@@ -802,7 +833,7 @@ impl LocalWorkspace {
             }
             if !shown.status.changes.is_empty() && preview.reasons.is_empty() {
                 detail.push(format!(
-                    "当前工作区存在 {} 项未暂存或未跟踪变更；无路径重叠与冲突时将保留这些改动并完成优选，如遇重叠或冲突将中止并保留现场",
+                    "当前工作区存在 {} 项未暂存或未跟踪变更；无路径重叠与冲突时将保留这些改动并完成拣选，如遇重叠或冲突将中止并保留现场",
                     shown.status.changes.len()
                 ));
             }
@@ -1112,12 +1143,33 @@ impl LocalWorkspace {
             state: "started".into(),
         };
         write_json(&file, &receipt, false)?;
-        let tracks_provenance = matches!(
-            old.intent.action,
-            Merge | Pull | Pick | Revert | Rebase | DropCommit
-        );
-        if tracks_provenance {
-            self.record_op_provenance(co, old.intent.action.label())?;
+        let provenance_spec = match old.intent.action {
+            Merge => Some(("merge", Some(gitspace_domain::history::GitOperationKind::Merge))),
+            Pull => Some(("pull", None)),
+            Pick => Some((
+                "cherry_pick",
+                Some(gitspace_domain::history::GitOperationKind::CherryPick),
+            )),
+            Revert => Some((
+                "revert",
+                Some(gitspace_domain::history::GitOperationKind::Revert),
+            )),
+            Rebase | DropCommit => Some((
+                "rebase",
+                Some(gitspace_domain::history::GitOperationKind::Rebase),
+            )),
+            _ => None,
+        };
+        let tracks_provenance = provenance_spec.is_some();
+        if let Some((op_key, op_kind)) = provenance_spec {
+            self.record_op_provenance_entry(
+                co,
+                op_key,
+                op_kind,
+                plan.shown.oid.as_ref().map(Oid::as_str),
+                old.target.as_ref().map(Oid::as_str),
+                false,
+            )?;
         }
         let outcome = if let Some(i) = &fresh.index {
             let restore = (old.intent.action == Unstage).then_some(plan.shown.oid.as_ref());
@@ -1129,6 +1181,8 @@ impl LocalWorkspace {
                     return Err(io::Error::other("索引锁已失效或有其他未结束操作"));
                 }
                 status.operation = None;
+                status.operation_kind = None;
+                status.operation_detail = None;
                 let mut now = (*plan.shown).clone();
                 now.status = status;
                 if inspected.head != plan.shown.head
@@ -1185,7 +1239,14 @@ impl LocalWorkspace {
         } else {
             self.history(co, None, 64)?
         };
-        if tracks_provenance && h.status.operation.is_none() {
+        if tracks_provenance
+            && h.status.operation_kind.is_none()
+            && h.status
+                .operation_detail
+                .as_ref()
+                .and_then(|d| d.lock.as_ref())
+                .is_none()
+        {
             self.clear_op_provenance(co);
         }
         let after = Stamp::capture(&root, &h)?;
@@ -1411,8 +1472,16 @@ impl LocalWorkspace {
             .join(format!("git-op-provenance-{key}.json"))
     }
 
-    /// 登记本检出由 GitSpace 发起的进行中操作归属。
-    fn record_op_provenance(&self, co: &CheckoutIdentity, action_label: &str) -> io::Result<()> {
+    /// 登记本检出由 GitSpace 发起或用户接管的进行中操作归属（兼容历史字段）。
+    fn record_op_provenance_entry(
+        &self,
+        co: &CheckoutIdentity,
+        operation_key: &str,
+        kind: Option<gitspace_domain::history::GitOperationKind>,
+        head_oid: Option<&str>,
+        source_oid: Option<&str>,
+        taken_over: bool,
+    ) -> io::Result<()> {
         let path = self.provenance_path(co);
         let mut file = match read_json::<OpProvenanceFile>(&path) {
             Ok(v) if v.schema_version == 1 => v,
@@ -1427,11 +1496,33 @@ impl LocalWorkspace {
         file.entries.insert(
             canonical_git_dir(&co.git_dir),
             OpProvenanceEntry {
-                operation: action_label.to_owned(),
+                operation: operation_key.to_owned(),
+                kind,
+                head_oid: head_oid.map(str::to_owned),
+                source_oid: source_oid.map(str::to_owned),
+                taken_over,
                 started_at,
             },
         );
         write_json(&path, &file, true)
+    }
+
+    /// 供单测兼容登记本检出操作归属。
+    #[cfg(test)]
+    fn record_op_provenance(&self, co: &CheckoutIdentity, action_label: &str) -> io::Result<()> {
+        let kind = gitspace_domain::history::GitOperationKind::from_legacy_label(action_label);
+        self.record_op_provenance_entry(co, action_label, kind, None, None, false)
+    }
+
+    /// 读取本检出当前记录的操作归属条目。
+    fn provenance_entry(&self, co: &CheckoutIdentity) -> Option<OpProvenanceEntry> {
+        let path = self.provenance_path(co);
+        let file = read_json::<OpProvenanceFile>(&path).ok()?;
+        if file.schema_version != 1 {
+            return None;
+        }
+        let key = canonical_git_dir(&co.git_dir);
+        file.entries.get(&key).cloned()
     }
 
     /// 清理本检出已结束的进行中操作归属登记（静默容错）。
@@ -1449,30 +1540,61 @@ impl LocalWorkspace {
         }
     }
 
-    /// 核对当前检测到的进行中操作是否确由 GitSpace 发起（`index.lock` 恒视为外部占用）。
+    /// 核对当前检测到的进行中操作类型是否归属 GitSpace 或已由用户确认接管（锁文件恒返回 `false`）。
+    pub(crate) fn is_op_kind_owned_by_gitspace(
+        &self,
+        co: &CheckoutIdentity,
+        active_kind: gitspace_domain::history::GitOperationKind,
+    ) -> bool {
+        self.provenance_entry(co)
+            .is_some_and(|entry| compatible_provenance(&entry, active_kind))
+    }
+
+    /// 核对当前检测到的进行中操作状态标签是否确由 GitSpace 发起（`index.lock` 恒视为外部占用）。
     pub(crate) fn is_op_owned_by_gitspace(&self, co: &CheckoutIdentity, active_op: &str) -> bool {
         if active_op == "索引被锁定" {
             return false;
         }
-        let path = self.provenance_path(co);
-        let Ok(file) = read_json::<OpProvenanceFile>(&path) else {
+        let Some(kind) = gitspace_domain::history::GitOperationKind::from_legacy_label(active_op)
+        else {
             return false;
         };
-        if file.schema_version != 1 {
-            return false;
-        }
-        let key = canonical_git_dir(&co.git_dir);
-        file.entries
-            .get(&key)
-            .is_some_and(|entry| compatible_provenance(&entry.operation, active_op))
+        self.is_op_kind_owned_by_gitspace(co, kind)
     }
 
-    /// 按归属记录为 `Status` 标注 `operation_external`（无进行中操作时顺手清理过期记录）。
+    /// 按归属记录为 `Status` 标注 `operation_external` 与 `taken_over`（存在锁文件时绝不清理归属记录）。
     pub(crate) fn annotate_operation_ownership(
         &self,
         co: &CheckoutIdentity,
         status: &mut gitspace_domain::history::Status,
     ) {
+        let has_lock = status
+            .operation_detail
+            .as_ref()
+            .and_then(|d| d.lock.as_ref())
+            .is_some()
+            || status.operation.as_deref() == Some("索引被锁定");
+        if let Some(kind) = status.operation_kind {
+            if has_lock {
+                status.operation_external = true;
+                return;
+            }
+            if let Some(entry) = self.provenance_entry(co)
+                && compatible_provenance(&entry, kind)
+            {
+                status.operation_external = false;
+                if let Some(detail) = status.operation_detail.as_mut() {
+                    detail.taken_over = entry.taken_over;
+                }
+            } else {
+                status.operation_external = true;
+            }
+            return;
+        }
+        if has_lock {
+            status.operation_external = true;
+            return;
+        }
         match status.operation.as_deref() {
             None => {
                 self.clear_op_provenance(co);
@@ -1525,13 +1647,21 @@ impl LocalWorkspace {
         Ok(())
     }
 
-    /// 冲突写入锁内归属守卫：必须在持有 `repo_lock` 后核对外部进行中操作归属。
+    /// 冲突写入锁内归属守卫：必须在持有 `repo_lock` 后核对外部锁与进行中操作归属。
     fn check_conflict_op_ownership(&self, co: &CheckoutIdentity) -> io::Result<()> {
-        if let Some(op) = gitspace_git::history::active_operation(&co.git_dir)?
-            && !self.is_op_owned_by_gitspace(co, &op)
+        let root = self.checkout_root(co)?;
+        if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+            return Err(io::Error::other(format!(
+                "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再处理",
+                lock.file_name
+            )));
+        }
+        if let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)?
+            && !self.is_op_kind_owned_by_gitspace(co, kind)
         {
             return Err(io::Error::other(format!(
-                "检测到归属不明的外部进行中 Git 操作（{op}），已阻止改写冲突文件"
+                "检测到未接管的外部 Git 操作（{}），请先在变更页确认接管或在原外部工具中处理",
+                kind.label()
             )));
         }
         Ok(())
@@ -1651,14 +1781,22 @@ impl LocalWorkspace {
             }
         }
         let _repo = self.repo_lock(co)?;
-        let active_op = gitspace_git::history::active_operation(&co.git_dir)?;
-        if let Some(op_name) = active_op.as_deref()
-            && !self.is_op_owned_by_gitspace(co, op_name)
-        {
+        if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
             return Err(io::Error::other(format!(
-                "检测到归属不明的外部进行中 Git 操作（{op_name}），已阻止执行索引变更"
+                "仓库存在锁文件（{}），已阻止执行索引变更",
+                lock.file_name
             )));
         }
+        let active_kind = gitspace_git::history::active_operation_kind(&co.git_dir)?;
+        if let Some(kind) = active_kind
+            && !self.is_op_kind_owned_by_gitspace(co, kind)
+        {
+            return Err(io::Error::other(format!(
+                "检测到未接管的外部 Git 操作（{}），请先确认接管后再执行索引变更",
+                kind.label()
+            )));
+        }
+        let active_op = active_kind.map(|k| k.label().to_owned());
         let is_partial = matches!(
             &op,
             QuickIndexOp::StageSelection { .. }
@@ -2193,7 +2331,80 @@ impl LocalWorkspace {
         actions::resolve_conflict(&root, rel_path, side)
     }
 
-    /// 受控执行进行中 Git 操作的继续、跳过、中止或仅清理状态标记（强制归属校验与策略白名单）。
+    /// 用户确认后安全接管外部发起但无活跃锁的未完成 Git 操作（核对操作类型、HEAD、来源提交与锁状态）。
+    pub fn takeover_git_operation(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        expected_kind: gitspace_domain::history::GitOperationKind,
+        expected_head: Option<&Oid>,
+        expected_source: Option<&Oid>,
+    ) -> io::Result<gitspace_domain::history::Status> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止接管外部 Git 操作",
+            ));
+        }
+        let (primary_name, active_policy) = self.checkout_policy_context(co)?;
+        let root = self.checkout_root(co)?;
+        let _repo = self.repo_lock(co)?;
+        if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+            return Err(io::Error::other(format!(
+                "检测到锁文件（{}），禁止自动删除或接管，请确认没有其他 Git 进程在运行后刷新",
+                lock.file_name
+            )));
+        }
+        let Some(actual_kind) = gitspace_git::history::active_operation_kind(&co.git_dir)? else {
+            self.clear_op_provenance(co);
+            let mut st = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            self.annotate_operation_ownership(co, &mut st);
+            return Ok(st);
+        };
+        if !compatible_kind(expected_kind, actual_kind) {
+            return Err(io::Error::other(format!(
+                "外部操作类型已变化（当前为「{}」），请刷新后重新核对",
+                actual_kind.label()
+            )));
+        }
+        let mapped = operation_kind_to_git_action(&co.git_dir, actual_kind);
+        active_policy
+            .allows_git_action(&primary_name, mapped)
+            .map_err(io::Error::other)?;
+        let live_head = gitspace_git::head_status(&root)?
+            .1
+            .and_then(|s| Oid::parse(&s));
+        if expected_head.is_some() && live_head.as_ref() != expected_head {
+            return Err(io::Error::other(
+                "仓库 HEAD 在预览后已发生变化，请刷新后重新核对接管",
+            ));
+        }
+        let mut status = gitspace_git::history::read_status(&root, &co.git_dir)?;
+        let live_source = status
+            .operation_detail
+            .as_ref()
+            .and_then(|d| d.source_oid.as_ref());
+        if let Some(exp_src) = expected_source
+            && live_source != Some(exp_src)
+        {
+            return Err(io::Error::other(
+                "待处理来源提交在预览后已发生变化，请刷新后重新核对接管",
+            ));
+        }
+        self.record_op_provenance_entry(
+            co,
+            actual_kind.key(),
+            Some(actual_kind),
+            live_head.as_ref().map(Oid::as_str),
+            live_source.map(Oid::as_str),
+            true,
+        )?;
+        self.annotate_operation_ownership(co, &mut status);
+        Ok(status)
+    }
+
+    /// 受控执行进行中 Git 操作的继续、保留空提交继续、跳过、放弃或保留修改并退出（强制锁检查与归属校验）。
     pub fn control_git_operation(
         &self,
         co: &gitspace_domain::CheckoutIdentity,
@@ -2211,27 +2422,38 @@ impl LocalWorkspace {
         let (primary_name, active_policy) = self.checkout_policy_context(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
-        let Some(op) = gitspace_git::history::active_operation(&co.git_dir)? else {
+        if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+            return Err(io::Error::other(format!(
+                "仓库存在锁文件（{}），请确认没有其他 Git 进程在运行后再处理（GitSpace 不会自动删除锁文件）",
+                lock.file_name
+            )));
+        }
+        let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)? else {
             self.clear_op_provenance(co);
             return Ok("当前仓库已无进行中的 Git 操作".into());
         };
-        if op == "索引被锁定" || !self.is_op_owned_by_gitspace(co, &op) {
+        if !self.is_op_kind_owned_by_gitspace(co, kind) {
             return Err(io::Error::other(format!(
-                "检测到归属不明的外部进行中 Git 操作（{op}），已仅提示占用而不擅自接管，请在原外部工具中处理"
+                "检测到未接管的外部 Git 操作（{}），请先确认接管或在原外部工具中处理",
+                kind.label()
             )));
         }
         if matches!(
             action,
-            actions::OperationAction::Continue | actions::OperationAction::Skip
+            actions::OperationAction::Continue
+                | actions::OperationAction::ContinueAllowEmpty
+                | actions::OperationAction::Skip
         ) {
-            let mapped = operation_to_git_action(&co.git_dir, &op);
+            let mapped = operation_kind_to_git_action(&co.git_dir, kind);
             active_policy
                 .allows_git_action(&primary_name, mapped)
                 .map_err(io::Error::other)?;
         }
         let extra_path = if matches!(
             action,
-            actions::OperationAction::Continue | actions::OperationAction::Skip
+            actions::OperationAction::Continue
+                | actions::OperationAction::ContinueAllowEmpty
+                | actions::OperationAction::Skip
         ) {
             let tc = toolchain.cloned().unwrap_or_default();
             let (effective_path, _) =
@@ -2241,7 +2463,7 @@ impl LocalWorkspace {
             None
         };
         let msg = actions::control_operation(&root, &co.git_dir, action, extra_path.as_deref())?;
-        if gitspace_git::history::active_operation(&co.git_dir)?.is_none() {
+        if gitspace_git::history::active_operation_kind(&co.git_dir)?.is_none() {
             self.clear_op_provenance(co);
         }
         Ok(msg)
@@ -2974,7 +3196,7 @@ mod tests {
         Ok(())
     }
 
-    /// 工作区存在无关未暂存修改与未跟踪文件时，优选提交须可通过完整审计预览与后态校验。
+    /// 工作区存在无关未暂存修改与未跟踪文件时，拣选提交须可通过完整审计预览与后态校验。
     #[test]
     fn pick_action_succeeds_and_verifies_with_unrelated_dirty_worktree() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -3067,7 +3289,7 @@ mod tests {
             plan.preview().reasons
         );
         let msg = lw.execute_action(&plan)?;
-        assert!(msg.contains("优选提交"), "unexpected msg: {msg}");
+        assert!(msg.contains("拣选提交"), "unexpected msg: {msg}");
         assert_eq!(std::fs::read_to_string(repo.join("picked.txt"))?, "picked\n");
         assert_eq!(
             std::fs::read_to_string(repo.join("unrelated.txt"))?,
@@ -3334,7 +3556,7 @@ mod tests {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(ext_err.contains("归属不明"), "unexpected: {ext_err}");
+        assert!(ext_err.contains("外部"), "unexpected: {ext_err}");
 
         // 4. manual() 保护应拦截 save_conflict_file 与 resolve_conflict_side
         db.protect_acceptance(ws_key, false)?;
@@ -3361,7 +3583,7 @@ mod tests {
         let st_owned = lw.read_checkout_status(&primary_co)?;
         assert!(!st_owned.operation_external);
         let abort_msg = lw.control_git_operation(&primary_co, actions::OperationAction::Abort, None)?;
-        assert!(abort_msg.contains("已中止"));
+        assert!(abort_msg.contains("已放弃") || abort_msg.contains("已中止"));
         assert!(lw.read_checkout_status(&primary_co)?.operation.is_none());
 
         // 7. index.lock 恒视为外部占用并被拒绝

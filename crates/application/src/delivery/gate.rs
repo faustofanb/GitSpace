@@ -95,14 +95,14 @@ fn conflict<'a>(row: &'a Row, name: &str) -> io::Result<(&'a Conflict, &'a Desti
     let c = t
         .conflict
         .as_ref()
-        .ok_or_else(|| invalid("缺少本应用的优选冲突收据"))?;
+        .ok_or_else(|| invalid("缺少本应用的拣选冲突收据"))?;
     if d.picking.as_ref() != Some(&c.source)
         || d.tip.as_ref() != Some(&c.before)
         || !d.mounted
         || d.foreign
         || d.changes.iter().any(|f| !c.paths.contains(&f.path))
     {
-        return Err(invalid("优选操作或冲突内容归属不明，保留现场"));
+        return Err(invalid("拣选操作或冲突内容归属不明，保留现场"));
     }
     Ok((c, d))
 }

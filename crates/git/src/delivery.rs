@@ -329,7 +329,7 @@ pub fn destination(root: &Path, branch: &str, items: &[Candidate]) -> io::Result
         let status = read_status(root, &state.common_dir)?;
         dest.operation = status.operation;
         dest.changes = status.changes;
-        if dest.operation.as_deref() == Some("优选") {
+        if status.operation_kind == Some(gitspace_domain::history::GitOperationKind::CherryPick) {
             let oid = parse(output_line(&run(
                 root,
                 &["rev-parse", "--verify", "CHERRY_PICK_HEAD"],

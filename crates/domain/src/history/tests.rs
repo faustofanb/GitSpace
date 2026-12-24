@@ -226,7 +226,7 @@ fn ref_menu_is_bound_to_known_targets() -> Result<(), String> {
     Ok(())
 }
 
-/// 优选提交允许无关未暂存修改和未跟踪文件，但仍须阻断已暂存条目、冲突与进行中操作。
+/// 拣选提交允许无关未暂存修改和未跟踪文件，但仍须阻断已暂存条目、冲突与进行中操作。
 #[test]
 fn pick_allows_working_and_untracked_but_blocks_staged_and_conflict() -> Result<(), String> {
     let mut h = snapshot()?;
