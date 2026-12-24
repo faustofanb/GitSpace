@@ -23,10 +23,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// GitSpace 项目根目录下的独立命名空间，启动或预览不会创建文件。
+/// 全局索引与工作区数据分离。启动或预览不会创建文件。
 #[derive(Clone, Debug)]
 pub struct LocalRegistry {
     directory: PathBuf,
+    /// 正式登记按工作区根分区，显式指定的隔离存储仍完全位于调用者指定目录。
+    workspace_home_boundary: Option<PathBuf>,
     /// 仅供服务端在用户选定范围内查询和返工，不改登记表的活动指针。
     pub(crate) pinned: Option<WorkspaceRef>,
 }
@@ -656,7 +658,7 @@ impl LocalRegistry {
         let home = home
             .ok_or_else(|| io::Error::other("无法核对用户目录边界"))?
             .canonicalize()?;
-        if root.parent().is_none() || root.starts_with(home) {
+        if root.parent().is_none() || root.starts_with(&home) {
             return Err(io::Error::other(
                 "请将 GITSPACE_PROJECT_ROOT 指向用户目录以外的项目根",
             ));
@@ -666,13 +668,17 @@ impl LocalRegistry {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             other => other?,
         }
-        Ok(Self::at(dir))
+        Ok(Self {
+            workspace_home_boundary: Some(home),
+            ..Self::at(dir)
+        })
     }
 
     /// 指定独占的新版目录，供装配和隔离测试使用。
     pub fn at(directory: PathBuf) -> Self {
         Self {
             directory,
+            workspace_home_boundary: None,
             pinned: None,
         }
     }
@@ -686,6 +692,7 @@ impl LocalRegistry {
     pub fn scoped(&self, entry: WorkspaceRef) -> Self {
         Self {
             directory: self.directory.clone(),
+            workspace_home_boundary: self.workspace_home_boundary.clone(),
             pinned: Some(entry),
         }
     }
@@ -814,7 +821,7 @@ impl LocalRegistry {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        let dir = self.folder(key);
+        let dir = self.checked_folder(key)?;
         require_directory(&dir)?;
         Ok(dir)
     }
@@ -1294,20 +1301,78 @@ impl LocalRegistry {
             .unwrap_or_else(|_| "{\n  \"schema_version\": 1\n}\n".into())
     }
 
-    /// 稳定身份决定目录，名称和仓路径都不能拼进用户数据路径。
     /// 检查受限句柄是否允许访问指定工作区。
     pub(crate) fn check_scope(&self, key: WorkspaceKey) -> io::Result<()> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        Ok(())
+        self.checked_folder(key).map(|_| ())
     }
 
+    /// 只用已核实的根和稳定 ID 定位。仅登记事务可初始化目录，读取时不采纳同路径替换或软链。
+    fn workspace_folder(&self, entry: &WorkspaceRef, create: bool) -> io::Result<PathBuf> {
+        let Some(home) = &self.workspace_home_boundary else {
+            return Ok(self.directory.join(entry.key.0.to_string()));
+        };
+        let root = &entry.root.path;
+        if root.parent().is_none() || root.starts_with(home) || crate::identity(root)? != entry.root
+        {
+            return Err(io::Error::other(
+                "工作区根身份已变化或位于用户目录内，已停止访问",
+            ));
+        }
+        let base = root.join(".gitspace-local");
+        if create && !base.try_exists()? {
+            private_directory(&base)?;
+            // 忽略规则只写入本次新建的私有目录，不改业务仓的 .gitignore。
+            File::create_new(base.join(".gitignore"))?.write_all(b"*\n")?;
+        }
+        require_directory(&base)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = base.symlink_metadata()?;
+            if meta.uid() != home.metadata()?.uid() || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::other(
+                    "工作区私有目录须归当前用户所有且仅本人可访问",
+                ));
+            }
+        }
+        let path = base.join(entry.key.0.to_string());
+        if !create {
+            require_directory(&path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = path.symlink_metadata()?;
+                if meta.uid() != home.metadata()?.uid() || meta.mode() & 0o077 != 0 {
+                    return Err(io::Error::other("工作区配置子目录权限不安全"));
+                }
+            }
+        }
+        Ok(path)
+    }
+
+    /// 查询不依赖当前活动区，防止异步写入在切换标签页后错写到其他工作区。
+    fn checked_folder(&self, key: WorkspaceKey) -> io::Result<PathBuf> {
+        if self.workspace_home_boundary.is_none() {
+            return Ok(self.directory.join(key.0.to_string()));
+        }
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let catalog = self.load()?;
+        self.workspace_folder(catalog.find(key)?, false)
+    }
+
+    /// 兼容旧的纯路径接口。无法确认归属时使用系统拒绝的 NUL 路径，绝不回退至当前目录。
     pub(crate) fn folder(&self, key: WorkspaceKey) -> PathBuf {
-        self.directory.join(key.0.to_string())
+        self.checked_folder(key)
+            .unwrap_or_else(|_| PathBuf::from("\0"))
     }
 
     /// 一个索引版本只指向一个不可变快照。
+    #[cfg(test)]
     fn snapshot_path(&self, entry: &WorkspaceRef) -> PathBuf {
         self.folder(entry.key)
             .join(format!("{}.json", entry.version))
@@ -1476,8 +1541,9 @@ impl Registry for LocalRegistry {
             return Err(io::Error::other("超出授权工作区"));
         }
         require_directory(&self.directory)?;
-        require_directory(&self.folder(entry.key))?;
-        let profile: Registration = read_json(&self.snapshot_path(entry))?;
+        let dir = self.workspace_folder(entry, false)?;
+        require_directory(&dir)?;
+        let profile: Registration = read_json(&dir.join(format!("{}.json", entry.version)))?;
         profile.validate(entry)?;
         Ok(profile)
     }
@@ -1509,13 +1575,18 @@ impl Registry for LocalRegistry {
             return Err(io::Error::other("另一窗口已更新登记，请重新加载后操作"));
         }
         if let Some(profile) = change {
-            let dir = self.folder(active.key);
-            if before.workspaces.iter().any(|w| w.key == active.key) {
+            let known = before.workspaces.iter().any(|w| w.key == active.key);
+            let dir = self.workspace_folder(active, !known)?;
+            if known {
                 require_directory(&dir)?;
             } else {
                 private_directory(&dir)?;
             }
-            write_json(&self.snapshot_path(active), profile, false)?;
+            write_json(
+                &dir.join(format!("{}.json", active.version)),
+                profile,
+                false,
+            )?;
             if &self.read(active)? != profile {
                 return Err(io::Error::other("登记快照回读不一致，未切换工作区"));
             }
@@ -1633,6 +1704,62 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T, replace: bool) ->
 
 #[cfg(test)]
 mod tests {
+    /// 重新打开全局索引后，各工作区配置、批注和制品缓存仍位于各自根目录。
+    #[test]
+    fn project_storage_scopes_profiles_and_cache_to_registered_roots() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let project = base.join("app");
+        let home = base.join("home");
+        fs::create_dir(&project)?;
+        fs::create_dir(&home)?;
+        let db = LocalRegistry::in_project(&project, Some(&home))?;
+        let mut catalog = Catalog::default();
+        for name in ["first", "second"] {
+            let root = base.join(name);
+            fs::create_dir(&root)?;
+            let mut p = synthetic(&root);
+            p.workspace.root = crate::identity(&root)?;
+            let key = p.workspace.key;
+            let before = catalog.clone();
+            assert!(!root.join(".gitspace-local").exists());
+            catalog.active = Some(key);
+            catalog.workspaces.push(p.workspace.clone());
+            db.publish(&before, &catalog, Some(&p))?;
+            let folder = root.join(".gitspace-local").join(key.0.to_string());
+            assert_eq!(db.policy_path(key), folder.join("policy.json"));
+            assert_eq!(db.cicd_cache_root(key), folder.join("cicd-cache"));
+            assert!(!db.directory().join(key.0.to_string()).exists());
+            fs::write(db.policy_path(key), name)?;
+        }
+        let scoped = db.scoped(catalog.workspaces[0].clone());
+        assert!(
+            scoped
+                .workspace_data_dir(catalog.workspaces[1].key)
+                .is_err()
+        );
+        assert!(scoped.checked_folder(catalog.workspaces[1].key).is_err());
+        let reopened = LocalRegistry::in_project(&project, Some(&home))?;
+        for (entry, name) in reopened.load()?.workspaces.iter().zip(["first", "second"]) {
+            reopened.read(entry)?;
+            assert_eq!(
+                fs::read_to_string(reopened.scoped(entry.clone()).policy_path(entry.key))?,
+                name
+            );
+        }
+        #[cfg(unix)]
+        {
+            let first = &catalog.workspaces[0];
+            let local = first.root.path.join(".gitspace-local");
+            fs::rename(&local, first.root.path.join("backup"))?;
+            std::os::unix::fs::symlink(&home, &local)?;
+            assert!(reopened.read(first).is_err());
+            assert!(reopened.check_scope(first.key).is_err());
+        }
+        assert_eq!(fs::read_dir(home)?.count(), 0);
+        Ok(())
+    }
+
     /// 项目落盘不依赖进程 cwd，也不能借符号链接回写用户目录。
     #[test]
     fn project_storage_excludes_home_and_symlinks() -> std::io::Result<()> {

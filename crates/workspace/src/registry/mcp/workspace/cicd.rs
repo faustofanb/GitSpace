@@ -9,6 +9,45 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// 无直接绑定的发布节点沿显式依赖找到制品仓。无来源的工作区操作须满足所有已登记仓的策略。
+fn change_repositories(
+    pipe: &gitspace_domain::cicd::PipelineSpec,
+    job: &str,
+    profile: &gitspace_application::Registration,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    use std::collections::BTreeSet;
+    let known: BTreeSet<_> = profile
+        .repositories
+        .iter()
+        .map(|r| r.relative_path.to_string_lossy().into_owned())
+        .collect();
+    let mut repos = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = vec![job];
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let node = pipe
+            .jobs
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or("找不到配置所属节点")?;
+        if let Some(binding) = &node.repo_binding {
+            if !known.contains(&binding.repo_rel) {
+                return Err("节点来源仓未登记，请重新核对工作区".into());
+            }
+            repos.insert(binding.repo_rel.clone());
+        } else {
+            queue.extend(node.needs.iter().map(|n| n.job_id.as_str()));
+        }
+    }
+    if known.is_empty() {
+        return Err("没有可核验权限的已登记仓库".into());
+    }
+    Ok(if repos.is_empty() { known } else { repos })
+}
+
 /// 调用真实工作区路由，校验跨会话与重放保护。只在临时注册表中写配置。
 #[test]
 fn delivery_regression_mcp_apply() -> std::io::Result<()> {
@@ -31,15 +70,15 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
         active: Some(key),
         workspaces: vec![entry.clone()],
     };
-    let git_dir = entry.root.path.join(".git");
-    fs::create_dir(&git_dir)?;
+    let git_dir = entry.root.path.join("component/.git");
+    fs::create_dir_all(&git_dir)?;
     let repo = gitspace_domain::CheckoutIdentity {
         repo: gitspace_domain::RepoKey {
             workspace: key,
             common: crate::identity(&git_dir)?,
         },
         git_dir,
-        relative_path: ".".into(),
+        relative_path: "component".into(),
     };
     db.publish(
         &Default::default(),
@@ -64,7 +103,17 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
         s.remote_script_override = Some("/app/install".into());
         s.remote_staged_path = "/cache/file".into();
     }
-    cfg.pipelines[0].jobs.push(job);
+    // 固定模板仅在真实仓库路径下可解析。纯发布节点不绑定仓库，沿依赖定位制品仓。
+    let mut build = job.clone();
+    build.id = "build".into();
+    build.repo_binding = Some(serde_json::from_value(json!({"repo_rel":"component"}))?);
+    job.needs
+        .push(serde_json::from_value(json!({"job_id":"build"}))?);
+    cfg.pipelines[0].jobs.extend([job, build]);
+    fs::write(
+        db.policy_path(key),
+        r#"{"schema_version":1,"pack":"fixed"}"#,
+    )?;
     db.save_cicd_config_v2(key, &cfg)?;
     let h = WorkspaceMcpHandler { db: &db };
     let client = Uuid::new_v4();
@@ -79,12 +128,22 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
     );
     assert_eq!(plan["changes"][0]["before"], "/app/release");
     assert_eq!(plan["applied"], false);
+    assert_eq!(plan["changes"][0]["repositories"], json!(["component"]));
     request["expected_version"] = plan["expected_version"].clone();
     request["plan_id"] = plan["plan_id"].clone();
     assert!(
         h.invoke(Uuid::new_v4(), "cicd_change_apply", &request)
             .is_err()
     );
+    fs::write(
+        db.policy_path(key),
+        r#"{"schema_version":1,"pack":"fixed","repositories":{"component":{"permissions":"disable"}}}"#,
+    )?;
+    assert!(h.invoke(client, "cicd_change_apply", &request).is_err());
+    fs::write(
+        db.policy_path(key),
+        r#"{"schema_version":1,"pack":"fixed"}"#,
+    )?;
     let applied = h
         .invoke(client, "cicd_change_apply", &request)
         .map_err(io::Error::other)?;
@@ -236,7 +295,23 @@ impl WorkspaceMcpHandler<'_> {
                 {
                     return Err("计划失效、会话或配置版本已变化，请重新生成计划".to_owned());
                 }
-                let diff = settings::plan(&mut cfg, changes)?;
+                let mut diff = settings::plan(&mut cfg, changes)?;
+                let profile = self.read_profile(&entry)?;
+                let mut affected = std::collections::BTreeSet::new();
+                for row in diff.as_array_mut().ok_or("缺少变更对象")? {
+                    let pipeline = cfg
+                        .pipelines
+                        .iter()
+                        .find(|p| row["pipeline_id"] == p.id)
+                        .ok_or("流水线不存在")?;
+                    let repos = change_repositories(
+                        pipeline,
+                        row["job_id"].as_str().ok_or("缺少节点")?,
+                        &profile,
+                    )?;
+                    row["repositories"] = json!(repos);
+                    affected.extend(repos);
+                }
                 let mut saved = None;
                 if apply {
                     if self.db.manual(key).map_err(|e| e.to_string())? {
@@ -246,17 +321,11 @@ impl WorkspaceMcpHandler<'_> {
                         if row["desktop_confirmation"] == true {
                             return Err("改变可执行步骤组须在桌面核对并确认".into());
                         }
-                        let repo = cfg
-                            .pipelines
-                            .iter()
-                            .find(|p| row["pipeline_id"] == p.id)
-                            .and_then(|p| p.jobs.iter().find(|j| row["job_id"] == j.id))
-                            .and_then(|j| j.repo_binding.as_ref())
-                            .map(|b| b.repo_rel.as_str())
-                            .unwrap_or(".");
-                        let (policy, _) = self.load_effective_policy(&entry, repo)?;
+                    }
+                    for repo in affected {
+                        let (policy, _) = self.load_effective_policy(&entry, &repo)?;
                         let effective = policy.resolve(
-                            repo,
+                            &repo,
                             &Evidence::default(),
                             None,
                             &[Operation::McpEdit],
@@ -264,7 +333,7 @@ impl WorkspaceMcpHandler<'_> {
                         if effective.conflicted()
                             || !effective.allowed.contains(&Operation::McpEdit)
                         {
-                            return Err("工作区或仓库策略禁止 MCP 修改".into());
+                            return Err(format!("仓库 {repo} 存在策略冲突或不允许 MCP 修改"));
                         }
                     }
                     saved = Some(

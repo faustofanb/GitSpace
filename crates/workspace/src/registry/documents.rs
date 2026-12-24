@@ -310,7 +310,14 @@ impl LocalRegistry {
                 ));
             }
             let check_path = candidate.canonicalize().unwrap_or(candidate);
-            if check_path.starts_with(self.directory()) || self.directory().starts_with(&check_path)
+            if check_path.starts_with(self.directory())
+                || self.directory().starts_with(&check_path)
+                || check_path.starts_with(entry.root.path.join(".gitspace-local"))
+                || entry
+                    .root
+                    .path
+                    .join(".gitspace-local")
+                    .starts_with(&check_path)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -339,6 +346,8 @@ impl LocalRegistry {
         if !path.is_absolute()
             || path.starts_with(self.directory())
             || self.directory().starts_with(path)
+            || path.starts_with(entry.root.path.join(".gitspace-local"))
+            || entry.root.path.join(".gitspace-local").starts_with(path)
         {
             return Err(io::Error::other("文档根必须与登记数据目录分离"));
         }
@@ -356,7 +365,8 @@ impl LocalRegistry {
             if path.starts_with(&other.root.path) || other.root.path.starts_with(path) {
                 return Err(io::Error::other("自选文档根不能与其他客户目录重叠"));
             }
-            let folder = self.folder(other.key);
+            // 只核对登记表中已保留的文档根，外部受限句柄不能直接读取其他工作区配置。
+            let folder = self.workspace_folder(&other, false)?;
             require_directory(&folder)?;
             let binding = match read_json::<Binding>(&folder.join("vault.json")) {
                 Ok(binding) if binding.workspace == other.key && binding.schema_version == 1 => {
@@ -772,7 +782,14 @@ impl LocalVault {
         if canon != candidate {
             return Err(io::Error::other("额外目录含符号链接，已拒绝访问"));
         }
-        if canon.starts_with(self.registry.directory())
+        if canon.starts_with(self.entry.root.path.join(".gitspace-local"))
+            || self
+                .entry
+                .root
+                .path
+                .join(".gitspace-local")
+                .starts_with(&canon)
+            || canon.starts_with(self.registry.directory())
             || self.registry.directory().starts_with(&canon)
         {
             return Err(io::Error::other("额外目录不能与登记数据目录重叠"));
