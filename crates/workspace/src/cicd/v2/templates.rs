@@ -239,6 +239,7 @@ pub fn build_job_from_template(
                 true,
                 StepPhase::Deploy,
                 StepKind::SshExec(SshExecStep {
+                    delivery: Default::default(),
                     connection_id: ssh_conn_id.into(),
                     target_key: deploy_key,
                     remote_staged_path: "${{ jobs.<upstream-build>.outputs.remote_staged }}".into(),
@@ -399,6 +400,7 @@ pub fn build_job_from_template(
                     true,
                     StepPhase::Deploy,
                     StepKind::SshExec(SshExecStep {
+                        delivery: Default::default(),
                         connection_id: ssh_conn_id.into(),
                         target_key: deploy_key,
                         remote_staged_path: "${{ steps.upload.outputs.remote_staged }}".into(),
@@ -495,6 +497,7 @@ pub fn build_job_from_template(
                     true,
                     StepPhase::Deploy,
                     StepKind::SshExec(SshExecStep {
+                        delivery: Default::default(),
                         connection_id: ssh_conn_id.into(),
                         target_key: deploy_key,
                         remote_staged_path: "${{ steps.upload.outputs.remote_staged }}".into(),
@@ -573,6 +576,7 @@ pub fn build_job_from_template(
                     true,
                     StepPhase::Deploy,
                     StepKind::SshExec(SshExecStep {
+                        delivery: Default::default(),
                         connection_id: ssh_conn_id.into(),
                         target_key: deploy_key,
                         remote_staged_path: "${{ steps.upload.outputs.remote_staged }}".into(),
@@ -998,8 +1002,9 @@ pub fn build_wgt_split_steps(
     api_conn_id: Option<&str>,
 ) -> (Vec<StepSpec>, Vec<StepSpec>) {
     let all = build_wgt_9_steps(target_key, target_label, api_conn_id);
-    let build_steps = all[..5].to_vec();
-    let mut publish_steps = all[5..].to_vec();
+    let (build_steps, mut publish_steps): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|s| s.kind.effective_phase(s.phase) != StepPhase::Deploy);
     let ver_name_ref = format!("jobs.{build_job_id}.outputs.version_name");
     let ver_code_ref = format!("jobs.{build_job_id}.outputs.version_code");
     let art_ref = format!("jobs.{build_job_id}.artifacts.wgt.");

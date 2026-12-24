@@ -627,6 +627,15 @@ impl WorkspacePreview {
                 ));
             }
         }
+        for (alias, key) in &env.secret_bindings {
+            vars_card = vars_card.child(
+                div()
+                    .px_4()
+                    .py_1()
+                    .text_xs()
+                    .child(format!("凭据映射 · secrets.{alias} → {key}")),
+            );
+        }
         col = col.child(vars_card);
 
         // 4. 多协议连接档案卡
@@ -1647,6 +1656,7 @@ impl WorkspacePreview {
                                         if let Some(ops) = &mut v.ops {
                                             ops.cicd.config_v2.environments.push(
                                                 EnvironmentProfile {
+                                                    secret_bindings: BTreeMap::new(),
                                                     id,
                                                     name,
                                                     production,
@@ -1896,13 +1906,16 @@ impl WorkspacePreview {
             let (ki, vi) = (key_in.clone(), val_in.clone());
             let o = owner.clone();
             dialog
-                .title("添加 / 修改非敏感环境变量")
+                .title("变量或凭据键映射")
                 .width(px(480.))
                 .child(
                     v_flex()
                         .gap_2p5()
-                        .child(cfg_field("变量名", &key_in))
-                        .child(cfg_field("变量值（禁止填写密码）", &val_in)),
+                        .child(cfg_field("变量名，或 secrets.逻辑名", &key_in))
+                        .child(cfg_field(
+                            "普通变量值或凭据文件键名，映射留空删除。禁止填密码",
+                            &val_in,
+                        )),
                 )
                 .footer(
                     DialogFooter::new()
@@ -1923,13 +1936,33 @@ impl WorkspacePreview {
                                     if k.is_empty() {
                                         return;
                                     }
+                                    let is_key = |s: &str| {
+                                        s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                    };
+                                    if k.strip_prefix("secrets.").is_some_and(|alias| {
+                                        alias.is_empty() || !is_key(alias) || !is_key(&val)
+                                    }) {
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.error = Some("映射只能填写凭据键名".into());
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
                                     w.close_dialog(cx);
                                     let _ = o.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops
                                             && let Some(e) =
                                                 ops.cicd.config_v2.environments.get_mut(env_idx)
                                         {
-                                            e.vars.insert(k, val);
+                                            if let Some(alias) = k.strip_prefix("secrets.") {
+                                                if val.is_empty() {
+                                                    e.secret_bindings.remove(alias);
+                                                } else {
+                                                    e.secret_bindings.insert(alias.to_owned(), val);
+                                                }
+                                            } else {
+                                                e.vars.insert(k, val);
+                                            }
                                         }
                                         v.persist_cicd_config_v2("已保存环境变量", cx);
                                     });

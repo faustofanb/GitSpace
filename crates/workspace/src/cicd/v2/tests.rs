@@ -44,6 +44,7 @@ fn make_ctx(dir: &Path) -> CicdRunContextV2 {
         inputs: BTreeMap::new(),
         only_job_ids: None,
         prior_run: None,
+        review_reference: None,
         runner: RunnerConfig {
             build_jobs: 2,
             ..RunnerConfig::default()
@@ -240,6 +241,167 @@ fn migrate_v1_converts_extra_wgt_into_independent_dag_job() {
     );
 }
 
+/// 外部生成新版本时不读取旧路径替代物，也不写回 manifest。
+#[test]
+fn delivery_regression_external_version() -> io::Result<()> {
+    let d = tempdir()?;
+    let file = d.path().join("version.json");
+    let mut p = CicdWorkspaceConfigV2::default().pipelines.remove(0);
+    let mut job = build_job_from_template(
+        JobTemplateKind::RemoteSshDeploy,
+        "build",
+        "sample",
+        None,
+        "ssh",
+        "",
+    );
+    job.steps[0].kind = StepKind::VersionBump(VersionBumpStep {
+        file_path: "version.json".into(),
+        format: VersionFileFormat::JsonManifest,
+        ..Default::default()
+    });
+    p.jobs.push(job);
+    let history = RunRecordV2 {
+        jobs: vec![JobRunRecord {
+            id: "build".into(),
+            status: JobStatus::Passed,
+            outputs_public: BTreeMap::from([
+                ("version_name".into(), "1.2.3".into()),
+                ("version_code".into(), "3".into()),
+            ]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let sources = BTreeMap::from([(
+        "build".into(),
+        JobSourceBinding {
+            repo_root: d.path().to_path_buf(),
+            source: CicdSource::CurrentCheckout {
+                path: d.path().to_owned(),
+                label: "test".into(),
+            },
+        },
+    )]);
+    fs::write(&file, r#"{"versionName":"1.2.3","versionCode":3}"#)?;
+    assert!(super::check_local_versions(&p, &history, &sources).is_empty());
+    let new = r#"{"versionName":"1.2.4","versionCode":4}"#;
+    fs::write(&file, new)?;
+    let conflicts = super::check_local_versions(&p, &history, &sources);
+    assert!(conflicts.iter().any(|s| s.contains("1.2.3 → 1.2.4")));
+    assert_eq!(fs::read_to_string(file)?, new);
+    Ok(())
+}
+
+/// 同一路径替换、后续运行与复用来源覆盖。
+#[test]
+fn delivery_regression_lineage_and_replaced_artifact() -> io::Result<()> {
+    let d = tempdir()?;
+    let path = d.path().join("artifact");
+    fs::write(&path, b"one")?;
+    let art = ArtifactRecord {
+        name: "a".into(),
+        path: path.display().to_string(),
+        bytes: 3,
+        sha256: Some(crate::cicd::archive::file_sha256(&path)?),
+        ..Default::default()
+    };
+    super::verify_history_artifact(&art)?;
+    fs::write(&path, b"two")?;
+    assert!(super::verify_history_artifact(&art).is_err());
+    let mut job = build_job_from_template(
+        JobTemplateKind::RemoteSshDeploy,
+        "node",
+        "release",
+        None,
+        "ssh",
+        "",
+    );
+    job.enabled = true;
+    let mut cfg = CicdWorkspaceConfigV2::default();
+    let pipe = &mut cfg.pipelines[0];
+    pipe.jobs.push(job);
+    let mut history = RunRecordV2 {
+        pipeline_id: pipe.id.clone(),
+        run_id: "old".into(),
+        env_id: "test".into(),
+        origin: RunOrigin {
+            fingerprint: Some("first".into()),
+            reused: vec![JobRunRecord {
+                id: "build".into(),
+                status: JobStatus::Passed,
+                artifacts: vec![art],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        jobs: vec![JobRunRecord {
+            id: "node".into(),
+            status: JobStatus::Skipped,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let newer = RunRecordV2 {
+        run_id: "new".into(),
+        env_id: "test".into(),
+        jobs: vec![JobRunRecord {
+            id: "build".into(),
+            status: JobStatus::Passed,
+            outputs_public: BTreeMap::from([("version_name".into(), "2.0.0".into())]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let plan = recovery_plan(pipe, &history, &[newer, history.clone()]);
+    assert!(plan.blocked.iter().any(|v| v.contains("2.0.0")));
+    assert_eq!(plan.reuse, vec!["build"]);
+    history.jobs[0].id = "build".into();
+    assert_eq!(history.successful_jobs().count(), 0);
+    Ok(())
+}
+
+/// 使用同一模板在一个作业内插入两次，升级保留本地修改。
+#[test]
+fn delivery_regression_composition() -> Result<(), String> {
+    let mut cfg = CicdWorkspaceConfigV2::default();
+    let mut job = build_job_from_template(
+        JobTemplateKind::RemoteSshDeploy,
+        "node",
+        "release",
+        None,
+        "ssh",
+        "",
+    );
+    job.steps[0].id = "send".into();
+    cfg.pipelines[0].jobs.push(job);
+    let apply = |c: &CicdWorkspaceConfigV2, text: &str| {
+        composition::preview(c, "main", "node", text).map(|p| p.0)
+    };
+    let capture = r#"{"template":"t","action":"capture","steps":["send"]}"#;
+    let a = apply(&cfg, capture)?;
+    let b = apply(
+        &a,
+        r#"{"template":"t","action":"attach","scope":"a","target":"one"}"#,
+    )?;
+    let mut c = apply(
+        &b,
+        r#"{"template":"t","action":"attach","scope":"b","target":"two"}"#,
+    )?;
+    let steps = &mut c.pipelines[0].jobs[0].steps;
+    assert_eq!(steps[1].id, "a_send");
+    assert_eq!(steps[2].id, "b_send");
+    steps[1].name = "local".into();
+    steps[0].timeout_secs = Some(300);
+    let d = apply(&c, capture)?;
+    let next = apply(&d, r#"{"template":"t","action":"upgrade","scope":"a"}"#)?;
+    let steps = &next.pipelines[0].jobs[0].steps;
+    assert_eq!(steps[1].name, "local");
+    assert_eq!(steps[1].timeout_secs, Some(300));
+    assert_ne!(steps[2].timeout_secs, Some(300));
+    Ok(())
+}
+
 #[test]
 fn scheduler_enforces_resource_group_and_fail_fast_and_resume() -> io::Result<()> {
     let dir = tempdir()?;
@@ -318,6 +480,7 @@ fn scheduler_enforces_resource_group_and_fail_fast_and_resume() -> io::Result<()
     };
 
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -461,6 +624,7 @@ esac
     let mut vars = BTreeMap::new();
     vars.insert("CLIENT_TYPE_DEMO_PDA_WGT".into(), "PDA".into());
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -767,6 +931,7 @@ fn command_cache_hit_restores_to_declared_path_for_downstream_verify() -> io::Re
     fs::write(repo_dir.join("src.txt"), "hello")?;
 
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -903,6 +1068,7 @@ fn local_script_respects_dry_run_and_manual_protection() -> io::Result<()> {
     )?;
 
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -1027,6 +1193,7 @@ fn wgt_9_step_dry_run_succeeds_catches_missing_secret_and_hides_multipart_from_a
     let mut vars = BTreeMap::new();
     vars.insert("CLIENT_TYPE_DEMO_PDA_WGT".into(), "PDA".into());
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -1239,6 +1406,7 @@ fn version_bump_handles_ambiguous_short_code_rejects_traversal_and_pushes_via_gi
     run_git(&repo, &["push", "-u", "origin", "main"])?;
 
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -1364,6 +1532,7 @@ fn scheduler_enforces_retry_step_timeout_job_artifacts_required_inputs_and_v2_co
 -> io::Result<()> {
     let dir = tempdir()?;
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -1832,6 +2001,7 @@ fn scheduler_runs_builds_uploads_parallel_then_backend_deploy_then_parallel_fron
         ],
     };
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -1979,6 +2149,7 @@ fn scheduler_enforces_independent_build_upload_deploy_semaphores() -> io::Result
         ],
     };
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -2018,7 +2189,28 @@ fn scheduler_enforces_independent_build_upload_deploy_semaphores() -> io::Result
 #[test]
 fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deploy_jobs()
 -> io::Result<()> {
-    let dir = tempdir()?;
+    resume_fixture(None)
+}
+
+/// 同一隔离传输夹具跑完调度、落盘、健康、策略阻断、跨轮局部恢复和下游栅栏。
+#[cfg(unix)]
+#[test]
+fn delivery_regression_barrier_and_partial_recovery() -> io::Result<()> {
+    for expected in [
+        DeliveryVerdict::Warning,
+        DeliveryVerdict::CleanupBlocked,
+        DeliveryVerdict::HealthFailed,
+        DeliveryVerdict::Unknown,
+    ] {
+        resume_fixture(Some(expected))?;
+    }
+    Ok(())
+}
+
+/// 不创建网络连接，真实 Shell 只操作每次新建的临时目录。
+#[cfg(unix)]
+fn resume_fixture(scenario: Option<DeliveryVerdict>) -> io::Result<()> {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let art_file = dir.path().join("app.jar");
     fs::write(&art_file, "fake-jar-bytes")?;
 
@@ -2026,22 +2218,37 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
     let ssh_log = dir.path().join("ssh.log");
     let scp_stub = dir.path().join("mock-scp.sh");
     let ssh_stub = dir.path().join("mock-ssh.sh");
+    // 本地无网协议边界执行实际远端命令，禁止用退出码 0 冒充可信完成回执。
+    let install = dir.path().join("deploy.sh");
+    write_exec_script(&install, "#!/bin/sh\ntest -f \"$2\"\n")?;
     write_exec_script(
         &scp_stub,
         &format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
-            scp_log.display()
+            r#"#!/bin/sh
+echo "$@" >> '{}'
+for dst do :; done
+path=${{dst#*:}}
+case "$path" in '{}/gitspace-'*) cp '{}' "$path" ;; *) exit 90 ;; esac
+"#,
+            scp_log.display(),
+            dir.path().display(),
+            art_file.display()
         ),
     )?;
     write_exec_script(
         &ssh_stub,
         &format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+            r#"#!/bin/sh
+echo "$@" >> '{}'
+for cmd do :; done
+exec /bin/sh -c "$cmd"
+"#,
             ssh_log.display()
         ),
     )?;
 
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -2056,9 +2263,9 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
                 host: "example.invalid".into(),
                 user: "deployer".into(),
                 auth_mode: SshAuthModeV2::Key,
-                remote_app_dir: "/opt/demo".into(),
-                remote_upload_dir: "/tmp".into(),
-                remote_script: "/opt/demo/deploy.sh".into(),
+                remote_app_dir: dir.path().display().to_string(),
+                remote_upload_dir: dir.path().display().to_string(),
+                remote_script: install.display().to_string(),
                 remote_script_args: vec!["{target}".into(), "{remote_staged}".into()],
                 ..Default::default()
             }),
@@ -2167,6 +2374,7 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
                     continue_on_error: false,
                     timeout_secs: None,
                     kind: StepKind::SshExec(SshExecStep {
+                        delivery: Default::default(),
                         connection_id: "ssh-default".into(),
                         target_key: "app".into(),
                         remote_staged_path: "${{ jobs.app-upload.outputs.remote_staged }}".into(),
@@ -2220,7 +2428,15 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
         "remote_staged".into(),
         "/tmp/stale-from-prev-run.jar".into(),
     );
-    let prior = RunRecordV2 {
+    let mut prior = RunRecordV2 {
+        run_id: "prior".into(),
+        pipeline_id: pipe.id.clone(),
+        env_id: env.id.clone(),
+        mode_key: "build_and_deploy".into(),
+        origin: RunOrigin {
+            fingerprint: Some(super::execution_fingerprint(&pipe, &env, &BTreeMap::new())),
+            ..Default::default()
+        },
         jobs: vec![
             JobRunRecord {
                 id: "app-build".into(),
@@ -2229,9 +2445,9 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
                 artifacts: vec![ArtifactRecord {
                     name: "primary".into(),
                     path: art_file.display().to_string(),
-                    bytes: 14,
+                    bytes: art_file.metadata()?.len(),
                     size_kb: 1,
-                    sha256: None,
+                    sha256: Some(crate::cicd::archive::file_sha256(&art_file)?),
                     md5: None,
                 }],
                 ..Default::default()
@@ -2245,6 +2461,146 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
         ],
         ..Default::default()
     };
+    if let Some(expected) = scenario {
+        let mut pipe = pipe;
+        let mut env = env;
+        let count = dir.path().join("script-calls");
+        let curl = dir.path().join("health");
+        let fail = dir.path().join("injected");
+        fs::write(&fail, "1")?;
+        write_exec_script(
+            &install,
+            &format!(
+                "#!/bin/sh\ntest -f \"$2\" || exit 76\necho called >> '{}'\n",
+                count.display()
+            ),
+        )?;
+        write_exec_script(
+            &curl,
+            if expected == DeliveryVerdict::HealthFailed {
+                "#!/bin/sh\necho 503\n"
+            } else {
+                "#!/bin/sh\necho 200\n"
+            },
+        )?;
+        if let ConnectionKind::SshHost(h) = &mut env.connections[0].kind {
+            h.health_timeout_secs = 1;
+        }
+        let mut down = pipe.jobs[0].clone();
+        down.id = "down".into();
+        down.stage_id = Some("deploy-other".into());
+        down.needs = vec![JobDependency {
+            job_id: "app-deploy".into(),
+            trigger: DependencyTrigger::OnSuccess,
+        }];
+        down.steps[0].phase = StepPhase::Deploy;
+        down.artifacts.clear();
+        pipe.jobs.push(down);
+        let deploy = &mut pipe.jobs[2];
+        deploy.retry.max_retries = 2;
+        deploy.continue_on_error = true;
+        deploy.steps[0].continue_on_error = true;
+        if let StepKind::SshExec(s) = &mut deploy.steps[0].kind {
+            s.post_deploy_health_url = Some("https://isolated.invalid/health".into());
+            s.remote_dest_path = Some(dir.path().join("installed").display().to_string());
+            s.delivery.require_cleanup = expected == DeliveryVerdict::CleanupBlocked;
+        }
+        let failure=match expected {
+            DeliveryVerdict::HealthFailed=>"".to_owned(),
+            DeliveryVerdict::Unknown=>"case \"$cmd\" in *GS_RECEIPT_*) (eval \"$cmd\") | sed '/ start script /,$ { / start script /!d; }' ; exit 255 ;; esac".to_owned(),
+            _=>format!("rm() {{ if test -e '{}'; then echo 'Permission denied' >&2; return 1; fi; command rm \"$@\"; }}",fail.display()),
+        };
+        write_exec_script(
+            &ssh_stub,
+            &format!(
+                r#"#!/bin/sh
+for cmd do :; done
+if ! command -v sha256sum >/dev/null; then
+ sha256sum() {{ shasum -a 256; }}
+fi
+{failure}
+eval "$cmd"
+"#
+            ),
+        )?;
+        let run = |base: RunRecordV2| {
+            let mut cx = make_ctx(dir.path());
+            cx.only_job_ids = Some(
+                ["app-deploy".to_owned(), "down".to_owned()]
+                    .into_iter()
+                    .collect(),
+            );
+            cx.prior_run = Some(base);
+            cx.cd_tools = CdToolOverrides {
+                ssh_bin: Some(ssh_stub.clone()),
+                scp_bin: Some(scp_stub.clone()),
+                curl_bin: Some(curl.clone()),
+                ..Default::default()
+            };
+            execute_pipeline_run(
+                cx,
+                env.clone(),
+                pipe.clone(),
+                CicdRunMode::BuildAndDeploy,
+                BTreeMap::new(),
+                Arc::default(),
+                &|_| {},
+            )
+        };
+        prior.origin.fingerprint =
+            Some(super::execution_fingerprint(&pipe, &env, &BTreeMap::new()));
+        let first = run(prior);
+        let receipt = first.jobs[0].steps[0]
+            .delivery
+            .as_ref()
+            .ok_or_else(|| io::Error::other(format!("首次交付无回执 {:?}", first.jobs)))?;
+        assert_eq!(receipt.verdict(), expected, "{receipt:?}");
+        assert_eq!(first.passed, expected == DeliveryVerdict::Warning);
+        assert_eq!(first.jobs[1].status == JobStatus::Passed, first.passed);
+        let plan = recovery_plan(&pipe, &first, std::slice::from_ref(&first));
+        if expected == DeliveryVerdict::Unknown {
+            assert_eq!(plan.manual, vec!["app-deploy"]);
+            assert!(!run(first.clone()).passed);
+            let mut cx = make_ctx(dir.path());
+            cx.prior_run = Some(first);
+            cx.review_reference = Some("TEST-41".into());
+            cx.only_job_ids = Some(["down".to_owned()].into_iter().collect());
+            cx.cd_tools = CdToolOverrides {
+                ssh_bin: Some(ssh_stub.clone()),
+                scp_bin: Some(scp_stub.clone()),
+                curl_bin: Some(curl.clone()),
+                ..Default::default()
+            };
+            let verified = execute_pipeline_run(
+                cx,
+                env.clone(),
+                pipe.clone(),
+                CicdRunMode::BuildAndDeploy,
+                BTreeMap::new(),
+                Arc::default(),
+                &|_| {},
+            );
+            assert!(verified.passed, "{:?}", verified.jobs);
+            assert_eq!(verified.origin.reviewed.len(), 1);
+            assert!(!verified.origin.review_required);
+        } else if first.passed {
+            assert!(plan.execute.is_empty());
+            assert_eq!(receipt.health_passed, Some(true));
+            assert!(receipt.consumed);
+        } else {
+            assert!(plan.blocked.is_empty(), "{plan:?}");
+            assert_eq!(plan.verify.len(), 1);
+            fs::remove_file(&fail)?;
+            write_exec_script(&curl, "#!/bin/sh\necho 200\n")?;
+            let second = run(first);
+            assert!(second.passed, "{:?}", second.jobs);
+            assert_eq!(second.jobs[1].status, JobStatus::Passed);
+            assert_eq!(second.origin.root.as_deref(), Some("prior"));
+        }
+        assert_eq!(fs::read_to_string(count)?, "called\n");
+        assert_eq!(fs::read_to_string(scp_log)?.lines().count(), 1);
+        return Ok(());
+    }
     let mut ctx_resume = make_ctx(dir.path());
     ctx_resume.only_job_ids = Some(["app-deploy".to_owned()].into_iter().collect());
     ctx_resume.prior_run = Some(prior.clone());
@@ -2283,6 +2639,11 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
     }
     let mut ctx_ug = make_ctx(dir.path());
     ctx_ug.only_job_ids = Some(["app-deploy".to_owned()].into_iter().collect());
+    prior.origin.fingerprint = Some(super::execution_fingerprint(
+        &ungrouped_pipe,
+        &env,
+        &BTreeMap::new(),
+    ));
     ctx_ug.prior_run = Some(prior);
     ctx_ug.cd_tools = CdToolOverrides {
         ssh_bin: Some(ssh_stub),
@@ -2313,6 +2674,7 @@ fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deplo
 fn scheduler_enforces_stage_column_barriers_streaming_and_atomic_abort() -> io::Result<()> {
     let dir = tempdir()?;
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,
@@ -2628,6 +2990,7 @@ fn v2_generated_files_preflight_exempt_and_snapshot_diff_restore() -> io::Result
     run_git(&repo, &["push", "-u", "origin", "main"])?;
 
     let env = EnvironmentProfile {
+        secret_bindings: BTreeMap::new(),
         id: "test".into(),
         name: "测试环境".into(),
         production: false,

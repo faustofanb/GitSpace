@@ -470,6 +470,9 @@ pub struct ConnectionProfile {
 /// 部署环境档案（可挂接任意数量的 SSH、HTTP API、Webhook 与本地脚本连接）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentProfile {
+    /// 逻辑凭据名到外部凭据文件键名的映射，绝不存储凭据值。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_bindings: BTreeMap<String, String>,
     /// 稳定环境 ID（如 `test`、`prod`）。
     pub id: String,
     /// 中文显示名称。
@@ -1006,6 +1009,9 @@ pub struct SshUploadStep {
 /// 步骤 7：在远端 SSH 主机执行原子落盘/部署脚本与 HTTP 健康检查。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshExecStep {
+    /// 可选交付约束，旧配置沿用原参数继承规则。
+    #[serde(default)]
+    pub delivery: super::delivery::DeliveryPolicy,
     /// 引用的环境 `ConnectionProfile.id`（须为 `SshHost`）。
     #[serde(default)]
     pub connection_id: String,
@@ -1323,6 +1329,12 @@ pub struct PipelineSpec {
 /// 工作区级 CI/CD v2 完整配置（`<workspace_uid>/cicd-config.json`）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CicdWorkspaceConfigV2 {
+    /// 版本化步骤组与实例关联。执行仍只读取已确认的普通步骤。
+    #[serde(default)]
+    pub library: super::composition::Library,
+    /// 来自实际读取字节的乐观并发版本。首次创建为 None，不接受配置文件自报。
+    #[serde(skip)]
+    pub revision: Option<String>,
     /// 架构版本（固定为 `2`）。
     #[serde(default = "default_schema_v2")]
     pub schema_version: u32,
@@ -1348,6 +1360,8 @@ impl Default for CicdWorkspaceConfigV2 {
     fn default() -> Self {
         Self {
             schema_version: 2,
+            revision: None,
+            library: Default::default(),
             runner: RunnerConfig::default(),
             environments: default_environments_v2(),
             pipelines: vec![PipelineSpec {
@@ -1392,6 +1406,7 @@ impl CicdWorkspaceConfigV2 {
 pub fn default_environments_v2() -> Vec<EnvironmentProfile> {
     vec![
         EnvironmentProfile {
+            secret_bindings: BTreeMap::new(),
             id: "test".into(),
             name: "测试环境".into(),
             production: false,
@@ -1402,6 +1417,7 @@ pub fn default_environments_v2() -> Vec<EnvironmentProfile> {
             connections: Vec::new(),
         },
         EnvironmentProfile {
+            secret_bindings: BTreeMap::new(),
             id: "prod".into(),
             name: "正式环境".into(),
             production: true,
@@ -1513,6 +1529,9 @@ pub struct ArtifactRecord {
 /// 单个步骤的运行快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRunRecord {
+    /// 旧版没有可信回执，禁止用日志补造。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<super::delivery::DeliveryReceipt>,
     /// 步骤 ID。
     pub id: String,
     /// 步骤名称。
@@ -1605,6 +1624,9 @@ pub struct JobRunRecord {
 /// 一次 v2 流水线运行的完整持久化记录。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecordV2 {
+    /// 最近一轮已通过节点及恢复链。
+    #[serde(default)]
+    pub origin: super::delivery::RunOrigin,
     /// 结构版本（固定 `2`）。
     #[serde(default = "default_schema_v2")]
     pub schema_version: u32,

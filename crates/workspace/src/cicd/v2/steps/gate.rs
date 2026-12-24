@@ -155,7 +155,7 @@ pub(super) fn run_local_script(
         None,
         &tc,
         ctx.extra_tool_bins,
-        ctx.step_log_path.as_deref(),
+        None,
         false,
         &scrubber,
         ctx.cancel,

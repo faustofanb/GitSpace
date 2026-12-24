@@ -4,10 +4,10 @@ mod archive;
 mod checkout;
 mod command;
 mod gate;
-mod http;
+pub(super) mod http;
 mod ssh;
 mod verify;
-mod version_bump;
+pub(super) mod version_bump;
 
 use super::super::{
     CdToolOverrides, CicdRunMode, EnvServerCredentials, RemoteStagingGuard, SecretScrubber,
@@ -84,6 +84,8 @@ impl Drop for SemaphorePermit<'_> {
 
 /// 单个步骤执行器共享的运行时上下文。
 pub struct StepExecCtx<'a> {
+    /// 仅适用于独立部署节点的受限恢复，禁止再次执行部署脚本。
+    pub recovery: Option<&'a gitspace_domain::cicd::DeliveryReceipt>,
     /// 当前运行 ID。
     pub run_id: &'a str,
     /// 运行模式。
@@ -198,6 +200,8 @@ impl StepExecCtx<'_> {
 /// 单个步骤执行完成后的返回结果。
 #[derive(Clone, Debug, Default)]
 pub struct StepOutcome {
+    /// 由调度器在判定步骤成功或失败前持久化。
+    pub delivery: Option<gitspace_domain::cicd::DeliveryReceipt>,
     /// 公开输出键值（写入 `StepRunRecord.outputs_public` 与下游上下文）。
     pub outputs_public: BTreeMap<String, String>,
     /// 敏感输出键值（仅驻留内存上下文，绝不落盘或打印）。
@@ -366,9 +370,8 @@ pub(super) fn evaluate_json_assertions(
             JsonAssertOp::NotExists => {
                 if found.is_some_and(|v| !v.is_null()) {
                     return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 不应存在（当前值：{}）",
-                        assertion.path,
-                        found.map(json_value_to_string).unwrap_or_default()
+                        "JSON 断言失败：字段 `{}` 不应存在",
+                        assertion.path
                     )));
                 }
             }
@@ -386,7 +389,7 @@ pub(super) fn evaluate_json_assertions(
                 let actual = found.map(json_value_to_string).unwrap_or_default();
                 if actual != expected {
                     return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 期望 `{expected}`，实际 `{actual}`",
+                        "JSON 断言失败：字段 `{}` 与期望不符（响应值已隐藏）",
                         assertion.path
                     )));
                 }
@@ -399,9 +402,8 @@ pub(super) fn evaluate_json_assertions(
                 }
                 if !expanded.iter().any(|e| e == &actual) {
                     return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 实际 `{actual}` 不在允许值 [{}] 中",
-                        assertion.path,
-                        expanded.join(", ")
+                        "JSON 断言失败：字段 `{}` 不在允许值集合中（响应值已隐藏）",
+                        assertion.path
                     )));
                 }
             }

@@ -153,6 +153,8 @@ pub(in crate::preview) struct CicdState {
     pub(in crate::preview) view_mode: CicdViewMode,
     pub(in crate::preview) config: CicdWorkspaceConfig,
     pub(in crate::preview) config_v2: CicdWorkspaceConfigV2,
+    /// 写入失败时保留同工作区草稿，异步刷新不可悄悄覆盖。
+    pub(super) unsaved: bool,
     pub(in crate::preview) active_env: usize,
     /// 各仓库当前选中的打包部署源码来源（键：`repo_rel`）。
     pub(super) sources: BTreeMap<String, CicdSource>,
@@ -360,6 +362,7 @@ impl CicdState {
             view_mode: CicdViewMode::Studio,
             config,
             config_v2,
+            unsaved: false,
             active_env: 0,
             sources,
             choices,
@@ -416,8 +419,10 @@ impl CicdState {
         runs_v2: Vec<RunRecordV2>,
         bash_scripts: Vec<ParsedBashScript>,
     ) {
-        self.config = config;
-        self.config_v2 = config_v2;
+        if !self.unsaved {
+            self.config = config;
+            self.config_v2 = config_v2;
+        }
         self.choices = choices;
         self.bash_scripts = bash_scripts;
         if self.active_env >= self.config_v2.environments.len() {

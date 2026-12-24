@@ -753,7 +753,12 @@ impl LocalRegistry {
         let raw = fs::read_to_string(&cfg_path)?;
         let val: serde_json::Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
-            Err(_) => return Ok(CicdWorkspaceConfig::default()),
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CI/CD JSON 损坏 · 第 {} 行", e.line()),
+                ));
+            }
         };
         let version = val
             .get("schema_version")
@@ -776,7 +781,7 @@ impl LocalRegistry {
                 }
                 Ok(cfg)
             }
-            Ok(_) | Err(_) => Ok(CicdWorkspaceConfig::default()),
+            Ok(_) | Err(_) => Err(io::Error::other("CI/CD 配置模型或版本无效")),
         }
     }
 
@@ -786,6 +791,16 @@ impl LocalRegistry {
         let dir = self.folder(key);
         require_directory(&dir)?;
         let mut clean = cfg.clone();
+        let _guard = super::DirLockGuard::acquire(dir.join("cicd-config.lock"))?;
+        let path = dir.join("cicd-config.json");
+        if path.try_exists()? {
+            let v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+            if v.get("schema_version").is_some_and(|n| n != 1) {
+                return Err(io::Error::other("旧版入口不可覆盖 v2 配置"));
+            }
+            self.load_cicd_config(key)?;
+        }
         clean.schema_version = 1;
         write_json(&dir.join("cicd-config.json"), &clean, true)
     }

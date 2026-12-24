@@ -405,6 +405,7 @@ fn make_coarse_ssh_job(id: &str, name: &str, lane: &str, needs: &[&str]) -> JobS
                 continue_on_error: false,
                 timeout_secs: None,
                 kind: StepKind::SshExec(SshExecStep {
+                    delivery: Default::default(),
                     connection_id: "ssh-default".into(),
                     target_key: id.into(),
                     remote_staged_path: "${{ steps.upload.outputs.remote_staged }}".into(),

@@ -691,6 +691,72 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         ],
     },
     WsTool {
+        name: "cicd_run_get",
+        description: "查询逐节点步骤回执、退出码、清理告警及制品摘要。",
+        write: false,
+        params: &[
+            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("run_id", "原始或续跑运行 ID", true),
+            p_str("job_id", "限制节点", false),
+            p_str("step_id", "限制步骤", false),
+        ],
+    },
+    WsTool {
+        name: "cicd_resume_plan",
+        description: "只读诊断恢复范围、复用证据和后续发布冲突，外部平台状态需单独核实。",
+        write: false,
+        params: &[
+            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("run_id", "原始或续跑运行 ID", true),
+            p_str("job_id", "限制节点", false),
+            p_str("step_id", "限制步骤", false),
+        ],
+    },
+    WsTool {
+        name: "cicd_execution_plan",
+        description: "按环境查询当前生效交付配置、步骤来源与副作用。静态检查，不连接远端。",
+        write: false,
+        params: &[
+            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("pipeline_id", "流水线 ID", true),
+            p_str(
+                "job_ids",
+                "只读预览本次范围，逗号分隔节点 ID，可用 + 前缀包含上游",
+                false,
+            ),
+            p_str("job_id", "限制节点", false),
+            p_str("step_id", "限制步骤", false),
+        ],
+    },
+    WsTool {
+        name: "cicd_change_plan",
+        description: "只读生成字段变更计划、影响环境与版本。",
+        write: false,
+        params: &[
+            p_str("workspace", "工作区 UUID 或路径", true),
+            p_body(
+                "changes_json",
+                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（null 清空）、remote_script_args（[] 显式空参数，null 恢复继承）、connection_id、pre_cmd（受限安装参数）和 composition（capture、attach、upgrade、detach，执行步骤变动须桌面确认）。"#,
+                true,
+            ),
+        ],
+    },
+    WsTool {
+        name: "cicd_change_apply",
+        description: "按原计划与磁盘版本原子保存配置，禁止执行流水线。",
+        write: true,
+        params: &[
+            p_str("workspace", "工作区 UUID 或路径", true),
+            p_body(
+                "changes_json",
+                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（含 null）、remote_script_args、connection_id。"#,
+                true,
+            ),
+            p_str("plan_id", "同客户端变更计划标识", true),
+            p_str("expected_version", "计划基准版本", true),
+        ],
+    },
+    WsTool {
         name: "cicd_status",
         description: "只读查看工作区 CI/CD 目标、环境部署配置摘要（已剥离全部密码凭据）及最近运行记录。",
         write: false,
@@ -1150,8 +1216,10 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(30));
-        assert_eq!(tool_names().len(), 30);
+        assert_eq!(count, Some(35));
+        assert_eq!(tool_names().len(), 35);
+        assert!(WorkspaceSession::is_write_tool("cicd_change_apply"));
+        assert!(!WorkspaceSession::is_write_tool("cicd_change_plan"));
         assert!(WorkspaceSession::is_write_tool("requirement_set_tags"));
         assert!(WorkspaceSession::is_write_tool(
             "requirement_handoff_compact"

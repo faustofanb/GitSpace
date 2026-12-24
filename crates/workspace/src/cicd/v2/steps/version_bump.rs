@@ -140,12 +140,19 @@ fn extract_ts_field(text: &str, key: &str) -> io::Result<(usize, usize, String)>
 }
 
 /// 只读读取版本文件中的 `(versionName, versionCode)`。
-pub(super) fn read_version_readonly(
+pub(in crate::cicd::v2) fn read_version_readonly(
     work_dir: &Path,
     spec: &VersionBumpStep,
 ) -> io::Result<(String, String)> {
     let rel = validate_rel_file_path(&spec.file_path)?;
     let target = work_dir.join(rel);
+    if !target.symlink_metadata()?.is_file()
+        || !target.canonicalize()?.starts_with(work_dir.canonicalize()?)
+    {
+        return Err(io::Error::other(
+            "版本文件不可越过所选工作目录或指向符号链接",
+        ));
+    }
     let text = fs::read_to_string(&target)?;
     match spec.format {
         VersionFileFormat::UniAppManifestTs => {

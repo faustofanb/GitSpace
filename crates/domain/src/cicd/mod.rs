@@ -1,7 +1,10 @@
 //! 通用工业级 CI/CD v2 纯领域模型、DAG 拓扑算法、安全模板表达式与无凭据 YAML 编解码。
 //! 本模块纯内存计算，零 I/O、零 GPUI 依赖、零客户或业务硬编码。
 
+pub mod composition;
 pub mod dag;
+pub mod delivery;
+pub use delivery::*;
 pub mod expr;
 pub mod model;
 pub mod yaml;

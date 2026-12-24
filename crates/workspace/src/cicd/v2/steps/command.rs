@@ -47,7 +47,12 @@ pub(super) fn run_command(
         expanded_pre.push(ctx.eval_str(a)?);
     }
 
+    let workers = spec.workers_override.unwrap_or(ctx.runner.build_workers);
+    let preparation = resolve_js_preflight_commands(&cwd, &expanded_argv, &expanded_pre, workers);
     if ctx.mode == CicdRunMode::DryRun {
+        for (label, argv) in &preparation {
+            ctx.emit(format!("预演 · {label} · {}", argv.join(" ")));
+        }
         ctx.emit(format!(
             "预演命令（cwd={}）：{}",
             cwd.display(),
@@ -164,10 +169,7 @@ pub(super) fn run_command(
     }
 
     let scrubber = ctx.current_scrubber();
-    let workers = spec.workers_override.unwrap_or(ctx.runner.build_workers);
-    for (desc, pre_argv) in
-        resolve_js_preflight_commands(&cwd, &expanded_argv, &expanded_pre, workers)
-    {
+    for (desc, pre_argv) in preparation {
         ctx.emit(format!("{desc} · {}", pre_argv.join(" ")));
         run_streaming_cmd(
             &pre_argv,
@@ -176,7 +178,7 @@ pub(super) fn run_command(
             Some(&target_hint),
             &tc,
             ctx.extra_tool_bins,
-            ctx.step_log_path.as_deref(),
+            None,
             true,
             &scrubber,
             ctx.cancel,
@@ -203,7 +205,7 @@ pub(super) fn run_command(
         &tc,
         ctx.extra_tool_bins,
         Some(&final_env),
-        ctx.step_log_path.as_deref(),
+        None,
         true,
         &ctx.current_scrubber(),
         ctx.cancel,

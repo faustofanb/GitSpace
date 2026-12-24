@@ -60,10 +60,17 @@ impl WorkspacePreview {
             );
             let disc_text = LocalRegistry::format_discovery(&generated.discovery);
             let pol_text = LocalRegistry::format_policy(&generated.policy);
+            // 已存在的流水线由 CI/CD 编辑器维护，工作区预设只为首次初始化提供配置。
+            let existing = db.load_cicd_config_v2(key)?;
+            let mut summary = generated.summary.clone();
+            if existing.revision.is_some() {
+                summary.push_str(" · 保留已保存的 CI/CD 配置");
+            } else {
+                let seed = gitspace_workspace::cicd::v2::migrate_v1_to_v2(&generated.cicd);
+                db.persist_cicd_checked(key, &seed)?;
+            }
             db.save_discovery_text(key, &disc_text)?;
             db.save_policy_draft_text(key, &pol_text)?;
-            db.save_cicd_config(key, &generated.cicd)?;
-            let mut summary = generated.summary.clone();
             let mut bound_docs = None;
             let knowledge_dir = prof.workspace.root.path.join("knowledge");
             if knowledge_dir.is_dir()
