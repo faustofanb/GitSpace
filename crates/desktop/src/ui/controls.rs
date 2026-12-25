@@ -807,6 +807,8 @@ pub fn row(id: impl Into<ElementId>, selected: bool, focused: bool, cx: &App) ->
         .id(id)
         .relative()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .h(px(34.))
         .px_2()
         .gap_2()
@@ -1032,12 +1034,16 @@ pub fn field(index: usize, label: &str, value: String, cx: &App) -> Div {
     let mono = is_mono_value(&value);
     let ts = type_scale(cx);
     v_flex()
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .gap_1()
         .px_3()
         .py_1()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(ts.compact)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
@@ -1045,6 +1051,8 @@ pub fn field(index: usize, label: &str, value: String, cx: &App) -> Div {
         )
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .gap_1()
                 .items_center()
                 .child(

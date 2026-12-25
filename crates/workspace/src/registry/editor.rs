@@ -98,7 +98,9 @@ impl EditorPort for LocalWorkspace {
     /// 人工编辑就地暂存，外部批准暂存于已核实的 Git 管理目录。跨卷时拒绝非原子替换。
     fn publish_source(&self, request: Save<'_>) -> Result<File, SaveError> {
         let (scope, original) = request.target();
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self
+            .registry
+            .lock_workspace(scope.tree.checkout.repo.workspace)?;
         let _repo = self.repo_lock(&scope.tree.checkout)?;
         let local = request.check(self)?;
         let target = self.edit_root(scope)?.join(&original.path);
@@ -141,7 +143,7 @@ impl LocalVault {
 
     /// 同一窗口保留修订号，其他窗口写入后不允许静默替换。
     pub fn keep_editor(&self, mut drafts: Drafts) -> io::Result<Drafts> {
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(self.workspace())?;
         drafts.check(self.workspace())?;
         if self.editor_drafts()?.revision != drafts.revision {
             return Err(io::Error::other(
@@ -164,9 +166,9 @@ impl LocalVault {
         Ok(drafts)
     }
 
-    /// 同一登记锁内重新验证来源原文和 ID 唯一性，绝不覆盖已有知识文件。
+    /// 同一工作区锁内重新验证来源原文和 ID 唯一性，绝不覆盖已有知识文件。
     pub fn archive_knowledge(&self, plan: &Archive) -> Result<Arc<Page>, SaveError> {
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(self.workspace())?;
         let library = Library::assemble(self.workspace(), &self.collect(None, None)?);
         let write = plan.checked(&library)?;
         let proposed = write.proposed().clone();

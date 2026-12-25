@@ -358,6 +358,7 @@ impl Update {
             before: Some(page.version.clone()),
             after: after.version.clone(),
             scope: work::scope(&after)?,
+            approval: None,
             at: self.at,
         };
         Ok(WritePlan {
@@ -612,6 +613,150 @@ fn commit_matches(
         && actual.parent.as_ref() == Some(parent)
         && actual.message == message
         && &actual.paths == paths
+}
+
+/// 受管研发需求进入实施中（`Event::Start`: `new → active`）的可预览结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartImplementationPreview {
+    /// 需求编号。
+    pub req_id: String,
+    /// 当前主状态。
+    pub current_state: String,
+    /// 目标主状态（固定为 `"active"`）。
+    pub target_state: String,
+    /// 已核实绑定且磁盘存在的受管工作树仓库列表。
+    pub managed_ready_repos: Vec<String>,
+    /// 立项时登记的全部责任仓库。
+    pub assigned_repos: Vec<String>,
+    /// 当前是否满足自动/显式进入实施中条件。
+    pub can_start: bool,
+    /// 是否已经处于实施中（幂等命中）。
+    pub already_active: bool,
+    /// 若不可推进，返回明确原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 集中判定受管研发需求是否满足进入实施中（`Event::Start`: `new → active`）条件。
+pub fn evaluate_managed_start(
+    page: &Page,
+    approved: bool,
+    ready_repos: Vec<String>,
+) -> StartImplementationPreview {
+    let req_id = page.document.key.id.clone();
+    let current_state = page.document.state.as_deref().unwrap_or("new").to_owned();
+    let Some(project) = page.document.project.as_ref() else {
+        return StartImplementationPreview {
+            req_id,
+            current_state,
+            target_state: "active".into(),
+            managed_ready_repos: vec![],
+            assigned_repos: vec![],
+            can_start: false,
+            already_active: false,
+            reason: Some("需求尚未正式立项".into()),
+        };
+    };
+    if project.workflow != Workflow::Development {
+        return StartImplementationPreview {
+            req_id,
+            current_state,
+            target_state: "active".into(),
+            managed_ready_repos: vec![],
+            assigned_repos: vec![],
+            can_start: false,
+            already_active: false,
+            reason: Some("仅受管研发需求支持进入实施中".into()),
+        };
+    }
+    let assigned_repos: Vec<String> = project
+        .repositories
+        .iter()
+        .map(|r| r.repo.clone())
+        .collect();
+    let already_active = current_state == "active";
+    let (can_start, reason) = if already_active {
+        (false, None)
+    } else if current_state != "new" {
+        (
+            false,
+            Some(format!("当前状态为 {current_state}，无需或不可从 new 推进")),
+        )
+    } else if !approved {
+        (false, Some("立项收据核验未通过，禁止推进".into()))
+    } else if ready_repos.is_empty() {
+        (false, Some("尚无已绑定的受管工作树，请先按需创建工作树".into()))
+    } else {
+        (true, None)
+    };
+    StartImplementationPreview {
+        req_id,
+        current_state,
+        target_state: "active".into(),
+        managed_ready_repos: ready_repos,
+        assigned_repos,
+        can_start,
+        already_active,
+        reason,
+    }
+}
+
+/// 构造受管研发需求从 `new` 推进到 `active` 的正式交付写计划与 `Decision(Action::Advance)` 收据。
+/// 只要求至少 1 个受管工作树已就绪（按需建树，不强制创建无需修改仓库的工作树）。
+pub fn build_start_write_plan(
+    store: &impl work::WorkStore,
+    page: Arc<Page>,
+    registration: Uuid,
+    policy: Option<Uuid>,
+    ready_repos: &[String],
+    at: SystemTime,
+) -> io::Result<WritePlan> {
+    let key = page.document.key.workspace;
+    if store.workspace() != key {
+        return Err(invalid("跨工作区操作被拒绝"));
+    }
+    if page.document.kind != gitspace_domain::documents::Kind::Requirement {
+        return Err(invalid("目标文档不是需求"));
+    }
+    let project = page
+        .document
+        .project
+        .as_ref()
+        .filter(|p| p.workflow == Workflow::Development)
+        .ok_or_else(|| invalid("仅受管研发需求可进入实施中"))?;
+    if !store.approved(&page)? {
+        return Err(invalid("需求立项收据无效，拒绝推进状态"));
+    }
+    if page.document.state.as_deref() != Some("new") {
+        return Err(invalid(format!(
+            "仅 `new` 状态可推进至 `active`（当前为 {}）",
+            page.document.state.as_deref().unwrap_or("unknown")
+        )));
+    }
+    if ready_repos.is_empty() {
+        return Err(invalid("尚无已绑定的受管工作树，请先按需创建工作树"));
+    }
+    let mut flow = project.delivery.clone().unwrap_or_default();
+    flow.operation = Uuid::new_v4();
+    for repo in ready_repos {
+        flow.repos.entry(repo.clone()).or_default();
+    }
+    flow.log.push(format!(
+        "受管工作树就绪（{}），进入实施中（Event::Start）",
+        ready_repos.join("、")
+    ));
+    let digest = Fingerprint::of(&("event_start", &page.document.key, ready_repos))?;
+    let update = Update {
+        flow,
+        state: "active".into(),
+        passed: false,
+        before: page.version.clone(),
+        policy,
+        plan: digest,
+        registration,
+        at,
+    };
+    update.write(store, page)
 }
 
 #[cfg(test)]

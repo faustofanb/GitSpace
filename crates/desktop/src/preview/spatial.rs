@@ -9,9 +9,9 @@ use gpui_kit::component::{
     progress::ProgressCircle,
     shimmer::ShimmerText,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod capsule;
 mod command_center;
@@ -96,6 +96,8 @@ pub(crate) struct NotificationHub {
     pub(crate) expanded_item_id: Option<u64>,
     /// 浮层当前页签。
     pub(crate) active_tab: NotificationTab,
+    /// 瞬态通知冷却去重表（防止并发锁竞争或重复错误刷爆通知中心）。
+    cooldown: BTreeMap<(Option<gitspace_domain::WorkspaceKey>, String, String), Instant>,
 }
 
 impl Default for NotificationHub {
@@ -107,14 +109,16 @@ impl Default for NotificationHub {
             banner_generation: 0,
             expanded_item_id: None,
             active_tab: NotificationTab::Messages,
+            cooldown: BTreeMap::new(),
         }
     }
 }
 
 impl NotificationHub {
     const MAX_ITEMS: usize = 60;
+    const DEDUP_WINDOW: Duration = Duration::from_secs(10);
 
-    /// 推入一条新通知并激活顶部胶囊高亮播报，返回 `(id, generation, autohide_secs)`。
+    /// 推入一条新通知并激活顶部胶囊高亮播报；10 秒内同工作区同标题正文仅保留一次，避免刷屏。
     pub(crate) fn push(
         &mut self,
         level: NotifyLevel,
@@ -124,6 +128,20 @@ impl NotificationHub {
         autohide_secs: u8,
         workspace: Option<gitspace_domain::WorkspaceKey>,
     ) -> (u64, u64, u8) {
+        let now = Instant::now();
+        self.cooldown
+            .retain(|_, ts| now.saturating_duration_since(*ts) < Self::DEDUP_WINDOW);
+        let dedup_key = (workspace, title.clone(), message.clone());
+        if let Some(prev_ts) = self.cooldown.get(&dedup_key)
+            && now.saturating_duration_since(*prev_ts) < Self::DEDUP_WINDOW
+            && let Some(existing) = self
+                .items
+                .iter()
+                .find(|n| n.workspace == workspace && n.title == title && n.message == message)
+        {
+            return (existing.id, self.banner_generation, 0);
+        }
+        self.cooldown.insert(dedup_key, now);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.banner_generation = self.banner_generation.saturating_add(1);
@@ -228,7 +246,7 @@ fn format_utc_hms() -> String {
 mod tests {
     use super::capsule::{capsule_idle_width, capsule_workspace_max_width};
     use super::overview::{bento_row_counts, doc_state_meta, resolve_overview_branch_label};
-    use super::shell;
+    use super::{NotificationHub, NotifyAction, NotifyLevel, shell};
 
     #[test]
     fn bento_row_counts_balances_rows_without_orphan_card() {
@@ -304,5 +322,58 @@ mod tests {
         assert!((44.0..=96.0).contains(&ws_w));
         assert_eq!(capsule_workspace_max_width(120.0, true), 44.0);
         assert_eq!(capsule_workspace_max_width(420.0, false), 96.0);
+    }
+
+    /// 验证 10 秒冷却窗口内相同瞬态报错仅入队一次，不同消息与不同工作区互不抑制。
+    #[test]
+    fn notification_hub_dedups_identical_transient_messages() {
+        let mut hub = NotificationHub::default();
+        let ws_a = Some(gitspace_domain::WorkspaceKey(
+            gitspace_application::review::Uuid::new_v4(),
+        ));
+        let ws_b = Some(gitspace_domain::WorkspaceKey(
+            gitspace_application::review::Uuid::new_v4(),
+        ));
+
+        let (id1, _, secs1) = hub.push(
+            NotifyLevel::Error,
+            "读取需求失败".into(),
+            "登记表正在写入，请稍后重试".into(),
+            NotifyAction::None,
+            5,
+            ws_a,
+        );
+        assert!(secs1 > 0);
+
+        let (id2, _, secs2) = hub.push(
+            NotifyLevel::Error,
+            "读取需求失败".into(),
+            "登记表正在写入，请稍后重试".into(),
+            NotifyAction::None,
+            5,
+            ws_a,
+        );
+        assert_eq!(id1, id2);
+        assert_eq!(secs2, 0);
+        assert_eq!(hub.items.len(), 1);
+
+        // 不同工作区与不同正文不互相吞掉。
+        let _ = hub.push(
+            NotifyLevel::Error,
+            "读取需求失败".into(),
+            "登记表正在写入，请稍后重试".into(),
+            NotifyAction::None,
+            5,
+            ws_b,
+        );
+        let _ = hub.push(
+            NotifyLevel::Error,
+            "核对需求和仓库失败".into(),
+            "工作区已变化".into(),
+            NotifyAction::None,
+            5,
+            ws_a,
+        );
+        assert_eq!(hub.items.len(), 3);
     }
 }

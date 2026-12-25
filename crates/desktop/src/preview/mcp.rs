@@ -281,7 +281,7 @@ impl WorkspacePreview {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。受管立项须人工确认，不开放自动提交或推送。"),
+                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭）；不开放自动提交、推送或绕过验收门禁。"),
                     ),
             )
             .child(

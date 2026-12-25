@@ -152,7 +152,31 @@ impl WorkspacePreview {
                         }),
                 );
             } else {
-                top = top.child(shell::badge(s.state_label.clone(), st_tone, cx));
+                top = top.child(shell::badge(
+                    if matches!(
+                        s.governance,
+                        GovernanceMode::ManagedDelivery | GovernanceMode::Investigation
+                    ) && s.state == "new"
+                        && s.worktrees.is_empty()
+                    {
+                        "已立项".to_owned()
+                    } else {
+                        s.state_label.clone()
+                    },
+                    st_tone,
+                    cx,
+                ));
+            }
+            if let Some(proj) = page_opt.and_then(|p| p.document.project.as_ref()) {
+                let appr = proj.approval.unwrap_or(ProjectApproval::Human);
+                top = top.child(shell::badge(
+                    appr.label(),
+                    match appr {
+                        ProjectApproval::Human => shell::Tone::Success,
+                        ProjectApproval::AutoPolicy => shell::Tone::Primary,
+                    },
+                    cx,
+                ));
             }
         }
 
@@ -348,9 +372,27 @@ impl WorkspacePreview {
             wrap = wrap.child(bar);
         }
 
-        // 条件提醒横幅（仅在待审草案、漂移阻断、闲置树或人工验收保护期时显示，保持日常平静）。
+        // 条件提醒横幅（仅在待审草案、历史未流转异常或漂移阻断时显示，保持日常平静）。
         if let Some(s) = summary_opt {
             if let Some(pd) = &s.plan_draft {
+                let manual_required = b.data.require_manual_approval;
+                let draft_token = pd.token;
+                let req_id_for_auto = s.id.clone();
+                let banner_text = if manual_required {
+                    format!(
+                        "存在待人工确认的{}（{} 个仓）· 当前策略（{}）要求人工审核立项",
+                        pd.source.label(),
+                        pd.repo_count,
+                        b.data.approval_policy_source
+                    )
+                } else {
+                    format!(
+                        "存在历史待审{}（{} 个仓）· 当前策略（{}）已关闭强制人工审核",
+                        pd.source.label(),
+                        pd.repo_count,
+                        b.data.approval_policy_source
+                    )
+                };
                 wrap = wrap.child(
                     h_flex()
                         .w_full()
@@ -362,17 +404,65 @@ impl WorkspacePreview {
                         .border_b_1()
                         .border_color(cx.theme().warning.opacity(0.35))
                         .child(shell::icon("sparkles").size(px(13.)))
-                        .child(div().flex_1().min_w_0().truncate().text_xs().child(format!(
-                            "存在待人工确认的{}（{} 个仓）· 系统绝不自动签发立项收据",
-                            pd.source.label(),
-                            pd.repo_count
-                        )))
+                        .child(div().flex_1().min_w_0().truncate().text_xs().child(banner_text))
+                        .when(
+                            !manual_required
+                                && !(pd.workflow == Workflow::Development && pd.repo_count == 0),
+                            |row| {
+                                row.child(
+                                    Button::new("banner-auto-approve-draft")
+                                        .xsmall()
+                                        .outline()
+                                        .disabled(busy)
+                                        .label("按当前策略自动立项")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.auto_approve_pending_draft(
+                                                req_id_for_auto.clone(),
+                                                draft_token,
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            },
+                        )
                         .child(
                             Button::new("banner-review-draft")
                                 .xsmall()
                                 .primary()
                                 .label("审核立项草案")
                                 .on_click(cx.listener(|v, _, w, cx| v.edit_current(w, cx))),
+                        ),
+                );
+            } else if s.governance == GovernanceMode::ManagedDelivery
+                && s.state == "new"
+                && s.worktrees.iter().any(|w| w.is_managed)
+            {
+                let ready_cnt = s.worktrees.iter().filter(|w| w.is_managed).count();
+                let req_id_start = s.id.clone();
+                wrap = wrap.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(cx.theme().primary.opacity(0.09))
+                        .border_b_1()
+                        .border_color(cx.theme().primary.opacity(0.3))
+                        .child(shell::icon("git-branch").size(px(13.)))
+                        .child(div().flex_1().min_w_0().truncate().text_xs().child(format!(
+                            "受管工作树已就绪（{ready_cnt} 个仓），但主状态仍为「新建」"
+                        )))
+                        .child(
+                            Button::new("banner-sync-start")
+                                .xsmall()
+                                .primary()
+                                .disabled(busy)
+                                .label("预览并进入进行中")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.preview_and_start_managed_req(req_id_start.clone(), w, cx);
+                                })),
                         ),
                 );
             } else if let Some(first_warn) = s.drift_warnings.first() {

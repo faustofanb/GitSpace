@@ -256,6 +256,8 @@ pub(super) enum WorkspaceEvent {
         /// 是否自动展开最新一条通知正文。
         expand_latest: bool,
     },
+    /// 全局策略文件（`global-policy.json`）已变更，通知其余打开的工作区标签即时同步。
+    GlobalPolicyChanged,
 }
 
 /// 顶栏标签页显示用的轻量状态摘要。
@@ -346,14 +348,32 @@ enum Outcome {
     Rule(usize, PathBuf, String),
 }
 
-/// 外部文件监听、刷新信号序号与窗口激活节流状态聚合。
+/// 外部文件监听、刷新信号序号（按范围区分已收到与已应用）与窗口激活节流状态聚合。
 struct WorkspaceWatchState {
-    /// 非递归高信号锚点监听器。
+    /// 非递归高信号锚点监听器（文档根为递归 `.md` 安全网监听）。
     watcher: Option<gitspace_workspace::WorkspaceAnchorWatcher>,
     /// 后台 500ms 防抖轮询任务句柄。
     task: Option<Task<()>>,
-    /// 已消费的外部工作区刷新信号序号（来自 `refresh-signal.json`）。
-    last_refresh_seq: u64,
+    /// 当前监听器实际绑定的文档库根路径（文档库打开或变更根路径后用于按需重绑）。
+    watched_docs_root: Option<PathBuf>,
+    /// 已读取摄入的最高外部信号序号（来自 `refresh-signal.json`）。
+    last_signal_seq: u64,
+    /// 各业务范围已收到的最高信号序号（`work` / `documents` / `git` / `ops`）。
+    received_scope_seqs: BTreeMap<String, u64>,
+    /// 各业务范围已成功应用至界面的最高信号序号。
+    applied_scope_seqs: BTreeMap<String, u64>,
+    /// 当前在途 `Lane::Work` 读取启动时快照的信号序号（防止吞掉并发 `N+1`）。
+    in_flight_work_seq: u64,
+    /// 当前在途 `Lane::Documents` 读取启动时快照的信号序号（防止吞掉并发 `N+1`）。
+    in_flight_doc_seq: u64,
+    /// 失败重试退避状态 `(连续失败次数, 最早可重试时间)`，防止 500ms 无限重刷。
+    retry_backoff: BTreeMap<String, (u32, std::time::Instant)>,
+    /// 繁忙或弹窗期间暂存的 Git 仓库变更事件。
+    pending_git_repos: BTreeSet<String>,
+    /// 繁忙或弹窗期间暂存的配置变更标记。
+    pending_config: bool,
+    /// 繁忙、弹窗或编辑期间暂存的 `.md` 文档监听变更标记。
+    pending_doc_watch: bool,
     /// 最近一次自动后台刷新 Git 快照的时刻（用于窗口激活节流）。
     last_git_auto_refresh: Option<std::time::Instant>,
     /// 窗口重新激活时触发轻量刷新核对的订阅句柄。
@@ -361,13 +381,96 @@ struct WorkspaceWatchState {
 }
 
 impl WorkspaceWatchState {
-    fn new(last_refresh_seq: u64) -> Self {
+    const SCOPES: [&'static str; 4] = ["work", "documents", "git", "ops"];
+    const MAX_AUTO_RETRIES: u32 = 4;
+
+    fn new(initial_seq: u64) -> Self {
+        let mut received = BTreeMap::new();
+        let mut applied = BTreeMap::new();
+        for scope in Self::SCOPES {
+            received.insert(scope.to_owned(), initial_seq);
+            applied.insert(scope.to_owned(), initial_seq);
+        }
         Self {
             watcher: None,
             task: None,
-            last_refresh_seq,
+            watched_docs_root: None,
+            last_signal_seq: initial_seq,
+            received_scope_seqs: received,
+            applied_scope_seqs: applied,
+            in_flight_work_seq: 0,
+            in_flight_doc_seq: 0,
+            retry_backoff: BTreeMap::new(),
+            pending_git_repos: BTreeSet::new(),
+            pending_config: false,
+            pending_doc_watch: false,
             last_git_auto_refresh: None,
             window_activation: None,
+        }
+    }
+
+    fn received(&self, scope: &str) -> u64 {
+        self.received_scope_seqs.get(scope).copied().unwrap_or(0)
+    }
+
+    fn applied(&self, scope: &str) -> u64 {
+        self.applied_scope_seqs.get(scope).copied().unwrap_or(0)
+    }
+
+    fn pending(&self, scope: &str) -> bool {
+        self.received(scope) > self.applied(scope)
+    }
+
+    fn bump_received(&mut self, scope: &str, seq: u64) {
+        let entry = self
+            .received_scope_seqs
+            .entry(scope.to_owned())
+            .or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+            self.retry_backoff.remove(scope);
+        }
+    }
+
+    /// 供本地文件事件（如 `work-drafts.json`）独立递增对应范围待刷新序号。
+    fn bump_local(&mut self, scope: &str) {
+        let next = self.received(scope).saturating_add(1);
+        self.bump_received(scope, next);
+    }
+
+    /// 仅推进至本次读取启动时实际覆盖的序号，避免在途期间新到的 `N+1` 被吞掉。
+    fn mark_applied_up_to(&mut self, scope: &str, target_seq: u64) {
+        let entry = self
+            .applied_scope_seqs
+            .entry(scope.to_owned())
+            .or_insert(0);
+        if target_seq > *entry {
+            *entry = target_seq;
+        }
+        self.retry_backoff.remove(scope);
+    }
+
+    fn record_retry_failure(&mut self, scope: &str) {
+        let now = std::time::Instant::now();
+        let entry = self
+            .retry_backoff
+            .entry(scope.to_owned())
+            .or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let secs = match entry.0 {
+            1 => 2,
+            2 => 5,
+            3 => 15,
+            _ => 30,
+        };
+        entry.1 = now + std::time::Duration::from_secs(secs);
+    }
+
+    fn can_retry_now(&self, scope: &str) -> bool {
+        match self.retry_backoff.get(scope) {
+            None => true,
+            Some((tries, _)) if *tries >= Self::MAX_AUTO_RETRIES => false,
+            Some((_, next_at)) => std::time::Instant::now() >= *next_at,
         }
     }
 }
@@ -435,6 +538,9 @@ pub(super) struct WorkspacePreview {
     ui_state: WorkspaceUiState,
     board: Option<work::Board>,
     board_rev: u64,
+    shelf_seq: u64,
+    board_shelf_seq: u64,
+    desk_shelf_seq: u64,
     cached_shelf: Option<(
         gitspace_domain::WorkspaceKey,
         Arc<gitspace_workspace::Shelf>,
@@ -616,6 +722,9 @@ impl WorkspacePreview {
             ui_state,
             board: None,
             board_rev: 0,
+            shelf_seq: 0,
+            board_shelf_seq: 0,
+            desk_shelf_seq: 0,
             cached_shelf: None,
             pending_restored_tabs: vec![],
             pending_work_jump: None,
@@ -704,6 +813,9 @@ impl WorkspacePreview {
             ui_state: WorkspaceUiState::default(),
             board: None,
             board_rev: 0,
+            shelf_seq: 0,
+            board_shelf_seq: 0,
+            desk_shelf_seq: 0,
             cached_shelf: None,
             pending_restored_tabs: vec![],
             pending_work_jump: None,
@@ -798,6 +910,8 @@ impl WorkspacePreview {
         if active {
             window.focus(&self.focus, cx);
             self.ensure_anchor_watcher(window, cx);
+            let _ = self.ingest_external_refresh_signal(cx);
+            self.flush_pending_refreshes(window, cx);
             if self.active_view == PrimaryView::Git
                 && let Some(page) = &mut self.git
             {
@@ -812,6 +926,72 @@ impl WorkspacePreview {
             // 休眠标签页释放文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
             self.watch.watcher = None;
             self.watch.task = None;
+        }
+        cx.notify();
+    }
+
+    /// 计算当前应当监听的文档根路径（优先已打开的 `Desk`，其次 `Board`，再回退 `knowledge/`）。
+    fn desired_docs_root(&self) -> Option<PathBuf> {
+        let ws_root = &self.session.profile.as_ref()?.workspace.root.path;
+        self.desk
+            .as_ref()
+            .map(documents::Desk::vault_root)
+            .or_else(|| self.board.as_ref().map(|b| b.vault_root_path().to_path_buf()))
+            .or_else(|| {
+                let k = ws_root.join("knowledge");
+                k.is_dir().then_some(k)
+            })
+    }
+
+    /// 文档库首次打开或变更根路径后重绑递归 `.md` 安全网监听器。
+    pub(super) fn rebind_anchor_watcher_if_docs_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tab_active || self.onboarding {
+            return;
+        }
+        let want = self.desired_docs_root();
+        if want != self.watch.watched_docs_root {
+            self.watch.watcher = None;
+            self.watch.task = None;
+            self.ensure_anchor_watcher(window, cx);
+        }
+    }
+
+    /// 从磁盘重新同步全局策略与当前工作区生效审批状态（供跨标签页广播与 `policy-head.json` 监听复用）。
+    pub(super) fn sync_global_policy_from_disk(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(key), Ok(db)) = (self.workspace_key(), self.workspace_db()) else {
+            return;
+        };
+        let approval_pair = match db.effective_manual_project_approval(key) {
+            Ok(pair) => pair,
+            Err(e) => (true, format!("策略异常（已保护）：{e}")),
+        };
+        if let Some(b) = &mut self.board {
+            b.set_approval_policy(approval_pair.0, approval_pair.1.clone());
+        }
+        let had_settings = self.settings.is_some();
+        if let Some(s) = &mut self.settings {
+            match db.load_global_policy_layer_with_fingerprint() {
+                Ok((layer, fp)) => {
+                    s.global_policy = layer;
+                    s.global_policy_fp = Some(fp);
+                    s.global_policy_error = None;
+                }
+                Err(e) => {
+                    s.global_policy_error = Some(e.to_string());
+                }
+            }
+            s.effective_manual_approval = approval_pair;
+        }
+        if had_settings {
+            self.refresh_settings_preview(window, cx);
         }
         cx.notify();
     }
@@ -838,14 +1018,7 @@ impl WorkspacePreview {
                 )
             })
             .collect();
-        let docs_root = self
-            .desk
-            .as_ref()
-            .map(documents::Desk::vault_root)
-            .or_else(|| {
-                let k = ws_root.join("knowledge");
-                k.is_dir().then_some(k)
-            });
+        let docs_root = self.desired_docs_root();
         let cfg_dir = ws_root.join(".gitspace");
         let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
         let signal_dir = self.workspace_db().ok().and_then(|db| {
@@ -860,6 +1033,7 @@ impl WorkspacePreview {
         ) else {
             return;
         };
+        self.watch.watched_docs_root = docs_root;
         self.watch.watcher = Some(w);
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -873,56 +1047,31 @@ impl WorkspacePreview {
                                 v.watch.watcher = None;
                                 return false;
                             }
-                            let Some(signals) = v.watch.watcher.as_ref().and_then(|wt| {
+                            // 始终先摄入防抖信号再判断是否繁忙/弹窗/编辑，绝不丢弃事件。
+                            if let Some(signals) = v.watch.watcher.as_ref().and_then(|wt| {
                                 wt.take_debounced(std::time::Duration::from_millis(250))
-                            }) else {
-                                return true;
-                            };
-                            if v.busy() || window.has_active_dialog(cx) {
-                                return true;
-                            }
-                            if signals.refresh_signaled {
-                                v.consume_external_refresh_signal(window, cx);
-                            }
-                            if !signals.git_repos.is_empty() {
-                                for rel in &signals.git_repos {
-                                    v.dispatch_domain_event(
-                                        runtime::DomainEvent::GitHeadChanged {
-                                            repo_rel: rel.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
+                            }) {
+                                if signals.refresh_signaled {
+                                    let _ = v.ingest_external_refresh_signal(cx);
+                                }
+                                if signals.work_meta_changed {
+                                    v.watch.bump_local("work");
+                                }
+                                if signals.policy_changed {
+                                    v.watch.pending_config = true;
+                                    v.sync_global_policy_from_disk(window, cx);
+                                }
+                                if !signals.git_repos.is_empty() {
+                                    v.watch.pending_git_repos.extend(signals.git_repos);
+                                }
+                                if signals.docs_changed {
+                                    v.watch.pending_doc_watch = true;
+                                }
+                                if signals.config_changed {
+                                    v.watch.pending_config = true;
                                 }
                             }
-                            if !v.editing()
-                                && signals.docs_changed
-                                && (v.desk.is_some() || v.board.is_some())
-                            {
-                                let mut scopes = Vec::new();
-                                if v.desk.is_some() {
-                                    scopes.push("documents".into());
-                                }
-                                if v.board.is_some() {
-                                    scopes.push("work".into());
-                                }
-                                v.dispatch_domain_event(
-                                    runtime::DomainEvent::ExternalRefreshSignaled {
-                                        seq: 0,
-                                        scopes,
-                                        repo_hint: None,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                            if signals.config_changed {
-                                v.dispatch_domain_event(
-                                    runtime::DomainEvent::ConfigUpdated,
-                                    window,
-                                    cx,
-                                );
-                            }
+                            v.flush_pending_refreshes(window, cx);
                             true
                         })
                         .unwrap_or(false)
@@ -936,39 +1085,156 @@ impl WorkspacePreview {
         self.watch.task = Some(task);
     }
 
-    /// 消费外部工具（如 MCP）写入的 `refresh-signal.json` 并经事件总线按范围静默刷新对应视图。
-    fn consume_external_refresh_signal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// 仅摄入外部工具（如 MCP）写入的 `refresh-signal.json` 至待刷新状态，不提前标记为已应用。
+    pub(super) fn ingest_external_refresh_signal(&mut self, cx: &mut Context<Self>) -> bool {
         let (Ok(db), Some(ws_key)) = (self.workspace_db(), self.workspace_key()) else {
             return false;
         };
         let Ok(Some(sig)) = db.load_refresh_signal(ws_key) else {
             return false;
         };
-        if sig.seq <= self.watch.last_refresh_seq {
+        let prev_seq = self.watch.last_signal_seq;
+        if sig.seq <= prev_seq {
             return false;
         }
-        self.watch.last_refresh_seq = sig.seq;
-        let touches_docs = sig.scopes.iter().any(|s| s == "all" || s == "documents");
+        let mut new_paths: Vec<String> = if !sig.recent_paths.is_empty() {
+            sig.recent_paths
+                .iter()
+                .filter(|ev| ev.seq > prev_seq)
+                .map(|ev| ev.path.clone())
+                .collect()
+        } else {
+            sig.paths.clone()
+        };
+        new_paths.sort();
+        new_paths.dedup();
+
+        let mut touches_docs = false;
+        if !sig.scope_seqs.is_empty() {
+            for (scope, &seq) in &sig.scope_seqs {
+                if seq <= prev_seq {
+                    continue;
+                }
+                if scope == "all" {
+                    for s in WorkspaceWatchState::SCOPES {
+                        self.watch.bump_received(s, seq);
+                    }
+                    touches_docs = true;
+                } else if WorkspaceWatchState::SCOPES.contains(&scope.as_str()) {
+                    self.watch.bump_received(scope, seq);
+                    if scope == "documents" {
+                        touches_docs = true;
+                    }
+                }
+            }
+        } else {
+            for scope in &sig.scopes {
+                if scope == "all" {
+                    for s in WorkspaceWatchState::SCOPES {
+                        self.watch.bump_received(s, sig.seq);
+                    }
+                    touches_docs = true;
+                } else if WorkspaceWatchState::SCOPES.contains(&scope.as_str()) {
+                    self.watch.bump_received(scope, sig.seq);
+                    if scope == "documents" {
+                        touches_docs = true;
+                    }
+                }
+            }
+        }
         if touches_docs
+            && !new_paths.is_empty()
             && let Some(desk) = &mut self.desk
-            && desk.flag_disk_changed_for_paths(&sig.paths)
+            && desk.flag_disk_changed_for_paths(&new_paths)
         {
             cx.notify();
         }
-        self.dispatch_domain_event(
-            runtime::DomainEvent::ExternalRefreshSignaled {
-                seq: sig.seq,
-                scopes: sig.scopes,
-                repo_hint: sig.repo,
-            },
-            window,
-            cx,
-        );
+        self.watch.last_signal_seq = sig.seq;
         true
+    }
+
+    /// 补偿调度尚未应用的刷新范围；繁忙、弹窗或处于对应编辑态时保留待处理状态，失败按退避节奏重试。
+    pub(super) fn flush_pending_refreshes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_active
+            || self.onboarding
+            || self.busy()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let doc_watch = self.watch.pending_doc_watch;
+        let mut doc_watch_handled_work = true;
+        let mut doc_watch_handled_docs = true;
+
+        if self.watch.pending("work") || doc_watch {
+            if self.editing_work() || !self.watch.can_retry_now("work") {
+                doc_watch_handled_work = false;
+            } else if self.board.is_some()
+                || (self.watch.pending("work") && self.active_view == PrimaryView::Overview)
+            {
+                self.read_work(false, window, cx);
+            } else if self.watch.pending("work") {
+                doc_watch_handled_work = false;
+            }
+        }
+
+        if self.watch.pending("documents") || doc_watch {
+            if self.has_active_doc_editor() || !self.watch.can_retry_now("documents") {
+                doc_watch_handled_docs = false;
+            } else if self.desk.is_some() {
+                let doc_gen = self.gen_guard.next("docs");
+                if self.gen_guard.is_current("docs", doc_gen) {
+                    self.refresh_documents(true, false, window, cx);
+                }
+            }
+        }
+
+        if doc_watch && doc_watch_handled_work && doc_watch_handled_docs {
+            self.watch.pending_doc_watch = false;
+        }
+
+        if self.watch.pending("git") || !self.watch.pending_git_repos.is_empty() {
+            let git_target_seq = self.watch.received("git");
+            let repos = std::mem::take(&mut self.watch.pending_git_repos);
+            for rel in repos {
+                self.dispatch_domain_event(
+                    runtime::DomainEvent::GitHeadChanged { repo_rel: rel },
+                    window,
+                    cx,
+                );
+            }
+            if self.watch.pending("git") {
+                self.dispatch_domain_event(
+                    runtime::DomainEvent::ExternalRefreshSignaled {
+                        seq: git_target_seq,
+                        scopes: vec!["git".into()],
+                        repo_hint: None,
+                    },
+                    window,
+                    cx,
+                );
+                self.watch.mark_applied_up_to("git", git_target_seq);
+            }
+        }
+
+        if self.watch.pending("ops") {
+            let ops_target_seq = self.watch.received("ops");
+            let ops_active = self.ops.is_some() && self.active_view == PrimaryView::Ops;
+            let git_changes = self.git.as_ref().is_some_and(git::GitPage::is_changes_mode);
+            if ops_active {
+                self.open_ops(window, cx);
+            }
+            if git_changes {
+                self.reload_git_quick_commands();
+            }
+            if ops_active || self.ops.is_none() {
+                self.watch.mark_applied_up_to("ops", ops_target_seq);
+            }
+        }
+
+        if std::mem::take(&mut self.watch.pending_config) {
+            self.dispatch_domain_event(runtime::DomainEvent::ConfigUpdated, window, cx);
+        }
     }
 
     /// 统一经工作区事件总线更新读投影并执行跨视图反应计划（Mediator）。
@@ -1013,13 +1279,13 @@ impl WorkspacePreview {
         } else if let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
             self.invalidate_inactive_git_tabs(inv_opt.as_deref());
         }
-        if reactions.refresh_work && self.board.is_some() && !self.editing() {
+        if reactions.refresh_work && self.board.is_some() && !self.editing_work() {
             self.read_work(false, window, cx);
         }
-        if reactions.refresh_documents && self.desk.is_some() && !self.editing() {
+        if reactions.refresh_documents && self.desk.is_some() && !self.has_active_doc_editor() {
             let doc_gen = self.gen_guard.next("docs");
             if self.gen_guard.is_current("docs", doc_gen) {
-                self.refresh_documents(false, false, window, cx);
+                self.refresh_documents(true, false, window, cx);
             }
         }
         if reactions.refresh_ops
@@ -1046,7 +1312,8 @@ impl WorkspacePreview {
         {
             return;
         }
-        let refreshed_by_signal = self.consume_external_refresh_signal(window, cx);
+        let refreshed_by_signal = self.ingest_external_refresh_signal(cx);
+        self.flush_pending_refreshes(window, cx);
         if !refreshed_by_signal
             && self.active_view == PrimaryView::Git
             && self.git.is_some()
@@ -1288,7 +1555,8 @@ impl WorkspacePreview {
             let result = task.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
-                    if !view.tasks.finish_read(lane, epoch) {
+                    let (applied, should_rerun) = view.tasks.finish_read_with_rerun(lane, epoch);
+                    if !applied {
                         return;
                     }
                     if view.workspace_ref() != expected.as_ref() {
@@ -1301,7 +1569,23 @@ impl WorkspacePreview {
                         cx.notify();
                         return;
                     }
+                    if result.is_err() {
+                        match lane {
+                            Lane::Work => {
+                                view.watch.in_flight_work_seq = 0;
+                                view.watch.record_retry_failure("work");
+                            }
+                            Lane::Documents => {
+                                view.watch.in_flight_doc_seq = 0;
+                                view.watch.record_retry_failure("documents");
+                            }
+                            _ => {}
+                        }
+                    }
                     view.apply_outcome(message, result, window, cx);
+                    if should_rerun {
+                        view.flush_pending_refreshes(window, cx);
+                    }
                     cx.emit(WorkspaceEvent::ChromeChanged);
                     cx.notify();
                 })
@@ -1331,6 +1615,8 @@ impl WorkspacePreview {
             return;
         };
         self.ticket += 1;
+        self.tasks.invalidate_read_lane(Lane::Work);
+        self.tasks.invalidate_read_lane(Lane::Documents);
         self.error = None;
         self.receipt = None;
         cx.emit(WorkspaceEvent::ChromeChanged);
@@ -1350,7 +1636,11 @@ impl WorkspacePreview {
                     if view.workspace_ref() != expected.as_ref() {
                         return;
                     }
+                    view.tasks.invalidate_read_lane(Lane::Work);
+                    view.tasks.invalidate_read_lane(Lane::Documents);
                     view.apply_outcome(message, result, window, cx);
+                    let _ = view.ingest_external_refresh_signal(cx);
+                    view.flush_pending_refreshes(window, cx);
                     cx.emit(WorkspaceEvent::ChromeChanged);
                     cx.notify();
                 })
@@ -1504,6 +1794,13 @@ impl WorkspacePreview {
                     profile: session.profile.clone(),
                 };
                 self.active_view = PrimaryView::Work;
+                if self.watch.window_activation.is_none() {
+                    self.watch.window_activation =
+                        Some(cx.observe_window_activation(window, |v, window, cx| {
+                            v.on_window_activated(window, cx);
+                        }));
+                }
+                self.ensure_anchor_watcher(window, cx);
                 cx.emit(WorkspaceEvent::Registered(session));
                 self.focus_if_active(window, cx);
                 self.read_work(false, window, cx);
@@ -1534,13 +1831,32 @@ impl WorkspacePreview {
                             gitspace_domain::policy::resolved_generated_files(&pol, &rel);
                         g.changes.bump_cache();
                     }
+                    let approval_pair = match db.effective_manual_project_approval(key) {
+                        Ok(pair) => pair,
+                        Err(e) => (true, format!("策略异常（已保护）：{e}")),
+                    };
                     if let Some(s) = &mut self.settings {
                         s.policy_baseline = Some(pol.clone());
                         s.policy = pol;
+                        match db.load_global_policy_layer_with_fingerprint() {
+                            Ok((layer, fp)) => {
+                                s.global_policy = layer;
+                                s.global_policy_fp = Some(fp);
+                                s.global_policy_error = None;
+                            }
+                            Err(e) => {
+                                s.global_policy_error = Some(e.to_string());
+                            }
+                        }
+                        s.effective_manual_approval = approval_pair.clone();
+                    }
+                    if let Some(b) = &mut self.board {
+                        b.set_approval_policy(approval_pair.0, approval_pair.1);
                     }
                 }
                 self.invalidate_ops_cache(window, cx);
                 self.focus_if_active(window, cx);
+                self.flush_pending_refreshes(window, cx);
             }
             Ok(Outcome::Review(plan)) => self.review(*plan, window, cx),
             Ok(Outcome::Rule(row, path, text)) => {
@@ -1818,6 +2134,7 @@ impl WorkspacePreview {
         {
             self.error = None;
             self.focus_if_active(window, cx);
+            self.flush_pending_refreshes(window, cx);
             cx.notify();
             return;
         }
@@ -1846,6 +2163,7 @@ impl WorkspacePreview {
             if self.board.is_none() && self.active_view == PrimaryView::Work {
                 self.read_work(false, window, cx);
             }
+            self.flush_pending_refreshes(window, cx);
             cx.notify();
             return;
         }
@@ -2467,7 +2785,16 @@ impl WorkspacePreview {
             && self.active_view == PrimaryView::Work
             && let Some(b) = &self.board
         {
-            let (total, active, drafts) = b.summary_counts();
+            let counts = b.requirement_counts();
+            let mut summary_parts = vec![format!("· {} 进行中", counts.in_progress)];
+            if counts.review > 0 {
+                summary_parts.push(format!("{} 验收中", counts.review));
+            }
+            if counts.attached_plan_drafts > 0 {
+                summary_parts.push(format!("{} 待审草案", counts.attached_plan_drafts));
+            }
+            summary_parts.push(format!("{} 草稿", counts.standalone_drafts));
+            let secondary = summary_parts.join(" · ");
             let tag_cnt = b.tag_filter_count();
             let selected = b.selected_summary();
             let root_full = b.vault_root_path().display().to_string();
@@ -2496,13 +2823,9 @@ impl WorkspacePreview {
                         .flex_shrink_0()
                         .text_color(t.foreground)
                         .font_weight(FontWeight::MEDIUM)
-                        .child(format!("{total} 需求")),
+                        .child(format!("{} 需求", counts.total_requirements)),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .child(format!("· {active} 进行中 · {drafts} 草稿")),
-                )
+                .child(div().flex_shrink_0().child(secondary))
                 .when_some(selected, |row, (sid, st)| {
                     row.child(div().flex_shrink_0().child("·"))
                         .child(

@@ -18,7 +18,8 @@ pub use markdown_ast::{
 };
 mod query;
 pub use query::{
-    WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter, WorkViewMode, WorktreeActivityFilter,
+    RequirementCounts, WorkBucket, WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter,
+    WorkViewMode, WorktreeActivityFilter, classify_requirement_bucket, classify_work_item,
     matches_query,
 };
 mod rounds;
@@ -29,7 +30,7 @@ pub use structure::{
     extract_structure, normalize_heading_slug, preview_quick_fix,
 };
 mod work;
-pub use work::{Assignment, Closure, Project, Workflow};
+pub use work::{Assignment, Closure, Project, ProjectApproval, Workflow};
 #[cfg(test)]
 mod tests;
 
@@ -997,6 +998,7 @@ impl Layout {
             "workflow",
             "repositories",
             "opened_by",
+            "approval_mode",
             "closure",
             "delivery",
             "history",
@@ -1545,6 +1547,7 @@ impl Document {
         "workflow",
         "repositories",
         "opened_by",
+        "approval_mode",
         "closure",
         "delivery",
         "history",

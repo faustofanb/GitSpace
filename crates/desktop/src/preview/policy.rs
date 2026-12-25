@@ -731,11 +731,12 @@ impl WorkspacePreview {
                         if this.ticket != ticket || this.busy() {
                             return;
                         }
-                        let (Ok(db), Some(page)) = (&this.registry, this.policy.take()) else {
+                        let Some(page) = this.policy.take() else {
                             return;
                         };
-                        let reader = LocalWorkspace::new(db.clone(), this.session.catalog.clone());
+                        let catalog = this.session.catalog.clone();
                         this.run("复核并启用策略", None, window, cx, move |db| {
+                            let reader = LocalWorkspace::new(db.clone(), catalog);
                             confirm_policy(&db, &reader, page.plan)
                                 .map(|receipt| Outcome::Applied(Box::new(receipt)))
                         });
@@ -871,6 +872,7 @@ fn policy_field_meta(key: &str) -> (&'static str, String) {
         "init.command" => ("branch", "初始化命令".into()),
         "workflow.mode" => ("branch", "工作流模式".into()),
         "workflow.skip" => ("branch", "允许跳过步骤".into()),
+        "workflow.require_manual_project_approval" => ("delivery", "需求立项必须人工审核".into()),
         "installer" => ("tool", "依赖安装器".into()),
         "open.editor" => ("tool", "默认编辑器".into()),
         "open.terminal" => ("tool", "默认终端".into()),

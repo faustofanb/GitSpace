@@ -30,7 +30,7 @@ impl LocalVault {
 
     /// 只有版本一致才整批保存本区草稿和选择。写失败保留界面输入。
     pub fn save_notebook(&self, mut book: Notebook) -> io::Result<Notebook> {
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(self.workspace())?;
         book.check(self.workspace())?;
         let current = self.notebook()?;
         if book.revision != current.revision {
@@ -58,19 +58,25 @@ impl LocalVault {
             .join(format!("{operation}.json"))
     }
 
-    /// 调用方持有登记锁。临近发布再次核实区、登记及激活的策略版本。
+    /// 调用方持有工作区锁。临近发布再次核实区、登记、生效策略版本与自动立项策略开关。
     pub(super) fn record_decision(&self, decision: &Decision, page: &Page) -> io::Result<()> {
+        let inputs = self.registry.inputs(self.workspace(), Source::Active)?;
         if !decision.matches(page)?
             || decision.workspace != self.workspace()
             || decision.after != page.version
             || decision.registration != self.entry.version
-            || self
-                .registry
-                .inputs(self.workspace(), Source::Active)?
-                .version
-                != decision.policy
+            || inputs.version != decision.policy
         {
             return Err(io::Error::other("立项或结案的身份、原文或策略版本发生变化"));
+        }
+        if decision.approval == Some(gitspace_domain::documents::ProjectApproval::AutoPolicy) {
+            let (require_manual, _) = inputs
+                .active
+                .effective_manual_project_approval(Some(&inputs.global))
+                .map_err(io::Error::other)?;
+            if require_manual {
+                return Err(io::Error::other("生效策略已切换为要求人工审核，已拒绝写入自动立项收据"));
+            }
         }
         let folder = self.data().join("decisions");
         match private_directory(&folder) {

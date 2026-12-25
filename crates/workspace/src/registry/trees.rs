@@ -37,7 +37,8 @@ pub fn validation_policy_for_workspace(db: &LocalRegistry, key: WorkspaceKey) ->
     let Ok((_, policy)) = db.active_policy(key) else {
         return "both".into();
     };
-    let Ok(effective) = policy.resolve("", &Evidence::default(), None, &[]) else {
+    let global = db.load_global_policy_layer().ok();
+    let Ok(effective) = policy.resolve_with_global(global.as_ref(), "", None, &Evidence::default(), &[]) else {
         return "both".into();
     };
     effective
@@ -447,7 +448,7 @@ impl TreePort for LocalWorkspace {
         let plan = command.plan();
         let data = plan.data();
         let primary = &data.task.primary;
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
         let _repo = self.repo_lock(primary)?;
         let mut journal = self.journal(primary)?;
         if let Some(prior) = journal.replay(plan.operation(), plan.digest())? {
@@ -472,13 +473,19 @@ impl TreePort for LocalWorkspace {
         *last = receipt.clone();
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("执行后凭据未落盘，请保留现场并核对，禁止重复执行"))?;
+        if result.is_ok() {
+            let (_, _, warn) = self.try_sync_managed_start_locked(data.task.key.clone());
+            if let Some(msg) = warn {
+                eprintln!("[gitspace] 建树后自动推进实施状态失败 · {msg}");
+            }
+        }
         result.map(|_| receipt)
     }
 }
 
 impl LocalWorkspace {
     /// 写前落盘意图：在调用 `git worktree add` 前先写入 `ResultState::Started` 记录。
-    /// 调用方须已持有 `lock_registry()` 与 `repo_lock(primary)`。
+    /// 调用方须已持有 `lock_workspace(primary.repo.workspace)` 与 `repo_lock(primary)`。
     pub(crate) fn begin_mcp_managed_step(
         &self,
         primary: &CheckoutIdentity,
@@ -514,7 +521,7 @@ impl LocalWorkspace {
     }
 
     /// 建树尚未产生目录时，回滚刚写入的 `Started` 意图记录。
-    /// 调用方须已持有 `lock_registry()` 与 `repo_lock(primary)`。
+    /// 调用方须已持有 `lock_workspace(primary.repo.workspace)` 与 `repo_lock(primary)`。
     pub(crate) fn abort_mcp_managed_step(
         &self,
         primary: &CheckoutIdentity,
@@ -534,7 +541,7 @@ impl LocalWorkspace {
 
     /// 供 MCP 在 `mount` 成功后将 `Started` 收据升级为 `Verified` 并登记受管 `Binding`（`claimed = false`）。
     /// 使用与 `bound_root` 一致的 `entry.root.path` 计算物理身份，避免软链工作区根误报身份变化。
-    /// 调用方须已持有 `lock_registry()` 与 `repo_lock(primary)`。
+    /// 调用方须已持有 `lock_workspace(primary.repo.workspace)` 与 `repo_lock(primary)`。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_mcp_managed_binding(
         &self,
@@ -745,7 +752,7 @@ impl ClaimPort for LocalWorkspace {
     fn apply_claim(&self, command: ApprovedClaim<'_>) -> io::Result<Receipt> {
         let plan = command.plan();
         let primary = &plan.task().primary;
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
         let _repo = self.repo_lock(primary)?;
         let mut journal = self.journal(primary)?;
         if let Some(prior) = journal.replay(plan.operation(), plan.digest())? {
@@ -780,6 +787,12 @@ impl ClaimPort for LocalWorkspace {
         }
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("认领后凭据未落盘，请保留现场并核对"))?;
+        if verify.is_ok() {
+            let (_, _, warn) = self.try_sync_managed_start_locked(plan.task().key.clone());
+            if let Some(msg) = warn {
+                eprintln!("[gitspace] 认领工作树后自动推进实施状态失败 · {msg}");
+            }
+        }
         verify.map(|_| receipt)
     }
 
@@ -828,7 +841,7 @@ impl ClaimPort for LocalWorkspace {
     fn apply_observed_cleanup(&self, command: ApprovedObservedCleanup<'_>) -> io::Result<()> {
         let plan = command.plan();
         let primary = plan.primary();
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
         let _repo = self.repo_lock(primary)?;
         if self.registry.manual(primary.repo.workspace)? {
             return Err(io::Error::other("人工验收保护期，已阻止清理工作树"));

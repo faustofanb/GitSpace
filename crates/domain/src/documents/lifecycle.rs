@@ -296,7 +296,7 @@ pub struct LifecycleInput {
 
 /// 根据事实快照计算需求的治理模式与五层阶段进度。
 pub fn project_lifecycle(input: &LifecycleInput) -> StageLedger {
-    let governance = if !input.has_doc || input.has_pending_draft {
+    let governance = if !input.has_doc || (input.has_pending_draft && input.state != "done") {
         GovernanceMode::Triage
     } else if input.is_managed {
         if input.is_investigation {

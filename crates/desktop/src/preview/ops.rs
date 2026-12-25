@@ -985,10 +985,13 @@ impl WorkspacePreview {
         if self.busy() {
             return;
         }
-        let (Ok(db), Some(ops)) = (&self.registry, &mut self.ops) else {
+        let Ok(db) = self.workspace_db() else {
             return;
         };
-        let port = LocalWorkspace::new(db.clone(), self.session.catalog.clone());
+        let Some(ops) = &mut self.ops else {
+            return;
+        };
+        let port = LocalWorkspace::new(db, self.session.catalog.clone());
         ops.running = Some(port.clone());
         self.run("运行已批准任务", None, w, cx, move |_| {
             Ok(Reply::Finished(i, port.execute_jobs(&plan)?).outcome())

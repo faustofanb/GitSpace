@@ -550,9 +550,14 @@ impl WorkspaceMcpHandler<'_> {
                 }
                 let updated = save_raw(&vault, existing, next_raw).map_err(format_save_error)?;
                 let path_str = updated.path.display().to_string();
+                let scopes: &[&str] = if updated.document.kind == Kind::Requirement {
+                    &["work", "documents"]
+                } else {
+                    &["documents"]
+                };
                 let _ = self.db.emit_refresh_signal_with_paths(
                     entry.key,
-                    &["documents"],
+                    scopes,
                     None,
                     Some("mcp:doc_upsert"),
                     &[path_str.as_str()],
@@ -633,9 +638,14 @@ impl WorkspaceMcpHandler<'_> {
                 create_document(&vault, &draft).map_err(format_save_error)?
             };
             let path_str = created.path.display().to_string();
+            let scopes: &[&str] = if created.document.kind == Kind::Requirement {
+                &["work", "documents"]
+            } else {
+                &["documents"]
+            };
             let _ = self.db.emit_refresh_signal_with_paths(
                 entry.key,
-                &["documents"],
+                scopes,
                 None,
                 Some("mcp:doc_upsert"),
                 &[path_str.as_str()],

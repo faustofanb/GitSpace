@@ -410,3 +410,87 @@ fn deprecated_codegraph_in_mcp_tools_is_ignored_without_conflict() -> Result<(),
     assert!(!result.conflicted());
     Ok(())
 }
+
+/// 验证 `workflow.require_manual_project_approval` 缺省关闭、全局/工作区覆盖、恢复继承与仓级拒绝。
+#[test]
+fn manual_project_approval_layering_and_validation() -> Result<(), String> {
+    let policy = Policy::default();
+    let eff = policy.resolve_with_global(None, ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        require_manual_project_approval(&eff)?,
+        (false, "默认".into())
+    );
+
+    let mut global = Layer::new();
+    global.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["true"]),
+    );
+    let eff = policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        require_manual_project_approval(&eff)?,
+        (true, "全局".into())
+    );
+
+    let mut ws_policy = Policy::default();
+    ws_policy.workspace.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["false"]),
+    );
+    let eff =
+        ws_policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        require_manual_project_approval(&eff)?,
+        (false, "工作区".into())
+    );
+
+    // 恢复继承后重新落回全局层。
+    ws_policy
+        .workspace
+        .remove("workflow.require_manual_project_approval");
+    let eff =
+        ws_policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        require_manual_project_approval(&eff)?,
+        (true, "全局".into())
+    );
+
+    // 非法取值需报错阻断。
+    ws_policy.workspace.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["maybe"]),
+    );
+    let bad = ws_policy.resolve_with_global(None, ".", None, &Evidence::default(), LIMIT)?;
+    assert!(require_manual_project_approval(&bad).is_err());
+
+    // 不允许在仓级、预设层或需求层覆写工作区级审批开关。
+    let mut repo_bad = Policy::default();
+    repo_bad.repositories.insert(
+        "svc".into(),
+        [(
+            "workflow.require_manual_project_approval".into(),
+            set(&["true"]),
+        )]
+        .into(),
+    );
+    assert!(repo_bad.validate().is_err());
+
+    let mut preset_bad = Policy::default();
+    preset_bad.preset.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["true"]),
+    );
+    assert!(preset_bad.validate().is_err());
+
+    let mut req_layer = Layer::new();
+    req_layer.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["true"]),
+    );
+    assert!(
+        Policy::default()
+            .resolve_with_global(None, ".", Some(&req_layer), &Evidence::default(), LIMIT)
+            .is_err()
+    );
+    Ok(())
+}

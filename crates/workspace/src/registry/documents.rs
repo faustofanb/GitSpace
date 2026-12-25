@@ -192,7 +192,7 @@ impl LocalRegistry {
 
     /// 校验并保存 `document-settings.json`；若本区已存在 `vault.json`，同步更新其 `layout` 并清理旧索引以便立即生效。
     pub(super) fn apply_documents_settings(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
@@ -240,7 +240,7 @@ impl LocalRegistry {
         key: WorkspaceKey,
         mutate: impl FnOnce(&mut Layout) -> Result<(), String>,
     ) -> io::Result<Layout> {
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
@@ -389,7 +389,7 @@ impl LocalRegistry {
         path: PathBuf,
         mut layout: Layout,
     ) -> io::Result<LocalVault> {
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(entry.key)?;
         self.bind_existing_vault_locked(entry, path, &mut layout)
     }
 
@@ -451,6 +451,19 @@ impl LocalRegistry {
 
     /// 只查本机绑定和根身份，自动识别空 `.gitspace-vault` 并平滑切换至含文档的 `<workspace>/knowledge`。
     pub fn inspect_vault(&self, entry: &WorkspaceRef) -> io::Result<VaultStatus> {
+        self.inspect_vault_inner(entry, false)
+    }
+
+    /// 供已持有 `lock_workspace(entry.key)` 的调用方复用，避免不可重入文件锁同线程自阻塞。
+    pub(crate) fn inspect_vault_locked(&self, entry: &WorkspaceRef) -> io::Result<VaultStatus> {
+        self.inspect_vault_inner(entry, true)
+    }
+
+    fn inspect_vault_inner(
+        &self,
+        entry: &WorkspaceRef,
+        already_locked: bool,
+    ) -> io::Result<VaultStatus> {
         self.check_entry(entry)?;
         let folder = self.folder(entry.key);
         let default_managed = entry.root.path.join(".gitspace-vault");
@@ -466,7 +479,12 @@ impl LocalRegistry {
                     && !dir_has_markdown(&binding.location.path);
                 if is_empty_managed && has_knowledge_md {
                     let mut layout = binding.layout.clone();
-                    if let Ok(_guard) = self.lock_registry()
+                    let _guard = (!already_locked)
+                        .then(|| self.try_lock_workspace(entry.key))
+                        .transpose()
+                        .ok()
+                        .flatten();
+                    if (already_locked || _guard.is_some())
                         && let Ok(vault) = self.bind_existing_vault_locked(
                             entry,
                             knowledge_dir.clone(),
@@ -495,7 +513,12 @@ impl LocalRegistry {
             && custom.canonicalize().is_ok_and(|c| c == *custom)
         {
             let mut layout = settings.layout.clone();
-            if let Ok(_guard) = self.lock_registry()
+            let _guard = (!already_locked)
+                .then(|| self.try_lock_workspace(entry.key))
+                .transpose()
+                .ok()
+                .flatten();
+            if (already_locked || _guard.is_some())
                 && let Ok(vault) =
                     self.bind_existing_vault_locked(entry, custom.clone(), &mut layout)
             {
@@ -504,7 +527,12 @@ impl LocalRegistry {
         }
         if settings.root.is_none() && has_knowledge_md {
             let mut layout = settings.layout.clone();
-            if let Ok(_guard) = self.lock_registry()
+            let _guard = (!already_locked)
+                .then(|| self.try_lock_workspace(entry.key))
+                .transpose()
+                .ok()
+                .flatten();
+            if (already_locked || _guard.is_some())
                 && let Ok(vault) =
                     self.bind_existing_vault_locked(entry, knowledge_dir.clone(), &mut layout)
             {
@@ -542,8 +570,8 @@ impl LocalRegistry {
 
     /// 新根只由明确确认创建。原目录、业务仓及第三方文件都不回收。
     pub fn enable_vault(&self, plan: VaultPlan) -> io::Result<LocalVault> {
-        let _guard = self.lock_registry()?;
-        if !matches!(self.inspect_vault(&plan.workspace)?,VaultStatus::Proposed(current) if current==plan)
+        let _guard = self.lock_workspace(plan.workspace.key)?;
+        if !matches!(self.inspect_vault_locked(&plan.workspace)?,VaultStatus::Proposed(current) if current==plan)
         {
             return Err(io::Error::other("文档根或配置已变化，请重新预览"));
         }
@@ -1243,7 +1271,7 @@ impl LocalVault {
                 "数据不是受支持的图片格式（仅支持 png/jpg/jpeg/webp/gif）",
             ));
         };
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(self.workspace())?;
         self.check()?;
         let base_write = self.layout().write_policy(doc_path, None, None);
         if !base_write.is_writable() {
@@ -1773,7 +1801,7 @@ impl LocalVault {
         self.update_cancellable(old, None, rebuild, cancel)
     }
 
-    /// 可取消的文档扫描与索引发布实现（获取登记写锁）。
+    /// 可取消的文档扫描与索引发布实现（无全局锁；仅在 SQLite 投影阶段持有轻量 `vault-index.lock`）。
     fn update_cancellable(
         &self,
         old: Option<&Shelf>,
@@ -1784,11 +1812,10 @@ impl LocalVault {
         if old.is_some_and(|s| s.library.workspace != self.workspace()) {
             return Err(io::Error::other("不允许跨区增量更新"));
         }
-        let _lock = self.registry.lock_registry()?;
         self.update_cancellable_locked(old, paths, rebuild, cancel)
     }
 
-    /// 在调用方已持有 `lock_registry()` 时执行扫描与索引发布（避免不可重入锁死锁）。
+    /// 扫描文档并仅在 SQLite 索引投影阶段短时获取 `vault-index.lock`（锁忙时保留内存快照不失败）。
     fn update_cancellable_locked(
         &self,
         old: Option<&Shelf>,
@@ -1816,11 +1843,22 @@ impl LocalVault {
             warning: None,
         };
         if shelf.library.issues.is_empty() {
-            if let Err(error) = self.project_cancellable(&shelf, rebuild, cancel) {
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Err(error);
+            match self.registry.lock_vault_index(self.workspace(), cancel) {
+                Ok(_idx_lock) => {
+                    if let Err(error) = self.project_cancellable(&shelf, rebuild, cancel) {
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            return Err(error);
+                        }
+                        shelf.warning = Some(format!("索引未更新，改用原文查询 · {error}"));
+                    }
                 }
-                shelf.warning = Some(format!("索引未更新，改用原文查询 · {error}"));
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    shelf.warning = Some("索引正由其他任务更新，本次先行展示最新原文".into());
+                }
+                Err(err) => {
+                    shelf.warning = Some(format!("索引暂不可用，改用原文查询 · {err}"));
+                }
             }
         } else {
             shelf.warning = Some("有文档未通过校验，保留上次有效索引".into());
@@ -1850,7 +1888,7 @@ impl DocumentStore for LocalVault {
 
     /// 同卷临时写，保存旧版后再次对账。编辑冲突交回用户，不执行自动覆盖。
     fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError> {
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(self.workspace())?;
         self.publish_locked(plan)
     }
 }
@@ -2017,7 +2055,7 @@ impl LocalVault {
         if !matches!(target, "new" | "active" | "review" | "done") {
             return Err(io::Error::other(format!("不支持的需求状态 · {target}")));
         }
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(self.workspace())?;
         let shelf = self.update_cancellable_locked(None, None, false, &CancelToken::new())?;
         let mut summary = BatchStateSummary::default();
         let mut changed_paths = BTreeSet::new();
@@ -2656,7 +2694,7 @@ impl LocalVault {
         req_id: &str,
         digest: &HandoffDigest,
     ) -> io::Result<PathBuf> {
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(self.workspace())?;
         let id = validate_req_id_token(req_id)?;
         self.compact_requirement_handoff_locked(id, digest)
     }
@@ -2669,7 +2707,7 @@ impl LocalVault {
         digest: &HandoffDigest,
         expected_before: Option<&str>,
     ) -> io::Result<PathBuf> {
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(self.workspace())?;
         let id = validate_req_id_token(req_id)?;
         let current = self.read_requirement_handoff(id)?;
         if current.as_deref() != expected_before {
@@ -2688,7 +2726,7 @@ impl LocalVault {
         text: Option<&str>,
         image_sources: &[PathBuf],
     ) -> io::Result<(PathBuf, Vec<String>)> {
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(self.workspace())?;
         let id = validate_req_id_token(req_id)?;
         self.append_original_locked(id, text, image_sources)
     }

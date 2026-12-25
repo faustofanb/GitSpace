@@ -16,6 +16,11 @@ pub(in crate::preview) struct Panel {
 }
 
 impl Panel {
+    /// 上一步工作树操作是否已成功应用。
+    pub(super) fn applied_ok(&self) -> bool {
+        self.notice.as_ref().is_some_and(Result::is_ok)
+    }
+
     /// 状态文字区分上一步已执行和下一步待批准。
     pub(super) fn status(&self) -> String {
         match &self.plan {
@@ -81,23 +86,49 @@ impl WorkspacePreview {
         let Some(page) = self.board.as_ref().and_then(Board::page).cloned() else {
             return;
         };
-        let catalog = self.session.catalog.clone();
+        let entry = self.session.profile.as_ref().map(|p| p.workspace.clone());
+        let expected_catalog = self.session.catalog.clone();
+        let ws_key = page.document.key.workspace;
         let message = if approved.is_some() {
             "复核并执行本仓一步"
         } else {
             "核对任务树"
         };
         self.run(message, None, w, cx, move |db| {
-            let reader = LocalWorkspace::new(db, catalog);
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other("工作区登记或仓库列表已变化，请刷新后重试"));
+            }
+            let reader = LocalWorkspace::new(db.clone(), live_catalog);
+            let applied_ok = approved.is_some();
             let notice = approved.map(|p| {
                 confirm_tree(&reader, &p)
                     .map(|r| format!("{} 已核实 · {}", p.data().step.label(), r.operation))
                     .map_err(|e| e.to_string())
             });
-            let plan = if page.document.state.as_deref() == Some("done") {
-                gitspace_application::trees::preview_reopen(&reader, page, &repo, sync)
+            // `confirm_tree` 若已推进需求至 `active`，须回读最新 `Page` 供后续 `preview_tree` 校验。
+            let fresh_page = if notice.as_ref().is_some_and(Result::is_ok)
+                && let Some(entry_ref) = entry.as_ref()
+                && let Ok(VaultStatus::Ready(vault)) = db.inspect_vault(entry_ref)
+                && let Ok(shelf) = vault.refresh(None, false)
+            {
+                shelf.library.find(&page.document.key).cloned().unwrap_or(page)
             } else {
-                preview_tree(&reader, page, &repo, sync)
+                page
+            };
+            if applied_ok && notice.as_ref().is_some_and(Result::is_ok) {
+                let _ = db.emit_refresh_signal_with_paths(
+                    ws_key,
+                    &["work", "documents", "git"],
+                    Some(&repo),
+                    Some("confirm_tree"),
+                    &[],
+                );
+            }
+            let plan = if fresh_page.document.state.as_deref() == Some("done") {
+                gitspace_application::trees::preview_reopen(&reader, fresh_page, &repo, sync)
+            } else {
+                preview_tree(&reader, fresh_page, &repo, sync)
             }
             .map_err(|e| e.to_string());
             Ok(Response::Review(Review::Trees(Box::new(Panel {
@@ -552,7 +583,7 @@ impl WorkspacePreview {
     ) {
         let (Some(page), Ok(db), Some(prof)) = (
             self.board.as_ref().and_then(Board::page).cloned(),
-            self.registry.clone(),
+            self.workspace_db(),
             self.session.profile.clone(),
         ) else {
             return;
@@ -665,12 +696,21 @@ impl WorkspacePreview {
                                         if v.ticket != ticket {
                                             return;
                                         }
-                                        let Ok(db) = v.registry.clone() else { return };
-                                        let catalog = v.session.catalog.clone();
+                                        let Ok(db) = v.workspace_db() else { return };
+                                        let expected_catalog = v.session.catalog.clone();
+                                        let ws_key = p.task().key.workspace;
                                         let plan_run = p.clone();
                                         let rid = req_id_ok.clone();
                                         let bg = cx.background_spawn(async move {
-                                            let port = LocalWorkspace::new(db, catalog);
+                                            let live_catalog = db.load()?;
+                                            if !live_catalog
+                                                .same_workspace_entry(&expected_catalog, ws_key)
+                                            {
+                                                return Err(io::Error::other(
+                                                    "工作区登记或仓库列表已变化，请刷新后重试",
+                                                ));
+                                            }
+                                            let port = LocalWorkspace::new(db, live_catalog);
                                             confirm_claim_worktree(&port, &plan_run)
                                         });
                                         cx.spawn_in(w, async move |owner2, cx| {
@@ -714,7 +754,7 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Ok(db), Some(prof)) = (self.registry.clone(), self.session.profile.clone()) else {
+        let (Ok(db), Some(prof)) = (self.workspace_db(), self.session.profile.clone()) else {
             return;
         };
         let Some(primary) = prof
@@ -844,7 +884,7 @@ impl WorkspacePreview {
                                             if v.ticket != ticket {
                                                 return;
                                             }
-                                            let Ok(db) = v.registry.clone() else { return };
+                                            let Ok(db) = v.workspace_db() else { return };
                                             let catalog = v.session.catalog.clone();
                                             let plan_run = p.clone();
                                             let repo_rel = plan_run

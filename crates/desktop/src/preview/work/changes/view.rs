@@ -37,7 +37,7 @@ impl WorkspacePreview {
             }
         }
         let mut panel = shell::panel(cx)
-            .w(px(222.))
+            .w(px(236.))
             .flex_shrink_0()
             .child(
                 shell::toolbar(cx)
@@ -108,6 +108,7 @@ impl WorkspacePreview {
                         Some(
                             shell::row(("change", i), active, false, cx)
                                 .h(px(28.))
+                                .px_1p5()
                                 .gap_1p5()
                                 .child(
                                     shell::icon(icon_name)
@@ -155,7 +156,10 @@ impl WorkspacePreview {
             }),
         )
         .flex_1()
-        .min_h_0();
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .px_1();
         panel = panel.child(files);
         if r.rework.is_some() {
             panel = panel.child(
@@ -183,7 +187,7 @@ impl WorkspacePreview {
     /// 以未折叠的原始下标勾选。上下文行可以定位和批注，不能作为增删行暂存。
     fn review_code(&self, p: &Panel, cx: &Context<Self>) -> Div {
         let r = &p.data.review;
-        let mut panel = shell::panel(cx).flex_1();
+        let mut panel = shell::panel(cx).flex_1().min_w_0().overflow_hidden();
         let title = if p.delta {
             "返工前 → 当前".into()
         } else {
@@ -324,6 +328,11 @@ impl WorkspacePreview {
                             } else {
                                 " "
                             };
+                            let row_bg = match line.sign() {
+                                '+' => cx.theme().success.opacity(0.08),
+                                '-' => cx.theme().danger.opacity(0.08),
+                                _ => transparent_black(),
+                            };
                             let numbers = format!(
                                 "{mark}{:>5} {:>5} {}",
                                 number(line.old),
@@ -337,11 +346,37 @@ impl WorkspacePreview {
                             Some(
                                 shell::row(("review-line", i), checked, active, cx)
                                     .h(px(22.))
+                                    .px_0()
+                                    .gap_0()
+                                    .rounded_none()
+                                    .when(!checked && !active && line.sign() != ' ', |row| {
+                                        row.bg(row_bg)
+                                    })
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
                                     .text_color(color)
-                                    .child(div().flex_shrink_0().child(numbers))
-                                    .child(shell::text(("code", i), text))
+                                    .child(
+                                        div()
+                                            .w(px(124.))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .border_r_1()
+                                            .border_color(cx.theme().border.opacity(0.4))
+                                            .bg(cx.theme().muted.opacity(0.28))
+                                            .font_features(shell::tabular_figures())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(numbers),
+                                    )
+                                    .child(
+                                        shell::text(("code", i), text)
+                                            .px_2()
+                                            .text_color(color),
+                                    )
                                     .when(!p.delta && !v.busy(), |row| {
                                         row.on_click(cx.listener(move |v, _, w, cx| {
                                             v.mark_line(i, true, w, cx)
@@ -354,6 +389,8 @@ impl WorkspacePreview {
             )
             .track_scroll(&p.scroll)
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0(),
         )
     }
@@ -365,10 +402,12 @@ impl WorkspacePreview {
             .id("review-threads")
             .children(self.inline_collaboration(r, &p.data.repo, cx))
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .gap_1()
-            .p_1();
+            .p_1p5();
         for (i, n) in r.comments().enumerate() {
             let id = n.id;
             let status = match n.state {
@@ -441,7 +480,7 @@ impl WorkspacePreview {
             list = list.child(shell::field(i + 100, "同仓路径重叠", msg.clone(), cx))
         }
         shell::panel(cx)
-            .w(px(250.))
+            .w(px(264.))
             .flex_shrink_0()
             .child(shell::toolbar(cx).child(shell::title(format!(
                     "批注   {} 待核销",

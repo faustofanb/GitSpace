@@ -1283,24 +1283,6 @@ impl Desk {
         self.filter(cx);
     }
 
-    /// 返回当前已加载文档库中的 `(文档总数, 需求总数, 活跃需求数)`。
-    pub(super) fn doc_counts(&self) -> (usize, usize, usize) {
-        let mut req_total = 0usize;
-        let mut req_active = 0usize;
-        for pg in self.opened.shelf.library.pages.values() {
-            if pg.document.kind == Kind::Requirement {
-                req_total += 1;
-                if matches!(
-                    pg.document.state.as_deref(),
-                    Some("active" | "review" | "in_progress")
-                ) {
-                    req_active += 1;
-                }
-            }
-        }
-        (self.opened.shelf.library.pages.len(), req_total, req_active)
-    }
-
     /// 返回当前已加载文档库中适合总览展示的最多 8 条需求/文档摘要（含业务标签）。
     pub(super) fn recent_pages(&self) -> Vec<(String, String, String, Vec<String>, bool)> {
         let mut reqs: Vec<(String, String, String, Vec<String>, bool)> = self
@@ -2929,8 +2911,14 @@ impl WorkspacePreview {
                     query: None,
                 };
                 desk.filter(cx);
+                let open_seq = std::mem::take(&mut self.watch.in_flight_doc_seq);
+                self.shelf_seq = self.shelf_seq.wrapping_add(1);
+                self.desk_shelf_seq = self.shelf_seq;
                 self.cached_shelf =
                     Some((desk.opened.vault.workspace(), desk.opened.shelf.clone()));
+                if open_seq > 0 {
+                    self.watch.mark_applied_up_to("documents", open_seq);
+                }
                 if let Some(target_id) = self.pending_doc_id.take()
                     && desk.opened.shelf.library.pages.contains_key(&target_id)
                 {
@@ -2948,6 +2936,7 @@ impl WorkspacePreview {
                 }
                 let initial_req = desk.page().and_then(|p| desk.owner_req_dir(p));
                 self.desk = Some(desk);
+                self.rebind_anchor_watcher_if_docs_changed(window, cx);
                 self.set_active_view(PrimaryView::Documents, cx);
                 self.ensure_selected_assets(window, cx);
                 if let Some((rid, rdir)) = initial_req {
@@ -3005,7 +2994,15 @@ impl WorkspacePreview {
                                 .filter(|p| p.document.kind == Kind::Requirement)
                                 .count();
                             desk.opened.shelf = shelf.clone();
+                            self.shelf_seq = self.shelf_seq.wrapping_add(1);
+                            self.desk_shelf_seq = self.shelf_seq;
                             self.cached_shelf = Some((desk.opened.vault.workspace(), shelf));
+                            if !had_saved {
+                                let seq = std::mem::take(&mut self.watch.in_flight_doc_seq);
+                                if seq > 0 {
+                                    self.watch.mark_applied_up_to("documents", seq);
+                                }
+                            }
                             desk.req_artifacts.clear();
                             desk.req_artifacts_loading.clear();
                             desk.compiled_cache.clear();
@@ -3041,7 +3038,13 @@ impl WorkspacePreview {
                                 stats_ctx = Some(desk.opened.vault.clone());
                             }
                         }
-                        Err(error) => desk.frozen = Some(error.to_string()),
+                        Err(error) => {
+                            desk.frozen = Some(error.to_string());
+                            if !had_saved {
+                                self.watch.in_flight_doc_seq = 0;
+                                self.watch.record_retry_failure("documents");
+                            }
+                        }
                     }
                     (req_prefetch, stats_ctx)
                 };
@@ -3065,6 +3068,7 @@ impl WorkspacePreview {
                 }
                 if had_saved {
                     self.sync_drafts_to_disk_quiet(cx);
+                    self.flush_pending_refreshes(window, cx);
                 }
             }
             Response::Conflict(conflict) => {
@@ -3099,6 +3103,10 @@ impl WorkspacePreview {
         desk.opened.watcher = watcher;
         desk.opened.warning = warning;
         desk.opened.shelf = shelf.clone();
+        self.shelf_seq = self.shelf_seq.wrapping_add(1);
+        self.desk_shelf_seq = self.shelf_seq;
+        self.cached_shelf = Some((desk.opened.vault.workspace(), shelf.clone()));
+        self.watch.watched_docs_root = None;
         desk.req_artifacts.clear();
         desk.req_artifacts_loading.clear();
         desk.compiled_cache.clear();
@@ -3139,7 +3147,7 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let Some(desk) = &self.desk else { return };
-        if self.editing() {
+        if self.has_active_doc_editor() {
             return;
         }
         let vault = desk.opened.vault.clone();
@@ -3151,6 +3159,7 @@ impl WorkspacePreview {
             "核对文档"
         };
         let dedup = Some(format!("{full}:{rebuild}"));
+        self.watch.in_flight_doc_seq = self.watch.received("documents");
         self.run_read(
             Lane::Documents,
             message,
@@ -3713,6 +3722,7 @@ impl WorkspacePreview {
             } else {
                 cx.notify();
             }
+            self.flush_pending_refreshes(window, cx);
         }
     }
 

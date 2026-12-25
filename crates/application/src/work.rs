@@ -4,16 +4,21 @@ use crate::{
     Catalog, WorkspaceReader,
     documents::{DocumentStore, Library, Page, SaveError, WritePlan},
     invalid,
-    policy::{Fingerprint, PolicyPlan, PolicyStore, Source, preview_scoped_policy},
+    policy::{Fingerprint, PolicyPlan, PolicyStore, Source, preview_scoped_policy_for_workspace},
 };
 use gitspace_domain::{
     CheckoutIdentity, WorkspaceKey,
     discovery::{Evidence, Layer},
-    documents::{Assignment, Closure, Draft, Kind, Project, Workflow},
+    documents::{Assignment, Closure, Draft, Kind, Project, ProjectApproval, Workflow},
     trees::{SlugStyle, resolve_slug, slug_policy},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, sync::Arc, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+    time::SystemTime,
+};
 use uuid::Uuid;
 
 /// 必须区分无原文、待立项原文与明确的结案行为，不能通过空仓列表猜测。
@@ -209,7 +214,7 @@ impl Proposal {
     }
 
     /// 将非空差量解释为第四层，保留显式清空、禁用和恢复继承。
-    fn project(&self, operation: Uuid) -> io::Result<Project> {
+    fn project(&self, operation: Uuid, approval: ProjectApproval) -> io::Result<Project> {
         let mut repositories = vec![];
         for (repo, task) in &self.tasks {
             let overrides = if task.overrides.trim().is_empty() {
@@ -235,6 +240,7 @@ impl Proposal {
             workflow: self.workflow,
             repositories,
             closure: None,
+            approval: Some(approval),
             delivery: None,
             history: vec![],
         };
@@ -327,21 +333,30 @@ pub struct Decision {
     pub after: Fingerprint,
     /// 已核准的工作流字段。
     pub scope: Fingerprint,
-    /// 人工确认时间。
+    /// 明确的立项批准来源（旧记录缺失时为 `None`，与文档缺省值保持严格一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ProjectApproval>,
+    /// 人工确认或自动立项时间。
     pub at: SystemTime,
 }
 
 impl Decision {
-    /// 正文编辑不改变已确认分工，结案后变更则须重新核实证据。
+    /// 正文编辑不改变已确认分工，结案后变更则须重新核实证据；立项来源须与收据一致。
     pub fn matches(&self, page: &Page) -> io::Result<bool> {
         let Some(project) = &page.document.project else {
             return Ok(false);
         };
         let closed = project.closure.is_some();
         let operation = project.decision();
+        let approval_ok = if matches!(self.action, Action::Create | Action::Adopt) {
+            self.approval == project.approval
+        } else {
+            true
+        };
         Ok(self.schema_version == 1
             && self.workspace == page.document.key.workspace
             && self.operation == operation
+            && approval_ok
             && (self.action == Action::Conclude) == closed
             && (self.action == Action::Advance) == project.delivery.is_some()
             && (!(closed || page.document.state.as_deref() == Some("done"))
@@ -377,6 +392,7 @@ pub trait WorkStore: DocumentStore {
 pub struct WorkPlan {
     draft: Proposal,
     operation: Uuid,
+    approval: ProjectApproval,
     original: Option<Arc<Page>>,
     result: Arc<Page>,
     policy: PolicyPlan,
@@ -413,13 +429,25 @@ pub fn project_policy(
     catalog: &Catalog,
     project: &Project,
 ) -> io::Result<PolicyPlan> {
+    let key = catalog.active.ok_or_else(|| invalid("请先登记工作区"))?;
+    project_policy_for_workspace(db, reader, catalog, key, project)
+}
+
+/// 面向指定工作区校验已选仓库及需求层策略。
+pub fn project_policy_for_workspace(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    catalog: &Catalog,
+    key: WorkspaceKey,
+    project: &Project,
+) -> io::Result<PolicyPlan> {
     project.validate().map_err(invalid)?;
     let layers = project
         .repositories
         .iter()
         .map(|item| (item.repo.clone(), item.overrides.clone()))
         .collect();
-    let policy = preview_scoped_policy(db, reader, catalog, &layers)?;
+    let policy = preview_scoped_policy_for_workspace(db, reader, catalog, key, &layers)?;
     for item in &project.repositories {
         let row = policy
             .repositories()
@@ -436,7 +464,7 @@ pub fn project_policy(
     Ok(policy)
 }
 
-/// 构造计划不落盘。确认时使用原操作号再求值，避免因随机 ID 导致预览失效。
+/// 构造人工立项计划不落盘。确认时使用原操作号再求值，避免因随机 ID 导致预览失效。
 pub fn prepare_work(
     db: &impl PolicyStore,
     reader: &impl WorkspaceReader,
@@ -445,10 +473,85 @@ pub fn prepare_work(
     library: &Library,
     draft: Proposal,
 ) -> io::Result<WorkPlan> {
-    prepare(db, reader, store, catalog, library, draft, Uuid::new_v4())
+    prepare_work_with_approval(
+        db,
+        reader,
+        store,
+        catalog,
+        library,
+        draft,
+        ProjectApproval::Human,
+    )
+}
+
+/// GUI 与 MCP 共用的唯一需求与草案统计口径（附着草案不重复计入总数；忽略已立项需求上的陈旧 `Adopt`）。
+pub fn count_requirements(
+    pages: &BTreeMap<String, Arc<Page>>,
+    drafts: &BTreeMap<Uuid, Proposal>,
+    wt_counts: &BTreeMap<String, usize>,
+    worktree_only_ids: &BTreeSet<String>,
+) -> gitspace_domain::documents::RequirementCounts {
+    let mut counts = gitspace_domain::documents::RequirementCounts::default();
+    let mut pending_adopt_ids = BTreeSet::new();
+    for draft in drafts.values() {
+        if matches!(draft.action, Action::Adopt | Action::Conclude)
+            && let Some(page) = pages.get(&draft.id)
+            && page.document.kind == Kind::Requirement
+        {
+            if draft.action == Action::Adopt && page.document.project.is_some() {
+                continue;
+            }
+            counts.attached_plan_drafts += 1;
+            if draft.action == Action::Adopt {
+                pending_adopt_ids.insert(draft.id.clone());
+            }
+        } else {
+            counts.standalone_drafts += 1;
+        }
+    }
+    let mut seen_req_ids = BTreeSet::new();
+    for (id, page) in pages {
+        if page.document.kind != Kind::Requirement {
+            continue;
+        }
+        seen_req_ids.insert(id.clone());
+        let is_managed = page.document.project.is_some();
+        let state = page.document.state.as_deref().unwrap_or("new");
+        let has_pending_draft = !is_managed && pending_adopt_ids.contains(id);
+        let wt_count = wt_counts.get(id).copied().unwrap_or(0);
+        counts.record_requirement(is_managed, state, has_pending_draft, wt_count);
+    }
+    counts.worktree_only = worktree_only_ids
+        .iter()
+        .filter(|id| !seen_req_ids.contains(*id))
+        .count();
+    counts
+}
+
+/// 按指定立项来源构造计划；若为 `AutoPolicy`，立即核验策略允许且拒绝结案/流转动作。
+pub fn prepare_work_with_approval(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    draft: Proposal,
+    approval: ProjectApproval,
+) -> io::Result<WorkPlan> {
+    prepare(
+        db,
+        reader,
+        store,
+        catalog,
+        library,
+        draft,
+        Uuid::new_v4(),
+        approval,
+    )
 }
 
 /// 处理已有文档和新文件共用同样的条件保存前置检查。
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     db: &impl PolicyStore,
     reader: &impl WorkspaceReader,
@@ -457,14 +560,31 @@ fn prepare(
     library: &Library,
     draft: Proposal,
     operation: Uuid,
+    approval: ProjectApproval,
 ) -> io::Result<WorkPlan> {
     let key = store.workspace();
     if draft.action == Action::Advance
-        || catalog.active != Some(key)
         || draft.workspace != key
+        || catalog.find(key).is_err()
+        || !db.load()?.same_workspace_entry(catalog, key)
         || !library.issues.is_empty()
     {
         return Err(invalid("工作区不符或文档待核对，请先在文档页处理"));
+    }
+    if approval == ProjectApproval::AutoPolicy {
+        if !matches!(draft.action, Action::Create | Action::Adopt) {
+            return Err(invalid("只读结案与交付流转仅允许人工确认"));
+        }
+        let inputs = db.inputs(key, Source::Active)?;
+        let (require_manual, origin) = inputs
+            .active
+            .effective_manual_project_approval(Some(&inputs.global))
+            .map_err(invalid)?;
+        if require_manual {
+            return Err(invalid(format!(
+                "当前生效策略（来源：{origin}）要求人工确认立项，禁止自动立项"
+            )));
+        }
     }
     let layout = store.layout();
     let original = draft.original(library)?;
@@ -495,7 +615,7 @@ fn prepare(
             .map_err(invalid)?,
         )
     } else {
-        let project = draft.project(operation)?;
+        let project = draft.project(operation, approval)?;
         let (path, raw) = if let Some(page) = &original {
             (page.path.clone(), page.raw.to_string())
         } else {
@@ -505,7 +625,7 @@ fn prepare(
             let inputs = db.inputs(key, Source::Active)?;
             let effective = inputs
                 .active
-                .resolve(".", &Evidence::default(), None, &[])
+                .resolve_with_global(Some(&inputs.global), ".", None, &Evidence::default(), &[])
                 .map_err(invalid)?;
             let (style, max_chars) = slug_policy(&effective).map_err(invalid)?;
             let explicit = (!draft.slug.trim().is_empty()).then_some(draft.slug.trim());
@@ -536,10 +656,11 @@ fn prepare(
         .project
         .as_ref()
         .ok_or_else(|| invalid("未形成有效需求"))?;
-    let policy = project_policy(db, reader, catalog, project)?;
+    let policy = project_policy_for_workspace(db, reader, catalog, key, project)?;
     let digest = Fingerprint::of(&(
         operation,
         &draft,
+        approval,
         policy.digest(),
         &result.version,
         &result.path,
@@ -547,6 +668,7 @@ fn prepare(
     Ok(WorkPlan {
         draft,
         operation,
+        approval,
         original,
         result,
         policy,
@@ -554,7 +676,7 @@ fn prepare(
     })
 }
 
-/// 单次确认消费整份计划。版本、仓或规则变化必须重新预览，绝不执行 Git 写入。
+/// 单次人工确认消费整份计划。版本、仓或规则变化必须重新预览，绝不执行 Git 写入。
 pub fn confirm_work(
     db: &impl PolicyStore,
     reader: &impl WorkspaceReader,
@@ -563,8 +685,32 @@ pub fn confirm_work(
     library: &Library,
     plan: WorkPlan,
 ) -> Result<Arc<Page>, SaveError> {
+    confirm_work_with_approval(
+        db,
+        reader,
+        store,
+        catalog,
+        library,
+        plan,
+        ProjectApproval::Human,
+    )
+}
+
+/// 按指定立项来源确认消费整份计划；再次核验策略（含全局层）与摘要，绝不伪造人工确认。
+pub fn confirm_work_with_approval(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    plan: WorkPlan,
+    approval: ProjectApproval,
+) -> Result<Arc<Page>, SaveError> {
     if !plan.allowed() {
         return Err(invalid("配置冲突，已停止提交主记录").into());
+    }
+    if plan.approval != approval {
+        return Err(invalid("立项来源与预览计划不符，已停止提交").into());
     }
     let current = prepare(
         db,
@@ -574,6 +720,7 @@ pub fn confirm_work(
         library,
         plan.draft.clone(),
         plan.operation,
+        approval,
     )?;
     if current.digest != plan.digest || current.policy != plan.policy {
         return Err(invalid("登记、策略、原文或 Git 证据发生变化，请重新预览").into());
@@ -589,6 +736,11 @@ pub fn confirm_work(
         before: current.original.as_ref().map(|p| p.version.clone()),
         after: current.result.version.clone(),
         scope: scope(&current.result)?,
+        approval: if matches!(current.draft.action, Action::Create | Action::Adopt) {
+            Some(approval)
+        } else {
+            None
+        },
         at: SystemTime::now(),
     };
     store.publish_document(WritePlan {
@@ -628,5 +780,56 @@ mod compat_tests {
         assert_eq!(parsed.source, ProposalSource::Human);
         assert!(parsed.rationale.is_empty());
         assert!(parsed.uncertainties.is_empty());
+    }
+
+    #[test]
+    fn decision_matches_checks_approval_provenance() -> io::Result<()> {
+        let ws = WorkspaceKey(Uuid::new_v4());
+        let op = Uuid::new_v4();
+        let layout = gitspace_domain::documents::Layout::default();
+        let (path, raw) = Draft {
+            id: "REQ-20261225-010".into(),
+            kind: Kind::Requirement,
+            title: "收据核验".into(),
+            slug: None,
+            tags: vec![],
+            body: "# 收据核验\n".into(),
+        }
+        .render(ws, &layout, 2026)
+        .map_err(invalid)?;
+        let project = Project {
+            opened_by: op,
+            workflow: Workflow::Development,
+            repositories: vec![Assignment {
+                repo: ".".into(),
+                checkout: "c".repeat(64),
+                item: "实现".into(),
+                overrides: Layer::new(),
+            }],
+            closure: None,
+            approval: Some(ProjectApproval::AutoPolicy),
+            delivery: None,
+            history: vec![],
+        };
+        let initiated = project.initiate(&raw, &layout).map_err(invalid)?;
+        let page = Page::parse(ws, &layout, path, initiated.into()).map_err(invalid)?;
+        let mut decision = Decision {
+            schema_version: 1,
+            operation: op,
+            workspace: ws,
+            registration: Uuid::new_v4(),
+            policy: None,
+            action: Action::Adopt,
+            plan: Fingerprint::bytes(b"plan"),
+            before: None,
+            after: page.version.clone(),
+            scope: scope(&page)?,
+            approval: Some(ProjectApproval::AutoPolicy),
+            at: SystemTime::now(),
+        };
+        assert!(decision.matches(&page)?);
+        decision.approval = Some(ProjectApproval::Human);
+        assert!(!decision.matches(&page)?);
+        Ok(())
     }
 }

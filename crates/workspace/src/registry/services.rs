@@ -88,8 +88,8 @@ impl LocalRegistry {
     }
     /// 只有本区显式点选的实例可修改保留标志。验收期间不能解除保护。
     pub fn retain_instance(&self, old: &Instance) -> io::Result<()> {
-        let _guard = self.lock_registry()?;
         let key = old.owner.key.workspace;
+        let _guard = self.lock_workspace(key)?;
         if self.load()?.active != Some(key) || old.keep && self.manual(key)? {
             return Err(io::Error::other("工作区或保护状态已变化"));
         }
@@ -103,7 +103,7 @@ impl LocalRegistry {
     }
     /// 以范围预览为上限，按依赖逆序逐项核实退出。超时保留现场。
     pub fn stop_instances(&self, key: WorkspaceKey, plan: &Stop) -> io::Result<()> {
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         if self.load()?.active != Some(key) {
             return Err(io::Error::other("活动区已变"));
         }
@@ -171,7 +171,7 @@ impl LocalWorkspace {
     /// 先写启动意图，再更新真实进程身份。重复确认不启动第二份。
     pub fn start_instance(&self, p: &Launch) -> io::Result<()> {
         let key = p.instance().owner.key.workspace;
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(key)?;
         let (task, _) = task_for(self, p.page(), &p.instance().owner.repo)?;
         let _repo = self.repo_lock(&task.primary)?;
         let _resource = self.registry.heavy()?;
@@ -236,8 +236,8 @@ impl LocalWorkspace {
     }
     /// 每次人工输入重新获取原需求和受管绑定。不得通过同名仓、旧页面或另一区的标签代输。
     pub fn terminal_line(&self, page: &Page, it: &Instance, line: &str) -> io::Result<()> {
-        let _guard = self.registry.lock_registry()?;
         let key = it.owner.key.workspace;
+        let _guard = self.registry.lock_workspace(key)?;
         let (task, _) = task_for(self, page, &it.owner.repo)?;
         let _repo = self.repo_lock(&task.primary)?;
         let journal = self.journal(&task.primary)?;

@@ -70,6 +70,26 @@ impl Closure {
     }
 }
 
+/// 立项批准来源（区分人工确认与按生效策略自动立项，严禁伪造人工签名）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectApproval {
+    /// 经由用户在桌面端显式确认立项。
+    Human,
+    /// 在 `workflow.require_manual_project_approval=false` 下通过完整核对后自动立项。
+    AutoPolicy,
+}
+
+impl ProjectApproval {
+    /// 界面与 MCP 返回使用的统一中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Human => "人工确认",
+            Self::AutoPolicy => "按配置自动立项",
+        }
+    }
+}
+
 /// 仅表示原文声明，是否有对应授权需在应用层复核独立收据。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -81,6 +101,9 @@ pub struct Project {
     pub repositories: Vec<Assignment>,
     /// 人工确认的只读结论。
     pub closure: Option<Closure>,
+    /// 立项来源（历史文档缺省时保持 `None` 并省略序列化，确保旧 `scope` 摘要零变化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ProjectApproval>,
     /// 研发流转与逐目标凭据。无流转时保留旧立项收据的序列化范围。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::delivery::Flow>,
@@ -102,7 +125,8 @@ impl Project {
         }
         let mut work: Self = serde_json::from_value(json!({
             "opened_by":get("opened_by"),"workflow":get("workflow"),
-            "repositories":get("repositories"),"closure":get("closure")
+            "repositories":get("repositories"),"closure":get("closure"),
+            "approval":get("approval_mode")
         }))
         .map_err(|_| "立项记录或结案字段无效，请核对原文")?;
         if let Some(value) = props.get(layout.field("delivery")) {
@@ -163,15 +187,15 @@ impl Project {
         if self.closure.is_some() || self.delivery.is_some() || !self.history.is_empty() {
             return Err("立项不能附带结案".into());
         }
-        append_fields(
-            source,
-            layout,
-            &[
-                ("workflow", json!(self.workflow)),
-                ("opened_by", json!(self.opened_by)),
-                ("repositories", json!(self.repositories)),
-            ],
-        )
+        let mut fields = vec![
+            ("workflow", json!(self.workflow)),
+            ("opened_by", json!(self.opened_by)),
+            ("repositories", json!(self.repositories)),
+        ];
+        if let Some(approval) = self.approval {
+            fields.push(("approval_mode", json!(approval)));
+        }
+        append_fields(source, layout, &fields)
     }
 
     /// 主记录的受管属性与状态同次更新，不触碰正文、未知属性或批注文档。
@@ -285,6 +309,7 @@ mod delivery_tests {
                 overrides: Layer::default(),
             }],
             closure: None,
+            approval: None,
             delivery: None,
             history: vec![],
         };
@@ -307,6 +332,56 @@ mod delivery_tests {
             assert!(raw.contains("custom: value # keep\n"));
             assert_eq!(&raw[d.body_start..], "# 交付\n\n正文\n");
         }
+        Ok(())
+    }
+
+    /// `approval == None` 省略序列化保持旧 `scope` 摘要兼容；`AutoPolicy` 往返且受管字段禁止手改。
+    #[test]
+    fn project_approval_provenance_round_trips_and_is_managed() -> Result<(), String> {
+        let key = WorkspaceKey(Uuid::new_v4());
+        let layout = Layout::default();
+        let (path, original) = Draft {
+            id: "REQ-20261225-001".into(),
+            kind: Kind::Requirement,
+            title: "自动立项".into(),
+            slug: None,
+            tags: Vec::new(),
+            body: "# 自动立项\n".into(),
+        }
+        .render(key, &layout, 2026)?;
+        let legacy = Project {
+            opened_by: Uuid::new_v4(),
+            workflow: Workflow::Development,
+            repositories: vec![Assignment {
+                repo: ".".into(),
+                checkout: "b".repeat(64),
+                item: "实现".into(),
+                overrides: Layer::default(),
+            }],
+            closure: None,
+            approval: None,
+            delivery: None,
+            history: vec![],
+        };
+        let legacy_json = serde_json::to_string(&legacy).map_err(|e| e.to_string())?;
+        assert!(!legacy_json.contains("approval"));
+        let legacy_raw = legacy.initiate(&original, &layout)?;
+        assert!(!legacy_raw.contains("approval_mode"));
+
+        let auto = Project {
+            approval: Some(ProjectApproval::AutoPolicy),
+            ..legacy
+        };
+        let auto_raw = auto.initiate(&original, &layout)?;
+        assert!(auto_raw.contains("approval_mode"));
+        let parsed = Document::parse(key, &layout, &path, &auto_raw)?;
+        assert_eq!(
+            parsed.project.as_ref().and_then(|p| p.approval),
+            Some(ProjectApproval::AutoPolicy)
+        );
+        assert!(Document::MANAGED_FIELDS.contains(&"approval_mode"));
+        let tampered = auto_raw.replace("\"auto_policy\"", "\"human\"");
+        assert!(Document::check_edit(&auto_raw, &tampered, &layout).is_err());
         Ok(())
     }
 }

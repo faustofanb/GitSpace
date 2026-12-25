@@ -25,6 +25,10 @@ pub struct DirtySignals {
     pub config_changed: bool,
     /// 外部工具（如 MCP）写入了 `refresh-signal.json` 刷新信号。
     pub refresh_signaled: bool,
+    /// `work-drafts.json` 发生变化（独立于 `refresh-signal.json`）。
+    pub work_meta_changed: bool,
+    /// `policy-head.json` 发生变化（独立于 `refresh-signal.json`）。
+    pub policy_changed: bool,
 }
 
 impl DirtySignals {
@@ -34,6 +38,8 @@ impl DirtySignals {
             && !self.docs_changed
             && !self.config_changed
             && !self.refresh_signaled
+            && !self.work_meta_changed
+            && !self.policy_changed
     }
 }
 
@@ -63,6 +69,16 @@ impl PendingState {
 
     fn mark_refresh(&mut self, now: Instant) {
         self.signals.refresh_signaled = true;
+        self.touch(now);
+    }
+
+    fn mark_work_meta(&mut self, now: Instant) {
+        self.signals.work_meta_changed = true;
+        self.touch(now);
+    }
+
+    fn mark_policy(&mut self, now: Instant) {
+        self.signals.policy_changed = true;
         self.touch(now);
     }
 
@@ -145,9 +161,10 @@ impl WorkspaceAnchorWatcher {
                 });
             }
         }
+        let mut docs_watch_dir: Option<PathBuf> = None;
         if let Some(dir) = docs_root.filter(|p| p.is_dir()) {
-            let p = dir.to_path_buf();
-            watch_dirs.push(p.clone());
+            let p = dir.canonicalize().ok().unwrap_or_else(|| dir.to_path_buf());
+            docs_watch_dir = Some(p.clone());
             anchors.push(AnchorTarget::DocsRoot(p));
         }
         if let Some(dir) = config_dir.filter(|p| p.is_dir()) {
@@ -187,6 +204,9 @@ impl WorkspaceAnchorWatcher {
 
         for dir in watch_dirs {
             let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+        }
+        if let Some(dir) = docs_watch_dir {
+            let _ = watcher.watch(&dir, RecursiveMode::Recursive);
         }
 
         Ok(Self {
@@ -244,10 +264,16 @@ fn classify_event_path(
                 }
             }
             AnchorTarget::DocsRoot(dir) => {
-                if path.starts_with(dir)
-                    && path
-                        .file_name()
-                        .is_some_and(|n| !n.as_encoded_bytes().starts_with(b"."))
+                if let Ok(rel) = path.strip_prefix(dir)
+                    && rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+                    && rel.components().all(|c| {
+                        let s = c.as_os_str().to_string_lossy();
+                        !s.starts_with('.')
+                            && !matches!(
+                                s.as_ref(),
+                                "node_modules" | "target" | ".git" | ".obsidian" | ".worktree" | ".worktrees"
+                            )
+                    })
                 {
                     state.mark_docs(now);
                 }
@@ -259,9 +285,14 @@ fn classify_event_path(
             }
             AnchorTarget::SignalDir(dir) => {
                 if path.starts_with(dir)
-                    && path.file_name().is_some_and(|n| n == "refresh-signal.json")
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 {
-                    state.mark_refresh(now);
+                    match name {
+                        "refresh-signal.json" => state.mark_refresh(now),
+                        "work-drafts.json" => state.mark_work_meta(now),
+                        "policy-head.json" => state.mark_policy(now),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -406,6 +437,24 @@ mod tests {
             now,
         );
         assert!(pending.signals.refresh_signaled);
+        assert!(!pending.signals.work_meta_changed);
+        assert!(!pending.signals.policy_changed);
+
+        classify_event_path(
+            &sig_dir.join("work-drafts.json"),
+            &anchors,
+            &mut pending,
+            now,
+        );
+        assert!(pending.signals.work_meta_changed);
+
+        classify_event_path(
+            &sig_dir.join("policy-head.json"),
+            &anchors,
+            &mut pending,
+            now,
+        );
+        assert!(pending.signals.policy_changed);
 
         assert!(is_high_signal_git_path(Path::new("worktrees/feat-1/index")));
         assert!(is_high_signal_git_path(Path::new("worktrees/feat-1/HEAD")));

@@ -109,7 +109,7 @@ fn full_workspace_mcp_lifecycle_on_temp_git_repo() -> io::Result<()> {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261220-101","title":"MCP自测需求","body":"验证创建需求文档","state":"active"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261220-101","workflow":"lightweight","title":"MCP自测需求","body":"验证创建需求文档","state":"active"}}}),
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_list","arguments":{"state":"active"}}}),
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_get","arguments":{"id":"REQ-20261220-101"}}}),
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":"REQ-20261220-101","state":"review"}}}),
@@ -298,6 +298,17 @@ fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()
         Override::Set(vec![".worktrees/{id}__{slug}".into()]),
     );
     db.save_policy_draft_text(key_a, &LocalRegistry::format_policy(&pol))?;
+    let scoped_a = db.scoped(entry_a.clone());
+    let cat_a = scoped_a.load()?;
+    let port_a = crate::LocalWorkspace::new(scoped_a.clone(), cat_a.clone());
+    let pol_plan_a = gitspace_application::policy::preview_policy(
+        &scoped_a,
+        &port_a,
+        &cat_a,
+        gitspace_application::policy::Source::Draft,
+    )?;
+    gitspace_application::policy::confirm_policy(&scoped_a, &port_a, pol_plan_a)?;
+    assert_eq!(db.load()?.active, Some(key_b));
 
     let replies = send(
         &db,
@@ -322,7 +333,12 @@ fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()
     );
     let created = call_payload(&replies[2]).map_err(io::Error::other)?;
     assert_eq!(created["slug"], "工作树简述强校验");
-    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(
+        replies[3]["result"]["isError"],
+        true,
+        "replies[3]={}",
+        replies[3]
+    );
     assert!(
         replies[3]["result"]["content"][0]["text"]
             .as_str()
@@ -718,9 +734,16 @@ fn mcp_requirement_plan_draft_persists_without_self_approval() -> io::Result<()>
         VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
     };
     let vault = db.enable_vault(plan)?;
+    // 显式开启全局「需求立项必须人工审核」，验证强制人工审核模式下绝不自批。
+    let mut manual_layer = gitspace_domain::discovery::Layer::new();
+    manual_layer.insert(
+        "workflow.require_manual_project_approval".into(),
+        gitspace_domain::discovery::Override::Set(vec!["true".into()]),
+    );
+    db.save_global_policy_layer(&manual_layer)?;
 
     let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
-    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","state":"active","body":"跨仓诉求"}}});
+    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","state":"new","body":"跨仓诉求"}}});
     let first_lines = send(&db, &[init_msg.clone(), create_req])?;
     let created = call_payload(&first_lines[1]).map_err(io::Error::other)?;
     assert_eq!(created["plan"]["status"], "needs_repos");
@@ -751,7 +774,7 @@ fn mcp_requirement_plan_draft_persists_without_self_approval() -> io::Result<()>
     let d1_msg = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 新增接口","web: 对接页面"]}}});
     let d2_msg = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 补充单测"]}}});
     let d_bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["nonexistent: bad"]}}});
-    let lines2 = send(&db, &[init_msg, d1_msg, d2_msg, d_bad])?;
+    let lines2 = send(&db, &[init_msg.clone(), d1_msg, d2_msg, d_bad])?;
     let r1 = call_payload(&lines2[1]).map_err(io::Error::other)?;
     assert_eq!(r1["action"], "updated");
     assert_eq!(created["plan"]["draft_token"], r1["draft_token"]);
@@ -772,6 +795,28 @@ fn mcp_requirement_plan_draft_persists_without_self_approval() -> io::Result<()>
     assert!(page.document.project.is_none());
     assert!(!gitspace_application::work::WorkStore::approved(
         &vault, page
+    )?);
+
+    // 切回默认关闭强制人工审核后，续办历史待审草案（无需重传 repos）应自动立项且保留原分工。
+    db.save_global_policy_layer(&gitspace_domain::discovery::Layer::new())?;
+    let resume_msg = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id}}});
+    let replay_msg = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id}}});
+    let lines3 = send(&db, &[init_msg, resume_msg, replay_msg])?;
+    let resumed = call_payload(&lines3[1]).map_err(io::Error::other)?;
+    assert_eq!(resumed["status"], "auto_approved");
+    assert_eq!(resumed["approval_mode"], "auto_policy");
+    assert_eq!(resumed["managed"], true);
+    let replayed = call_payload(&lines3[2]).map_err(io::Error::other)?;
+    assert_eq!(replayed["status"], "already_initiated");
+    assert_eq!(replayed["idempotent"], true);
+    let shelf2 = vault.refresh(None, false)?;
+    let page2 = &shelf2.library.pages[&req_id];
+    assert_eq!(
+        page2.document.project.as_ref().and_then(|p| p.approval),
+        Some(gitspace_domain::documents::ProjectApproval::AutoPolicy)
+    );
+    assert!(gitspace_application::work::WorkStore::approved(
+        &vault, page2
     )?);
     Ok(())
 }
@@ -866,13 +911,12 @@ fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
     fs::write(&img, b"\x89PNG\r\n\x1a\nimg")?;
 
     let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
-    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"active","body":"测试","original_text":"  用户原文\n第二行  ","image_paths":[img.display().to_string()]}}});
+    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"new","body":"测试","original_text":"  用户原文\n第二行  ","image_paths":[img.display().to_string()]}}});
     let r_init = send(&db, &[init_msg.clone(), create_req])?;
     let created = call_payload(&r_init[1]).map_err(io::Error::other)?;
-    assert_eq!(
-        created["plan"]["status"],
-        "draft_pending_human_confirmation"
-    );
+    assert_eq!(created["plan"]["status"], "auto_approved");
+    assert_eq!(created["plan"]["approval_mode"], "auto_policy");
+    assert_eq!(created["plan"]["managed"], true);
     assert_eq!(created["archive"]["source"], "original_text");
     assert_eq!(
         created["archive"]["images"].as_array().map(Vec::len),
@@ -1383,6 +1427,21 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
     let catalog = db.load()?;
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
 
+    // 显式启用工作区强制人工审核，以验证未立项开发需求的轻量观测工作树桥接路径。
+    let mut manual_pol = Policy::default();
+    manual_pol.workspace.insert(
+        "workflow.require_manual_project_approval".into(),
+        Override::Set(vec!["true".into()]),
+    );
+    db.save_policy_draft_text(ws_key, &LocalRegistry::format_policy(&manual_pol))?;
+    let pol_plan = gitspace_application::policy::preview_policy(
+        &db,
+        &port,
+        &catalog,
+        gitspace_application::policy::Source::Draft,
+    )?;
+    gitspace_application::policy::confirm_policy(&db, &port, pol_plan)?;
+
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
     let setup_replies = send(
         &db,
@@ -1528,7 +1587,7 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
             })
         };
     let page_b = adopt_req("REQ-20261222-302")?;
-    let page_c = adopt_req("REQ-20261222-303")?;
+    let _page_c = adopt_req("REQ-20261222-303")?;
 
     // 受管需求分支同样必须遵守 manual() 人工验收保护与 Operation::Mount 策略拦截。
     db.protect_acceptance(ws_key, false)?;
@@ -1602,7 +1661,9 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
         claim_receipt.state,
         gitspace_application::trees::ResultState::Verified
     );
-    let tree_plan_b = gitspace_application::trees::preview_tree(&port, page_b, "api", false)?;
+    let page_b_fresh = vault.refresh(None, false)?.library.pages["REQ-20261222-302"].clone();
+    assert_eq!(page_b_fresh.document.state.as_deref(), Some("active"));
+    let tree_plan_b = gitspace_application::trees::preview_tree(&port, page_b_fresh, "api", false)?;
     assert!(tree_plan_b.data().tree.as_ref().is_some_and(|b| b.claimed));
     let journal_b = gitspace_application::trees::TreePort::journal(&port, &co)?;
     let opt_b = port
@@ -1634,6 +1695,8 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
     assert_eq!(mc1["binding_kind"], "managed");
     assert_eq!(mc1["is_claimed"], false);
     assert_eq!(mc1["reused"], false);
+    assert_eq!(mc1["requirement_state"], "active");
+    assert_eq!(mc1["lifecycle_transitioned"], true);
     let mc2 = call_payload(&m_replies[2]).map_err(io::Error::other)?;
     assert_eq!(mc2["binding_kind"], "managed");
     assert_eq!(mc2["reused"], true);
@@ -1643,7 +1706,8 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
             .as_array()
             .is_some_and(|arr| arr.iter().any(|w| w["req_id"] == "REQ-20261222-303"))
     );
-    let tree_plan_c = gitspace_application::trees::preview_tree(&port, page_c, "api", false)?;
+    let page_c_fresh = vault.refresh(None, false)?.library.pages["REQ-20261222-303"].clone();
+    let tree_plan_c = gitspace_application::trees::preview_tree(&port, page_c_fresh, "api", false)?;
     assert!(tree_plan_c.data().tree.as_ref().is_some_and(|b| !b.claimed));
     Ok(())
 }
@@ -1714,6 +1778,21 @@ fn mcp_audit_fixes_governance_fixed_template_and_handoff_conflict() -> io::Resul
     let catalog = db.load()?;
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
 
+    // 显式启用工作区强制人工审核，以验证未立项开发需求的轻量观测工作树桥接路径。
+    let mut manual_pol = Policy::default();
+    manual_pol.workspace.insert(
+        "workflow.require_manual_project_approval".into(),
+        Override::Set(vec!["true".into()]),
+    );
+    db.save_policy_draft_text(ws_key, &LocalRegistry::format_policy(&manual_pol))?;
+    let pol_plan = gitspace_application::policy::preview_policy(
+        &db,
+        &port,
+        &catalog,
+        gitspace_application::policy::Source::Draft,
+    )?;
+    gitspace_application::policy::confirm_policy(&db, &port, pol_plan)?;
+
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
     let r = send(
         &db,
@@ -1726,6 +1805,8 @@ fn mcp_audit_fixes_governance_fixed_template_and_handoff_conflict() -> io::Resul
     )?;
     let inv_draft = call_payload(&r[2]).map_err(io::Error::other)?;
     assert_eq!(inv_draft["workflow"], "investigation");
+    assert_eq!(inv_draft["status"], "draft_pending_human_confirmation");
+    assert_eq!(inv_draft["managed"], false);
 
     // 正式立项 REQ-401（调查）与 REQ-402（仅分工 api）
     let shelf = vault.refresh(None, false)?;
@@ -2149,5 +2230,469 @@ fn phase1_checkpoints_spec_versions_and_layered_handoff() -> io::Result<()> {
             .map(Vec::len),
         Some(1)
     );
+    Ok(())
+}
+
+/// 连续写入刷新信号不丢失 `scope_seqs` 与 `recent_paths`，且工作区锁具备有界退避与 `WouldBlock` 区分。
+#[test]
+fn req_20261225_005_signal_coalescing_and_lock_budget() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let db = LocalRegistry::at(root.join("reg"));
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws)?;
+    run_git(&ws, &["init", "-b", "main"])?;
+    fs::write(ws.join("README.md"), "# signal test\n")?;
+    run_git(&ws, &["add", "README.md"])?;
+    run_git(&ws, &["commit", "-m", "init"])?;
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: crate::identity(&ws)?,
+        version: Uuid::new_v4(),
+    };
+    let co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: crate::identity(&ws.join(".git"))?,
+        },
+        git_dir: ws.join(".git"),
+        relative_path: PathBuf::from("."),
+    };
+    let catalog = gitspace_application::Catalog {
+        active: Some(ws_key),
+        workspaces: vec![entry.clone()],
+    };
+    db.publish(
+        &gitspace_application::Catalog::default(),
+        &catalog,
+        Some(&gitspace_application::Registration {
+            workspace: entry,
+            repositories: vec![co],
+        }),
+    )?;
+    let s1 = db.emit_refresh_signal_with_paths(
+        ws_key,
+        &["work", "documents"],
+        None,
+        Some("requirement_create"),
+        &["需求/2026/REQ-1/需求.md"],
+    )?;
+    let s2 = db.emit_refresh_signal_with_paths(
+        ws_key,
+        &["git"],
+        Some("."),
+        Some("workspace_refresh"),
+        &[],
+    )?;
+    assert_eq!(s2.seq, s1.seq + 1);
+    assert_eq!(s2.scope_seqs.get("work"), Some(&s1.seq));
+    assert_eq!(s2.scope_seqs.get("documents"), Some(&s1.seq));
+    assert_eq!(s2.scope_seqs.get("git"), Some(&s2.seq));
+    assert!(
+        s2.recent_paths
+            .iter()
+            .any(|p| p.seq == s1.seq && p.path == "需求/2026/REQ-1/需求.md")
+    );
+
+    // 持锁期间短超时返回 WouldBlock；无关锁文件互不阻塞。
+    let _ws_lock = db.lock_workspace(ws_key)?;
+    let other_ws = WorkspaceKey(Uuid::new_v4());
+    fs::create_dir_all(db.folder(other_ws))?;
+    assert!(db.lock_workspace(other_ws).is_ok());
+    let err = match db.try_lock_workspace(ws_key) {
+        Ok(_) => return Err(io::Error::other("预期同一工作区短超时争用")),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+/// 验证默认自动立项、单树按需推进 `new → active`、`requirement_start` 预览与幂等纠正、`requirement_set_state` 保护及 `only_triage` 一致性。
+#[test]
+fn req_20261225_005_auto_approval_lifecycle_and_triage_parity() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let db = LocalRegistry::at(root.join("registry"));
+    let ws = root.join("ws");
+    let backend = ws.join("backend");
+    let web = ws.join("web");
+    fs::create_dir_all(&backend)?;
+    fs::create_dir_all(&web)?;
+    for repo in [&backend, &web] {
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(repo)
+                .status()?
+                .success()
+        );
+        fs::write(repo.join("README.md"), "# demo\n")?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(repo)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "-m",
+                    "init"
+                ])
+                .current_dir(repo)
+                .status()?
+                .success()
+        );
+    }
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: crate::identity(&ws)?,
+        version: Uuid::new_v4(),
+    };
+    let make_co = |rel: &str, abs: &Path| -> io::Result<CheckoutIdentity> {
+        Ok(CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: ws_key,
+                common: crate::identity(&abs.join(".git"))?,
+            },
+            git_dir: abs.join(".git"),
+            relative_path: PathBuf::from(rel),
+        })
+    };
+    let profile = gitspace_application::Registration {
+        workspace: entry.clone(),
+        repositories: vec![make_co("backend", &backend)?, make_co("web", &web)?],
+    };
+    let catalog = gitspace_application::Catalog {
+        active: Some(ws_key),
+        workspaces: vec![entry.clone()],
+    };
+    db.publish(
+        &gitspace_application::Catalog::default(),
+        &catalog,
+        Some(&profile),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("预期尚未初始化文档库"));
+    };
+    let vault = db.enable_vault(vplan)?;
+
+    let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+    let r1 = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"双仓自动立项","slug":"自动立项","body":"描述","repos":["backend: 接口","web: 页面"]}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"零仓只读调查","slug":"只读调查","body":"调查","workflow":"investigation"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"缺仓待补","slug":"缺仓待补","body":"多仓未传"}}}),
+        ],
+    )?;
+    let dev = call_payload(&r1[1]).map_err(io::Error::other)?;
+    let dev_id = dev["id"].as_str().unwrap_or("").to_owned();
+    assert_eq!(dev["plan"]["status"], "auto_approved");
+    assert_eq!(dev["plan"]["approval_mode"], "auto_policy");
+    assert_eq!(dev["plan"]["managed"], true);
+
+    let inv = call_payload(&r1[2]).map_err(io::Error::other)?;
+    assert_eq!(inv["plan"]["status"], "auto_approved");
+    assert_eq!(inv["plan"]["governance_mode"], "investigation");
+
+    let missing = call_payload(&r1[3]).map_err(io::Error::other)?;
+    assert_eq!(missing["plan"]["status"], "needs_repos");
+
+    // `requirement_list(only_triage=true)` 仅命中缺仓待审需求，不命中已立项 ready 需求。
+    let r_list = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_list","arguments":{"only_triage":true}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":dev_id,"state":"active"}}}),
+        ],
+    )?;
+    let triage = call_payload(&r_list[1]).map_err(io::Error::other)?;
+    assert_eq!(triage["total"], 1);
+    assert_eq!(triage["requirements"][0]["id"], missing["id"]);
+    assert!(call_payload(&r_list[2]).is_err());
+
+    // 仅创建一个工作树（2 仓中的 1 仓），自动流转 `new → active` 并签发有效 Decision(Action::Advance)。
+    let r_wt = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":dev_id,"repo":"backend","base_branch":"main"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"requirement_start","arguments":{"req_id":dev_id,"dry_run":true}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"requirement_list","arguments":{"only_triage":true}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+        ],
+    )?;
+    let wt = call_payload(&r_wt[1]).map_err(io::Error::other)?;
+    assert_eq!(wt["binding_kind"], "managed");
+    assert_eq!(wt["requirement_state"], "active");
+    assert_eq!(wt["lifecycle_transitioned"], true);
+
+    let start_check = call_payload(&r_wt[2]).map_err(io::Error::other)?;
+    assert_eq!(start_check["status"], "already_active");
+
+    let triage_after = call_payload(&r_wt[3]).map_err(io::Error::other)?;
+    assert_eq!(triage_after["total"], 1);
+
+    let ov = call_payload(&r_wt[4]).map_err(io::Error::other)?;
+    assert_eq!(ov["requirement_counts"]["total_requirements"], 3);
+    assert_eq!(ov["requirement_counts"]["attached_plan_drafts"], 1);
+
+    let shelf = vault.refresh(None, false)?;
+    let dev_page = &shelf.library.pages[&dev_id];
+    assert_eq!(dev_page.document.state.as_deref(), Some("active"));
+    assert!(gitspace_application::work::WorkStore::approved(
+        &vault, dev_page
+    )?);
+
+    // 幂等重复立项不产生重复收据。
+    let r_idem = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":dev_id,"repos":["backend: 接口","web: 页面"]}}}),
+        ],
+    )?;
+    let idem = call_payload(&r_idem[1]).map_err(io::Error::other)?;
+    assert_eq!(idem["status"], "already_initiated");
+    assert_eq!(idem["idempotent"], true);
+
+    // 全局开启强制人工审核后，新需求保持待人工确认并命中 only_triage=true；
+    // 关闭后调用 requirement_plan_draft 可直接完成历史待审草案自动立项，不重复建档。
+    let mut global_on = gitspace_domain::discovery::Layer::new();
+    global_on.insert(
+        "workflow.require_manual_project_approval".into(),
+        Override::Set(vec!["true".into()]),
+    );
+    db.save_global_policy_layer(&global_on)?;
+    let r_manual = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"人工审核开关验证","slug":"审核开关","body":"原始正文","repos":["backend: 后端改造"]}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"requirement_list","arguments":{"only_triage":true}}}),
+        ],
+    )?;
+    let manual_req = call_payload(&r_manual[1]).map_err(io::Error::other)?;
+    let manual_id = manual_req["id"].as_str().unwrap_or("").to_owned();
+    assert_eq!(manual_req["plan"]["status"], "draft_pending_human_confirmation");
+    let triage_manual = call_payload(&r_manual[2]).map_err(io::Error::other)?;
+    assert_eq!(triage_manual["total"], 2);
+
+    let mut global_off = gitspace_domain::discovery::Layer::new();
+    global_off.insert(
+        "workflow.require_manual_project_approval".into(),
+        Override::Set(vec!["false".into()]),
+    );
+    db.save_global_policy_layer(&global_off)?;
+    let r_resume = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":manual_id,"repos":["backend: 后端改造"]}}}),
+        ],
+    )?;
+    let resumed = call_payload(&r_resume[1]).map_err(io::Error::other)?;
+    assert_eq!(resumed["status"], "auto_approved");
+    assert_eq!(resumed["managed"], true);
+
+    // 真实构造历史异常态（new + 有效立项收据 + 已绑定受管工作树，但未触发 Event::Start）：
+    // 验证 requirement_start 预览与正式推进幂等。
+    let r_hist_create = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"历史异常推进验证","slug":"异常推进","body":"历史已立项但未进 active","repos":["backend: 后端"]}}}),
+        ],
+    )?;
+    let hist_req = call_payload(&r_hist_create[1]).map_err(io::Error::other)?;
+    let hist_id = hist_req["id"].as_str().unwrap_or("").to_owned();
+    assert_eq!(hist_req["plan"]["status"], "auto_approved");
+    {
+        let shelf_now = vault.refresh(None, false)?;
+        let h_page = shelf_now.library.pages[&hist_id].clone();
+        let scoped_h = db.scoped(entry.clone());
+        let port_h = crate::LocalWorkspace::new(scoped_h, catalog.clone());
+        let backend_co = profile.repositories[0].clone();
+        let (task_h, _) = gitspace_application::trees::task_for(&port_h, &h_page, "backend")?;
+        let wt_rel = PathBuf::from(format!(".worktrees/{hist_id}__异常推进/backend"));
+        let wt_abs = ws.join(&wt_rel);
+        fs::create_dir_all(wt_abs.parent().ok_or_else(|| io::Error::other("parent"))?)?;
+        let base_oid = gitspace_git::trees::resolve(&backend, "main")?;
+        gitspace_git::trees::mount(
+            &backend,
+            &wt_abs,
+            &format!("task/{hist_id}__异常推进"),
+            &base_oid,
+            true,
+        )?;
+        let op = Uuid::new_v4();
+        let fp = gitspace_application::policy::Fingerprint::of(&("hist", &hist_id))?;
+        port_h.begin_mcp_managed_step(&backend_co, &task_h, op, &fp)?;
+        port_h.finish_mcp_managed_binding(
+            &backend_co,
+            task_h,
+            &wt_rel,
+            &format!("task/{hist_id}__异常推进"),
+            &base_oid,
+            op,
+            fp,
+        )?;
+    }
+    let r_recover = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"requirement_start","arguments":{"req_id":hist_id,"dry_run":true}}}),
+            json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"requirement_start","arguments":{"req_id":hist_id,"dry_run":false}}}),
+            json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"requirement_start","arguments":{"req_id":hist_id,"dry_run":false}}}),
+        ],
+    )?;
+    let dry = call_payload(&r_recover[1]).map_err(io::Error::other)?;
+    assert_eq!(dry["status"], "ready_to_start");
+    let applied = call_payload(&r_recover[2]).map_err(io::Error::other)?;
+    assert_eq!(applied["status"], "started");
+    assert_eq!(applied["current_state"], "active");
+    let again = call_payload(&r_recover[3]).map_err(io::Error::other)?;
+    assert_eq!(again["status"], "already_active");
+
+    // 模拟无关工作区加入目录索引，不误报「工作区已变化」。
+    let other_ws = root.join("other_ws");
+    fs::create_dir_all(&other_ws)?;
+    run_git(&other_ws, &["init", "-b", "main"])?;
+    fs::write(other_ws.join("README.md"), "# other\n")?;
+    run_git(&other_ws, &["add", "README.md"])?;
+    run_git(&other_ws, &["commit", "-m", "init"])?;
+    let other_key = WorkspaceKey(Uuid::new_v4());
+    let other_entry = WorkspaceRef {
+        key: other_key,
+        root: crate::identity(&other_ws)?,
+        version: Uuid::new_v4(),
+    };
+    let other_co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: other_key,
+            common: crate::identity(&other_ws.join(".git"))?,
+        },
+        git_dir: other_ws.join(".git"),
+        relative_path: PathBuf::from("."),
+    };
+    let mut updated_catalog = db.load()?;
+    updated_catalog.active = Some(other_key);
+    updated_catalog.workspaces.push(other_entry.clone());
+    db.publish(
+        &catalog,
+        &updated_catalog,
+        Some(&gitspace_application::Registration {
+            workspace: other_entry,
+            repositories: vec![other_co],
+        }),
+    )?;
+    let scoped = db.scoped(entry);
+    let port = crate::LocalWorkspace::new(scoped.clone(), catalog.clone());
+    let preview = gitspace_application::policy::preview_policy(
+        &scoped,
+        &port,
+        &catalog,
+        gitspace_application::policy::Source::Active,
+    )?;
+    assert_eq!(preview.repositories().len(), 2);
+    // 切回已初始化文档库的目标工作区，确保后续 MCP 回归断言落在目标区。
+    let mut restored_catalog = db.load()?;
+    restored_catalog.active = Some(ws_key);
+    db.publish(&updated_catalog, &restored_catalog, None)?;
+
+    // 复核回归 1：受管研发/调查创建时拒绝非 new/done 状态（防止永久卡死调查或跳过 Event::Start）。
+    let r_bad_state = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"非法状态调查","slug":"非法调查","body":"验证","workflow":"investigation","state":"review"}}}),
+            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"非法状态研发","slug":"非法研发","body":"验证","workflow":"development","repos":["backend: 接口"],"state":"active"}}}),
+        ],
+    )?;
+    assert_eq!(r_bad_state[1]["result"]["isError"], true);
+    assert!(
+        call_payload(&r_bad_state[1]).is_err_and(|e| e.contains("初始状态必须为 new"))
+    );
+    assert_eq!(r_bad_state[2]["result"]["isError"], true);
+    assert!(
+        call_payload(&r_bad_state[2]).is_err_and(|e| e.contains("初始状态必须为 new"))
+    );
+
+    // 复核回归 2：全局策略拒绝受限句柄写入并强制 CAS 指纹校验。
+    let mut g_layer = gitspace_domain::discovery::Layer::new();
+    g_layer.insert(
+        "workflow.require_manual_project_approval".into(),
+        Override::Set(vec!["true".into()]),
+    );
+    assert!(scoped.save_global_policy_layer_checked(&g_layer, None).is_err());
+    let (_, cur_fp) = db.load_global_policy_layer_with_fingerprint()?;
+    let next_fp = db.save_global_policy_layer_checked(&g_layer, Some(&cur_fp))?;
+    assert_ne!(cur_fp, next_fp);
+    assert!(
+        db.save_global_policy_layer_checked(&g_layer, Some(&cur_fp))
+            .is_err()
+    );
+    // 恢复为 false 以便后续切换调查草案测试。
+    let mut g_off = gitspace_domain::discovery::Layer::new();
+    g_off.insert(
+        "workflow.require_manual_project_approval".into(),
+        Override::Set(vec!["false".into()]),
+    );
+    db.save_global_policy_layer_checked(&g_off, Some(&next_fp))?;
+
+    // 复核回归 3：既有含仓研发草案显式切为 investigation + repos:[] 时清空旧仓，不静默继承。
+    db.save_global_policy_layer(&g_layer)?;
+    let r_switch = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"切换调查清空仓","slug":"清空旧仓","body":"验证","repos":["backend: 后端"]}}}),
+        ],
+    )?;
+    let sw_req = call_payload(&r_switch[1]).map_err(io::Error::other)?;
+    let sw_id = sw_req["id"].as_str().unwrap_or("").to_owned();
+    db.save_global_policy_layer(&g_off)?;
+    let r_switch2 = send(
+        &db,
+        &[
+            init_msg.clone(),
+            json!({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":sw_id,"workflow":"investigation","repos":[]}}}),
+        ],
+    )?;
+    let sw_res = call_payload(&r_switch2[1]).map_err(io::Error::other)?;
+    assert_eq!(sw_res["status"], "auto_approved");
+    assert_eq!(sw_res["workflow"], "investigation");
+    assert_eq!(sw_res["repos"], json!([]));
+
+    // 复核回归 4：workspace_overview 准确计入 worktree_counts（将已建树需求计入 in_progress，而非 ready）
+    // 且不会将 Conclude 草案计入 triage。
+    let mut nb = vault.notebook()?;
+    let mut conclude_d = gitspace_application::work::Proposal::new(ws_key);
+    conclude_d.action = gitspace_application::work::Action::Conclude;
+    conclude_d.id = sw_id;
+    nb.drafts.insert(conclude_d.token, conclude_d);
+    vault.save_notebook(nb)?;
+    let r_ov2 = send(
+        &db,
+        &[
+            init_msg,
+            json!({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+        ],
+    )?;
+    let ov2 = call_payload(&r_ov2[1]).map_err(io::Error::other)?;
+    assert_eq!(ov2["requirement_counts"]["triage"], 1); // 仅缺仓待补，Conclude 不算 triage
+    assert!(ov2["requirement_counts"]["in_progress"].as_u64().unwrap_or(0) >= 2);
     Ok(())
 }

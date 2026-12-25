@@ -64,6 +64,8 @@ impl PolicyStore for Memory {
         };
         Ok(Inputs {
             version: None,
+            global: gitspace_domain::discovery::Layer::new(),
+            global_revision: None,
             revision: Fingerprint::of(&candidate)?,
             active,
             candidate,
@@ -466,5 +468,90 @@ fn fixed_paths_and_occupied_refs_are_not_claimed() -> io::Result<()> {
             row.checkout.relative_path == Path::new("web")
         );
     }
+    Ok(())
+}
+
+/// 统一需求统计：忽略已立项需求上的陈旧 Adopt，Conclude 不误归入待分诊，计入 worktree_only 与活跃树。
+#[test]
+fn count_requirements_matches_gui_and_mcp_semantics() -> Result<(), String> {
+    use crate::documents::Page;
+    use crate::work::{Action, Proposal, count_requirements};
+    use gitspace_domain::documents::{Document, Draft, Kind, Layout, Project, Property, Workflow};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let ws = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let mk_page = |id: &str, state: &str, managed: bool| -> Result<Arc<Page>, String> {
+        let (path, raw) = Draft {
+            id: id.into(),
+            kind: Kind::Requirement,
+            title: id.into(),
+            slug: None,
+            tags: vec![],
+            body: format!("# {id}\n"),
+        }
+        .render(ws, &layout, 2026)?;
+        let raw = Document::replace_property(&raw, &layout, Property::State, state)?;
+        let raw = if managed {
+            Project {
+                opened_by: Uuid::new_v4(),
+                workflow: Workflow::Investigation,
+                repositories: vec![],
+                closure: None,
+                approval: None,
+                delivery: None,
+                history: vec![],
+            }
+            .initiate(&raw, &layout)?
+        } else {
+            raw
+        };
+        Page::parse(ws, &layout, path, raw.into()).map(Arc::new)
+    };
+
+    let mut pages = BTreeMap::new();
+    pages.insert("REQ-1".into(), mk_page("REQ-1", "done", true)?);
+    pages.insert("REQ-2".into(), mk_page("REQ-2", "new", true)?);
+    pages.insert("REQ-3".into(), mk_page("REQ-3", "active", true)?);
+    pages.insert("REQ-4".into(), mk_page("REQ-4", "new", false)?);
+
+    let mut drafts = BTreeMap::new();
+    // 陈旧 Adopt（REQ-2 已立项）必须被忽略。
+    let mut stale_adopt = Proposal::new(ws);
+    stale_adopt.action = Action::Adopt;
+    stale_adopt.id = "REQ-2".into();
+    drafts.insert(stale_adopt.token, stale_adopt);
+    // 附着在 REQ-3 的 Conclude 草案不计为待分诊。
+    let mut conclude = Proposal::new(ws);
+    conclude.action = Action::Conclude;
+    conclude.id = "REQ-3".into();
+    drafts.insert(conclude.token, conclude);
+    // 附着在未立项 REQ-4 的 Adopt 计入待审与待分诊。
+    let mut adopt = Proposal::new(ws);
+    adopt.action = Action::Adopt;
+    adopt.id = "REQ-4".into();
+    drafts.insert(adopt.token, adopt);
+    // 独立草稿不计入 total_requirements。
+    let mut solo = Proposal::new(ws);
+    solo.action = Action::Create;
+    solo.id = "REQ-SOLO".into();
+    drafts.insert(solo.token, solo);
+
+    let mut wt_counts = BTreeMap::new();
+    wt_counts.insert("REQ-2".into(), 1);
+    let mut wt_only = BTreeSet::new();
+    wt_only.insert("REQ-WT-ONLY".into());
+    wt_only.insert("REQ-3".into());
+
+    let counts = count_requirements(&pages, &drafts, &wt_counts, &wt_only);
+    assert_eq!(counts.total_requirements, 4);
+    assert_eq!(counts.done, 1);
+    assert_eq!(counts.ready, 0);
+    assert_eq!(counts.in_progress, 2); // REQ-2（有树）+ REQ-3（active，不被 Conclude 污染）
+    assert_eq!(counts.triage, 1); // REQ-4
+    assert_eq!(counts.attached_plan_drafts, 2); // conclude + adopt（不含 stale_adopt）
+    assert_eq!(counts.standalone_drafts, 1);
+    assert_eq!(counts.worktree_only, 1);
     Ok(())
 }

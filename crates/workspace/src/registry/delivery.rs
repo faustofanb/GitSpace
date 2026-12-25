@@ -6,14 +6,17 @@ use super::{
 };
 use crate::LocalWorkspace;
 use gitspace_application::{
-    delivery::{DeliveryPort, Observed, Plan, Update},
-    documents::Page,
-    policy::Fingerprint,
+    Registry,
+    delivery::{DeliveryPort, Observed, Plan, StartImplementationPreview, Update},
+    documents::{Library, Page},
+    policy::{Fingerprint, PolicyStore, Source},
     review::ReviewPort,
     trees::TreePort,
+    work::WorkStore,
 };
 use gitspace_domain::{
     delivery::{Choice, Command},
+    documents::{DocKey, Workflow},
     history::{Oid, Side},
     trees::{Binding, Task},
 };
@@ -112,7 +115,7 @@ impl LocalWorkspace {
 
     /// 补写入口不接收 Git 动作，也没有再次执行 Git 的路径。
     pub fn resume_delivery(&self, page: Arc<Page>, operation: Uuid) -> io::Result<Arc<Page>> {
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(page.document.key.workspace)?;
         if self.pending_delivery(&page)? != Some(operation) {
             return Err(io::Error::other("待补操作已变"));
         }
@@ -329,7 +332,9 @@ impl DeliveryPort for LocalWorkspace {
 
     /// Git 写入前记录意图，写入完成后先存可补写结果，最后才更新需求原文。
     fn deliver(&self, p: &Plan) -> io::Result<Arc<Page>> {
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self
+            .registry
+            .lock_workspace(p.row().tree.checkout.repo.workspace)?;
         let _repo = self.repo_lock(&p.row().tree.checkout)?;
         let page = p.page().clone();
         if self.pending_delivery(&page)?.is_some() {
@@ -355,5 +360,124 @@ impl DeliveryPort for LocalWorkspace {
         };
         write_json(&file, &Receipt::Landed(Box::new(update.clone())), true)?;
         self.publish_delivery(page, &update)
+    }
+}
+
+impl LocalWorkspace {
+    /// 只读预览受管研发需求是否满足进入实施中（`Event::Start`: `new → active`）条件。
+    pub fn preview_managed_start(&self, page: &Arc<Page>) -> io::Result<StartImplementationPreview> {
+        let vault = self.review_vault(page)?;
+        self.preview_managed_start_with_vault(&vault, page)
+    }
+
+    fn preview_managed_start_with_vault(
+        &self,
+        vault: &crate::LocalVault,
+        page: &Arc<Page>,
+    ) -> io::Result<StartImplementationPreview> {
+        let Some(project) = page.document.project.as_ref() else {
+            return Ok(gitspace_application::delivery::evaluate_managed_start(
+                page,
+                false,
+                vec![],
+            ));
+        };
+        if project.workflow != Workflow::Development {
+            return Ok(gitspace_application::delivery::evaluate_managed_start(
+                page,
+                false,
+                vec![],
+            ));
+        }
+        let approved = vault.approved(page)?;
+        let entry = self.catalog.find(page.document.key.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let mut ready_repos = Vec::new();
+        let round = page.document.round.unwrap_or(1);
+        for item in &project.repositories {
+            let Some(primary) = profile
+                .repositories
+                .iter()
+                .find(|co| co.relative_path.to_str() == Some(&item.repo))
+            else {
+                continue;
+            };
+            let task = Task {
+                key: page.document.key.clone(),
+                opened: project.opened_by,
+                round,
+                primary: primary.clone(),
+            };
+            if let Ok(journal) = TreePort::journal(self, primary)
+                && let Ok(Some(binding)) = journal.task(&task)
+                && self.bound_root(primary, &binding.checkout).is_ok()
+            {
+                ready_repos.push(item.repo.clone());
+            }
+        }
+        Ok(gitspace_application::delivery::evaluate_managed_start(
+            page,
+            approved,
+            ready_repos,
+        ))
+    }
+
+    /// 供已持有 `lock_workspace` 的建树/认领/MCP 入口调用：满足条件时写入正式 `Event::Start` 收据推进 `new → active`。
+    pub(crate) fn start_managed_implementation_locked(
+        &self,
+        key: DocKey,
+    ) -> io::Result<(Arc<Page>, bool)> {
+        let entry = self.catalog.find(key.workspace)?;
+        let vault = match self.registry.inspect_vault_locked(entry)? {
+            crate::VaultStatus::Ready(v) => v,
+            _ => return Err(io::Error::other("文档库尚未就绪")),
+        };
+        let sources = vault.collect(None, None)?;
+        let library = Library::assemble(key.workspace, &sources);
+        let page = library.find(&key).cloned().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("未找到需求：{}", key.id))
+        })?;
+        let preview = self.preview_managed_start_with_vault(&vault, &page)?;
+        if preview.already_active {
+            return Ok((page, false));
+        }
+        if !preview.can_start {
+            return Err(io::Error::other(
+                preview
+                    .reason
+                    .unwrap_or_else(|| "不满足进入实施中条件".into()),
+            ));
+        }
+        let policy_ver = self.registry.inputs(key.workspace, Source::Active)?.version;
+        let write_plan = gitspace_application::delivery::build_start_write_plan(
+            &vault,
+            page,
+            entry.version,
+            policy_ver,
+            &preview.managed_ready_repos,
+            std::time::SystemTime::now(),
+        )?;
+        let after = write_plan.proposed().clone();
+        vault
+            .publish_locked(write_plan)
+            .map_err(|e| io::Error::other(format!("推进实施中状态失败 · {e:?}")))?;
+        Ok((after, true))
+    }
+
+    /// 获取工作区锁后执行受管研发 `new → active` 状态推进（幂等，可用于纠正历史异常需求）。
+    pub fn start_managed_implementation(&self, key: DocKey) -> io::Result<(Arc<Page>, bool)> {
+        let _lock = self.registry.lock_workspace(key.workspace)?;
+        self.start_managed_implementation_locked(key)
+    }
+
+    /// 在受管工作树就绪后协调生命周期状态；返回 `(最新状态, 本次是否发生流转, 失败告警)`。
+    pub(crate) fn try_sync_managed_start_locked(
+        &self,
+        key: DocKey,
+    ) -> (Option<String>, bool, Option<String>) {
+        match self.start_managed_implementation_locked(key) {
+            Ok((page, transitioned)) => (page.document.state.clone(), transitioned, None),
+            Err(err) => (None, false, Some(err.to_string())),
+        }
     }
 }

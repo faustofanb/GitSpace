@@ -2081,6 +2081,8 @@ impl WorkspacePreview {
                 self.open_settings(w, cx);
             }
         }
+        let _ = self.ingest_external_refresh_signal(cx);
+        self.flush_pending_refreshes(w, cx);
         cx.notify();
     }
 

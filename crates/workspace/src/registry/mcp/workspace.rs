@@ -144,7 +144,9 @@ impl WorkspaceMcpHandler<'_> {
                 Err(_) => Policy::default(),
             },
         };
-        let effective = policy.resolve(repo_rel, &Evidence::default(), None, &[])?;
+        let global = self.db.load_global_policy_layer().ok();
+        let effective =
+            policy.resolve_with_global(global.as_ref(), repo_rel, None, &Evidence::default(), &[])?;
         Ok((policy, effective))
     }
 
@@ -248,36 +250,76 @@ impl WorkspaceMcpHandler<'_> {
                 })
             })
             .collect();
-        let (vault_ready, vault_root, req_counts, doc_counts) =
+        let (require_manual_project_approval, approval_policy_source, approval_policy_error) =
+            match self.db.effective_manual_project_approval(entry.key) {
+                Ok((flag, src)) => (flag, src, None),
+                Err(e) => (true, format!("策略异常（已保护）：{e}"), Some(e.to_string())),
+            };
+        let (vault_ready, vault_root, req_counts, unified_counts, doc_counts) =
             match self.db.scoped(entry.clone()).inspect_vault(&entry) {
                 Ok(VaultStatus::Ready(vault)) => {
                     let mut req_states: BTreeMap<String, usize> = BTreeMap::new();
                     let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+                    let mut unified = gitspace_domain::documents::RequirementCounts::default();
                     if let Ok(sources) = vault.collect(None, None) {
                         let lib = Library::assemble(entry.key, &sources);
+                        let drafts = vault.notebook().map(|nb| nb.drafts).unwrap_or_default();
+                        let all_wts = self.collect_all_worktrees_live(&entry);
+                        let mut wt_counts: BTreeMap<String, usize> = BTreeMap::new();
+                        let mut worktree_only_ids = std::collections::BTreeSet::new();
                         for page in lib.pages.values() {
                             match page.document.kind {
                                 Kind::Requirement => {
+                                    let id = &page.document.key.id;
                                     *kinds.entry("requirement").or_default() += 1;
                                     let st =
                                         page.document.state.clone().unwrap_or_else(|| "new".into());
                                     *req_states.entry(st).or_default() += 1;
+                                    let cnt = all_wts
+                                        .iter()
+                                        .filter(|wt| {
+                                            wt.owner_req_id.as_deref() == Some(id.as_str())
+                                                || gitspace_domain::documents::matches_requirement_id(
+                                                    id,
+                                                    &wt.branch,
+                                                    Path::new(&wt.path),
+                                                )
+                                        })
+                                        .count();
+                                    if cnt > 0 {
+                                        wt_counts.insert(id.clone(), cnt);
+                                    }
                                 }
                                 Kind::Knowledge => *kinds.entry("knowledge").or_default() += 1,
                                 Kind::Project => *kinds.entry("project").or_default() += 1,
                             }
                         }
+                        for wt in &all_wts {
+                            if let Some(id) = wt.owner_req_id.clone().or_else(|| {
+                                helpers::extract_req_id(&wt.branch, Path::new(&wt.path))
+                            }) && !lib.pages.contains_key(&id)
+                            {
+                                worktree_only_ids.insert(id);
+                            }
+                        }
+                        unified = gitspace_application::work::count_requirements(
+                            &lib.pages,
+                            &drafts,
+                            &wt_counts,
+                            &worktree_only_ids,
+                        );
                     }
                     (
                         true,
                         Some(vault.root().display().to_string()),
                         json!(req_states),
+                        json!(unified),
                         json!(kinds),
                     )
                 }
-                _ => (false, None, json!({}), json!({})),
+                _ => (false, None, json!({}), json!({}), json!({})),
             };
-        Ok(json!({
+        let mut overview = json!({
             "id": entry.key.0.to_string(),
             "name": ws_name,
             "root_path": entry.root.path.display().to_string(),
@@ -285,15 +327,24 @@ impl WorkspaceMcpHandler<'_> {
             "repos": repos,
             "vault_ready": vault_ready,
             "vault_root": vault_root,
+            "require_manual_project_approval": require_manual_project_approval,
+            "approval_policy_source": approval_policy_source,
             "requirement_states": req_counts,
+            "requirement_counts": unified_counts,
             "document_counts": doc_counts,
-        }))
+        });
+        if let Some(err) = approval_policy_error
+            && let Some(obj) = overview.as_object_mut()
+        {
+            obj.insert("approval_policy_error".into(), json!(err));
+        }
+        Ok(overview)
     }
 }
 
 impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
     fn invoke(&self, client: Uuid, name: &str, args: &Value) -> Result<Value, String> {
-        let result = match name {
+        let mut result = match name {
             "workspace_list" => self.tool_workspace_list(),
             "workspace_overview" => self.tool_workspace_overview(args),
             "workspace_refresh" => self.tool_workspace_refresh(args),
@@ -301,6 +352,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "requirement_get" => self.tool_requirement_get(args),
             "requirement_create" => self.tool_requirement_create(client, args),
             "requirement_set_state" => self.tool_requirement_set_state(client, args),
+            "requirement_start" => self.tool_requirement_start(client, args),
             "requirement_set_tags" => self.tool_requirement_set_tags(client, args),
             "requirement_plan_draft" => self.tool_requirement_plan_draft(client, args),
             "doc_config_get" => self.tool_doc_config_get(args),
@@ -338,13 +390,20 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
         };
         if let Ok(ref val) = result {
             let scopes: Option<&[&str]> = match name {
-                "worktree_create" => Some(&["work", "git", "ops"]),
+                "worktree_create" => {
+                    if val["lifecycle_transitioned"].as_bool() == Some(true) {
+                        Some(&["work", "documents", "git", "ops"])
+                    } else {
+                        Some(&["work", "git", "ops"])
+                    }
+                }
                 "checkpoint_create" => Some(&["work", "git"]),
                 "cicd_change_apply" => Some(&["ops"]),
                 "ops_command_run" => Some(&["git", "ops"]),
                 "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
                 "requirement_create"
                 | "requirement_set_state"
+                | "requirement_start"
                 | "requirement_set_tags"
                 | "requirement_plan_draft"
                 | "requirement_doc_upsert"
@@ -358,21 +417,29 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 && let Some(ws_str) = val["workspace"].as_str()
                 && let Ok(uuid) = Uuid::parse_str(ws_str)
             {
-                let repo_hint = helpers::opt_str(args, "repo")
-                    .or_else(|| val["repo"].as_str())
-                    .or_else(|| val["path"].as_str());
+                let repo_hint = helpers::opt_str(args, "repo").or_else(|| val["repo"].as_str());
                 let doc_paths: Vec<&str> = if scopes.contains(&"documents") {
-                    val["path"].as_str().into_iter().collect()
+                    ["path", "original_path", "requirement_path"]
+                        .into_iter()
+                        .filter_map(|k| val[k].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .collect()
                 } else {
                     Vec::new()
                 };
-                let _ = self.db.emit_refresh_signal_with_paths(
+                if let Err(err) = self.db.emit_refresh_signal_with_paths(
                     WorkspaceKey(uuid),
                     scopes,
                     repo_hint,
                     Some(name),
                     &doc_paths,
-                );
+                ) && let Ok(Value::Object(ref mut map)) = result
+                {
+                    map.insert(
+                        "refresh_warning".into(),
+                        json!(format!("刷新信号写入失败，桌面端将在后续扫描时补偿 · {err}")),
+                    );
+                }
             }
         }
         result

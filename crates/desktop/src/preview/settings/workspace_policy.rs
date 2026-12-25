@@ -1913,6 +1913,145 @@ impl WorkspacePreview {
 
     /// 独立「工作流与交付」设置页：管理 `policy.json` 四级策略中的工作流与分轨交付规则。
     pub(super) fn settings_delivery(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
+        let (eff_manual, eff_src) = &page.effective_manual_approval;
+        let global_ov = page
+            .global_policy
+            .get("workflow.require_manual_project_approval");
+        let global_idx = match global_ov {
+            Some(Override::Set(l)) if l.first().map(String::as_str) == Some("true") => Some(1),
+            _ => Some(0),
+        };
+        let ws_ov = page
+            .policy
+            .workspace
+            .get("workflow.require_manual_project_approval");
+        let ws_idx = match ws_ov {
+            Some(Override::Set(l)) => match l.first().map(String::as_str) {
+                Some("false") => Some(0),
+                Some("true") => Some(1),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (draft_differs, draft_conflict) = match page
+            .policy
+            .effective_manual_project_approval(Some(&page.global_policy))
+        {
+            Ok((d_val, d_src)) => ((d_val, d_src.as_str()) != (*eff_manual, eff_src.as_str()), None),
+            Err(e) => (true, Some(e)),
+        };
+        let owner_global = cx.weak_entity();
+        let owner_ws = cx.weak_entity();
+        let approval_card = card(
+            "需求立项审核策略",
+            Some("默认关闭。仅控制立项阶段是否强制人工确认，不影响 Git 提交/推送、CI/CD 审批或人工验收门禁。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "当前工作区生效状态",
+            "桌面端与独立 MCP 实时共用此生效值，无需重启应用。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(shell::badge(
+                    if *eff_manual { "开启（须人工确认）" } else { "关闭（满足条件自动立项）" },
+                    if *eff_manual { shell::Tone::Warning } else { shell::Tone::Success },
+                    cx,
+                ))
+                .child(shell::badge(format!("来源：{eff_src}"), shell::Tone::Neutral, cx))
+                .when(draft_conflict.is_some(), |r| {
+                    r.child(shell::badge("草稿存在冲突", shell::Tone::Danger, cx))
+                })
+                .when(draft_conflict.is_none() && draft_differs, |r| {
+                    r.child(shell::badge("草稿待确认生效", shell::Tone::Warning, cx))
+                }),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "全局默认 · 需求立项必须人工审核",
+            "立即写入全局策略文件，对所有未单独覆盖的工作区实时生效。",
+            h_flex()
+                .gap_1()
+                .child(shell::segmented_bar_opt(
+                    "deliv-global-manual-seg",
+                    &["关闭（默认）", "开启"],
+                    global_idx,
+                    move |ix, w, cx| {
+                        let _ = owner_global.update(cx, |v, cx| {
+                            v.save_global_manual_project_approval(Some(ix == 1), w, cx);
+                        });
+                    },
+                ))
+                .when(global_ov.is_some(), |b| {
+                    b.child(
+                        Button::new("deliv-global-manual-reset")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("rotate-ccw").size(px(12.)))
+                            .tooltip("移除全局覆盖，恢复内置默认（关闭）")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.save_global_manual_project_approval(None, w, cx);
+                            })),
+                    )
+                }),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "工作区覆盖 · 需求立项必须人工审核",
+            if page.scope_repo.is_some() {
+                "此项仅支持全局默认与工作区级覆盖，不支持单仓级设置。"
+            } else {
+                "关闭时满足条件自动立项；修改后点击底部「保存并预览」启用生效。"
+            },
+            if page.scope_repo.is_some() {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("请切回「工作区默认」调整")
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .gap_1()
+                    .child(shell::segmented_bar_opt(
+                        "deliv-ws-manual-seg",
+                        &["关闭", "开启"],
+                        ws_idx,
+                        move |ix, w, cx| {
+                            let val = if ix == 1 { "true" } else { "false" }.to_owned();
+                            let _ = owner_ws.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |pol, _| {
+                                    pol.workspace.insert(
+                                        "workflow.require_manual_project_approval".into(),
+                                        Override::Set(vec![val.clone()]),
+                                    );
+                                });
+                            });
+                        },
+                    ))
+                    .when(ws_ov.is_some(), |b| {
+                        b.child(
+                            Button::new("deliv-ws-manual-inh")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .tooltip("恢复继承全局默认")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.mutate_policy(w, cx, |pol, _| {
+                                        pol.workspace
+                                            .remove("workflow.require_manual_project_approval");
+                                    });
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            },
+            true,
+            cx,
+        ));
+
         let delivery_card = card(
             "分轨提交与交付规则",
             Some("隶属策略草稿，保存后核对生效。"),
@@ -2135,6 +2274,7 @@ impl WorkspacePreview {
                 "settings-delivery-scroll",
                 vec![
                     self.scope_bar(page, cx).into_any_element(),
+                    approval_card.into_any_element(),
                     delivery_card.into_any_element(),
                 ],
                 cx,

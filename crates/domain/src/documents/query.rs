@@ -13,6 +13,8 @@ pub enum WorkQueueFilter {
     All,
     /// 待分诊：待审 AI 草案、未立项新建、仅工作树未建档、收据待核。
     Triage,
+    /// 已立项待实施：受管需求已确认立项、`state == "new"` 且尚未建树。
+    Ready,
     /// 实施中（`active` 或存在活跃工作树）。
     Active,
     /// 验收中（`review`）。
@@ -31,6 +33,7 @@ impl WorkQueueFilter {
         match self {
             Self::All => "全部",
             Self::Triage => "待分诊",
+            Self::Ready => "已立项",
             Self::Active => "进行中",
             Self::Review => "验收中",
             Self::Blocked => "受阻",
@@ -205,22 +208,16 @@ pub fn matches_query(item: &WorkItemMeta, query: &WorkQuery) -> bool {
         }
     }
 
+    let bucket = classify_work_item(item);
     let queue_ok = match query.queue {
         WorkQueueFilter::All => true,
         WorkQueueFilter::Drafts => item.is_draft,
-        WorkQueueFilter::Triage => {
-            item.has_pending_draft
-                || item.governance == Some(GovernanceMode::Triage)
-                || (!item.is_draft && item.state == "new")
-        }
-        WorkQueueFilter::Active => {
-            !item.is_draft
-                && (matches!(item.state.as_str(), "active" | "in_progress")
-                    || (item.state == "new" && item.worktree_count > 0))
-        }
-        WorkQueueFilter::Review => !item.is_draft && item.state == "review",
+        WorkQueueFilter::Triage => bucket == WorkBucket::Triage,
+        WorkQueueFilter::Ready => bucket == WorkBucket::Ready,
+        WorkQueueFilter::Active => bucket == WorkBucket::InProgress,
+        WorkQueueFilter::Review => bucket == WorkBucket::Review,
         WorkQueueFilter::Blocked => item.is_blocked,
-        WorkQueueFilter::Done => !item.is_draft && item.state == "done",
+        WorkQueueFilter::Done => bucket == WorkBucket::Done,
     };
     if !queue_ok {
         return false;
@@ -263,9 +260,287 @@ pub fn matches_query(item: &WorkItemMeta, query: &WorkQuery) -> bool {
     }
 }
 
+/// 统一列表筛选、状态分组、看板、概览与 MCP 的互斥主业务队列桶。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkBucket {
+    /// 待分诊（未立项草案、待审核立项草案、无工作树新建轻量项、仅工作树未建档）。
+    Triage,
+    /// 已立项待实施（受管需求已确认立项、`state == "new"` 且尚未建树）。
+    Ready,
+    /// 进行中（`active`/`in_progress` 或已存在活跃工作树）。
+    InProgress,
+    /// 验收中（`review` 且无待审草案）。
+    Review,
+    /// 已完成（`done`）。
+    Done,
+}
+
+impl WorkBucket {
+    /// 供 MCP / API 使用的稳定英文键名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Ready => "ready",
+            Self::InProgress => "in_progress",
+            Self::Review => "review",
+            Self::Done => "done",
+        }
+    }
+
+    /// 面向用户的简短中文标题。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Triage => "待分诊",
+            Self::Ready => "已立项",
+            Self::InProgress => "进行中",
+            Self::Review => "验收中",
+            Self::Done => "已完成",
+        }
+    }
+}
+
+/// 将单条需求主记录归入唯一主队列桶（调用方须对已立项需求忽略陈旧的 `Action::Adopt` 草案）。
+pub fn classify_requirement_bucket(
+    is_managed: bool,
+    state: &str,
+    has_pending_draft: bool,
+    wt_count: usize,
+) -> WorkBucket {
+    if state == "done" {
+        WorkBucket::Done
+    } else if has_pending_draft {
+        WorkBucket::Triage
+    } else if state == "review" {
+        WorkBucket::Review
+    } else if matches!(state, "active" | "in_progress") || wt_count > 0 {
+        WorkBucket::InProgress
+    } else if is_managed {
+        WorkBucket::Ready
+    } else {
+        WorkBucket::Triage
+    }
+}
+
+/// 基于 `WorkItemMeta` 计算唯一主队列桶，与 `classify_requirement_bucket` 保持严格一致优先级。
+pub fn classify_work_item(item: &WorkItemMeta) -> WorkBucket {
+    if item.is_draft {
+        WorkBucket::Triage
+    } else if item.state == "done" {
+        WorkBucket::Done
+    } else if item.has_pending_draft || item.governance == Some(GovernanceMode::Triage) {
+        WorkBucket::Triage
+    } else if item.state == "review" {
+        WorkBucket::Review
+    } else if matches!(item.state.as_str(), "active" | "in_progress") || item.worktree_count > 0 {
+        WorkBucket::InProgress
+    } else if matches!(
+        item.governance,
+        Some(GovernanceMode::ManagedDelivery | GovernanceMode::Investigation)
+    ) {
+        WorkBucket::Ready
+    } else {
+        WorkBucket::Triage
+    }
+}
+
+/// 统一的需求与草案统计口径（主记录与关联草案严格分离，避免重复累加）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementCounts {
+    /// 需求主记录总数（严格等于 `triage + ready + in_progress + review + done`，不叠加关联草案）。
+    pub total_requirements: usize,
+    /// 待分诊数量。
+    pub triage: usize,
+    /// 已立项待实施数量（`new + managed + 0 wt`）。
+    pub ready: usize,
+    /// 进行中数量（`active`/`in_progress` 或已绑定/观测工作树）。
+    pub in_progress: usize,
+    /// 验收中数量。
+    pub review: usize,
+    /// 已完成数量。
+    pub done: usize,
+    /// 附着在已有需求主记录上的待审立项/结案草案数（不计入 `total_requirements`）。
+    pub attached_plan_drafts: usize,
+    /// 尚未生成需求主记录的独立本地草稿数（不计入 `total_requirements`）。
+    pub standalone_drafts: usize,
+    /// 仅存在工作树、尚未建档 `需求.md` 的编号数（不计入 `total_requirements`）。
+    pub worktree_only: usize,
+}
+
+impl RequirementCounts {
+    /// 当前推进中的需求数（进行中 + 验收中）。
+    pub fn active(&self) -> usize {
+        self.in_progress + self.review
+    }
+
+    /// 登记在草稿本中的草案总数。
+    pub fn total_drafts(&self) -> usize {
+        self.attached_plan_drafts + self.standalone_drafts
+    }
+
+    /// 累加一条需求主记录到唯一统计桶。
+    pub fn record_requirement(
+        &mut self,
+        is_managed: bool,
+        state: &str,
+        has_pending_draft: bool,
+        wt_count: usize,
+    ) {
+        self.total_requirements += 1;
+        match classify_requirement_bucket(is_managed, state, has_pending_draft, wt_count) {
+            WorkBucket::Triage => self.triage += 1,
+            WorkBucket::Ready => self.ready += 1,
+            WorkBucket::InProgress => self.in_progress += 1,
+            WorkBucket::Review => self.review += 1,
+            WorkBucket::Done => self.done += 1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requirement_counts_never_double_count_attached_drafts() {
+        let mut before = RequirementCounts::default();
+        for _ in 0..54 {
+            before.record_requirement(false, "done", false, 0);
+        }
+        before.record_requirement(false, "new", true, 0);
+        before.attached_plan_drafts = 1;
+        assert_eq!(before.total_requirements, 55);
+        assert_eq!(before.triage, 1);
+        assert_eq!(before.ready, 0);
+        assert_eq!(before.done, 54);
+        assert_eq!(before.attached_plan_drafts, 1);
+        assert_eq!(
+            before.triage + before.ready + before.in_progress + before.review + before.done,
+            before.total_requirements
+        );
+
+        let mut after = RequirementCounts::default();
+        for _ in 0..54 {
+            after.record_requirement(false, "done", false, 0);
+        }
+        after.record_requirement(true, "active", false, 1);
+        assert_eq!(after.total_requirements, 55);
+        assert_eq!(after.in_progress, 1);
+        assert_eq!(after.attached_plan_drafts, 0);
+
+        after.standalone_drafts = 2;
+        assert_eq!(after.total_requirements, 55);
+        assert_eq!(after.total_drafts(), 2);
+    }
+
+    #[test]
+    fn triage_and_active_filters_are_mutually_exclusive() {
+        let managed_with_wt = WorkItemMeta {
+            id: "REQ-1".into(),
+            state: "new".into(),
+            governance: Some(GovernanceMode::ManagedDelivery),
+            worktree_count: 2,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&managed_with_wt), WorkBucket::InProgress);
+        assert!(!matches_query(
+            &managed_with_wt,
+            &WorkQuery {
+                queue: WorkQueueFilter::Triage,
+                ..WorkQuery::default()
+            }
+        ));
+        assert!(matches_query(
+            &managed_with_wt,
+            &WorkQuery {
+                queue: WorkQueueFilter::Active,
+                ..WorkQuery::default()
+            }
+        ));
+
+        let managed_ready = WorkItemMeta {
+            id: "REQ-2".into(),
+            state: "new".into(),
+            governance: Some(GovernanceMode::ManagedDelivery),
+            worktree_count: 0,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&managed_ready), WorkBucket::Ready);
+        assert!(!matches_query(
+            &managed_ready,
+            &WorkQuery {
+                queue: WorkQueueFilter::Triage,
+                ..WorkQuery::default()
+            }
+        ));
+        assert!(!matches_query(
+            &managed_ready,
+            &WorkQuery {
+                queue: WorkQueueFilter::Active,
+                ..WorkQuery::default()
+            }
+        ));
+
+        let pending_draft = WorkItemMeta {
+            id: "REQ-3".into(),
+            state: "new".into(),
+            governance: Some(GovernanceMode::Triage),
+            has_pending_draft: true,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&pending_draft), WorkBucket::Triage);
+        assert!(!matches_query(
+            &pending_draft,
+            &WorkQuery {
+                queue: WorkQueueFilter::Active,
+                ..WorkQuery::default()
+            }
+        ));
+
+        // 已立项待建树命中 Ready，不命中 Triage 或 Active。
+        let ready = WorkItemMeta {
+            id: "REQ-4".into(),
+            state: "new".into(),
+            governance: Some(GovernanceMode::ManagedDelivery),
+            worktree_count: 0,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&ready), WorkBucket::Ready);
+        assert!(matches_query(
+            &ready,
+            &WorkQuery {
+                queue: WorkQueueFilter::Ready,
+                ..WorkQuery::default()
+            }
+        ));
+        assert!(!matches_query(
+            &ready,
+            &WorkQuery {
+                queue: WorkQueueFilter::Triage,
+                ..WorkQuery::default()
+            }
+        ));
+
+        // done 优先级高于陈旧待审草案；缺少 governance 兜底为 Triage（与 classify_requirement_bucket 一致）。
+        let done_stale = WorkItemMeta {
+            id: "REQ-5".into(),
+            state: "done".into(),
+            governance: Some(GovernanceMode::ManagedDelivery),
+            has_pending_draft: true,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&done_stale), WorkBucket::Done);
+        assert_eq!(classify_requirement_bucket(true, "done", true, 0), WorkBucket::Done);
+
+        let unknown_gov = WorkItemMeta {
+            id: "REQ-6".into(),
+            state: "new".into(),
+            governance: None,
+            worktree_count: 0,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&unknown_gov), WorkBucket::Triage);
+        assert_eq!(classify_requirement_bucket(false, "new", false, 0), WorkBucket::Triage);
+    }
 
     fn sample() -> WorkItemMeta {
         WorkItemMeta {

@@ -1104,7 +1104,7 @@ impl LocalWorkspace {
     /// 从预览原样复建并持锁复核。命令即使失败也回读现场，不自动回滚用户操作。
     pub fn execute_action(&self, plan: &ActionPlan) -> io::Result<String> {
         let co = &plan.shown.checkout;
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(co.repo.workspace)?;
         let _repo = self.repo_lock(co)?;
         let old = &plan.preview;
         let fresh = self.build_plan(
@@ -2620,7 +2620,7 @@ impl LocalWorkspace {
             )));
         }
         let discarded_count = {
-            let _lock = self.registry.lock_registry()?;
+            let _lock = self.registry.lock_workspace(co.repo.workspace)?;
             let _repo = self.repo_lock(co)?;
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
             if let Some(op) = &status_before.operation {
@@ -2739,7 +2739,7 @@ impl LocalWorkspace {
             return Err(io::Error::other(other_reasons.join("；")));
         }
         let stash_oid = {
-            let _lock = self.registry.lock_registry()?;
+            let _lock = self.registry.lock_workspace(co.repo.workspace)?;
             let _repo = self.repo_lock(co)?;
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
             if let Some(op) = &status_before.operation {
@@ -2949,7 +2949,7 @@ impl LocalWorkspace {
             .parent()
             .ok_or_else(|| io::Error::other("无法定位工作树父目录"))?;
         let root = self.checkout_root(co)?;
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self.registry.lock_workspace(co.repo.workspace)?;
         let _repo = self.repo_lock(co)?;
         let inspected = gitspace_git::inspect_checkout(&root, true)?;
         if inspected.oid.is_none() {

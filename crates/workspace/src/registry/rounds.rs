@@ -67,7 +67,9 @@ impl LocalVault {
 impl LocalWorkspace {
     /// 先冻结已完成原文，再走单次主记录替换，崩溃重试只接受完全相同的原件。
     pub fn reopen(&self, plan: &Reopen) -> io::Result<Arc<Page>> {
-        let _lock = self.registry.lock_registry()?;
+        let _lock = self
+            .registry
+            .lock_workspace(plan.page().document.key.workspace)?;
         let vault = self.review_vault(plan.page())?;
         let write = plan.recheck(self, &vault)?;
         let dest = vault.archived_path(plan.prior())?;

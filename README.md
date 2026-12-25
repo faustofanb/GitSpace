@@ -9,7 +9,7 @@ GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，�
 
 **当前正式封版基线为 `v1.0.0`（持续演进至 `REQ-20261222-010` / `REQ-20261222-011`）。** 从需求首页选择客户目录，预览根及直属子仓、分支、工具候选、规则来源和占用。只有勾选并确认，才会保存本机登记。下次启动恢复最近工作区。登记不导入旧资料。
 
-- **需求工作台（五层交付语义）** 采用 `规格（Spec）→ 计划（Plan）→ 执行（Execution）→ 核验与证据（Verification）→ 验收与交付（Acceptance）` 五层视图；默认保留平静三栏（左队列 + 中五层工作面 + 右可折检视器），工具栏支持一键切换紧凑四列状态看板（`待分诊 / 实施中 / 验收中 / 已完成`，禁止拖拽绕过门禁）；支持多维筛选、键盘导航、`⌘K` 直达、`需求.md` 正文与 `handoff.md` 五段轻量内联编辑、`原始需求.md` 与 `assets/` 挂接、双阶段外部工作树认领/安全清理桥接、以及机器核验与人工验收解耦的证据中心与多目标交付矩阵。
+- **需求工作台（五层交付语义与五桶队列一致性）** 采用 `规格（Spec）→ 计划（Plan）→ 执行（Execution）→ 核验与证据（Verification）→ 验收与交付（Acceptance）` 五层视图；默认保留平静三栏（左队列 + 中五层工作面 + 右可折检视器），工具栏支持一键切换五列状态看板（`待分诊 / 已立项 / 进行中 / 验收中 / 已完成`，与列表筛选、分组、总览、底栏及 MCP `only_triage` 共用 `WorkBucket` 与 `RequirementCounts` 去重统计口径，附着立项/结案草案不重复计入需求总数，禁止拖拽绕过门禁）；支持受管工作树就绪后经正式 `Event::Start` 自动推进 `new → active`、`requirement_start` 历史异常预览纠正、多维筛选、键盘导航、`⌘K` 直达、`需求.md` 正文与 `handoff.md` 五段轻量内联编辑、`原始需求.md` 与 `assets/` 挂接、双阶段外部工作树认领/安全清理桥接、以及机器核验与人工验收解耦的证据中心与多目标交付矩阵。
 - **文档库与性能** 支持语义四组侧栏树（知识库 / 需求文档 / 挂载目录 / 项目与架构只读，可切物理树或平铺，折叠与偏好持久化至 `ui-state.json`）、纯领域 `markdown_ast` 两阶段编译与悬停双链预览、GFM 表格/可折叠 Callout/安全本地图片（剪贴板粘贴落盘 `assets/`）、脚本 `uniform_list` 虚拟滚动与 Markdown 预编译块缓存、`阅读 | 分屏 | 源码` 三态与 2 秒静默分离草稿（`editor-drafts.json`）、块级三方冲突裁决、右侧四页签信息面板（大纲 / 属性 / 关联含 1-hop/2-hop 局部图谱 / 体检与一键修复）、`⌘P` 快速切换器、SQLite FTS5 v2 多字段 BM25 加权与章节切片索引、可配置 `exclude_dirs` 与 `FileStamp` 零重读复用，以及设置页「文档与知识库」/「工作流与交付」拆分与原地热重载。
 - **Git 与高级交互** 支持主仓与关联工作树交互式变基编排（实时汇总与非法计划拦截）、二路/diff3 冲突编辑器（剩余计数、批量采纳与环绕定位）、工作区变更快捷联动栏与快捷命令管理下拉、快速暂存原地刷新、美化 Blame 边栏与可配置增删行标记（颜色 + `+-` 号 / 仅颜色 / 仅 `+-` 号）、变更行级持久批注与 Markdown 导出，以及升级后的单仓内置终端（回车执行、命令历史、中止、高度切换、自动继承交互式 Shell 与 `mise` 工具链）。
 - **工作区级 MCP 与 CI/CD** 提供 `--mcp-workspace` 常驻工具（通过 `tools/list` 发现，客户端配置仅导出到项目私有目录，含运维命令、Git 只读/工作树桥接、[CI/CD 运行回执、恢复计划与配置维护](docs/CI-CD交付与恢复.md)、会话/脚本文档工具；文档工具 v2 支持 FTS5 BM25 章节切片检索、章节/行号切片读取、`expected_version` CAS 保护、`WritePolicy` 写边界校验及携带变更路径的刷新信号）、受控审批边界、运维仓库命令下拉选择器与实时流式日志、第三方 AI Agent（自动继承交互式登录 Shell 与 `mise` 工具链环境，支持 CLI / OpenAI Chat / OpenAI Responses / Anthropic Messages 与本机 `~/.codex`、`~/.claude` 只读配置导入），以及完整本地/远端 Release CI/CD 引擎（外部 `0600` `.conf` 同步、原生 SSH/SCP/sudo、内置 Bash 脚本编辑器、交互式登录 Shell + `mise` 环境装配）。
@@ -69,7 +69,7 @@ GitSpace 工程的 `.gitspace-local/` 负责全局索引、窗口标签、外观
 
 工作区 MCP 提供只读工具 `workflow_guide_get({})` 和标准提示词 `gitspace-requirement-intake`。还可传 `topic` 读取 `gitspace-handoff`、`gitspace-multi-repo-sync` 和 `gitspace-cicd-triage`。两种接口共用[仓内指引](skills/gitspace-requirement-intake/SKILL.md)。调用 `requirement_create` 时，将整理稿传给 `body`，原话和截图分别传给 `original_text`、`image_paths`。核对返回的 `archive` 和 `plan`。未传原话时只记录标明来源的首版快照。追加原话和截图用 `requirement_asset_attach`。
 
-研发默认生成待审计划。多仓时通过 `repos` 明确分工，或通过 `requirement_plan_draft` 补充。只读调查用 `workflow=investigation`，只记事用 `workflow=lightweight`。人工从需求页「审核立项草案」确认后，才进入受管流程。历史轻量需求保持原状，可按实际需求逐个提交立项草案。
+研发与只读调查受可配置策略 `workflow.require_manual_project_approval`（全局默认层 `global-policy.json` + 工作区覆盖，**默认 `false`**，可在「设置 → 工作流与交付」实时调整）控制：关闭时，满足条件的 `development` / `investigation` 需求由系统复用正式立项核心自动完成受管立项（记录 `approval_mode: auto_policy`，不伪造人工审批）；缺分工返回 `needs_repos`，开启强制人工审核时返回 `draft_pending_human_confirmation` 并保留桌面端「审核立项草案」流程。受管研发需求仅需为确需改动的仓库按需创建工作树，就绪后自动经正式 `Event::Start` 流转至 `active`（历史已建树未流转需求可通过 `requirement_start` 或桌面端「预览并进入进行中」幂等纠正）。只记事用 `workflow=lightweight`。Git 提交、推送、CI/CD 审批与人工验收门禁始终保持独立授权。
 
 在「Git → 工作区变更」中点「提交说明」折叠或展开。选择「排除测试」可以跳过测试路径，分组按钮只处理匹配项。提交仍以完整索引为准。右下角按钮针对整个文件，行和块的操作仍在右键菜单。选中代码后右键选择「批注选中代码…」，在「全仓批注」搜索正文或路径，在「仓库文件」浏览已载入版本及变更文件。
 
