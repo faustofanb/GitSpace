@@ -769,6 +769,207 @@ pub fn build_start_write_plan(
     update.write(store, page)
 }
 
+/// 受管研发需求在工作树已移除或已通过外部路径交付后的人工结案模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSettleMode {
+    /// 已通过外部路径交付并经人工核对验收通过（`acceptance: passed`）。
+    ExternalDelivered,
+    /// 终止 / 作废关闭（`state: done`，严格保持 `acceptance: pending`，绝不伪造验收通过）。
+    CancelledOrAbandoned,
+}
+
+impl ExternalSettleMode {
+    /// 界面与日志共用的中文模式名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExternalDelivered => "已外部交付并人工验收结案",
+            Self::CancelledOrAbandoned => "终止 / 作废关闭（未验收）",
+        }
+    }
+}
+
+/// 外部交付结案预检中单个责任仓库的只读现场事实。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSettleRepoFact {
+    /// 仓库相对路径键。
+    pub repo: String,
+    /// 关联或预期任务分支名。
+    pub branch: String,
+    /// 结案核对时的分支尖端 OID（若本地分支已删则为兜底主仓 HEAD OID）。
+    pub head: Oid,
+    /// 当前是否仍有指向本需求的活跃工作树目录。
+    pub has_live_worktree: bool,
+    /// 当前受管台账中是否存在失效绑定。
+    pub has_stale_binding: bool,
+    /// 若活跃工作树存在未提交改动/未跟踪文件/未完成 Git 操作，记录阻因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_blocked_reason: Option<String>,
+}
+
+/// 外部交付结案或终止关闭的只读预览结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSettlePreview {
+    /// 需求编号。
+    pub req_id: String,
+    /// 当前需求主状态。
+    pub current_state: String,
+    /// 全部责任仓库的现场核对结果。
+    pub repos: Vec<ExternalSettleRepoFact>,
+    /// 阻止结案的原因列表（非空时禁止确认）。
+    pub blocked_reasons: Vec<String>,
+    /// 绑定当前需求版本、全部仓事实与失效状态的防重放摘要。
+    pub digest: Fingerprint,
+}
+
+fn validate_settle_text(label: &str, value: &str) -> io::Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+        return Err(invalid(format!("请填写{label}（最多 4 KiB）")));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// 构造受管研发需求外部交付结案或终止关闭的正式写计划与 `Decision(Action::Advance)` 收据。
+/// 完全复用 `Project::deliver` / `Update::write`，保证 `Decision::matches` 与 `WorkStore::approved` 一致。
+#[allow(clippy::too_many_arguments)]
+pub fn build_external_settle_write_plan(
+    store: &impl work::WorkStore,
+    page: Arc<Page>,
+    registration: Uuid,
+    policy: Option<Uuid>,
+    repos: &[ExternalSettleRepoFact],
+    mode: ExternalSettleMode,
+    evidence: &str,
+    remaining: &str,
+    at: SystemTime,
+) -> io::Result<WritePlan> {
+    let key = page.document.key.workspace;
+    if store.workspace() != key {
+        return Err(invalid("跨工作区操作被拒绝"));
+    }
+    if page.document.kind != gitspace_domain::documents::Kind::Requirement {
+        return Err(invalid("目标文档不是需求"));
+    }
+    let project = page
+        .document
+        .project
+        .as_ref()
+        .filter(|p| p.workflow == Workflow::Development)
+        .ok_or_else(|| invalid("仅受管研发需求支持外部交付结案或终止关闭"))?;
+    if !store.approved(&page)? {
+        return Err(invalid("需求立项收据无效，拒绝执行结案"));
+    }
+    if page.document.state.as_deref() == Some("done") {
+        return Err(invalid("该需求已完成结案，禁止重复写入"));
+    }
+    if repos.is_empty() {
+        return Err(invalid("缺少责任仓库核对信息"));
+    }
+    let assigned: BTreeSet<&str> = project
+        .repositories
+        .iter()
+        .map(|r| r.repo.as_str())
+        .collect();
+    let provided: BTreeSet<&str> = repos.iter().map(|r| r.repo.as_str()).collect();
+    if assigned != provided {
+        return Err(invalid("责任仓库集合与立项分工不一致，请重新预览"));
+    }
+    for r in repos {
+        if let Some(reason) = &r.live_blocked_reason {
+            return Err(invalid(format!("{} 存在未收尾阻因：{reason}", r.repo)));
+        }
+    }
+    let evidence_text = validate_settle_text(
+        match mode {
+            ExternalSettleMode::ExternalDelivered => "交付与人工验收依据",
+            ExternalSettleMode::CancelledOrAbandoned => "终止 / 作废原因",
+        },
+        evidence,
+    )?;
+    let remaining_text = match mode {
+        ExternalSettleMode::ExternalDelivered => {
+            Some(validate_settle_text("未覆盖项（无则填「无」）", remaining)?)
+        }
+        ExternalSettleMode::CancelledOrAbandoned => None,
+    };
+
+    let op = Uuid::new_v4();
+    let timestamp = at
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let mut flow = project.delivery.clone().unwrap_or_default();
+    flow.operation = op;
+    for r in repos {
+        let ledger = flow.repos.entry(r.repo.clone()).or_default();
+        match mode {
+            ExternalSettleMode::ExternalDelivered => {
+                ledger.input = page.version.0.clone();
+                ledger.attempt = Some(op);
+                ledger.evidence.push(Evidence {
+                    execution: None,
+                    input: ledger.input.clone(),
+                    attempt: op,
+                    kind: ResultKind::Human,
+                    detail: format!(
+                        "{evidence_text}（未覆盖项：{}）",
+                        remaining_text.as_deref().unwrap_or("无")
+                    ),
+                });
+                if ledger.targets.is_empty() && ledger.local_only.is_none() {
+                    ledger.local_only = Some("人工确认已通过外部路径交付结案".into());
+                }
+                ledger.finish = Some(Finish {
+                    branch: r.branch.clone(),
+                    head: r.head.clone(),
+                    receipt: op,
+                    removed: !r.has_live_worktree,
+                    reason: format!("外部交付结案：{evidence_text}"),
+                });
+            }
+            ExternalSettleMode::CancelledOrAbandoned => {
+                // 终止关闭绝不写入 ResultKind::Human，严格保持 acceptance: pending。
+                if ledger.targets.is_empty() && ledger.local_only.is_none() {
+                    ledger.local_only = Some(format!("终止关闭：{evidence_text}"));
+                }
+                ledger.finish = Some(Finish {
+                    branch: r.branch.clone(),
+                    head: r.head.clone(),
+                    receipt: op,
+                    removed: !r.has_live_worktree,
+                    reason: format!("终止关闭（未验收）：{evidence_text}"),
+                });
+            }
+        }
+    }
+    let repo_names: Vec<&str> = repos.iter().map(|r| r.repo.as_str()).collect();
+    flow.log.push(format!(
+        "{timestamp} · {} · {} · {evidence_text}",
+        repo_names.join("、"),
+        mode.label()
+    ));
+    let digest = Fingerprint::of(&(
+        "external_settle",
+        &page.document.key,
+        mode,
+        repos,
+        &evidence_text,
+        &remaining_text,
+    ))?;
+    let update = Update {
+        flow,
+        state: "done".into(),
+        passed: mode == ExternalSettleMode::ExternalDelivered,
+        before: page.version.clone(),
+        policy,
+        plan: digest,
+        registration,
+        at,
+    };
+    update.write(store, page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,6 +1006,199 @@ mod tests {
         ] {
             assert!(!allowed(&changed, &index))
         }
+        Ok(())
+    }
+
+    struct MockWorkStore {
+        workspace: gitspace_domain::WorkspaceKey,
+        layout: gitspace_domain::documents::Layout,
+        approved: bool,
+    }
+
+    impl DocumentStore for MockWorkStore {
+        fn workspace(&self) -> gitspace_domain::WorkspaceKey {
+            self.workspace
+        }
+        fn layout(&self) -> &gitspace_domain::documents::Layout {
+            &self.layout
+        }
+        fn year(&self) -> i16 {
+            2026
+        }
+        fn publish_document(&self, _plan: WritePlan) -> Result<(), crate::documents::SaveError> {
+            Ok(())
+        }
+    }
+
+    impl work::WorkStore for MockWorkStore {
+        fn approved(&self, _page: &Page) -> io::Result<bool> {
+            Ok(self.approved)
+        }
+    }
+
+    fn sample_dev_page(
+        ws: gitspace_domain::WorkspaceKey,
+        layout: &gitspace_domain::documents::Layout,
+    ) -> io::Result<Arc<Page>> {
+        let (path, raw) = gitspace_domain::documents::Draft {
+            id: "REQ-20261225-099".into(),
+            kind: gitspace_domain::documents::Kind::Requirement,
+            title: "外部交付结案测试".into(),
+            slug: Some("外部结案测试".into()),
+            tags: vec![],
+            body: "# 外部交付结案测试\n".into(),
+        }
+        .render(ws, layout, 2026)
+        .map_err(invalid)?;
+        let project = gitspace_domain::documents::Project {
+            opened_by: Uuid::new_v4(),
+            workflow: Workflow::Development,
+            repositories: vec![gitspace_domain::documents::Assignment {
+                repo: "api".into(),
+                checkout: "c".repeat(64),
+                item: "接口实现".into(),
+                overrides: gitspace_domain::discovery::Layer::new(),
+            }],
+            closure: None,
+            approval: Some(gitspace_domain::documents::ProjectApproval::Human),
+            delivery: None,
+            history: vec![],
+        };
+        let initiated = project.initiate(&raw, layout).map_err(invalid)?;
+        Ok(Arc::new(
+            Page::parse(ws, layout, path, initiated.into()).map_err(invalid)?,
+        ))
+    }
+
+    #[test]
+    fn external_settle_modes_preserve_receipt_and_acceptance_semantics() -> io::Result<()> {
+        let ws = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let layout = gitspace_domain::documents::Layout::default();
+        let store = MockWorkStore {
+            workspace: ws,
+            layout: layout.clone(),
+            approved: true,
+        };
+        let page = sample_dev_page(ws, &layout)?;
+        let head = Oid::parse(&"f".repeat(40)).ok_or_else(|| invalid("bad oid"))?;
+        let fact = ExternalSettleRepoFact {
+            repo: "api".into(),
+            branch: "task/REQ-20261225-099--1".into(),
+            head: head.clone(),
+            has_live_worktree: false,
+            has_stale_binding: true,
+            live_blocked_reason: None,
+        };
+
+        // 1. 外部交付并验收通过
+        let delivered = build_external_settle_write_plan(
+            &store,
+            page.clone(),
+            Uuid::new_v4(),
+            None,
+            std::slice::from_ref(&fact),
+            ExternalSettleMode::ExternalDelivered,
+            "已在目标开发线核对等价提交",
+            "无",
+            SystemTime::now(),
+        )?;
+        let after_ok = delivered.proposed().clone();
+        assert_eq!(after_ok.document.state.as_deref(), Some("done"));
+        assert_eq!(after_ok.document.acceptance.as_deref(), Some("passed"));
+        let decision_ok = delivered
+            .decision()
+            .ok_or_else(|| invalid("missing decision"))?;
+        assert!(decision_ok.matches(&after_ok)?);
+
+        // 2. 终止 / 作废关闭绝不伪造验收通过
+        let cancelled = build_external_settle_write_plan(
+            &store,
+            page.clone(),
+            Uuid::new_v4(),
+            None,
+            std::slice::from_ref(&fact),
+            ExternalSettleMode::CancelledOrAbandoned,
+            "需求取消，不合入主分支",
+            "",
+            SystemTime::now(),
+        )?;
+        let after_cancel = cancelled.proposed().clone();
+        assert_eq!(after_cancel.document.state.as_deref(), Some("done"));
+        assert_eq!(after_cancel.document.acceptance.as_deref(), Some("pending"));
+        let decision_cancel = cancelled
+            .decision()
+            .ok_or_else(|| invalid("missing decision"))?;
+        assert!(decision_cancel.matches(&after_cancel)?);
+        let cancel_ledger = after_cancel
+            .document
+            .project
+            .as_ref()
+            .and_then(|p| p.delivery.as_ref())
+            .and_then(|d| d.repos.get("api"))
+            .ok_or_else(|| invalid("missing ledger"))?;
+        assert!(cancel_ledger.evidence.is_empty());
+
+        // 3. 脏工作树阻断、空依据、已完成需求均须拒绝
+        let dirty_fact = ExternalSettleRepoFact {
+            live_blocked_reason: Some("存在 2 处未提交改动".into()),
+            ..fact.clone()
+        };
+        assert!(
+            build_external_settle_write_plan(
+                &store,
+                page.clone(),
+                Uuid::new_v4(),
+                None,
+                &[dirty_fact],
+                ExternalSettleMode::ExternalDelivered,
+                "依据",
+                "无",
+                SystemTime::now(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_external_settle_write_plan(
+                &store,
+                page.clone(),
+                Uuid::new_v4(),
+                None,
+                std::slice::from_ref(&fact),
+                ExternalSettleMode::ExternalDelivered,
+                "   ",
+                "无",
+                SystemTime::now(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_external_settle_write_plan(
+                &store,
+                page.clone(),
+                Uuid::new_v4(),
+                None,
+                std::slice::from_ref(&fact),
+                ExternalSettleMode::ExternalDelivered,
+                "依据",
+                "   ",
+                SystemTime::now(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_external_settle_write_plan(
+                &store,
+                after_ok,
+                Uuid::new_v4(),
+                None,
+                &[fact],
+                ExternalSettleMode::CancelledOrAbandoned,
+                "重复关闭",
+                "",
+                SystemTime::now(),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

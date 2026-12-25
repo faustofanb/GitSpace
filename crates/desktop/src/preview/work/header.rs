@@ -477,6 +477,62 @@ impl WorkspacePreview {
                                 })),
                         ),
                 );
+            } else if s.state != "done"
+                && s.governance == GovernanceMode::ManagedDelivery
+                && let Some((issue_cnt, first_issue)) = {
+                    let issues: Vec<&RepoRecoveryInfo> = b
+                        .recovery_for(&s.id)
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r.health,
+                                RepoTreeHealth::StaleBinding { .. }
+                                    | RepoTreeHealth::ExistingBranchNoBinding { .. }
+                            )
+                        })
+                        .collect();
+                    issues.first().map(|f| (issues.len(), *f))
+                }
+            {
+                let msg = match &first_issue.health {
+                    RepoTreeHealth::StaleBinding { .. } => format!(
+                        "{} 的受管工作树绑定已失效（目录已删），共 {issue_cnt} 个仓待恢复或结案",
+                        first_issue.repo
+                    ),
+                    RepoTreeHealth::ExistingBranchNoBinding { branch, .. } => format!(
+                        "{} 已存在未挂载的同名分支 {branch}，共 {issue_cnt} 个仓待挂载或结案",
+                        first_issue.repo
+                    ),
+                    _ => unreachable!(),
+                };
+                wrap = wrap.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(cx.theme().warning.opacity(0.11))
+                        .border_b_1()
+                        .border_color(cx.theme().warning.opacity(0.35))
+                        .child(shell::icon("triangle-alert").size(px(13.)))
+                        .child(div().flex_1().min_w_0().truncate().text_xs().child(msg))
+                        .child(
+                            Button::new("banner-go-recovery")
+                                .xsmall()
+                                .primary()
+                                .disabled(busy)
+                                .label("前往恢复 / 结案")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    if let Some(b) = &mut v.board {
+                                        b.review = None;
+                                        b.delivery_error = None;
+                                        b.active_tab = WorkTab::Delivery;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
             } else if let Some(first_warn) = s.drift_warnings.first() {
                 let is_block = first_warn.severity == DriftSeverity::Block;
                 let bg = if is_block {

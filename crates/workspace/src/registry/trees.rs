@@ -9,8 +9,10 @@ use gitspace_application::{
     documents::{Library, Page},
     policy::Fingerprint,
     trees::{
-        ApprovedClaim, ApprovedObservedCleanup, ApprovedTree, ClaimPort, Journal,
-        ObservedCheckoutState, Receipt, ResultState, SeedCheck, Step, TreeData, TreePort,
+        ApprovedClaim, ApprovedObservedCleanup, ApprovedReattachBranch,
+        ApprovedStaleBindingRelease, ApprovedTree, ClaimPort, Journal, ObservedCheckoutState,
+        Receipt, RecoveryPort, RepoRecoveryInfo, RepoTreeHealth, ResultState, SeedCheck, Step,
+        TreeData, TreePort, task_for,
     },
     work::{
         WorkStore,
@@ -21,13 +23,14 @@ use gitspace_domain::{
     CheckoutIdentity, DirectoryIdentity, Head, WorkspaceKey,
     discovery::Evidence,
     history::{Oid, Side},
-    trees::{Binding, Task, safe_relative},
+    trees::{Binding, Layout, Task, safe_relative},
 };
 use gitspace_git::trees as git;
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 use uuid::Uuid;
@@ -127,12 +130,116 @@ fn linked_identity(
 
 impl LocalWorkspace {
     /// 受管映射独立于可重建的全文索引。
-    fn tree_file(&self, primary: &CheckoutIdentity) -> io::Result<PathBuf> {
+    pub(crate) fn tree_file(&self, primary: &CheckoutIdentity) -> io::Result<PathBuf> {
         let id = Fingerprint::of(&primary.repo)?;
         Ok(self
             .registry
             .folder(primary.repo.workspace)
             .join(format!("trees-{}.json", id.0)))
+    }
+
+    /// 根据任意检出（主仓或联动工作树）定位已登记的主仓检出身份。
+    pub(crate) fn primary_for_checkout(
+        &self,
+        checkout: &CheckoutIdentity,
+    ) -> Option<CheckoutIdentity> {
+        let entry = self.catalog.find(checkout.repo.workspace).ok()?;
+        let profile = self.registry.read(entry).ok()?;
+        profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo.common == checkout.repo.common)
+    }
+
+    /// 检查给定路径是否命中某仓受管绑定（仅匹配带任务归属 `owner.is_some()` 的绑定）。
+    pub(crate) fn find_managed_binding_for_path(
+        &self,
+        checkout: &CheckoutIdentity,
+        target_path: &Path,
+    ) -> Option<(CheckoutIdentity, Binding)> {
+        let primary = self.primary_for_checkout(checkout)?;
+        let ws_root = self
+            .catalog
+            .find(primary.repo.workspace)
+            .ok()
+            .map(|e| e.root.path.clone())?;
+        let ws_canon = ws_root.canonicalize().ok();
+        let target_canon = target_path.canonicalize().ok().or_else(|| {
+            let parent = target_path.parent()?.canonicalize().ok()?;
+            Some(parent.join(target_path.file_name()?))
+        });
+        let journal = self.journal(&primary).ok()?;
+        let matched = journal.bindings.into_iter().find(|b| {
+            if b.owner.is_none() {
+                return false;
+            }
+            let bp = ws_root.join(&b.checkout.relative_path);
+            let bp_canon = bp
+                .canonicalize()
+                .ok()
+                .or_else(|| ws_canon.as_ref().map(|c| c.join(&b.checkout.relative_path)));
+            bp == target_path
+                || b.location.path == target_path
+                || (target_canon.is_some()
+                    && (bp_canon == target_canon
+                        || b.location.path.canonicalize().ok() == target_canon))
+        })?;
+        Some((primary, matched))
+    }
+
+    /// Git 视图执行 `WorktreeRemove` 成功后同步解除对应受管绑定（保留本地分支与历史收据）。
+    pub(crate) fn release_managed_binding_for_removed_path(
+        &self,
+        checkout: &CheckoutIdentity,
+        target_path: &Path,
+        operation: Uuid,
+        plan_digest: Fingerprint,
+    ) -> io::Result<Option<String>> {
+        let Some((primary, matched)) = self.find_managed_binding_for_path(checkout, target_path)
+        else {
+            return Ok(None);
+        };
+        let mut journal = self.journal(&primary)?;
+        let Some(pos) = journal
+            .bindings
+            .iter()
+            .position(|b| b.owner == matched.owner && b.receipt == matched.receipt)
+        else {
+            return Ok(None);
+        };
+        let removed = journal.bindings.remove(pos);
+        let Some(task) = removed.owner else {
+            return Ok(None);
+        };
+        let req_id = task.key.id.clone();
+        let branch_head = self
+            .checkout_root(&primary)
+            .ok()
+            .and_then(|root| git::resolve(&root, &removed.branch).ok());
+        journal.steps.push(Receipt {
+            operation,
+            task: Fingerprint::of(&task)?,
+            plan: plan_digest,
+            step: "release_via_git_remove".into(),
+            signature: Fingerprint::of(&(
+                "release_via_git_remove",
+                &removed.checkout.relative_path,
+                &removed.branch,
+                removed.receipt,
+            ))?,
+            state: ResultState::Verified,
+            at: SystemTime::now(),
+            after: branch_head,
+        });
+        write_json(&self.tree_file(&primary)?, &journal, true)?;
+        let _ = self.registry.emit_refresh_signal_with_paths(
+            primary.repo.workspace,
+            &["work", "git"],
+            primary.relative_path.to_str(),
+            Some("release_via_git_remove"),
+            &[],
+        );
+        Ok(Some(req_id))
     }
 
     /// 同物理仓的不同需求与所有入口共享写锁，不能按显示仓名加锁。
@@ -582,6 +689,16 @@ impl LocalWorkspace {
         ws: gitspace_domain::WorkspaceKey,
         path: &Path,
     ) -> io::Result<()> {
+        self.ensure_path_vacant_except(ws, path, None)
+    }
+
+    /// 校验挂载路径可用；当 `replacing` 为待替换的失效受管绑定时，仅允许与该绑定自身原路径重合。
+    fn ensure_path_vacant_except(
+        &self,
+        ws: gitspace_domain::WorkspaceKey,
+        path: &Path,
+        replacing: Option<&Binding>,
+    ) -> io::Result<()> {
         let entry = self.catalog.find(ws)?;
         let absolute = files::destination(&entry.root.path, path, false)?;
         let overlaps = |p: &Path| absolute.starts_with(p) || p.starts_with(&absolute);
@@ -605,13 +722,19 @@ impl LocalWorkspace {
                 return Err(io::Error::other("目标和登记仓重叠"));
             }
             let actual = gitspace_git::inspect(&root)?;
-            if actual.occupied.iter().any(|r| overlaps(&r.path))
-                || self
-                    .journal(&primary)?
-                    .bindings
-                    .iter()
-                    .any(|b| overlaps(&b.location.path))
-            {
+            if let Some(occ) = actual.occupied.iter().find(|r| overlaps(&r.path)) {
+                if replacing.is_some() && occ.prunable {
+                    return Err(io::Error::other(
+                        "Git 仍保留该路径的失效工作树登记，请先在 Git 视图执行「修剪工作树」后再重新挂载",
+                    ));
+                }
+                return Err(io::Error::other("挂载路径已有注册或历史绑定"));
+            }
+            if self.journal(&primary)?.bindings.iter().any(|b| {
+                let is_same_stale =
+                    replacing.is_some_and(|rep| b.owner == rep.owner && b.receipt == rep.receipt);
+                !is_same_stale && overlaps(&b.location.path)
+            }) {
                 return Err(io::Error::other("挂载路径已有注册或历史绑定"));
             }
         }
@@ -867,6 +990,331 @@ impl ClaimPort for LocalWorkspace {
             .canonicalize()?;
         let wt_abs = ws_root.join(&state.relative_path);
         gitspace_git::delivery::remove(&primary_root, &wt_abs, &state.branch, &state.head)
+    }
+}
+
+impl LocalWorkspace {
+    /// 只读诊断受管研发需求全部责任仓的工作树健康态与恢复选项（绝不修改磁盘或 Git）。
+    pub fn inspect_requirement_recovery(&self, page: &Arc<Page>) -> Vec<RepoRecoveryInfo> {
+        let doc = &page.document;
+        let Some(project) = doc.project.as_ref() else {
+            return Vec::new();
+        };
+        if project.workflow != gitspace_domain::documents::Workflow::Development
+            || project.closure.is_some()
+        {
+            return Vec::new();
+        }
+        let is_done = doc.state.as_deref() == Some("done");
+        let mut out = Vec::with_capacity(project.repositories.len());
+        for assignment in &project.repositories {
+            let repo = assignment.repo.clone();
+            let item = assignment.item.clone();
+            if let Some(fin) = project
+                .delivery
+                .as_ref()
+                .and_then(|d| d.repos.get(&repo))
+                .and_then(|l| l.finish.as_ref())
+            {
+                out.push(RepoRecoveryInfo {
+                    repo,
+                    item,
+                    health: RepoTreeHealth::Finished {
+                        branch: fin.branch.clone(),
+                        removed: fin.removed,
+                        head: fin.head.clone(),
+                    },
+                    primary_branch: None,
+                });
+                continue;
+            }
+            if is_done {
+                continue;
+            }
+            let (task, policy) = match task_for(self, page, &repo) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    out.push(RepoRecoveryInfo {
+                        repo,
+                        item,
+                        health: RepoTreeHealth::Error(e.to_string()),
+                        primary_branch: None,
+                    });
+                    continue;
+                }
+            };
+            let root = match self.checkout_root(&task.primary) {
+                Ok(p) => p,
+                Err(e) => {
+                    out.push(RepoRecoveryInfo {
+                        repo,
+                        item,
+                        health: RepoTreeHealth::Error(e.to_string()),
+                        primary_branch: None,
+                    });
+                    continue;
+                }
+            };
+            let primary_branch = gitspace_git::inspect(&root)
+                .ok()
+                .and_then(|s| match s.head {
+                    Head::Branch(name) => Some(name),
+                    Head::Detached(_) => None,
+                });
+            let journal = match self.journal(&task.primary) {
+                Ok(j) => j,
+                Err(e) => {
+                    out.push(RepoRecoveryInfo {
+                        repo,
+                        item,
+                        health: RepoTreeHealth::Error(e.to_string()),
+                        primary_branch,
+                    });
+                    continue;
+                }
+            };
+            let health = match journal.task(&task) {
+                Err(e) => RepoTreeHealth::Error(e.to_string()),
+                Ok(Some(binding)) => match self.bound_root(&task.primary, &binding.checkout) {
+                    Ok(wt_path) => {
+                        let head = git::linked(&wt_path, &binding.branch)
+                            .map(|(_, _, oid)| oid)
+                            .or_else(|_| git::resolve(&root, &binding.branch));
+                        match head {
+                            Ok(head) => RepoTreeHealth::ManagedReady {
+                                branch: binding.branch.clone(),
+                                relative_path: binding.checkout.relative_path.clone(),
+                                head,
+                            },
+                            Err(e) => RepoTreeHealth::Error(format!("读取受管树提交失败：{e}")),
+                        }
+                    }
+                    Err(e) => {
+                        let (branch_exists, branch_head, has_eq) =
+                            match git::resolve(&root, &binding.branch) {
+                                Ok(oid) => {
+                                    let eq = git::has_equivalent_in_head(&root, &binding.branch)
+                                        .unwrap_or(false);
+                                    (true, Some(oid), eq)
+                                }
+                                Err(_) => (false, None, false),
+                            };
+                        RepoTreeHealth::StaleBinding {
+                            branch: binding.branch.clone(),
+                            relative_path: binding.checkout.relative_path.clone(),
+                            branch_exists,
+                            branch_head,
+                            has_equivalent_in_primary: has_eq,
+                            reason: e.to_string(),
+                        }
+                    }
+                },
+                Ok(None) => {
+                    let row = &policy.repositories()[0];
+                    match Layout::resolve_with_slug(
+                        &task,
+                        doc.slug.as_deref(),
+                        Some(doc.title.as_str()),
+                        &row.proposed,
+                    ) {
+                        Ok(layout) => match git::resolve(&root, &layout.branch) {
+                            Ok(oid) => {
+                                let has_eq = git::has_equivalent_in_head(&root, &layout.branch)
+                                    .unwrap_or(false);
+                                RepoTreeHealth::ExistingBranchNoBinding {
+                                    branch: layout.branch,
+                                    branch_head: oid,
+                                    has_equivalent_in_primary: has_eq,
+                                    expected_path: layout.path,
+                                }
+                            }
+                            Err(_) => RepoTreeHealth::Unprepared {
+                                expected_branch: layout.branch,
+                                expected_path: layout.path,
+                            },
+                        },
+                        Err(e) => RepoTreeHealth::Error(e),
+                    }
+                }
+            };
+            out.push(RepoRecoveryInfo {
+                repo,
+                item,
+                health,
+                primary_branch,
+            });
+        }
+        out
+    }
+}
+
+impl RecoveryPort for LocalWorkspace {
+    fn binding_is_stale(
+        &self,
+        primary: &CheckoutIdentity,
+        binding: &Binding,
+    ) -> io::Result<Option<String>> {
+        match self.bound_root(primary, &binding.checkout) {
+            Ok(_) => Ok(None),
+            Err(e) => Ok(Some(e.to_string())),
+        }
+    }
+
+    fn inspect_local_branch(
+        &self,
+        primary: &CheckoutIdentity,
+        branch: &str,
+    ) -> io::Result<Option<(Oid, Oid, bool)>> {
+        if !gitspace_domain::policy::branch_name(branch) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "分支名无效"));
+        }
+        let root = self.checkout_root(primary)?;
+        let snapshot = gitspace_git::inspect(&root)?;
+        let head = match git::resolve(&root, branch) {
+            Ok(oid) => oid,
+            Err(_) => return Ok(None),
+        };
+        let occupied = snapshot
+            .occupied
+            .iter()
+            .any(|o| !o.prunable && matches!(&o.head, Some(Head::Branch(b)) if b == branch));
+        let base = git::merge_base(&root, "HEAD", head.as_str()).unwrap_or_else(|_| head.clone());
+        Ok(Some((head, base, occupied)))
+    }
+
+    fn check_reattach_path(
+        &self,
+        task: &Task,
+        relative: &Path,
+        replacing: Option<&Binding>,
+    ) -> io::Result<()> {
+        self.ensure_path_vacant_except(task.key.workspace, relative, replacing)
+    }
+
+    fn apply_release_stale_binding(
+        &self,
+        command: ApprovedStaleBindingRelease<'_>,
+    ) -> io::Result<Receipt> {
+        let plan = command.plan();
+        let primary = &plan.task().primary;
+        let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
+        let _repo = self.repo_lock(primary)?;
+        let mut journal = self.journal(primary)?;
+        if let Some(prior) = journal.replay(plan.operation(), plan.digest())? {
+            return Ok(prior);
+        }
+        let mut receipt = command.recheck(self)?;
+        let file = self.tree_file(primary)?;
+        journal.steps.push(receipt.clone());
+        write_json(&file, &journal, true)?;
+
+        let still_stale = self.binding_is_stale(primary, plan.binding())?;
+        let verify = if still_stale.is_some() {
+            let before_len = journal.bindings.len();
+            journal
+                .bindings
+                .retain(|b| b.owner.as_ref() != Some(plan.task()));
+            if journal.bindings.len() == before_len {
+                Err(io::Error::other("目标失效绑定已不存在，请刷新"))
+            } else {
+                Ok(())
+            }
+        } else {
+            Err(io::Error::other("工作树绑定已恢复有效，已取消解除绑定"))
+        };
+        receipt.state = if verify.is_ok() {
+            ResultState::Verified
+        } else {
+            ResultState::Failed
+        };
+        if let Some(last) = journal.steps.last_mut() {
+            *last = receipt.clone();
+        }
+        write_json(&file, &journal, true)
+            .map_err(|_| io::Error::other("解除绑定后凭据未落盘，请保留现场并核对"))?;
+        if verify.is_ok() {
+            let _ = self.registry.emit_refresh_signal_with_paths(
+                primary.repo.workspace,
+                &["work", "git"],
+                primary.relative_path.to_str(),
+                Some("release_stale_binding"),
+                &[],
+            );
+        }
+        verify.map(|()| receipt)
+    }
+
+    fn apply_reattach_branch(&self, command: ApprovedReattachBranch<'_>) -> io::Result<Receipt> {
+        let plan = command.plan();
+        let primary = &plan.task().primary;
+        let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
+        let _repo = self.repo_lock(primary)?;
+        let mut journal = self.journal(primary)?;
+        if let Some(prior) = journal.replay(plan.operation(), plan.digest())? {
+            return Ok(prior);
+        }
+        let mut receipt = command.recheck(self)?;
+        let file = self.tree_file(primary)?;
+        journal.steps.push(receipt.clone());
+        write_json(&file, &journal, true)?;
+
+        let ws_root = self.catalog.find(primary.repo.workspace)?.root.path.clone();
+        let primary_root = self.checkout_root(primary)?;
+        let verify = (|| -> io::Result<Binding> {
+            let abs_path = files::destination(&ws_root, plan.relative_path(), true)?;
+            git::mount(&primary_root, &abs_path, plan.branch(), plan.head(), false)?;
+            let (checkout, actual_head) =
+                linked_identity(&ws_root, primary, plan.relative_path(), plan.branch())?;
+            if actual_head != *plan.head() {
+                return Err(io::Error::other("重挂后分支尖端与预览不符，请人工核对"));
+            }
+            Ok(Binding {
+                owner: Some(plan.task().clone()),
+                control: identity(&checkout.git_dir)?,
+                checkout,
+                location: identity(&abs_path)?,
+                branch: plan.branch().to_owned(),
+                base: plan.base().clone(),
+                receipt: plan.operation(),
+                claimed: true,
+            })
+        })();
+        match &verify {
+            Ok(binding) => {
+                if plan.replaces_stale() {
+                    journal
+                        .bindings
+                        .retain(|b| b.owner.as_ref() != Some(plan.task()));
+                }
+                journal.bindings.push(binding.clone());
+                receipt.state = ResultState::Verified;
+                // `journal()` 要求 create 收据的 `after` 与 `binding.base` 严格一致。
+                receipt.after = Some(binding.base.clone());
+            }
+            Err(_) => {
+                receipt.state = ResultState::Failed;
+                receipt.after = None;
+            }
+        }
+        if let Some(last) = journal.steps.last_mut() {
+            *last = receipt.clone();
+        }
+        write_json(&file, &journal, true)
+            .map_err(|_| io::Error::other("重新挂载后凭据未落盘，请保留现场并核对"))?;
+        if verify.is_ok() {
+            let (_, _, warn) = self.try_sync_managed_start_locked(plan.task().key.clone());
+            if let Some(msg) = warn {
+                eprintln!("[gitspace] 重挂工作树后自动推进实施状态失败 · {msg}");
+            }
+            let _ = self.registry.emit_refresh_signal_with_paths(
+                primary.repo.workspace,
+                &["work", "documents", "git"],
+                primary.relative_path.to_str(),
+                Some("reattach_branch"),
+                &[],
+            );
+        }
+        verify.map(|_| receipt)
     }
 }
 

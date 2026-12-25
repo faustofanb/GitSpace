@@ -347,6 +347,34 @@ pub fn merge_base(root: &Path, a: &str, b: &str) -> io::Result<Oid> {
         .ok_or_else(|| io::Error::other("merge-base 提交号无效"))
 }
 
+/// 只读检查本地分支相对主仓当前 HEAD 是否已存在等价补丁提交（基于 `git cherry HEAD <branch>`）。
+/// 仅用于向用户展示参考依据，绝不用于自动跳过人工确认。
+pub fn has_equivalent_in_head(root: &Path, branch: &str) -> io::Result<bool> {
+    let trimmed = branch.trim();
+    if !branch_name(trimmed) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "分支名无效"));
+    }
+    let branch_oid = resolve(root, trimmed)?;
+    let head_out = query(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if !head_out.status.success() {
+        return Ok(false);
+    }
+    let head_oid = match Oid::parse(super::output_line(&head_out.stdout)?) {
+        Some(oid) => oid,
+        None => return Ok(false),
+    };
+    if ancestor(root, &branch_oid, &head_oid)? {
+        return Ok(true);
+    }
+    let full_ref = format!("refs/heads/{trimmed}");
+    let out = query(root, &["cherry", "HEAD", &full_ref])?;
+    if !out.status.success() {
+        return Err(io::Error::other("无法核对等价补丁提交"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().any(|line| line.starts_with("- ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +432,37 @@ mod tests {
         assert!(rev_list_counts(&dir.0, "").is_err());
         assert!(merge_base(&dir.0, "--all", "HEAD").is_err());
         assert!(rev_list_counts(&dir.0, "missing-ref").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn has_equivalent_in_head_detects_cherry_pick_and_rejects_bad_names() -> io::Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("gitspace-cherry-{}-{nanos}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0)?;
+        run_git(&dir.0, &["init", "-b", "main"])?;
+        fs::write(dir.0.join("base.txt"), "base\n")?;
+        run_git(&dir.0, &["add", "base.txt"])?;
+        run_git(&dir.0, &["commit", "-m", "base"])?;
+
+        run_git(&dir.0, &["checkout", "-b", "task/REQ-100--1"])?;
+        fs::write(dir.0.join("feat.txt"), "feature\n")?;
+        run_git(&dir.0, &["add", "feat.txt"])?;
+        run_git(&dir.0, &["commit", "-m", "feat"])?;
+        let feat_oid = resolve(&dir.0, "task/REQ-100--1")?;
+
+        run_git(&dir.0, &["checkout", "main"])?;
+        assert!(!has_equivalent_in_head(&dir.0, "task/REQ-100--1")?);
+        assert!(has_equivalent_in_head(&dir.0, "--all").is_err());
+        assert!(has_equivalent_in_head(&dir.0, "").is_err());
+
+        run_git(&dir.0, &["cherry-pick", feat_oid.as_str()])?;
+        assert!(has_equivalent_in_head(&dir.0, "task/REQ-100--1")?);
         Ok(())
     }
 }

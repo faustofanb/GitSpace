@@ -820,6 +820,14 @@ impl LocalWorkspace {
                 ));
                 worktree_dirty = st.changes;
             }
+            if let Some((_, bound)) = self.find_managed_binding_for_path(co, &wt_path)
+                && let Some(owner) = &bound.owner
+            {
+                detail.push(format!(
+                    "该工作树绑定于受管需求 {}（第 {} 轮，分支 {}）；建议在「需求 → 4 交付与清理」收尾。若在此直接移除，将同步解除该仓受管绑定并保留本地分支，后续可在需求页重新挂载或外部交付结案。",
+                    owner.key.id, owner.round, bound.branch
+                ));
+            }
         }
         if matches!(
             action,
@@ -1360,6 +1368,28 @@ impl LocalWorkspace {
             return Err(io::Error::other(format!(
                 "后态待核（{verify_reason}），请先核对现场且勿自动重试 · {result}"
             )));
+        }
+        if old.intent.action == WorktreeRemove {
+            let target_wt = Path::new(old.intent.parameter.trim());
+            match self.release_managed_binding_for_removed_path(
+                co,
+                target_wt,
+                plan.operation,
+                old.digest.clone(),
+            ) {
+                Ok(Some(req_id)) => {
+                    return Ok((
+                        format!(
+                            "{result} · 已同步解除需求 {req_id} 的失效受管绑定（保留本地分支）"
+                        ),
+                        h,
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[gitspace] Git 移除工作树后同步解除受管绑定失败 · {e}");
+                }
+            }
         }
         Ok((result, h))
     }

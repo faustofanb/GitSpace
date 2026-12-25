@@ -484,13 +484,14 @@ impl WorkspacePreview {
         wrap
     }
 
-    /// 渲染「核验与证据 / 交付与清理」页签在尚未打开台账时的分工仓入口列表。
+    /// 渲染「核验与证据 / 交付与清理」页签在尚未打开台账时的前置诊断、恢复动作与内联报错。
     fn delivery_placeholder(
         &self,
         b: &Board,
         is_evidence: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let busy = self.busy();
         let mut wrap = v_flex()
             .id("work-deliv-empty")
             .flex_1()
@@ -499,29 +500,381 @@ impl WorkspacePreview {
             .gap_3()
             .overflow_y_scroll();
         if let Some(page) = b.page() {
+            let req_id = &page.document.key.id;
             if let Some(proj) = &page.document.project
                 && proj.workflow == Workflow::Development
                 && let Some(first) = proj.repositories.first()
             {
-                let repo = first.repo.clone();
+                if page.document.state.as_deref() == Some("done") {
+                    return wrap
+                        .child(shell::empty(
+                            "shield-check",
+                            "该需求已完成结案",
+                            "交付收据与轮次记录已归档；如需查看历史明细或重开新一轮，请前往「5 轮次与关联」。",
+                            cx,
+                        ))
+                        .child(
+                            h_flex().gap_2().items_center().child(
+                                Button::new("deliv-go-rounds")
+                                    .small()
+                                    .outline()
+                                    .label("查看轮次与关联")
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.switch_work_tab(WorkTab::Rounds, w, cx);
+                                    })),
+                            ),
+                        );
+                }
+
+                let rec = b.recovery_for(req_id);
+                let blocked_err = b
+                    .delivery_error
+                    .as_ref()
+                    .filter(|(id, _)| id == req_id)
+                    .map(|(_, msg)| msg.as_str());
+                let has_unready = rec.iter().any(|info| {
+                    !matches!(
+                        info.health,
+                        RepoTreeHealth::ManagedReady { .. } | RepoTreeHealth::Finished { .. }
+                    )
+                });
+                let repo_reload = first.repo.clone();
                 let tab = if is_evidence {
                     delivery::DeliveryViewTab::Validation
                 } else {
                     delivery::DeliveryViewTab::Targets
                 };
-                wrap = wrap.child(
-                    Button::new("open-deliv-panel")
-                        .small()
-                        .primary()
-                        .label(if is_evidence {
-                            "加载证据中心"
-                        } else {
-                            "加载交付与清理面板"
-                        })
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            v.open_delivery_tab(repo.clone(), tab, w, cx);
-                        })),
-                );
+
+                if blocked_err.is_some() || has_unready {
+                    let banner_msg = blocked_err.unwrap_or(
+                        "部分分工仓尚未准备好受管工作树或绑定已失效，暂不可直接进入交付面板。",
+                    );
+                    let is_err = blocked_err.is_some();
+                    let accent = if is_err {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().warning
+                    };
+                    wrap = wrap.child(
+                        h_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .items_start()
+                            .rounded(px(8.))
+                            .bg(accent.opacity(0.09))
+                            .border_1()
+                            .border_color(accent.opacity(0.35))
+                            .child(
+                                shell::icon(if is_err {
+                                    "shield-alert"
+                                } else {
+                                    "triangle-alert"
+                                })
+                                .size(px(14.)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(
+                                        if is_evidence {
+                                            "暂无法加载证据中心"
+                                        } else {
+                                            "暂无法加载交付与清理面板"
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .whitespace_normal()
+                                            .text_color(cx.theme().foreground)
+                                            .child(banner_msg.to_owned()),
+                                    ),
+                            ),
+                    );
+
+                    if !rec.is_empty() {
+                        let mut card = v_flex()
+                            .w_full()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(crate::themes::elevated_border(cx))
+                            .bg(shell::elevated_bg(cx))
+                            .overflow_hidden()
+                            .child(shell::section_header(
+                                "分工仓状态与恢复清单",
+                                Some(rec.len()),
+                                cx,
+                            ));
+                        for (idx, info) in rec.iter().enumerate() {
+                            let repo_name = info.repo.clone();
+                            let mut row = v_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2p5()
+                                .gap_1p5()
+                                .when(idx > 0, |r| {
+                                    r.border_t_1().border_color(cx.theme().border.opacity(0.55))
+                                });
+                            let mut top = h_flex().w_full().flex_wrap().gap_1p5().items_center();
+                            top = top.child(shell::badge(
+                                repo_name.clone(),
+                                shell::Tone::Primary,
+                                cx,
+                            ));
+                            let mut actions =
+                                h_flex().w_full().flex_wrap().gap_1p5().items_center();
+                            let detail: String;
+                            match &info.health {
+                                RepoTreeHealth::ManagedReady {
+                                    branch,
+                                    relative_path,
+                                    head,
+                                } => {
+                                    top = top.child(shell::badge(
+                                        "受管就绪",
+                                        shell::Tone::Success,
+                                        cx,
+                                    ));
+                                    detail = format!(
+                                        "{branch} · {} · {}",
+                                        head.short(),
+                                        relative_path.display()
+                                    );
+                                }
+                                RepoTreeHealth::Finished {
+                                    branch,
+                                    removed,
+                                    head,
+                                } => {
+                                    top = top.child(shell::badge(
+                                        if *removed {
+                                            "已收尾·已删树"
+                                        } else {
+                                            "已收尾·已保留"
+                                        },
+                                        shell::Tone::Success,
+                                        cx,
+                                    ));
+                                    detail = format!("{branch} · {}", head.short());
+                                }
+                                RepoTreeHealth::StaleBinding {
+                                    branch,
+                                    relative_path,
+                                    branch_exists,
+                                    branch_head,
+                                    has_equivalent_in_primary,
+                                    reason,
+                                } => {
+                                    top = top.child(shell::badge(
+                                        "绑定失效（目录已删）",
+                                        shell::Tone::Danger,
+                                        cx,
+                                    ));
+                                    if *has_equivalent_in_primary {
+                                        top = top.child(shell::badge(
+                                            "主仓已检出等价提交",
+                                            shell::Tone::Success,
+                                            cx,
+                                        ));
+                                    }
+                                    detail = format!(
+                                        "{branch}{} · {} · {reason}",
+                                        branch_head
+                                            .as_ref()
+                                            .map(|h| format!(" ({})", h.short()))
+                                            .unwrap_or_default(),
+                                        relative_path.display()
+                                    );
+                                    if *branch_exists {
+                                        let r_re = repo_name.clone();
+                                        actions = actions.child(
+                                            Button::new(("deliv-rec-reattach", idx))
+                                                .xsmall()
+                                                .primary()
+                                                .disabled(busy)
+                                                .label("重新挂载分支")
+                                                .on_click(cx.listener(move |v, _, w, cx| {
+                                                    v.preview_reattach_branch_ui(
+                                                        r_re.clone(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })),
+                                        );
+                                    }
+                                    let r_rel = repo_name.clone();
+                                    actions = actions.child(
+                                        Button::new(("deliv-rec-release", idx))
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(busy)
+                                            .label("解除失效绑定")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.preview_release_stale_binding_ui(
+                                                    r_rel.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    );
+                                }
+                                RepoTreeHealth::ExistingBranchNoBinding {
+                                    branch,
+                                    branch_head,
+                                    has_equivalent_in_primary,
+                                    expected_path,
+                                } => {
+                                    top = top.child(shell::badge(
+                                        "已有同名分支（未挂载）",
+                                        shell::Tone::Warning,
+                                        cx,
+                                    ));
+                                    if *has_equivalent_in_primary {
+                                        top = top.child(shell::badge(
+                                            "主仓已检出等价提交",
+                                            shell::Tone::Success,
+                                            cx,
+                                        ));
+                                    }
+                                    detail = format!(
+                                        "{branch} ({}) · 预期路径 {}",
+                                        branch_head.short(),
+                                        expected_path.display()
+                                    );
+                                    let r_re = repo_name.clone();
+                                    actions = actions.child(
+                                        Button::new(("deliv-rec-mount", idx))
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(busy)
+                                            .label("挂载已有分支")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.preview_reattach_branch_ui(r_re.clone(), w, cx);
+                                            })),
+                                    );
+                                }
+                                RepoTreeHealth::Unprepared {
+                                    expected_branch,
+                                    expected_path,
+                                } => {
+                                    top =
+                                        top.child(shell::badge("未建树", shell::Tone::Neutral, cx));
+                                    detail = format!(
+                                        "预期分支 {expected_branch} · {}",
+                                        expected_path.display()
+                                    );
+                                    let r_mk = repo_name.clone();
+                                    actions = actions.child(
+                                        Button::new(("deliv-rec-create", idx))
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(busy)
+                                            .label("按需建树")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                if v.switch_work_tab_only(WorkTab::Execution, cx) {
+                                                    v.plan_tree(r_mk.clone(), false, None, w, cx);
+                                                }
+                                            })),
+                                    );
+                                }
+                                RepoTreeHealth::Error(msg) => {
+                                    top = top.child(shell::badge("异常", shell::Tone::Danger, cx));
+                                    detail = msg.clone();
+                                }
+                            }
+                            row = row.child(top);
+                            if !detail.is_empty() {
+                                row = row.child(
+                                    div()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(detail),
+                                );
+                            }
+                            if !matches!(
+                                info.health,
+                                RepoTreeHealth::ManagedReady { .. }
+                                    | RepoTreeHealth::Finished { .. }
+                                    | RepoTreeHealth::Error(_)
+                            ) {
+                                row = row.child(actions);
+                            }
+                            card = card.child(row);
+                        }
+                        wrap = wrap.child(card);
+                    }
+
+                    wrap = wrap.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("open-deliv-panel")
+                                    .small()
+                                    .outline()
+                                    .disabled(busy)
+                                    .label("重新检测并加载")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_delivery_tab(repo_reload.clone(), tab, w, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("deliv-external-settle")
+                                    .small()
+                                    .primary()
+                                    .disabled(busy)
+                                    .label("人工核对外部交付并结案")
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.preview_external_settle_ui(w, cx);
+                                    })),
+                            ),
+                    );
+                } else {
+                    wrap = wrap
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("受管工作树已就绪，点击下方按钮加载核验与交付台账。"),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("open-deliv-panel")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label(if is_evidence {
+                                            "加载证据中心"
+                                        } else {
+                                            "加载交付与清理面板"
+                                        })
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.open_delivery_tab(repo_reload.clone(), tab, w, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("deliv-external-settle")
+                                        .small()
+                                        .outline()
+                                        .disabled(busy)
+                                        .label("人工核对外部交付并结案")
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            v.preview_external_settle_ui(w, cx);
+                                        })),
+                                ),
+                        );
+                }
             } else {
                 wrap = wrap.child(shell::empty(
                     "shield-check",
