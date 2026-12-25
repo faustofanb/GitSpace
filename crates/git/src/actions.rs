@@ -1031,14 +1031,11 @@ pub fn execute_with_all_options(
                 stash_args.push("-m");
                 stash_args.push(msg);
             }
-            if stash_options.include_untracked {
-                // `git stash push -u` 内部调用 clean/reset 时会使用魔法 pathspec `:/`，
-                // 若保留全局 `--literal-pathspecs` 会报退出码 128；此子命令不接受用户 pathspec。
-                cmd.args(stash_args);
-                let mut stash_cmd = strip_literal_pathspecs(&cmd);
-                return perform(&mut stash_cmd);
-            }
-            stash_args
+            // `git stash push` 内部调用 clean/reset 时会使用魔法 pathspec `:/`（含与不含 `-u` 均受影响），
+            // 若保留全局 `--literal-pathspecs` 会报退出码 128；此子命令不接受用户 pathspec。
+            cmd.args(stash_args);
+            let mut stash_cmd = crate::strip_literal_pathspecs(&cmd);
+            return perform(&mut stash_cmd);
         }
         ApplyStash => vec!["stash", "apply", name],
         PopStash => vec!["stash", "pop", name],
@@ -1437,30 +1434,6 @@ pub fn control_operation(
     Ok(msg)
 }
 
-/// 仅用于 `git stash push -u`：移除全局 `--literal-pathspecs` 与对应环境变量，避免内部 `:/` 魔法 pathspec 失败。
-fn strip_literal_pathspecs(cmd: &Command) -> Command {
-    let mut clean = Command::new(cmd.get_program());
-    for arg in cmd.get_args() {
-        if arg != std::ffi::OsStr::new("--literal-pathspecs") {
-            clean.arg(arg);
-        }
-    }
-    if let Some(dir) = cmd.get_current_dir() {
-        clean.current_dir(dir);
-    }
-    clean.env_clear();
-    for (k, v) in cmd.get_envs() {
-        if k == std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS") {
-            continue;
-        }
-        if let Some(val) = v {
-            clean.env(k, val);
-        }
-    }
-    clean.stdin(Stdio::null());
-    clean
-}
-
 /// 创建一次储藏（可含未跟踪文件）并返回新建储藏的精确对象名（无改动时返回 `None`）。
 pub fn stash_push_with_oid(
     root: &Path,
@@ -1491,12 +1464,8 @@ pub fn stash_push_with_oid(
     if !msg.is_empty() {
         cmd.args(["-m", msg]);
     }
-    if include_untracked {
-        let mut stash_cmd = strip_literal_pathspecs(&cmd);
-        perform(&mut stash_cmd)?;
-    } else {
-        perform(&mut cmd)?;
-    }
+    let mut stash_cmd = crate::strip_literal_pathspecs(&cmd);
+    perform(&mut stash_cmd)?;
     let after = read_top();
     if after != before { Ok(after) } else { Ok(None) }
 }

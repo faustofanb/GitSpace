@@ -168,12 +168,21 @@ fn request(
     let proposal = prepare_work(db, &port, vault, &catalog, &shelf.library, draft)?;
     let page = confirm_work(db, &port, vault, &catalog, &shelf.library, proposal)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let req_key = page.document.key.clone();
+    let mut page = page;
     for repo in names {
         let plan = trees::preview_tree(&port, page.clone(), repo, false)?;
         assert_eq!(plan.data().step, Step::Create);
         let receipt = trees::confirm_tree(&port, &plan)?;
         let restarted = LocalWorkspace::new(db.clone(), restore(db)?.catalog);
         assert_eq!(receipt, trees::confirm_tree(&restarted, &plan)?);
+        // `confirm_tree` 在首个受管工作树就绪后会自动推进至 `active`，回读最新主记录后再校验与继续建树。
+        page = vault
+            .refresh(None, false)?
+            .library
+            .find(&req_key)
+            .cloned()
+            .ok_or_else(missing)?;
         assert_eq!(
             trees::preview_tree(&restarted, page.clone(), repo, false)?
                 .data()
@@ -181,7 +190,8 @@ fn request(
             Step::Ready
         );
     }
-    apply(&port, page, names[0], Event::Start)
+    assert_eq!(page.document.state.as_deref(), Some("active"));
+    Ok(page)
 }
 
 /// 各仓交付均从真实计划复核原始输入。

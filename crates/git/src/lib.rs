@@ -600,6 +600,31 @@ fn command(root: &Path, args: &[&str]) -> Command {
     git
 }
 
+/// 仅用于不接受用户 pathspec 的内置子命令（如 `git stash push` 与 `git check-ignore`）：
+/// 移除全局 `--literal-pathspecs` 与对应环境变量，避免 Git 2.56+ 拒绝内部 `:/` 或 `literal` 魔法。
+pub(crate) fn strip_literal_pathspecs(cmd: &Command) -> Command {
+    let mut clean = Command::new(cmd.get_program());
+    for arg in cmd.get_args() {
+        if arg != std::ffi::OsStr::new("--literal-pathspecs") {
+            clean.arg(arg);
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        clean.current_dir(dir);
+    }
+    clean.env_clear();
+    for (k, v) in cmd.get_envs() {
+        if k == std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS") {
+            continue;
+        }
+        if let Some(val) = v {
+            clean.env(k, val);
+        }
+    }
+    clean.stdin(Stdio::null());
+    clean
+}
+
 /// 统一受控子进程采集入口：支持协作取消、超时中止、可选 `stdin` 独立线程写入（防 >64 KiB 管道死锁）与输出字节硬上限。
 pub(crate) fn run_child_captured(
     mut cmd: Command,

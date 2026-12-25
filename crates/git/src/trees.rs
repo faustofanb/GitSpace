@@ -209,12 +209,12 @@ pub fn synchronize(
 
 /// 白名单只允许被 Git 忽略的未跟踪文件，索引含同路径时一律拒绝。
 pub fn ignored(root: &Path, path: &Path) -> io::Result<()> {
-    if !work_path(path) {
-        return Err(io::Error::other("文件不在仓内"));
+    if !work_path(path) || path.as_os_str().as_encoded_bytes().starts_with(b":") {
+        return Err(io::Error::other("文件不在仓内或路径含非法前缀"));
     }
-    let output = command(root, &["check-ignore", "--quiet", "--"])
-        .arg(path)
-        .output()?;
+    let mut cmd = command(root, &["check-ignore", "--quiet", "--"]);
+    cmd.arg(path);
+    let output = crate::strip_literal_pathspecs(&cmd).output()?;
     if !output.status.success() {
         return Err(io::Error::other("白名单文件已跟踪、未被忽略或无法确认"));
     }

@@ -63,6 +63,8 @@ impl Grant {
     }
     /// 在同一连接内依次解析请求和通知。任何失败均不记录入参。
     fn serve(&self, mut socket: UnixStream) -> io::Result<()> {
+        // macOS/BSD 上从非阻塞监听套接字 accept 出的连接会继承 O_NONBLOCK，须显式切回阻塞模式。
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut r = BufReader::new(socket.try_clone()?);

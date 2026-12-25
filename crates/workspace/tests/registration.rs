@@ -506,6 +506,16 @@ fn with_tree(deliver: bool) -> io::Result<()> {
     let receipt = confirm_tree(&reader, &current)?;
     assert_eq!(confirm_tree(&reader, &current)?, receipt);
     assert!(!target.join(".local").exists());
+    // `confirm_tree` 会将受管研发需求自动从 `new` 推进至 `active`，须回读最新主记录后再继续下一步预览。
+    let req_key = page.document.key.clone();
+    let page = vault
+        .refresh(None, false)?
+        .library
+        .find(&req_key)
+        .cloned()
+        .ok_or_else(|| io::Error::other("建树后未找到最新需求记录"))?;
+    assert_eq!(page.document.state.as_deref(), Some("active"));
+    let preview = || preview_tree(&reader, page.clone(), "service", false);
     let next = preview()?;
     assert!(matches!(next.data().step, Step::Seed(_, false, _)));
     confirm_tree(&reader, &next)?;
@@ -635,7 +645,7 @@ fn delivery_fixture(
     };
     setup(base, repo, &["config", "user.name", "Fixture"])?;
     setup(base, repo, &["config", "user.email", "fixture@localhost"])?;
-    page = step(page, Event::Start)?;
+    assert_eq!(page.document.state.as_deref(), Some("active"));
     let board = delivery::inspect(port, page.clone())?;
     let baseline = board.rows["service"].tree.base.clone();
     fs::create_dir(root.join("tests"))?;
