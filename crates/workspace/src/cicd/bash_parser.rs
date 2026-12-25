@@ -1793,14 +1793,57 @@ pub fn suggest_config_from_bash_script(script: &ParsedBashScript) -> BashScriptC
     }
 }
 
-/// 判断参数列表中是否仅包含只读/预演/仅构建等非线上变更参数。
+/// 判断参数列表中是否仅包含只读/预演/仅构建等非线上变更参数（拒绝将 `status` 埋在变更子命令之后绕过拦截）。
 fn is_safe_under_manual_protection(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    if args.is_empty() {
+        return false;
+    }
+    let first = args[0].as_str();
+    if matches!(first, "--help" | "-h") {
+        return true;
+    }
+    let has_mutating_verb = args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--dry-run" | "-n" | "--build-only" | "--help" | "-h" | "status" | "list-backups"
+            "rollback" | "apply" | "push" | "publish" | "release"
         )
-    })
+    });
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--dry-run" | "-n" | "--build-only"))
+        && !has_mutating_verb
+    {
+        return true;
+    }
+    let mut saw_deploy_verb = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        if matches!(
+            a.as_str(),
+            "deploy" | "release" | "rollback" | "publish" | "push" | "restart" | "stop" | "start"
+        ) {
+            saw_deploy_verb = true;
+            break;
+        }
+        positional.push(a.as_str());
+    }
+    if saw_deploy_verb || positional.is_empty() {
+        return false;
+    }
+    matches!(positional[0], "status" | "list-backups")
+        && positional
+            .iter()
+            .skip(1)
+            .all(|p| !matches!(*p, "deploy" | "release" | "rollback"))
+        || (positional.len() >= 2
+            && matches!(positional[1], "status" | "list-backups")
+            && positional.len() == 2)
 }
 
 /// 受控流式执行外部独立 Bash 脚本（不经 `bash -c` 拼接，全量输出经 [`SecretScrubber`] 脱敏）。
@@ -2072,10 +2115,13 @@ pub fn save_bash_script_content(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("script.sh");
-    let pid = std::process::id();
-    let tmp = parent.join(format!(".{fname}.tmp-{pid}"));
-    let _ = fs::remove_file(&tmp);
-    fs::write(&tmp, content.as_bytes())?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{fname}.tmp-"))
+        .tempfile_in(parent)?;
+    {
+        use std::io::Write;
+        temp.write_all(content.as_bytes())?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2084,12 +2130,10 @@ pub fn save_bash_script_content(
             (Some(m), false) => m,
             (None, _) => 0o755,
         };
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(target_mode));
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(target_mode))?;
     }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -2383,4 +2427,37 @@ pub fn extract_cicd_config_from_deploy_dir(
     }
 
     summary
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::is_safe_under_manual_protection;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn manual_protection_blocks_mutating_commands_with_status_tail() {
+        assert!(is_safe_under_manual_protection(&args(&["status"])));
+        assert!(is_safe_under_manual_protection(&args(&["list-backups"])));
+        assert!(is_safe_under_manual_protection(&args(&["prod", "status"])));
+        assert!(is_safe_under_manual_protection(&args(&["--help"])));
+        assert!(is_safe_under_manual_protection(&args(&[
+            "--dry-run",
+            "deploy"
+        ])));
+        assert!(!is_safe_under_manual_protection(&args(&[])));
+        assert!(!is_safe_under_manual_protection(&args(&[
+            "deploy", "prod", "status"
+        ])));
+        assert!(!is_safe_under_manual_protection(&args(&[
+            "rollback",
+            "--dry-run"
+        ])));
+        assert!(!is_safe_under_manual_protection(&args(&[
+            "release",
+            "list-backups"
+        ])));
+    }
 }

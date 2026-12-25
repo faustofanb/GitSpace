@@ -9,8 +9,10 @@ use super::{
 use crate::cicd::{
     CicdRunMode, DirLockGuard, EnvServerCredentials, RemoteStagingGuard, SecretScrubber,
     archive::{file_sha256, resolve_artifact},
-    check_config_0600,
-    conf::{load_env_from_conf, normalize_conf_prefix, read_conf_tool_bins, read_external_conf},
+    conf::{
+        check_conf_0600, load_env_from_conf, normalize_conf_prefix, read_conf_tool_bins,
+        read_external_conf,
+    },
     logs::{DEPLOY_META_PREFIX, DeployMetaLine, prune_old_entries},
     now_stamp,
 };
@@ -468,10 +470,22 @@ pub fn execute_pipeline_run(
         return fail_all("未选中任何可执行的流水线节点".into());
     }
     let is_real_deploy = matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly);
-    if is_real_deploy && (env.production || env.require_approval) && !ctx.approval_granted {
+    let has_side_effect_steps = active_jobs
+        .iter()
+        .flat_map(|j| j.steps.iter())
+        .filter(|s| s.enabled && step_runs_in_mode(s, mode))
+        .any(|s| s.kind.has_deploy_side_effect());
+    if mode != CicdRunMode::DryRun
+        && (is_real_deploy || has_side_effect_steps)
+        && (env.production || env.require_approval)
+        && !ctx.approval_granted
+    {
         return fail_all("目标环境要求本次独立审批".into());
     }
-    if is_real_deploy && ctx.manual_protected {
+    if mode != CicdRunMode::DryRun
+        && (is_real_deploy || has_side_effect_steps)
+        && ctx.manual_protected
+    {
         return fail_all("当前处于人工验收保护期，已拦截真实发布（可使用预演或仅构建）".into());
     }
     if let Err(reason) = dag::validate_step_references(&pipeline) {
@@ -600,27 +614,58 @@ pub fn execute_pipeline_run(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let cp = Path::new(conf_path);
         if env.require_0600
-            && let Err(e) = check_config_0600(conf_path)
+            && let Err(e) = check_conf_0600(cp)
         {
             return fail_all(e.to_string());
         }
-        let cp = Path::new(conf_path);
         extra_tool_bins = read_conf_tool_bins(cp);
-        if let Ok(all_kv) = read_external_conf(cp, env.require_0600)
-            && let Ok(mut bag) = secret_bag.lock()
-        {
+        let all_kv = match read_external_conf(cp, env.require_0600) {
+            Ok(kv) => kv,
+            Err(e) => return fail_all(format!("读取外部凭据文件失败 · {e}")),
+        };
+        let mut allowed_prefixes: BTreeSet<String> = BTreeSet::new();
+        allowed_prefixes.insert(normalize_conf_prefix("", &env.id));
+        for conn in &env.connections {
+            if let ConnectionKind::SshHost(s) = &conn.kind {
+                allowed_prefixes.insert(normalize_conf_prefix(&s.conf_prefix, &env.id));
+            }
+        }
+        let other_prefixes: Vec<String> = ctx
+            .other_env_prefixes
+            .iter()
+            .map(|p| normalize_conf_prefix(p, p))
+            .filter(|p| !allowed_prefixes.contains(p))
+            .collect();
+        let explicit_keys: BTreeSet<&str> =
+            env.secret_bindings.values().map(String::as_str).collect();
+        if let Ok(mut bag) = secret_bag.lock() {
             for (k, v) in all_kv {
                 let upper = k.to_ascii_uppercase();
-                if !v.is_empty()
-                    && (upper.contains("PASSWORD")
-                        || upper.contains("PASSWD")
-                        || upper.contains("SECRET")
-                        || upper.contains("TOKEN")
-                        || upper.contains("PRIVATE_KEY")
-                        || upper.contains("API_KEY"))
-                {
+                let looks_secret = upper.contains("PASSWORD")
+                    || upper.contains("PASSWD")
+                    || upper.contains("SECRET")
+                    || upper.contains("TOKEN")
+                    || upper.contains("PRIVATE_KEY")
+                    || upper.contains("API_KEY")
+                    || upper.contains("PWD")
+                    || upper.contains("CREDENTIAL")
+                    || upper.contains("BEARER")
+                    || upper.contains("AUTH")
+                    || upper.contains("COOKIE");
+                if !v.is_empty() && looks_secret {
                     bag.push(v.clone());
+                }
+                let matches_allowed_prefix = allowed_prefixes
+                    .iter()
+                    .any(|p| k.starts_with(&format!("{p}_")));
+                let matches_other_prefix = other_prefixes
+                    .iter()
+                    .any(|p| k.starts_with(&format!("{p}_")));
+                let is_explicit = explicit_keys.contains(k.as_str());
+                if matches_other_prefix && !matches_allowed_prefix && !is_explicit {
+                    continue;
                 }
                 secrets_map.insert(k, v);
             }
@@ -675,8 +720,8 @@ pub fn execute_pipeline_run(
         }
     }
 
-    // 只在已确认的真实交付中进行权限检查。预演、仅构建和局部恢复不调用远端预检脚本。
-    if is_real_deploy {
+    // 只在非预演且存在真实交付或副作用 SSH 步骤时进行远端只读预检。
+    if mode != CicdRunMode::DryRun && (is_real_deploy || has_side_effect_steps) {
         for job in &active_jobs {
             if ctx
                 .prior_run

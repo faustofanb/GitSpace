@@ -50,10 +50,18 @@ pub(super) fn run_local_script(
     if let Some(ref task_name) = spec.mise_task
         && !task_name.trim().is_empty()
     {
-        let mut extra_args = Vec::new();
         if ctx.mode == CicdRunMode::DryRun {
-            extra_args.push("-n".into());
+            ctx.emit(format!(
+                "预演 mise 任务（跳过实际执行）：mise run {task_name} {}",
+                spec.args.join(" ")
+            ));
+            return Ok(StepOutcome {
+                exit_code: Some(0),
+                ..Default::default()
+            });
         }
+        super::ensure_deploy_authorized(ctx, "本地 mise 任务执行")?;
+        let mut extra_args = Vec::new();
         for a in &spec.args {
             extra_args.push(ctx.eval_str(a)?);
         }
@@ -124,19 +132,14 @@ pub(super) fn run_local_script(
         argv.push(exp);
     }
 
-    if ctx.mode == CicdRunMode::DryRun && !has_dry_run_flag {
+    if ctx.mode == CicdRunMode::DryRun && (!has_dry_run_flag || ctx.manual_protected) {
         ctx.emit(format!("预演本地脚本（跳过实际执行）：{}", argv.join(" ")));
         return Ok(StepOutcome {
             exit_code: Some(0),
             ..Default::default()
         });
     }
-    if ctx.manual_protected && ctx.mode != CicdRunMode::DryRun {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "当前处于人工验收保护期，已拦截本地发布脚本执行",
-        ));
-    }
+    super::ensure_deploy_authorized(ctx, "本地发布脚本执行")?;
 
     let resources = crate::cicd::CicdResources {
         build_jobs: ctx.runner.build_jobs,

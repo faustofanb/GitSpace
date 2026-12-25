@@ -395,6 +395,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "是否在需求主文档末尾自动补齐指向本文件的双链（默认 false）",
             ),
             p_str(
+                "expected_version",
+                "可选期望内容版本指纹（用于并发写入 CAS 校验，不匹配时拒绝覆盖）",
+                false,
+            ),
+            p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
                 false,

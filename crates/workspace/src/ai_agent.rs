@@ -8,7 +8,7 @@ use crate::cicd::{
     CicdToolchainConfig, build_effective_toolchain_env, build_effective_toolchain_env_for_dir,
     resolve_executable_in_path, resolve_shell_env_var,
 };
-use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
+use crate::registry::{LocalRegistry, read_json, require_directory};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -162,19 +162,31 @@ impl LocalRegistry {
         }
     }
 
-    /// 原子保存第三方 AI Agent 配置，并在 Unix 上强制设置 `0600` 权限保护密钥。
+    /// 原子保存第三方 AI Agent 配置，并在 Unix 上强制创建 `0600` 临时文件保护密钥。
     pub fn save_ai_agents(&self, cfg: &AiAgentsConfig) -> io::Result<()> {
-        if !self.directory().exists() {
-            std::fs::create_dir_all(self.directory())?;
+        let dir = self.directory();
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)?;
         }
         let mut clean = cfg.clone();
         clean.schema_version = 1;
         let path = self.ai_agents_path();
-        write_json(&path, &clean, true)?;
+        let bytes = serde_json::to_vec_pretty(&clean).map_err(io::Error::other)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".ai-agents.tmp-")
+            .tempfile_in(dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     }
@@ -1749,6 +1761,7 @@ fn invoke_cli_once(
             Stdio::null()
         });
 
+    crate::cicd::configure_child_process_group(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         io::Error::other(format!(
             "无法启动「{}」（{resolved_prog}）· {e}",
@@ -1859,8 +1872,7 @@ fn invoke_cli_once(
             on_chunk(&chunk);
         }
         if cancel.is_some_and(gitspace_git::CancelToken::is_cancelled) {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::cicd::terminate_child_process_group(&mut child);
             // 取消时不阻塞等待可能仍持有继承管道的孙进程线程，避免永久挂起。
             drop(stdin_thread);
             drop(stdout_thread);
@@ -1871,8 +1883,7 @@ fn invoke_cli_once(
             break status;
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::cicd::terminate_child_process_group(&mut child);
             drop(stdin_thread);
             drop(stdout_thread);
             drop(stderr_thread);
@@ -2087,19 +2098,26 @@ fn invoke_http_api(
     if is_anthropic {
         cmd.args(["-H", "anthropic-version: 2023-06-01"]);
     }
-    if !key.trim().is_empty() {
+    let trimmed_key = key.trim();
+    if !trimmed_key.is_empty() {
+        if trimmed_key.contains(['\r', '\n', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "API 密钥包含非法换行或空字符，已拒绝构造 HTTP 请求头",
+            ));
+        }
         let mut tmp = tempfile::Builder::new()
             .prefix("gitspace-hdr-")
             .tempfile()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
         }
         if is_anthropic && agent.api_key_env.trim() != "ANTHROPIC_AUTH_TOKEN" {
-            writeln!(tmp, "x-api-key: {}", key.trim())?;
+            writeln!(tmp, "x-api-key: {trimmed_key}")?;
         } else {
-            writeln!(tmp, "Authorization: Bearer {}", key.trim())?;
+            writeln!(tmp, "Authorization: Bearer {trimmed_key}")?;
         }
         tmp.flush()?;
         let (file, path) = tmp.keep().map_err(|e| e.error)?;
@@ -2588,5 +2606,27 @@ diff --git a/src/main.rs b/src/main.rs
         let (out4, count4) = redact_and_prioritize_diff(quoted_bin, 4096);
         assert_eq!(count4, 1);
         assert!(out4.contains("敏感文件 my dir/.env"));
+    }
+
+    #[test]
+    fn invoke_http_api_rejects_newline_in_api_key() {
+        let agent = AiAgentProfile {
+            id: "test-http".into(),
+            name: "TestHTTP".into(),
+            kind: AiAgentKind::OpenAiCompat,
+            command: String::new(),
+            args: Vec::new(),
+            pass_via_stdin: true,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "test".into(),
+            api_key_env: String::new(),
+            api_key: "sk-good\r\nX-Injected: evil".into(),
+            extra_env: BTreeMap::new(),
+            timeout_secs: 5,
+            custom: true,
+        };
+        let err = invoke_http_api(&agent, "hello", Duration::from_secs(5), None)
+            .expect_err("must reject CR/LF in API key");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

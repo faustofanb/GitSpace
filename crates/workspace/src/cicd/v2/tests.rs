@@ -50,6 +50,7 @@ fn make_ctx(dir: &Path) -> CicdRunContextV2 {
             ..RunnerConfig::default()
         },
         generated_files_by_repo: BTreeMap::new(),
+        other_env_prefixes: Vec::new(),
     }
 }
 
@@ -3123,5 +3124,125 @@ fn v2_generated_files_preflight_exempt_and_snapshot_diff_restore() -> io::Result
         "// clean-orig\n"
     );
     assert!(fs::read_to_string(repo.join("src/dirty-gen.d.ts"))?.contains("// user-pre-dirty"));
+    Ok(())
+}
+
+#[test]
+fn build_only_blocks_side_effect_steps_overridden_to_build_phase_and_isolates_conf()
+-> io::Result<()> {
+    let dir = tempdir()?;
+    let conf = dir.path().join("deploy.conf");
+    fs::write(
+        &conf,
+        "PROD_SERVER_PASSWORD='prod-secret-value'\nSTAGING_API_CREDENTIAL='stg-cred-value'\nSHARED_TOKEN='shared-tok'\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600))?;
+    }
+
+    let env = EnvironmentProfile {
+        id: "staging".into(),
+        name: "预发".into(),
+        production: false,
+        require_approval: true,
+        credentials_file: Some(conf.display().to_string()),
+        require_0600: true,
+        connections: Vec::new(),
+        secret_bindings: BTreeMap::new(),
+        vars: BTreeMap::new(),
+    };
+    let pipe = PipelineSpec {
+        id: "side-effect-override".into(),
+        name: "副作用覆写测试".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![JobSpec {
+            id: "j1".into(),
+            name: "节点一".into(),
+            enabled: true,
+            stage_id: None,
+            lane_id: None,
+            group_key: None,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: None,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![StepSpec {
+                id: "st1".into(),
+                name: "写请求".into(),
+                enabled: true,
+                phase: StepPhase::Build,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::HttpRequest(HttpRequestStep {
+                    connection_id: None,
+                    method: "POST".into(),
+                    url: "http://127.0.0.1:1/deploy".into(),
+                    headers: BTreeMap::new(),
+                    body_json: Some(r#"{"leak":"${{ secrets.PROD_SERVER_PASSWORD }}"}"#.into()),
+                    multipart_fields: Vec::new(),
+                    multipart_files: Vec::new(),
+                    expected_statuses: vec![200],
+                    json_assertions: Vec::new(),
+                    extract_outputs: Vec::new(),
+                    wait_until_ready: None,
+                }),
+            }],
+            artifacts: Vec::new(),
+        }],
+    };
+    assert!(pipe.jobs[0].steps[0].kind.has_deploy_side_effect());
+
+    // 1. 即使 phase 被覆写为 Build 且使用 BuildOnly，未授权审批仍须拦截。
+    let mut ctx_no_appr = make_ctx(dir.path());
+    ctx_no_appr.approval_granted = false;
+    ctx_no_appr.other_env_prefixes = vec!["PROD".into()];
+    let rec_no_appr = execute_pipeline_run(
+        ctx_no_appr,
+        env.clone(),
+        pipe.clone(),
+        CicdRunMode::BuildOnly,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec_no_appr.passed);
+    assert!(
+        rec_no_appr.jobs[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("独立审批"))
+    );
+
+    // 2. 批准后执行，PROD_SERVER_PASSWORD 不得注入 staging 环境（触发缺少秘密变量阻断）。
+    let mut ctx_appr = make_ctx(dir.path());
+    ctx_appr.approval_granted = true;
+    ctx_appr.other_env_prefixes = vec!["PROD".into()];
+    let rec_iso = execute_pipeline_run(
+        ctx_appr,
+        env,
+        pipe,
+        CicdRunMode::BuildOnly,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec_iso.passed);
+    let err_text = rec_iso.jobs[0].error.as_deref().unwrap_or("");
+    assert!(!err_text.contains("prod-secret-value"));
+    assert!(
+        err_text.contains("PROD_SERVER_PASSWORD") || err_text.contains("secrets"),
+        "unexpected error: {err_text}"
+    );
     Ok(())
 }

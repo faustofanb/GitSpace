@@ -57,9 +57,9 @@ pub use pipeline::{
 };
 pub use process::format_bytes;
 pub(crate) use process::{
-    CombinedCancelGuard, DirLockGuard, PreparedTarget, TempWorktreeGuard, check_config_0600,
-    cleanup_prepared, configure_child_process_group, ensure_safe_reusable_dir, expand_deploy_args,
-    is_aborted, now_stamp, terminate_child_process_group,
+    CombinedCancelGuard, DirLockGuard, PreparedTarget, TempWorktreeGuard, cleanup_prepared,
+    configure_child_process_group, ensure_safe_reusable_dir, expand_deploy_args, is_aborted,
+    now_stamp, terminate_child_process_group,
 };
 pub use runner::{execute_cicd_run, execute_cicd_run_with_context};
 pub use toolchain::{

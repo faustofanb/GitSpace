@@ -269,7 +269,7 @@ impl WorkspaceMcpHandler<'_> {
     ) -> Result<Value, String> {
         use super::helpers::{opt_str, req_str};
         use crate::cicd::v2::settings;
-        use gitspace_domain::{cicd::*, discovery::Evidence, policy::Operation};
+        use gitspace_domain::{cicd::*, policy::Operation};
         let started = std::time::Instant::now();
         let (entry, _) = self.resolve_workspace(Some(req_str(args, "workspace")?))?;
         let key = entry.key;
@@ -323,10 +323,9 @@ impl WorkspaceMcpHandler<'_> {
                         }
                     }
                     for repo in affected {
-                        let (policy, _) = self.load_effective_policy(&entry, &repo)?;
-                        let effective = policy.resolve(
+                        let (_, effective) = self.resolve_effective_policy(
+                            &entry,
                             &repo,
-                            &Evidence::default(),
                             None,
                             &[Operation::McpEdit],
                         )?;
@@ -764,5 +763,90 @@ impl WorkspaceMcpHandler<'_> {
             "lines": lines,
             "line_count": lines.len(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+    use crate::{LocalRegistry, identity};
+    use gitspace_application::{Registration, Registry, WorkspaceRef};
+    use gitspace_domain::{CheckoutIdentity, RepoKey};
+    use std::{fs, process::Command};
+    use uuid::Uuid;
+
+    #[test]
+    fn resolve_effective_policy_respects_global_layer_denial() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("ws");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+        let st = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&ws_canon)
+            .output()?;
+        assert!(st.status.success());
+
+        let db = LocalRegistry::at(data_dir);
+        let key = WorkspaceKey::fresh();
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key,
+                common: identity(&ws_canon.join(".git"))?,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry.clone(),
+                repositories: vec![co],
+            }),
+        )?;
+
+        // 全局层禁用 `permissions` 中的 `mcp_edit` 与 `mount`（仅保留 `read`）。
+        fs::write(
+            db.global_policy_path(),
+            r#"{"schema_version":1,"layer":{"permissions":{"set":["read"]}}}"#,
+        )?;
+        let handler = WorkspaceMcpHandler { db: &db };
+        let (_, eff) = handler
+            .resolve_effective_policy(
+                &entry,
+                ".",
+                None,
+                &[gitspace_domain::policy::Operation::McpEdit],
+            )
+            .map_err(std::io::Error::other)?;
+        assert!(
+            !eff.allowed
+                .contains(&gitspace_domain::policy::Operation::McpEdit)
+        );
+        let (_, mount_eff) = handler
+            .resolve_effective_policy(
+                &entry,
+                ".",
+                None,
+                &[gitspace_domain::policy::Operation::Mount],
+            )
+            .map_err(std::io::Error::other)?;
+        assert!(
+            !mount_eff
+                .allowed
+                .contains(&gitspace_domain::policy::Operation::Mount)
+        );
+        Ok(())
     }
 }

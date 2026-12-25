@@ -136,17 +136,38 @@ impl WorkspaceMcpHandler<'_> {
         entry: &WorkspaceRef,
         repo_rel: &str,
     ) -> Result<(Policy, Effective), String> {
+        self.resolve_effective_policy(entry, repo_rel, None, &[])
+    }
+
+    /// 统一按含全局默认层的四级策略求值（Fail-Closed：策略指针/草稿/全局层损坏一律阻断）。
+    pub(super) fn resolve_effective_policy(
+        &self,
+        entry: &WorkspaceRef,
+        repo_rel: &str,
+        req_overrides: Option<&BTreeMap<String, gitspace_domain::discovery::Override>>,
+        ceiling: &[gitspace_domain::policy::Operation],
+    ) -> Result<(Policy, Effective), String> {
         let policy = match PolicyStore::inputs(self.db, entry.key, Source::Active) {
             Ok(inputs) if inputs.version.is_some() => inputs.active,
-            _ => match self.db.read_policy_draft_text(entry.key) {
+            Ok(_) => match self.db.read_policy_draft_text(entry.key) {
                 Ok(raw) => LocalRegistry::parse_policy(&raw)
                     .map_err(|e| format!("解析策略草稿失败 · {e}"))?,
-                Err(_) => Policy::default(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::default(),
+                Err(e) => return Err(format!("读取策略草稿失败 · {e}")),
             },
+            Err(e) => return Err(format!("读取生效策略失败 · {e}")),
         };
-        let global = self.db.load_global_policy_layer().ok();
-        let effective =
-            policy.resolve_with_global(global.as_ref(), repo_rel, None, &Evidence::default(), &[])?;
+        let global = self
+            .db
+            .load_global_policy_layer()
+            .map_err(|e| format!("读取全局策略层失败 · {e}"))?;
+        let effective = policy.resolve_with_global(
+            Some(&global),
+            repo_rel,
+            req_overrides,
+            &Evidence::default(),
+            ceiling,
+        )?;
         Ok((policy, effective))
     }
 
@@ -253,7 +274,11 @@ impl WorkspaceMcpHandler<'_> {
         let (require_manual_project_approval, approval_policy_source, approval_policy_error) =
             match self.db.effective_manual_project_approval(entry.key) {
                 Ok((flag, src)) => (flag, src, None),
-                Err(e) => (true, format!("策略异常（已保护）：{e}"), Some(e.to_string())),
+                Err(e) => (
+                    true,
+                    format!("策略异常（已保护）：{e}"),
+                    Some(e.to_string()),
+                ),
             };
         let (vault_ready, vault_root, req_counts, unified_counts, doc_counts) =
             match self.db.scoped(entry.clone()).inspect_vault(&entry) {
@@ -279,11 +304,11 @@ impl WorkspaceMcpHandler<'_> {
                                         .iter()
                                         .filter(|wt| {
                                             wt.owner_req_id.as_deref() == Some(id.as_str())
-                                                || gitspace_domain::documents::matches_requirement_id(
-                                                    id,
-                                                    &wt.branch,
-                                                    Path::new(&wt.path),
-                                                )
+                                            || gitspace_domain::documents::matches_requirement_id(
+                                                id,
+                                                &wt.branch,
+                                                Path::new(&wt.path),
+                                            )
                                         })
                                         .count();
                                     if cnt > 0 {
@@ -439,7 +464,9 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 {
                     map.insert(
                         "refresh_warning".into(),
-                        json!(format!("刷新信号写入失败，桌面端将在后续扫描时补偿 · {err}")),
+                        json!(format!(
+                            "刷新信号写入失败，桌面端将在后续扫描时补偿 · {err}"
+                        )),
                     );
                 }
             }

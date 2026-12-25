@@ -462,10 +462,7 @@ impl WorkspaceWatchState {
 
     /// 仅推进至本次读取启动时实际覆盖的序号，避免在途期间新到的 `N+1` 被吞掉。
     fn mark_applied_up_to(&mut self, scope: &str, target_seq: u64) {
-        let entry = self
-            .applied_scope_seqs
-            .entry(scope.to_owned())
-            .or_insert(0);
+        let entry = self.applied_scope_seqs.entry(scope.to_owned()).or_insert(0);
         if target_seq > *entry {
             *entry = target_seq;
         }
@@ -962,7 +959,11 @@ impl WorkspacePreview {
         self.desk
             .as_ref()
             .map(documents::Desk::vault_root)
-            .or_else(|| self.board.as_ref().map(|b| b.vault_root_path().to_path_buf()))
+            .or_else(|| {
+                self.board
+                    .as_ref()
+                    .map(|b| b.vault_root_path().to_path_buf())
+            })
             .or_else(|| {
                 let k = ws_root.join("knowledge");
                 k.is_dir().then_some(k)
@@ -1181,11 +1182,7 @@ impl WorkspacePreview {
 
     /// 补偿调度尚未应用的刷新范围；繁忙、弹窗或处于对应编辑态时保留待处理状态，失败按退避节奏重试。
     pub(super) fn flush_pending_refreshes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tab_active
-            || self.onboarding
-            || self.busy()
-            || window.has_active_dialog(cx)
-        {
+        if !self.tab_active || self.onboarding || self.busy() || window.has_active_dialog(cx) {
             return;
         }
         let doc_watch = self.watch.pending_doc_watch;

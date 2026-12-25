@@ -80,29 +80,6 @@ pub(crate) fn now_stamp() -> (String, String) {
     (run_id, label)
 }
 
-/// 校验外部配置文件 Unix 权限为 `0600`。
-pub(crate) fn check_config_0600(path: &str) -> io::Result<()> {
-    let p = Path::new(path);
-    if !p.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("外部配置文件不存在 · {path}"),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(p)?.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            return Err(io::Error::other(format!(
-                "外部配置文件权限须为 0600（当前 {:o}）· {path}",
-                mode
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// 替换结构化参数模板占位符（跳过因 `dry_run_flag` 为空产生的空项）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_deploy_args(

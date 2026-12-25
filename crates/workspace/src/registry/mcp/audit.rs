@@ -168,7 +168,7 @@ pub(super) fn record_workspace_event(
     };
     events.retain(Event::retain);
     let days = db
-        .load_effective_policy(key)
+        .load_effective_policy_checked(key)?
         .workspace
         .get("mcp.audit_days")
         .and_then(|ov| match ov {

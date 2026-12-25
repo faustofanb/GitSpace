@@ -1285,8 +1285,13 @@ impl WorkspacePreview {
                 .as_ref()
                 .map(|s| normalize_conf_prefix(&s.conf_prefix, &env.id))
                 .unwrap_or_else(|| normalize_conf_prefix("", &env.id));
-            if let Ok((_, loaded)) = load_env_from_conf(Path::new(cfg_path), &prefix, false) {
-                creds = loaded;
+            match load_env_from_conf(Path::new(cfg_path), &prefix, env.require_0600) {
+                Ok((_, loaded)) => creds = loaded,
+                Err(e) => {
+                    self.error = Some(format!("读取外部凭据配置失败，已阻止启动脚本 · {e}"));
+                    cx.notify();
+                    return;
+                }
             }
         }
         let scrubber = SecretScrubber::from_credentials(&creds);
@@ -1710,8 +1715,13 @@ impl WorkspacePreview {
                 .as_ref()
                 .map(|s| normalize_conf_prefix(&s.conf_prefix, &env.id))
                 .unwrap_or_else(|| normalize_conf_prefix("", &env.id));
-            if let Ok((_, loaded)) = load_env_from_conf(Path::new(cfg_path), &prefix, false) {
-                creds = loaded;
+            match load_env_from_conf(Path::new(cfg_path), &prefix, env.require_0600) {
+                Ok((_, loaded)) => creds = loaded,
+                Err(e) => {
+                    self.error = Some(format!("读取外部凭据配置失败，已阻止启动 mise 任务 · {e}"));
+                    cx.notify();
+                    return;
+                }
             }
         }
         let scrubber = SecretScrubber::from_credentials(&creds);

@@ -92,7 +92,10 @@ impl WorkspaceMcpHandler<'_> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let profile = self.read_profile(&entry)?;
         let policy = self.load_ops_policy(&entry)?;
-        let manual_protected = self.db.manual(entry.key).unwrap_or(false);
+        let manual_protected = self
+            .db
+            .manual(entry.key)
+            .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?;
         let scoped = self.db.scoped(entry.clone());
         let catalog = scoped
             .load()
@@ -438,7 +441,10 @@ impl WorkspaceMcpHandler<'_> {
                     cmd.key, cmd.kind_key
                 ));
             }
-            let manual_protected = self.db.manual(entry.key).unwrap_or(false);
+            let manual_protected = self
+                .db
+                .manual(entry.key)
+                .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?;
             if manual_protected && !cmd.allowed_under_manual() {
                 return Err(format!(
                     "当前工作区处于人工验收保护期，仅允许执行 compile 类命令，已拦截 {}（类别：{}）",
@@ -505,5 +511,64 @@ impl WorkspaceMcpHandler<'_> {
             started.elapsed().as_millis(),
         );
         res
+    }
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+    use crate::{LocalRegistry, identity};
+    use gitspace_application::Registration;
+    use gitspace_domain::{CheckoutIdentity, RepoKey, WorkspaceKey};
+    use std::{fs, path::PathBuf, process::Command};
+
+    #[test]
+    fn ops_command_list_fails_closed_when_manual_file_corrupted() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("ws");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+        let st = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&ws_canon)
+            .output()?;
+        assert!(st.status.success());
+
+        let db = LocalRegistry::at(data_dir);
+        let key = WorkspaceKey::fresh();
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key,
+                common: identity(&ws_canon.join(".git"))?,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry.clone(),
+                repositories: vec![co],
+            }),
+        )?;
+
+        fs::write(db.folder(key).join("manual.json"), "{broken json")?;
+        let handler = WorkspaceMcpHandler { db: &db };
+        let err = handler
+            .tool_ops_command_list(&json!({"workspace": key.0.to_string()}))
+            .expect_err("corrupted manual.json must fail closed");
+        assert!(err.contains("人工验收保护"), "unexpected err: {err}");
+        Ok(())
     }
 }

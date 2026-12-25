@@ -365,7 +365,10 @@ impl DeliveryPort for LocalWorkspace {
 
 impl LocalWorkspace {
     /// 只读预览受管研发需求是否满足进入实施中（`Event::Start`: `new → active`）条件。
-    pub fn preview_managed_start(&self, page: &Arc<Page>) -> io::Result<StartImplementationPreview> {
+    pub fn preview_managed_start(
+        &self,
+        page: &Arc<Page>,
+    ) -> io::Result<StartImplementationPreview> {
         let vault = self.review_vault(page)?;
         self.preview_managed_start_with_vault(&vault, page)
     }

@@ -1723,7 +1723,8 @@ impl WorkspacePreview {
         }
         let next_bg = next.clone();
         let task = cx.background_spawn(async move {
-            let new_fp = global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
+            let new_fp =
+                global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
             let eff = match global_db.effective_manual_project_approval(key) {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
