@@ -76,6 +76,22 @@ pub(super) fn settings(common: &Path, hooks: &[PathBuf; 2]) -> io::Result<Finger
     Fingerprint::of(&inputs)
 }
 
+/// 区分交付失败发生在 Git 写入之前/期间，还是 Git 写入成功之后的后检阶段。
+enum DeliveryErr {
+    BeforeOrGitFailed(io::Error),
+    AfterGitMutated(io::Error),
+}
+
+impl DeliveryErr {
+    fn before(e: io::Error) -> Self {
+        Self::BeforeOrGitFailed(e)
+    }
+
+    fn after(e: io::Error) -> Self {
+        Self::AfterGitMutated(e)
+    }
+}
+
 impl LocalWorkspace {
     /// 待补写收据独立于 SQLite，按工作区、需求、立项操作和轮次隔离。
     fn delivery_file(&self, page: &Page) -> io::Result<PathBuf> {
@@ -140,45 +156,57 @@ impl LocalWorkspace {
     }
 
     /// 实际操作前核对相对路径和原始检出。只有已归属的冲突文件可以选边。
-    fn perform_delivery(&self, p: &Plan) -> io::Result<Update> {
+    fn perform_delivery(&self, p: &Plan) -> Result<Update, DeliveryErr> {
         let Some(command) = p.command() else {
-            return p.completed(None);
+            return p.completed(None).map_err(DeliveryErr::before);
         };
         let row = p.row();
         let task = &row.task;
         let tree = &row.tree;
-        let root = self.checkout_root(&task.primary)?;
-        let work = self.bound_root(&task.primary, &tree.checkout)?;
+        let root = self
+            .checkout_root(&task.primary)
+            .map_err(DeliveryErr::before)?;
+        let work = self
+            .bound_root(&task.primary, &tree.checkout)
+            .map_err(DeliveryErr::before)?;
         let mut targets = row.ledger.targets.keys().cloned().collect::<BTreeSet<_>>();
         match command {
             Command::Commit(..) | Command::Undo(..) => {
-                git::on_task(&work, &tree.branch, &row.actual.head, command)?
+                git::on_task(&work, &tree.branch, &row.actual.head, command)
+                    .map_err(DeliveryErr::before)?
             }
             Command::Create(name, base) => {
-                git::create(&root, name, base)?;
+                git::create(&root, name, base).map_err(DeliveryErr::before)?;
                 targets.insert(name.clone());
             }
             Command::Remove => {
-                self.registry.idle(tree)?;
-                git::remove(&root, &work, &tree.branch, &row.actual.head)?;
-                return p.completed(None);
+                self.registry.idle(tree).map_err(DeliveryErr::before)?;
+                git::remove(&root, &work, &tree.branch, &row.actual.head)
+                    .map_err(DeliveryErr::before)?;
+                return p.completed(None).map_err(DeliveryErr::after);
             }
             Command::Pick(name, _)
             | Command::Resolve(name, ..)
             | Command::Abort(name, _)
             | Command::Continue(name, _) => {
                 if let Command::Resolve(_, _, path, choice) = command {
-                    let (bytes, file) = working(&root, path)?;
-                    if *choice == Choice::Edited
-                        && (!file
-                            || bytes.contains(&0)
-                            || bytes.split(|b| *b == b'\n').any(|s| {
-                                s.starts_with(b"<<<<<<<")
-                                    || s.starts_with(b">>>>>>>")
-                                    || s.starts_with(b"=======")
-                            }))
-                    {
-                        return Err(io::Error::other("编辑结果缺失、为二进制或仍有冲突标记"));
+                    let (bytes, file) = working(&root, path).map_err(DeliveryErr::before)?;
+                    let has_conflict = if *choice == Choice::Edited {
+                        if !file || bytes.contains(&0) {
+                            true
+                        } else {
+                            match std::str::from_utf8(&bytes) {
+                                Ok(text) => gitspace_domain::review::has_any_conflict_marker(text),
+                                Err(_) => true,
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if has_conflict {
+                        return Err(DeliveryErr::before(io::Error::other(
+                            "编辑结果缺失、为二进制、非 UTF-8 或仍有冲突标记",
+                        )));
                     }
                 }
                 let before = row
@@ -186,14 +214,17 @@ impl LocalWorkspace {
                     .destinations
                     .get(name)
                     .and_then(|d| d.tip.as_ref())
-                    .ok_or_else(|| io::Error::other("缺少原目标"))?;
-                let result = git::on_target(&root, command, before)?;
+                    .ok_or_else(|| DeliveryErr::before(io::Error::other("缺少原目标")))?;
+                let result = git::on_target(&root, command, before).map_err(DeliveryErr::before)?;
                 if let Some(tip) = &result.tip
                     && tip != before
                 {
-                    let candidates = git::candidates(&root, before, tip)?;
+                    let candidates =
+                        git::candidates(&root, before, tip).map_err(DeliveryErr::after)?;
                     if candidates.len() != 1 || candidates[0].parent.as_ref() != Some(before) {
-                        return Err(io::Error::other("目标没有形成唯一直接后继，须重新对账"));
+                        return Err(DeliveryErr::after(io::Error::other(
+                            "目标没有形成唯一直接后继，须重新对账",
+                        )));
                     }
                     let paths = &candidates[0].paths;
                     if let Command::Pick(_, id) | Command::Continue(_, id) = command
@@ -203,21 +234,27 @@ impl LocalWorkspace {
                             .iter()
                             .any(|s| s.oid == *id && !paths.is_empty() && paths.is_subset(&s.paths))
                     {
-                        return Err(io::Error::other("实际目标变更范围超出批准，请人工复核"));
+                        return Err(DeliveryErr::after(io::Error::other(
+                            "实际目标变更范围超出批准，请人工复核",
+                        )));
                     }
                 }
             }
         }
-        let now = self.observe(tree, &targets, false)?;
-        let update = p.completed(Some(&now))?;
+        let now = self
+            .observe(tree, &targets, false)
+            .map_err(DeliveryErr::after)?;
+        let update = p.completed(Some(&now)).map_err(DeliveryErr::after)?;
         if let Command::Commit(_, _, paths) = command {
-            let facts = self.facts(
-                tree,
-                &row.review
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("缺少原审阅"))?
-                    .policy,
-            )?;
+            let policy = &row
+                .review
+                .as_ref()
+                .ok_or_else(|| DeliveryErr::after(io::Error::other("缺少原审阅")))?
+                .policy;
+            let facts = self.facts(tree, policy).map_err(DeliveryErr::after)?;
+            let idx_fp = review::entries(&work, None)
+                .map(|v| Fingerprint::bytes(&v))
+                .map_err(DeliveryErr::after)?;
             if facts.stamp.head != now.head
                 || now.settings != row.actual.settings
                 || facts.changes.iter().any(|c| {
@@ -230,18 +267,23 @@ impl LocalWorkspace {
                     .changes
                     .iter()
                     .any(|c| matches!(c.side, Side::Working | Side::Conflict | Side::New))
-                || review::entries(&work, None).map(|v| Fingerprint::bytes(&v))? != row.actual.index
+                || idx_fp != row.actual.index
             {
-                return Err(io::Error::other(
+                return Err(DeliveryErr::after(io::Error::other(
                     "提交后文件或索引有额外变化，请复审并核对实际提交",
-                ));
+                )));
             }
             // 仅经确认的分轨提交、准确的父节点与完全相同的语义索引允许沿用批准。
-            let mut book = self.book(task)?;
+            let mut book = self.book(task).map_err(DeliveryErr::after)?;
             book.bind(&facts.stamp, &facts.changes);
             book.accepted = facts.changes;
             book.revision = Some(p.operation());
-            write_json(&self.review_path(task)?, &book, true)?;
+            write_json(
+                &self.review_path(task).map_err(DeliveryErr::after)?,
+                &book,
+                true,
+            )
+            .map_err(DeliveryErr::after)?;
         }
         Ok(update)
     }
@@ -351,11 +393,16 @@ impl DeliveryPort for LocalWorkspace {
         }
         let update = match self.perform_delivery(p) {
             Ok(result) => result,
-            Err(e) => {
+            Err(DeliveryErr::BeforeOrGitFailed(e)) => {
                 if p.command().is_some() {
                     write_json(&file, &Receipt::Failed(p.operation()), true)?;
                 }
                 return Err(e);
+            }
+            Err(DeliveryErr::AfterGitMutated(e)) => {
+                return Err(io::Error::other(format!(
+                    "Git 写入已执行但后检失败，已保留进行中收据禁止自动重放：{e}"
+                )));
             }
         };
         write_json(&file, &Receipt::Landed(Box::new(update.clone())), true)?;
@@ -365,7 +412,10 @@ impl DeliveryPort for LocalWorkspace {
 
 impl LocalWorkspace {
     /// 只读预览受管研发需求是否满足进入实施中（`Event::Start`: `new → active`）条件。
-    pub fn preview_managed_start(&self, page: &Arc<Page>) -> io::Result<StartImplementationPreview> {
+    pub fn preview_managed_start(
+        &self,
+        page: &Arc<Page>,
+    ) -> io::Result<StartImplementationPreview> {
         let vault = self.review_vault(page)?;
         self.preview_managed_start_with_vault(&vault, page)
     }

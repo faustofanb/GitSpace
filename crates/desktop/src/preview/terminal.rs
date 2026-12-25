@@ -29,8 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 终端回滚缓冲行数。
-const SCROLLBACK_LINES: usize = 10_000;
+/// 终端回滚缓冲行数（适配 16 GB 本机多会话内存预算）。
+const SCROLLBACK_LINES: usize = 2_000;
 /// 默认初始终端行数。
 const DEFAULT_ROWS: u16 = 24;
 /// 默认初始终端列数。
@@ -410,6 +410,29 @@ fn build_pty_command(
     (cmd, display)
 }
 
+/// 终端异步启动配置：工具链与生成文件基线快照均在后台线程准备，避免阻塞 UI 线程。
+pub(super) struct TerminalSpawnConfig {
+    /// 目标工作目录。
+    pub(super) cwd: PathBuf,
+    /// 可选命令参数；`None` 时启动交互式用户 Shell。
+    pub(super) argv: Option<Vec<String>>,
+    /// 工作区工具链配置来源（在后台线程读取 `cicd-config`）。
+    pub(super) toolchain_source: Option<(
+        gitspace_workspace::LocalRegistry,
+        gitspace_domain::WorkspaceKey,
+    )>,
+    /// 非 Shell 命令的构建生成文件基线采集参数（在子进程启动前于后台线程执行）。
+    pub(super) gen_files_spec: Option<TerminalGenFilesSpec>,
+}
+
+/// 构建生成文件基线采集规格。
+pub(super) type TerminalGenFilesSpec = (
+    gitspace_workspace::LocalRegistry,
+    gitspace_domain::WorkspaceKey,
+    String,
+    Arc<Mutex<Option<(PathBuf, Vec<String>, BTreeSet<String>)>>>,
+);
+
 /// 单次 PTY 终端会话实体：持有 `alacritty_terminal::Term`、PTY 句柄、IME 状态与选区。
 pub(super) struct TerminalView {
     focus_handle: FocusHandle,
@@ -417,8 +440,9 @@ pub(super) struct TerminalView {
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
-    child_pid: Option<u32>,
-    pgid: Option<i32>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    pgid: Arc<Mutex<Option<i32>>>,
+    desired_size: Arc<Mutex<PtySize>>,
     rev: Arc<AtomicU64>,
     last_seen_rev: u64,
     running: Arc<AtomicBool>,
@@ -439,12 +463,14 @@ pub(super) struct TerminalView {
 
 impl TerminalView {
     /// 启动新的 PTY 终端会话。`argv == None` 时启动交互式用户 Shell；`Some(args)` 时直接执行目标命令。
-    pub(super) fn spawn(
-        cwd: PathBuf,
-        argv: Option<Vec<String>>,
-        toolchain: CicdToolchainConfig,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// 所有工具链读取、生成文件基线采集与 PTY 子进程拉起均在后台线程异步完成。
+    pub(super) fn spawn(config: TerminalSpawnConfig, cx: &mut Context<Self>) -> Self {
+        let TerminalSpawnConfig {
+            cwd,
+            argv,
+            toolchain_source,
+            gen_files_spec,
+        } = config;
         let focus_handle = cx.focus_handle();
         let rev = Arc::new(AtomicU64::new(1));
         let running = Arc::new(AtomicBool::new(true));
@@ -457,6 +483,14 @@ impl TerminalView {
         let master_arc: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> = Arc::new(Mutex::new(None));
         let killer_arc: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>> =
             Arc::new(Mutex::new(None));
+        let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let pgid: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+        let desired_size = Arc::new(Mutex::new(PtySize {
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        }));
         let started = Instant::now();
 
         let term_cfg = TermConfig {
@@ -474,147 +508,236 @@ impl TerminalView {
         };
         let term = Arc::new(Mutex::new(Term::new(term_cfg, &dims, proxy)));
 
-        let mut child_pid = None;
-        let mut pgid = None;
+        {
+            let cwd_bg = cwd.clone();
+            let term_bg = Arc::clone(&term);
+            let writer_bg = Arc::clone(&writer);
+            let master_bg = Arc::clone(&master_arc);
+            let killer_bg = Arc::clone(&killer_arc);
+            let pid_bg = Arc::clone(&child_pid);
+            let pgid_bg = Arc::clone(&pgid);
+            let size_bg = Arc::clone(&desired_size);
+            let rev_bg = Arc::clone(&rev);
+            let running_bg = Arc::clone(&running);
+            let exit_bg = Arc::clone(&exit_code);
+            let elapsed_bg = Arc::clone(&ended_elapsed_ms);
+            let cancelled_bg = Arc::clone(&cancelled);
+            let error_bg = Arc::clone(&error);
+            std::thread::spawn(move || {
+                let fail_with = |msg_prefix: &str, err_text: String| {
+                    running_bg.store(false, Ordering::Release);
+                    let full = format!("{msg_prefix} · {err_text}");
+                    if let Ok(mut g) = error_bg.lock() {
+                        *g = Some(full.clone());
+                    }
+                    if let Ok(mut g) = exit_bg.lock() {
+                        *g = Some(-1);
+                    }
+                    if let Ok(mut g) = elapsed_bg.lock() {
+                        *g = Some(started.elapsed().as_millis() as u64);
+                    }
+                    if let Ok(mut t) = term_bg.lock() {
+                        let mut parser: Processor = Processor::new();
+                        parser.advance(&mut *t, format!("{full}\r\n").as_bytes());
+                    }
+                    rev_bg.fetch_add(1, Ordering::Relaxed);
+                };
 
-        let pty_system = native_pty_system();
-        let open_res = pty_system.openpty(PtySize {
-            rows: DEFAULT_ROWS,
-            cols: DEFAULT_COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
-        match open_res {
-            Ok(pair) => {
-                let (cmd, _display) = build_pty_command(&cwd, argv.as_deref(), &toolchain);
-                match pair.slave.spawn_command(cmd) {
-                    Ok(mut child) => {
-                        child_pid = child.process_id();
-                        #[cfg(unix)]
-                        {
-                            pgid = pair.master.process_group_leader();
+                if cancelled_bg.load(Ordering::Acquire) {
+                    running_bg.store(false, Ordering::Release);
+                    rev_bg.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                let toolchain = toolchain_source
+                    .and_then(|(db, key)| db.load_cicd_config(key).ok())
+                    .map(|c| c.toolchain)
+                    .unwrap_or_default();
+
+                if let Some((db, key, rel, gen_slot)) = gen_files_spec {
+                    let patterns = db
+                        .load_effective_policy_checked(key)
+                        .map(|policy| {
+                            gitspace_domain::policy::resolved_generated_files(&policy, &rel)
+                        })
+                        .unwrap_or_default();
+                    if !patterns.is_empty() {
+                        let pre_dirty = gitspace_workspace::cicd::snapshot_dirty_generated_paths(
+                            &cwd_bg, &patterns,
+                        );
+                        if let Ok(mut g) = gen_slot.lock() {
+                            *g = Some((cwd_bg.clone(), patterns, pre_dirty));
                         }
-                        if let Ok(mut k) = killer_arc.lock() {
-                            *k = Some(child.clone_killer());
+                    }
+                }
+
+                if cancelled_bg.load(Ordering::Acquire) {
+                    running_bg.store(false, Ordering::Release);
+                    rev_bg.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                let (cmd, _display) = build_pty_command(&cwd_bg, argv.as_deref(), &toolchain);
+                let initial_size = size_bg.lock().ok().map(|g| *g).unwrap_or(PtySize {
+                    rows: DEFAULT_ROWS,
+                    cols: DEFAULT_COLS,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+
+                let pty_system = native_pty_system();
+                match pty_system.openpty(initial_size) {
+                    Ok(pair) => {
+                        if cancelled_bg.load(Ordering::Acquire) {
+                            running_bg.store(false, Ordering::Release);
+                            rev_bg.fetch_add(1, Ordering::Relaxed);
+                            return;
                         }
-                        match pair.master.take_writer() {
-                            Ok(w) => {
-                                if let Ok(mut g) = writer.lock() {
-                                    *g = Some(w);
+                        match pair.slave.spawn_command(cmd) {
+                            Ok(mut child) => {
+                                let pid_val = child.process_id();
+                                #[cfg(unix)]
+                                let pgid_val = pair.master.process_group_leader();
+                                #[cfg(not(unix))]
+                                let pgid_val: Option<i32> = None;
+
+                                if let Ok(mut g) = pid_bg.lock() {
+                                    *g = pid_val;
                                 }
-                            }
-                            Err(e) => {
-                                if let Ok(mut g) = error.lock() {
-                                    *g = Some(format!("打开终端写入端失败 · {e}"));
+                                if let Ok(mut g) = pgid_bg.lock() {
+                                    *g = pgid_val;
                                 }
-                            }
-                        }
-                        match pair.master.try_clone_reader() {
-                            Ok(mut reader) => {
-                                let term_r = Arc::clone(&term);
-                                let rev_r = Arc::clone(&rev);
-                                std::thread::spawn(move || {
-                                    let mut parser: Processor = Processor::new();
-                                    let mut buf = [0u8; 8192];
-                                    loop {
-                                        match reader.read(&mut buf) {
-                                            Ok(0) => break,
-                                            Ok(n) => {
-                                                if let Ok(mut t) = term_r.lock() {
-                                                    parser.advance(&mut *t, &buf[..n]);
-                                                }
-                                                rev_r.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            Err(e)
-                                                if e.kind() == std::io::ErrorKind::Interrupted =>
-                                            {
-                                                continue;
-                                            }
-                                            Err(_) => break,
+                                if let Ok(mut k) = killer_bg.lock() {
+                                    *k = Some(child.clone_killer());
+                                }
+                                if cancelled_bg.load(Ordering::Acquire) {
+                                    terminate_pty_tree(
+                                        pid_val,
+                                        pgid_val,
+                                        Arc::clone(&writer_bg),
+                                        Arc::clone(&killer_bg),
+                                    );
+                                    running_bg.store(false, Ordering::Release);
+                                    rev_bg.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                                match pair.master.take_writer() {
+                                    Ok(w) => {
+                                        if let Ok(mut g) = writer_bg.lock() {
+                                            *g = Some(w);
                                         }
                                     }
-                                    rev_r.fetch_add(1, Ordering::Relaxed);
+                                    Err(e) => {
+                                        if let Ok(mut g) = error_bg.lock() {
+                                            *g = Some(format!("打开终端写入端失败 · {e}"));
+                                        }
+                                    }
+                                }
+                                match pair.master.try_clone_reader() {
+                                    Ok(mut reader) => {
+                                        let term_r = Arc::clone(&term_bg);
+                                        let rev_r = Arc::clone(&rev_bg);
+                                        std::thread::spawn(move || {
+                                            let mut parser: Processor = Processor::new();
+                                            let mut buf = [0u8; 8192];
+                                            loop {
+                                                match reader.read(&mut buf) {
+                                                    Ok(0) => break,
+                                                    Ok(n) => {
+                                                        if let Ok(mut t) = term_r.lock() {
+                                                            parser.advance(&mut *t, &buf[..n]);
+                                                        }
+                                                        rev_r.fetch_add(1, Ordering::Relaxed);
+                                                    }
+                                                    Err(e)
+                                                        if e.kind()
+                                                            == std::io::ErrorKind::Interrupted =>
+                                                    {
+                                                        continue;
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            rev_r.fetch_add(1, Ordering::Relaxed);
+                                        });
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut g) = error_bg.lock() {
+                                            *g = Some(format!("打开终端读取端失败 · {e}"));
+                                        }
+                                    }
+                                }
+                                if let Ok(latest) = size_bg.lock()
+                                    && (latest.rows != initial_size.rows
+                                        || latest.cols != initial_size.cols)
+                                {
+                                    let _ = pair.master.resize(*latest);
+                                }
+                                if let Ok(mut m) = master_bg.lock() {
+                                    *m = Some(pair.master);
+                                }
+                                let running_w = Arc::clone(&running_bg);
+                                let exit_w = Arc::clone(&exit_bg);
+                                let elapsed_w = Arc::clone(&elapsed_bg);
+                                let rev_w = Arc::clone(&rev_bg);
+                                std::thread::spawn(move || {
+                                    let status = child.wait();
+                                    let code = match status {
+                                        Ok(s) => i32::try_from(s.exit_code()).unwrap_or(-1),
+                                        Err(_) => -1,
+                                    };
+                                    if let Ok(mut g) = exit_w.lock() {
+                                        *g = Some(code);
+                                    }
+                                    if let Ok(mut g) = elapsed_w.lock() {
+                                        *g = Some(started.elapsed().as_millis() as u64);
+                                    }
+                                    running_w.store(false, Ordering::Release);
+                                    rev_w.fetch_add(1, Ordering::Relaxed);
                                 });
                             }
-                            Err(e) => {
-                                if let Ok(mut g) = error.lock() {
-                                    *g = Some(format!("打开终端读取端失败 · {e}"));
-                                }
-                            }
-                        }
-                        if let Ok(mut m) = master_arc.lock() {
-                            *m = Some(pair.master);
-                        }
-                        let running_w = Arc::clone(&running);
-                        let exit_w = Arc::clone(&exit_code);
-                        let elapsed_w = Arc::clone(&ended_elapsed_ms);
-                        let rev_w = Arc::clone(&rev);
-                        std::thread::spawn(move || {
-                            let status = child.wait();
-                            let code = match status {
-                                Ok(s) => i32::try_from(s.exit_code()).unwrap_or(-1),
-                                Err(_) => -1,
-                            };
-                            if let Ok(mut g) = exit_w.lock() {
-                                *g = Some(code);
-                            }
-                            if let Ok(mut g) = elapsed_w.lock() {
-                                *g = Some(started.elapsed().as_millis() as u64);
-                            }
-                            running_w.store(false, Ordering::Release);
-                            rev_w.fetch_add(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(e) => {
-                        running.store(false, Ordering::Release);
-                        let msg = format!("启动终端进程失败 · {e}\r\n");
-                        if let Ok(mut g) = error.lock() {
-                            *g = Some(format!("启动终端进程失败 · {e}"));
-                        }
-                        if let Ok(mut g) = exit_code.lock() {
-                            *g = Some(-1);
-                        }
-                        if let Ok(mut t) = term.lock() {
-                            let mut parser: Processor = Processor::new();
-                            parser.advance(&mut *t, msg.as_bytes());
+                            Err(e) => fail_with("启动终端进程失败", e.to_string()),
                         }
                     }
+                    Err(e) => fail_with("初始化伪终端失败", e.to_string()),
                 }
-            }
-            Err(e) => {
-                running.store(false, Ordering::Release);
-                let msg = format!("初始化伪终端失败 · {e}\r\n");
-                if let Ok(mut g) = error.lock() {
-                    *g = Some(format!("初始化伪终端失败 · {e}"));
-                }
-                if let Ok(mut g) = exit_code.lock() {
-                    *g = Some(-1);
-                }
-                if let Ok(mut t) = term.lock() {
-                    let mut parser: Processor = Processor::new();
-                    parser.advance(&mut *t, msg.as_bytes());
-                }
-            }
+            });
         }
 
-        // 33ms 轻量轮询：仅在 rev 或 running 状态变化时触发重绘，空闲零开销。
+        // 自适应空闲退避轮询：活跃输出保持 33ms 流畅响应，空闲 >1s 降为 120ms，>5s 降为 250ms。
         let poller = cx.spawn(async move |owner, cx| {
+            let mut idle_since: Option<Instant> = None;
+            let mut interval = Duration::from_millis(33);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-                let keep = owner.update(cx, |v, cx| {
+                cx.background_executor().timer(interval).await;
+                let state = owner.update(cx, |v, cx| {
                     let r = v.rev.load(Ordering::Relaxed);
                     let run = v.running.load(Ordering::Acquire);
-                    if r != v.last_seen_rev || run != v.last_seen_running {
+                    let changed = r != v.last_seen_rev || run != v.last_seen_running;
+                    if changed {
                         v.last_seen_rev = r;
                         v.last_seen_running = run;
                         cx.notify();
                     }
-                    run || r != v.last_seen_rev
+                    (changed, run || r != v.last_seen_rev)
                 });
-                if !matches!(keep, Ok(true)) {
-                    break;
+                match state {
+                    Ok((changed, true)) => {
+                        if changed {
+                            idle_since = None;
+                            interval = Duration::from_millis(33);
+                        } else {
+                            let elapsed = idle_since.get_or_insert_with(Instant::now).elapsed();
+                            interval = if elapsed < Duration::from_secs(1) {
+                                Duration::from_millis(33)
+                            } else if elapsed < Duration::from_secs(5) {
+                                Duration::from_millis(120)
+                            } else {
+                                Duration::from_millis(250)
+                            };
+                        }
+                    }
+                    _ => break,
                 }
             }
         });
@@ -627,6 +750,7 @@ impl TerminalView {
             killer: killer_arc,
             child_pid,
             pgid,
+            desired_size,
             rev,
             last_seen_rev: 0,
             running,
@@ -800,9 +924,11 @@ impl TerminalView {
             return;
         }
         self.cancelled.store(true, Ordering::Relaxed);
+        let pid_val = self.child_pid.lock().ok().and_then(|g| *g);
+        let pgid_val = self.pgid.lock().ok().and_then(|g| *g);
         terminate_pty_tree(
-            self.child_pid,
-            self.pgid,
+            pid_val,
+            pgid_val,
             Arc::clone(&self.writer),
             Arc::clone(&self.killer),
         );
@@ -831,15 +957,19 @@ impl TerminalView {
                     rows: usize::from(new_rows),
                 });
             }
+            let pty_size = PtySize {
+                rows: new_rows,
+                cols: new_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            if let Ok(mut ds) = self.desired_size.lock() {
+                *ds = pty_size;
+            }
             if let Ok(m_guard) = self.master.lock()
                 && let Some(m) = m_guard.as_ref()
             {
-                let _ = m.resize(PtySize {
-                    rows: new_rows,
-                    cols: new_cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+                let _ = m.resize(pty_size);
             }
         }
     }
@@ -998,9 +1128,11 @@ impl Drop for TerminalView {
     fn drop(&mut self) {
         if self.running.load(Ordering::Acquire) {
             self.cancelled.store(true, Ordering::Relaxed);
+            let pid_val = self.child_pid.lock().ok().and_then(|g| *g);
+            let pgid_val = self.pgid.lock().ok().and_then(|g| *g);
             terminate_pty_tree(
-                self.child_pid,
-                self.pgid,
+                pid_val,
+                pgid_val,
                 Arc::clone(&self.writer),
                 Arc::clone(&self.killer),
             );
@@ -1253,128 +1385,152 @@ impl Render for TerminalView {
                         // 终端背景底色
                         window.paint_quad(fill(bounds, palette.bg));
 
-                        let Ok(term) = term_arc.lock() else {
-                            return;
-                        };
-                        let content = term.renderable_content();
-                        let cols = term.columns();
-                        let rows = term.screen_lines();
-                        let display_offset = content.display_offset as i32;
-                        let history_size = term.grid().history_size();
-                        let selection = content.selection;
-                        let cursor = content.cursor;
-                        let colors = content.colors;
+                        let (
+                            rows,
+                            display_offset,
+                            display_offset_usize,
+                            history_size,
+                            cursor,
+                            row_texts,
+                            row_runs,
+                            bg_quads,
+                            sel_quads,
+                        ) = {
+                            let Ok(term) = term_arc.lock() else {
+                                return;
+                            };
+                            let content = term.renderable_content();
+                            let cols = term.columns();
+                            let rows = term.screen_lines();
+                            let display_offset_usize = content.display_offset;
+                            let display_offset = display_offset_usize as i32;
+                            let history_size = term.grid().history_size();
+                            let selection = content.selection;
+                            let cursor = content.cursor;
+                            let colors = content.colors;
 
-                        let mut row_texts = vec![String::with_capacity(cols); rows];
-                        let mut row_runs: Vec<Vec<TextRun>> = vec![Vec::new(); rows];
+                            let mut row_texts = vec![String::with_capacity(cols); rows];
+                            let mut row_runs: Vec<Vec<TextRun>> = vec![Vec::new(); rows];
 
-                        let mut bg_quads: Vec<(f32, f32, f32, Hsla)> = Vec::new();
-                        let mut sel_quads: Vec<(f32, f32, f32)> = Vec::new();
+                            let mut bg_quads: Vec<(f32, f32, f32, Hsla)> = Vec::new();
+                            let mut sel_quads: Vec<(f32, f32, f32)> = Vec::new();
 
-                        for indexed in content.display_iter {
-                            let r_i32 = indexed.point.line.0 + display_offset;
-                            if r_i32 < 0 || (r_i32 as usize) >= rows {
-                                continue;
-                            }
-                            let r = r_i32 as usize;
-                            let c = indexed.point.column.0;
-                            let cell = indexed.cell;
-                            let flags = cell.flags;
+                            for indexed in content.display_iter {
+                                let r_i32 = indexed.point.line.0 + display_offset;
+                                if r_i32 < 0 || (r_i32 as usize) >= rows {
+                                    continue;
+                                }
+                                let r = r_i32 as usize;
+                                let c = indexed.point.column.0;
+                                let cell = indexed.cell;
+                                let flags = cell.flags;
 
-                            if selection.is_some_and(|s| s.contains(indexed.point)) {
-                                let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
-                                    2.0
+                                if selection.is_some_and(|s| s.contains(indexed.point)) {
+                                    let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
+                                        2.0
+                                    } else {
+                                        1.0
+                                    };
+                                    sel_quads.push((
+                                        origin_x + c as f32 * cell_w,
+                                        origin_y + r as f32 * cell_h,
+                                        cell_w * w_mul,
+                                    ));
+                                }
+
+                                let is_bold = flags.contains(CellFlags::BOLD);
+                                let mut fg_col = palette.resolve(cell.fg, colors, is_bold);
+                                let mut bg_col = palette.resolve(cell.bg, colors, false);
+                                if flags.contains(CellFlags::INVERSE) {
+                                    std::mem::swap(&mut fg_col, &mut bg_col);
+                                }
+                                if flags.contains(CellFlags::DIM) {
+                                    fg_col = fg_col.opacity(palette.dim_factor);
+                                }
+
+                                let has_bg = bg_col != palette.bg;
+                                if has_bg {
+                                    let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
+                                        2.0
+                                    } else {
+                                        1.0
+                                    };
+                                    bg_quads.push((
+                                        origin_x + c as f32 * cell_w,
+                                        origin_y + r as f32 * cell_h,
+                                        cell_w * w_mul,
+                                        bg_col,
+                                    ));
+                                }
+
+                                if flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                                    continue;
+                                }
+
+                                let ch = if flags.contains(CellFlags::HIDDEN) {
+                                    ' '
                                 } else {
-                                    1.0
+                                    cell.c
                                 };
-                                sel_quads.push((
-                                    origin_x + c as f32 * cell_w,
-                                    origin_y + r as f32 * cell_h,
-                                    cell_w * w_mul,
-                                ));
-                            }
+                                let byte_len = ch.len_utf8();
+                                row_texts[r].push(ch);
 
-                            let is_bold = flags.contains(CellFlags::BOLD);
-                            let mut fg_col = palette.resolve(cell.fg, colors, is_bold);
-                            let mut bg_col = palette.resolve(cell.bg, colors, false);
-                            if flags.contains(CellFlags::INVERSE) {
-                                std::mem::swap(&mut fg_col, &mut bg_col);
-                            }
-                            if flags.contains(CellFlags::DIM) {
-                                fg_col = fg_col.opacity(palette.dim_factor);
-                            }
-
-                            let has_bg = bg_col != palette.bg;
-                            if has_bg {
-                                let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
-                                    2.0
+                                let style = if flags.contains(CellFlags::ITALIC) {
+                                    FontStyle::Italic
                                 } else {
-                                    1.0
+                                    FontStyle::Normal
                                 };
-                                bg_quads.push((
-                                    origin_x + c as f32 * cell_w,
-                                    origin_y + r as f32 * cell_h,
-                                    cell_w * w_mul,
-                                    bg_col,
-                                ));
-                            }
-
-                            if flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                                continue;
-                            }
-
-                            let ch = if flags.contains(CellFlags::HIDDEN) {
-                                ' '
-                            } else {
-                                cell.c
-                            };
-                            let byte_len = ch.len_utf8();
-                            row_texts[r].push(ch);
-
-                            let style = if flags.contains(CellFlags::ITALIC) {
-                                FontStyle::Italic
-                            } else {
-                                FontStyle::Normal
-                            };
-                            let weight = if is_bold {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            };
-                            let underline =
-                                flags
-                                    .contains(CellFlags::UNDERLINE)
-                                    .then_some(UnderlineStyle {
+                                let weight = if is_bold {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                };
+                                let underline = flags.contains(CellFlags::UNDERLINE).then_some(
+                                    UnderlineStyle {
                                         thickness: px(1.0),
                                         color: Some(fg_col),
                                         wavy: false,
-                                    });
-
-                            let runs = &mut row_runs[r];
-                            if let Some(last) = runs.last_mut()
-                                && last.color == fg_col
-                                && last.font.weight == weight
-                                && last.font.style == style
-                                && last.underline == underline
-                            {
-                                last.len += byte_len;
-                            } else {
-                                runs.push(TextRun {
-                                    len: byte_len,
-                                    font: Font {
-                                        family: font_family.clone(),
-                                        features: Default::default(),
-                                        fallbacks: None,
-                                        weight,
-                                        style,
                                     },
-                                    color: fg_col,
-                                    background_color: None,
-                                    underline,
-                                    strikethrough: None,
-                                });
+                                );
+
+                                let runs = &mut row_runs[r];
+                                if let Some(last) = runs.last_mut()
+                                    && last.color == fg_col
+                                    && last.font.weight == weight
+                                    && last.font.style == style
+                                    && last.underline == underline
+                                {
+                                    last.len += byte_len;
+                                } else {
+                                    runs.push(TextRun {
+                                        len: byte_len,
+                                        font: Font {
+                                            family: font_family.clone(),
+                                            features: Default::default(),
+                                            fallbacks: None,
+                                            weight,
+                                            style,
+                                        },
+                                        color: fg_col,
+                                        background_color: None,
+                                        underline,
+                                        strikethrough: None,
+                                    });
+                                }
                             }
-                        }
+                            drop(term);
+                            (
+                                rows,
+                                display_offset,
+                                display_offset_usize,
+                                history_size,
+                                cursor,
+                                row_texts,
+                                row_runs,
+                                bg_quads,
+                                sel_quads,
+                            )
+                        };
 
                         // 先画单元格背景色与选区高亮，再画文字
                         for (x, y, w, color) in bg_quads {
@@ -1495,8 +1651,8 @@ impl Render for TerminalView {
                             let total_lines = (rows + history_size) as f32;
                             let thumb_h =
                                 (track_h * (rows as f32 / total_lines)).clamp(20.0, track_h);
-                            let ratio = (content.display_offset as f32 / history_size as f32)
-                                .clamp(0.0, 1.0);
+                            let ratio =
+                                (display_offset_usize as f32 / history_size as f32).clamp(0.0, 1.0);
                             let thumb_y = f32::from(bounds.origin.y)
                                 + 4.0
                                 + (track_h - thumb_h) * (1.0 - ratio);
@@ -1507,7 +1663,7 @@ impl Render for TerminalView {
                                     point(px(thumb_x), px(thumb_y)),
                                     size(px(3.5), px(thumb_h)),
                                 ),
-                                muted_fg.opacity(if content.display_offset > 0 {
+                                muted_fg.opacity(if display_offset_usize > 0 {
                                     0.55
                                 } else {
                                     0.28

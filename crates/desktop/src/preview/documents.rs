@@ -12,7 +12,7 @@ use inspector::DocRightTab;
 pub(in crate::preview) use markdown::{
     CalloutToggleHandler, CompiledMarkdown, ImageResolver, LinkHandler, LinkPreviewInfo,
     LinkPreviewResolver, MarkdownLink, MarkdownRenderHooks, render_compiled_blocks,
-    render_markdown_interactive,
+    render_compiled_markdown_interactive,
 };
 
 use super::*;
@@ -779,7 +779,7 @@ pub(super) struct Opened {
     drafts: Box<Drafts>,
     pub(super) vault: LocalVault,
     pub(super) shelf: Arc<Shelf>,
-    watcher: Option<Arc<DocumentWatch>>,
+    pub(super) watcher: Option<Arc<DocumentWatch>>,
     warning: Option<String>,
 }
 
@@ -858,6 +858,84 @@ struct Editor {
     _meta_watches: Vec<Subscription>,
 }
 
+/// 单工作区文档真 LRU + 字节预算缓存（超 512 KiB 原文不常驻，适配 16 GB 本机预算）。
+pub(in crate::preview) struct DocLru<V> {
+    entries: std::collections::VecDeque<((String, String, bool), V, usize)>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<V: Clone> DocLru<V> {
+    pub(in crate::preview) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    pub(in crate::preview) fn get(&mut self, key: &(String, String, bool)) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let (k, v, b) = self.entries.remove(pos)?;
+        let out = v.clone();
+        self.entries.push_back((k, v, b));
+        Some(out)
+    }
+
+    fn peek(&self, key: &(String, String, bool)) -> Option<&V> {
+        self.entries
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, v, _)| v)
+    }
+
+    pub(in crate::preview) fn insert(
+        &mut self,
+        key: (String, String, bool),
+        val: V,
+        est_bytes: usize,
+    ) {
+        if est_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key)
+            && let Some((_, _, old_b)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_b);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(est_bytes);
+        self.entries.push_back((key, val, est_bytes));
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            if let Some((_, _, old_b)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old_b);
+            } else {
+                self.total_bytes = 0;
+                break;
+            }
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&(String, String, bool)) -> bool) {
+        let mut total = 0usize;
+        self.entries.retain(|(k, _, b)| {
+            if keep(k) {
+                total = total.saturating_add(*b);
+                true
+            } else {
+                false
+            }
+        });
+        self.total_bytes = total;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// 每个文档视图独占搜索、目录树折叠状态、预编译缓存、多文档草稿缓冲与后台任务。
 pub(super) struct Desk {
     code: Option<code::Pane>,
@@ -888,8 +966,9 @@ pub(super) struct Desk {
     pub(super) session_strip_expanded: bool,
     toggled_callouts: BTreeSet<String>,
     highlight_slug: Option<String>,
-    compiled_cache: BTreeMap<(String, String, bool), Arc<CompiledMarkdown>>,
-    script_lines_cache: BTreeMap<(String, String, bool), CachedScriptLines>,
+    compiled_cache: DocLru<Arc<CompiledMarkdown>>,
+    script_lines_cache: DocLru<CachedScriptLines>,
+    broken_link_candidates: BTreeMap<String, Option<String>>,
     req_artifacts: BTreeMap<String, RequirementArtifacts>,
     req_artifacts_loading: BTreeSet<String>,
     draft_buffers: BTreeMap<String, Editor>,
@@ -922,11 +1001,28 @@ impl Desk {
         self.opened.shelf.library.pages.get(self.selected.as_ref()?)
     }
 
-    /// 懒加载并缓存预编译 Markdown AST（上限 16 篇，按 `(id, version, is_dark)` 命中）。
+    /// 预计算断链修复首条候选建议，避免体检面板逐帧遍历全库。
+    fn rebuild_broken_link_candidates(&mut self) {
+        let mut next = BTreeMap::new();
+        let lib = &self.opened.shelf.library;
+        for brk in lib.health_report().broken_links.values().flatten() {
+            if !brk.candidates.is_empty() || next.contains_key(&brk.target) {
+                continue;
+            }
+            let first =
+                gitspace_application::documents::suggest_link_candidates_for(lib, &brk.target)
+                    .into_iter()
+                    .next();
+            next.insert(brk.target.clone(), first);
+        }
+        self.broken_link_candidates = next;
+    }
+
+    /// 懒加载并缓存预编译 Markdown AST（真 LRU + 16 MiB 字节预算，原文 > 512 KiB 不常驻）。
     pub(super) fn compiled_for_page(&mut self, page: &Page, dark: bool) -> Arc<CompiledMarkdown> {
         let key = (page.document.key.id.clone(), page.version.0.clone(), dark);
         if let Some(hit) = self.compiled_cache.get(&key) {
-            return Arc::clone(hit);
+            return hit;
         }
         let line_offset = page
             .raw
@@ -934,20 +1030,19 @@ impl Desk {
             .map(|h| h.bytes().filter(|&b| b == b'\n').count())
             .unwrap_or(0);
         let compiled = Arc::new(CompiledMarkdown::compile(page.body(), line_offset, dark));
-        if self.compiled_cache.len() >= 16
-            && let Some(first_key) = self.compiled_cache.keys().next().cloned()
-        {
-            self.compiled_cache.remove(&first_key);
+        if page.raw.len() <= 512 * 1024 {
+            let est_bytes = page.body().len().saturating_mul(4).max(1024);
+            self.compiled_cache
+                .insert(key, Arc::clone(&compiled), est_bytes);
         }
-        self.compiled_cache.insert(key, Arc::clone(&compiled));
         compiled
     }
 
-    /// 懒加载并缓存脚本词法高亮行（上限 8 篇，供 `uniform_list` 虚拟滚动直接消费）。
+    /// 懒加载并缓存脚本词法高亮行（真 LRU + 8 MiB 字节预算，原文 > 512 KiB 不常驻）。
     pub(super) fn script_lines_for_page(&mut self, page: &Page, dark: bool) -> CachedScriptLines {
         let key = (page.document.key.id.clone(), page.version.0.clone(), dark);
         if let Some(hit) = self.script_lines_cache.get(&key) {
-            return Arc::clone(hit);
+            return hit;
         }
         let lang = Lang::from_path(&page.path);
         let lines: Vec<HighlightedLine> = page
@@ -963,12 +1058,11 @@ impl Desk {
             })
             .collect();
         let cached = Arc::new(lines);
-        if self.script_lines_cache.len() >= 8
-            && let Some(first_key) = self.script_lines_cache.keys().next().cloned()
-        {
-            self.script_lines_cache.remove(&first_key);
+        if page.raw.len() <= 512 * 1024 {
+            let est_bytes = page.raw.len().saturating_mul(4).max(1024);
+            self.script_lines_cache
+                .insert(key, Arc::clone(&cached), est_bytes);
         }
-        self.script_lines_cache.insert(key, Arc::clone(&cached));
         cached
     }
 
@@ -1191,21 +1285,32 @@ impl Desk {
         }
     }
 
-    /// 当外部工具（如 MCP）写入了当前正在编辑的文档时，标记 `disk_changed` 以便弹窗合并而非静默覆盖。
+    /// 当外部工具（如 MCP）写入了当前正在编辑的文档或后台草稿缓冲时，标记 `disk_changed` 以便弹窗合并而非静默覆盖。
     pub(super) fn flag_disk_changed_for_paths(&mut self, paths: &[String]) -> bool {
-        let Some(ed) = self.editor.as_mut() else {
-            return false;
+        let mut hit_any = false;
+        let check = |ed: &mut Editor| {
+            let Some(orig) = ed.before.as_ref() else {
+                return false;
+            };
+            let orig_rel = orig.path.display().to_string();
+            let hit = paths.is_empty() || paths.iter().any(|p| p == &orig_rel);
+            if hit && !ed.disk_changed {
+                ed.disk_changed = true;
+                return true;
+            }
+            false
         };
-        let Some(orig) = ed.before.as_ref() else {
-            return false;
-        };
-        let orig_rel = orig.path.display().to_string();
-        let hit = paths.is_empty() || paths.iter().any(|p| p == &orig_rel);
-        if hit && !ed.disk_changed {
-            ed.disk_changed = true;
-            return true;
+        if let Some(ed) = self.editor.as_mut()
+            && check(ed)
+        {
+            hit_any = true;
         }
-        false
+        for ed in self.draft_buffers.values_mut() {
+            if check(ed) {
+                hit_any = true;
+            }
+        }
+        hit_any
     }
 
     /// 跳转到指定标题 slug（分屏态滚右侧预览，阅读态滚正文画布）。
@@ -2525,7 +2630,7 @@ impl WorkspacePreview {
             desk.warm_selected(dark);
             let refs = if page.document.format.is_markdown() {
                 desk.compiled_cache
-                    .get(&(page.document.key.id.clone(), page.version.0.clone(), dark))
+                    .peek(&(page.document.key.id.clone(), page.version.0.clone(), dark))
                     .map(|c| c.image_refs())
                     .unwrap_or_default()
             } else {
@@ -2745,60 +2850,94 @@ impl WorkspacePreview {
         }
     }
 
-    /// 合并短时事件。阅读态按监听增量刷新；编辑态每秒以 `FileStamp` 零全文读取检测外部修改。
+    /// 合并短时事件。编辑态每秒以 `FileStamp` 零全文读取检测外部修改；
+    /// 当工作区锚点监听器未运行时兜底消费 `DocumentWatch` 队列，不再无条件 60s 全量重扫。
     fn monitor(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |owner, cx| {
-            let mut last = Instant::now();
             let mut last_stamp_check = Instant::now();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(600))
                     .await;
-                let stamp_probe: Option<(LocalVault, PathBuf, FileStamp, String)> = owner
+                type StampProbe = (PathBuf, FileStamp, String);
+                let stamp_probes: Option<(LocalVault, Vec<StampProbe>)> = owner
                     .read_with(cx, |view, _| {
                         if !view.is_active_view(PrimaryView::Documents) {
                             return None;
                         }
-                        let desk = view.desk.as_ref()?;
-                        let ed = desk.editor.as_ref()?;
-                        let before = ed.before.as_ref()?;
-                        let opened_stamp = ed.opened_stamp?;
-                        if ed.disk_changed || last_stamp_check.elapsed() < Duration::from_secs(1) {
+                        if last_stamp_check.elapsed() < Duration::from_secs(1) {
                             return None;
                         }
-                        Some((
-                            desk.opened.vault.clone(),
-                            before.path.clone(),
-                            opened_stamp,
-                            ed.draft_key.clone(),
-                        ))
+                        let desk = view.desk.as_ref()?;
+                        let mut probes = Vec::new();
+                        let mut push_ed = |ed: &Editor| {
+                            if let (Some(before), Some(opened_stamp)) =
+                                (ed.before.as_ref(), ed.opened_stamp)
+                                && !ed.disk_changed
+                            {
+                                probes.push((
+                                    before.path.clone(),
+                                    opened_stamp,
+                                    ed.draft_key.clone(),
+                                ));
+                            }
+                        };
+                        if let Some(ed) = desk.editor.as_ref() {
+                            push_ed(ed);
+                        }
+                        for ed in desk.draft_buffers.values() {
+                            push_ed(ed);
+                        }
+                        if probes.is_empty() {
+                            return None;
+                        }
+                        Some((desk.opened.vault.clone(), probes))
                     })
                     .ok()
                     .flatten();
-                if let Some((vault, path, opened_stamp, draft_key)) = stamp_probe {
+                if let Some((vault, probes)) = stamp_probes {
                     last_stamp_check = Instant::now();
                     let expected_ws = vault.workspace();
-                    let changed = cx
+                    let changed_keys = cx
                         .background_spawn(async move {
-                            vault
-                                .check_file_stamp(&path)
-                                .map(|now| now != opened_stamp)
-                                .unwrap_or(true)
+                            let mut dirty = Vec::new();
+                            for (path, opened_stamp, draft_key) in probes {
+                                let changed = vault
+                                    .check_file_stamp(&path)
+                                    .map(|now| now != opened_stamp)
+                                    .unwrap_or(true);
+                                if changed {
+                                    dirty.push(draft_key);
+                                }
+                            }
+                            dirty
                         })
                         .await;
-                    if changed {
+                    if !changed_keys.is_empty() {
                         let _ = cx.update(|_, cx| {
                             let _ = owner.update(cx, |view, cx| {
                                 if view.workspace_key() != Some(expected_ws) {
                                     return;
                                 }
-                                if let Some(desk) = &mut view.desk
-                                    && let Some(ed) = &mut desk.editor
-                                    && ed.draft_key == draft_key
-                                    && !ed.disk_changed
-                                {
-                                    ed.disk_changed = true;
-                                    cx.notify();
+                                if let Some(desk) = &mut view.desk {
+                                    let mut updated = false;
+                                    if let Some(ed) = &mut desk.editor
+                                        && changed_keys.contains(&ed.draft_key)
+                                        && !ed.disk_changed
+                                    {
+                                        ed.disk_changed = true;
+                                        updated = true;
+                                    }
+                                    for ed in desk.draft_buffers.values_mut() {
+                                        if changed_keys.contains(&ed.draft_key) && !ed.disk_changed
+                                        {
+                                            ed.disk_changed = true;
+                                            updated = true;
+                                        }
+                                    }
+                                    if updated {
+                                        cx.notify();
+                                    }
                                 }
                             });
                         });
@@ -2810,16 +2949,18 @@ impl WorkspacePreview {
                             return;
                         }
                         let Some(desk) = &view.desk else { return };
-                        if view.busy() || view.editing() || window.has_active_dialog(cx) {
+                        if view.busy()
+                            || view.has_active_doc_editor()
+                            || window.has_active_dialog(cx)
+                        {
                             return;
                         }
-                        let full = last.elapsed() >= Duration::from_secs(60);
+                        if view.watch.task.is_some() {
+                            return;
+                        }
                         let pending = desk.opened.watcher.as_ref().is_some_and(|w| w.pending());
-                        if full || (pending && desk.frozen.is_none()) {
-                            if full {
-                                last = Instant::now();
-                            }
-                            view.refresh_documents(full, false, window, cx);
+                        if pending && desk.frozen.is_none() {
+                            view.refresh_documents(false, false, window, cx);
                         }
                     })
                 });
@@ -2883,8 +3024,9 @@ impl WorkspacePreview {
                     session_strip_expanded: false,
                     toggled_callouts: BTreeSet::new(),
                     highlight_slug: None,
-                    compiled_cache: BTreeMap::new(),
-                    script_lines_cache: BTreeMap::new(),
+                    compiled_cache: DocLru::new(16, 16 * 1024 * 1024),
+                    script_lines_cache: DocLru::new(8, 8 * 1024 * 1024),
+                    broken_link_candidates: BTreeMap::new(),
                     req_artifacts: BTreeMap::new(),
                     req_artifacts_loading: BTreeSet::new(),
                     draft_buffers: BTreeMap::new(),
@@ -2910,7 +3052,10 @@ impl WorkspacePreview {
                     _timer: Self::monitor(window, cx),
                     query: None,
                 };
+                desk.rebuild_broken_link_candidates();
                 desk.filter(cx);
+                self.watch.last_doc_watch_seq =
+                    desk.opened.watcher.as_ref().map_or(0, |w| w.event_seq());
                 let open_seq = std::mem::take(&mut self.watch.in_flight_doc_seq);
                 self.shelf_seq = self.shelf_seq.wrapping_add(1);
                 self.desk_shelf_seq = self.shelf_seq;
@@ -2993,6 +3138,15 @@ impl WorkspacePreview {
                                 .values()
                                 .filter(|p| p.document.kind == Kind::Requirement)
                                 .count();
+                            let old_selected = desk.selected.clone();
+                            let old_selected_ver = old_selected
+                                .as_ref()
+                                .and_then(|id| desk.opened.shelf.library.pages.get(id))
+                                .map(|p| p.version.0.clone());
+                            let new_selected_ver = old_selected
+                                .as_ref()
+                                .and_then(|id| shelf.library.pages.get(id))
+                                .map(|p| p.version.0.clone());
                             desk.opened.shelf = shelf.clone();
                             self.shelf_seq = self.shelf_seq.wrapping_add(1);
                             self.desk_shelf_seq = self.shelf_seq;
@@ -3003,14 +3157,46 @@ impl WorkspacePreview {
                                     self.watch.mark_applied_up_to("documents", seq);
                                 }
                             }
-                            desk.req_artifacts.clear();
-                            desk.req_artifacts_loading.clear();
-                            desk.compiled_cache.clear();
-                            desk.script_lines_cache.clear();
-                            desk.selected_meta_key = None;
-                            desk.selected_disk_path = None;
-                            desk.selected_images.clear();
+                            let selected_changed = had_saved
+                                || desk.selected != old_selected
+                                || new_selected_ver != old_selected_ver;
+                            let current_req_id = desk
+                                .page()
+                                .filter(|p| p.document.kind == Kind::Requirement)
+                                .map(|p| p.document.key.id.clone());
+                            desk.req_artifacts.retain(|rid, _| {
+                                desk.opened.shelf.library.pages.contains_key(rid)
+                                    && !(selected_changed
+                                        && current_req_id.as_deref() == Some(rid.as_str()))
+                            });
+                            desk.req_artifacts_loading.retain(|rid| {
+                                desk.opened.shelf.library.pages.contains_key(rid)
+                                    && !(selected_changed
+                                        && current_req_id.as_deref() == Some(rid.as_str()))
+                            });
+                            desk.compiled_cache.retain(|(id, ver, _)| {
+                                desk.opened
+                                    .shelf
+                                    .library
+                                    .pages
+                                    .get(id)
+                                    .is_some_and(|p| p.version.0 == *ver)
+                            });
+                            desk.script_lines_cache.retain(|(id, ver, _)| {
+                                desk.opened
+                                    .shelf
+                                    .library
+                                    .pages
+                                    .get(id)
+                                    .is_some_and(|p| p.version.0 == *ver)
+                            });
+                            if selected_changed {
+                                desk.selected_meta_key = None;
+                                desk.selected_disk_path = None;
+                                desk.selected_images.clear();
+                            }
                             desk.desk_generation = desk.desk_generation.wrapping_add(1);
+                            desk.rebuild_broken_link_candidates();
                             if let Some(code) = &mut desk.code
                                 && let Some(page) = desk
                                     .opened
@@ -3107,6 +3293,7 @@ impl WorkspacePreview {
         self.desk_shelf_seq = self.shelf_seq;
         self.cached_shelf = Some((desk.opened.vault.workspace(), shelf.clone()));
         self.watch.watched_docs_root = None;
+        self.watch.last_doc_watch_seq = desk.opened.watcher.as_ref().map_or(0, |w| w.event_seq());
         desk.req_artifacts.clear();
         desk.req_artifacts_loading.clear();
         desk.compiled_cache.clear();
@@ -3115,6 +3302,7 @@ impl WorkspacePreview {
         desk.selected_disk_path = None;
         desk.selected_images.clear();
         desk.desk_generation = desk.desk_generation.wrapping_add(1);
+        desk.rebuild_broken_link_candidates();
         desk.frozen = None;
         if let Some(ed) = &mut desk.editor {
             ed.disk_changed = true;

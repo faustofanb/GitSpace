@@ -560,13 +560,7 @@ impl WorkspacePreview {
         }
         let searching_now = !desk.search.read(cx).value().trim().is_empty();
         if searching_now && !desk.search_hits.is_empty() {
-            let mut hits_col = v_flex()
-                .id("doc-search-hits")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px_1()
-                .gap_0p5();
+            let mut hits_inner = v_flex().w_full().min_w_0().px_1().gap_0p5();
             for (idx, hit) in desk.search_hits.iter().enumerate() {
                 let Some(pg) = desk.opened.shelf.library.pages.get(&hit.doc_id) else {
                     continue;
@@ -577,10 +571,12 @@ impl WorkspacePreview {
                 let heading = hit.heading_path.clone();
                 let snippet = hit.snippet.clone();
                 let t = cx.theme();
-                hits_col = hits_col.child(
+                hits_inner = hits_inner.child(
                     v_flex()
                         .id(("search-hit", idx))
                         .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .px_2()
                         .py_1p5()
                         .gap_0p5()
@@ -639,6 +635,14 @@ impl WorkspacePreview {
                         }),
                 );
             }
+            let hits_col = div()
+                .id("doc-search-hits")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(hits_inner);
             list = list.child(hits_col);
         } else if desk.tree_rows.is_empty() {
             list = list.child(shell::empty(
@@ -1200,6 +1204,8 @@ impl WorkspacePreview {
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .max_w(px(140.))
+                                .truncate()
                                 .text_size(px(10.))
                                 .text_color(t.muted_foreground)
                                 .child(item.detail.clone()),
@@ -2057,7 +2063,7 @@ impl WorkspacePreview {
             );
             let lines = desk
                 .script_lines_cache
-                .get(&key)
+                .peek(&key)
                 .cloned()
                 .unwrap_or_else(|| {
                     let lang = Lang::from_path(&page.path);
@@ -2096,7 +2102,7 @@ impl WorkspacePreview {
         );
         let compiled = desk
             .compiled_cache
-            .get(&cache_key)
+            .peek(&cache_key)
             .cloned()
             .unwrap_or_else(|| {
                 let offset = page
@@ -2378,8 +2384,12 @@ impl WorkspacePreview {
                 .child(
                     div()
                         .id("raw-text")
+                        .w_full()
+                        .min_w_0()
                         .max_h(px(300.))
                         .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .whitespace_normal()
                         .child(text.clone()),
                 )
         });
@@ -2412,8 +2422,12 @@ impl WorkspacePreview {
                         .child(
                             div()
                                 .id(("version", i))
+                                .w_full()
+                                .min_w_0()
                                 .max_h(px(280.))
                                 .overflow_y_scroll()
+                                .overflow_x_hidden()
+                                .whitespace_normal()
                                 .child(text),
                         );
                 } else {

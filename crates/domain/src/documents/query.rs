@@ -529,7 +529,10 @@ mod tests {
             ..WorkItemMeta::default()
         };
         assert_eq!(classify_work_item(&done_stale), WorkBucket::Done);
-        assert_eq!(classify_requirement_bucket(true, "done", true, 0), WorkBucket::Done);
+        assert_eq!(
+            classify_requirement_bucket(true, "done", true, 0),
+            WorkBucket::Done
+        );
 
         let unknown_gov = WorkItemMeta {
             id: "REQ-6".into(),
@@ -539,7 +542,10 @@ mod tests {
             ..WorkItemMeta::default()
         };
         assert_eq!(classify_work_item(&unknown_gov), WorkBucket::Triage);
-        assert_eq!(classify_requirement_bucket(false, "new", false, 0), WorkBucket::Triage);
+        assert_eq!(
+            classify_requirement_bucket(false, "new", false, 0),
+            WorkBucket::Triage
+        );
     }
 
     fn sample() -> WorkItemMeta {

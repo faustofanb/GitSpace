@@ -52,11 +52,12 @@ impl WorkspacePreview {
             })
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child("点击卡片进入三栏工作台（不支持拖拽绕过审批门禁）"),
             )
-            .child(div().flex_1())
             .child(
                 Button::new("kanban-back-workbench")
                     .small()

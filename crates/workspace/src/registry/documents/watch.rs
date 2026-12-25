@@ -17,10 +17,17 @@ struct Changes {
 pub struct DocumentWatch {
     _watcher: RecommendedWatcher,
     pending: Arc<Mutex<Changes>>,
+    /// 监听事件递增序号（每当队列新增路径或置位 `rescan` 时递增，供单轮询循环零锁感知变化）。
+    event_seq: Arc<std::sync::atomic::AtomicU64>,
     vault: LocalVault,
 }
 
 impl DocumentWatch {
+    /// 返回最近一次文件监听事件序号。
+    pub fn event_seq(&self) -> u64 {
+        self.event_seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// 可在 UI 线程查询是否有新请求，回调从不持锁进行文件操作。
     pub fn pending(&self) -> bool {
         self.pending
@@ -102,7 +109,9 @@ impl LocalVault {
     pub fn watch(&self) -> io::Result<DocumentWatch> {
         self.check()?;
         let pending = Arc::new(Mutex::new(Changes::default()));
+        let event_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let events = pending.clone();
+        let seq_for_cb = event_seq.clone();
         let root = self.root().to_path_buf();
         let ws_root = self.workspace_root().to_path_buf();
         let ws_root_for_cb = ws_root.clone();
@@ -123,6 +132,7 @@ impl LocalVault {
             };
             let Ok(event) = event else {
                 changes.rescan = true;
+                seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
                 return;
             };
             if event.kind.is_access() {
@@ -130,6 +140,7 @@ impl LocalVault {
             }
             if event.need_rescan() || event.paths.is_empty() {
                 changes.rescan = true;
+                seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             for path in event.paths {
                 if changes.rescan {
@@ -168,10 +179,13 @@ impl LocalVault {
                         changes.paths.len() >= 1024,
                     ) {
                         WatchDecision::Track => {
-                            changes.paths.insert(relative.to_owned());
+                            if changes.paths.insert(relative.to_owned()) {
+                                seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WatchDecision::Rescan => {
                             changes.rescan = true;
+                            seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
                         WatchDecision::Ignore => {}
                     }
@@ -198,10 +212,13 @@ impl LocalVault {
                         changes.paths.len() >= 1024,
                     ) {
                         WatchDecision::Track => {
-                            changes.paths.insert(virt);
+                            if changes.paths.insert(virt) {
+                                seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WatchDecision::Rescan => {
                             changes.rescan = true;
+                            seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
                         WatchDecision::Ignore => {}
                     }
@@ -233,15 +250,19 @@ impl LocalVault {
                         changes.paths.len() >= 1024,
                     ) {
                         WatchDecision::Track => {
-                            changes.paths.insert(virt);
+                            if changes.paths.insert(virt) {
+                                seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         WatchDecision::Rescan => {
                             changes.rescan = true;
+                            seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
                         WatchDecision::Ignore => {}
                     }
                 } else {
                     changes.rescan = true;
+                    seq_for_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
                     break;
                 }
             }
@@ -299,6 +320,7 @@ impl LocalVault {
         Ok(DocumentWatch {
             _watcher: watcher,
             pending,
+            event_seq,
             vault: self.clone(),
         })
     }

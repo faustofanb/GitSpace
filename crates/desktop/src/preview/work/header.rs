@@ -69,11 +69,16 @@ impl WorkspacePreview {
             )
             .child(
                 div()
+                    .id("work-hdr-title")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip({
+                        let full = title_text.clone();
+                        move |w, cx| Tooltip::new(full.clone()).build(w, cx)
+                    })
                     .child(title_text),
             );
 
@@ -404,7 +409,14 @@ impl WorkspacePreview {
                         .border_b_1()
                         .border_color(cx.theme().warning.opacity(0.35))
                         .child(shell::icon("sparkles").size(px(13.)))
-                        .child(div().flex_1().min_w_0().truncate().text_xs().child(banner_text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .child(banner_text),
+                        )
                         .when(
                             !manual_required
                                 && !(pd.workflow == Workflow::Development && pd.repo_count == 0),

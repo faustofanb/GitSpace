@@ -8,13 +8,19 @@ use gitspace_domain::{
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const MAX_FILES_ENTRIES: usize = 64;
 const MAX_PATCH_ENTRIES: usize = 32;
-const DEFAULT_PATCH_BYTES: usize = 12 * 1024 * 1024;
+const DEFAULT_PATCH_BYTES: usize = 8 * 1024 * 1024;
+const GLOBAL_PATCH_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ORIGINS_ENTRIES: usize = 24;
+
+static GLOBAL_PATCH_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// 变更文件列表缓存键，绑定物理仓库键与完整提交对象（主仓与工作树共享）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,9 +172,14 @@ impl GitCache {
     fn evict_patches(&mut self) {
         while self.patches.entries.len() > MAX_PATCH_ENTRIES
             || self.patch_bytes > self.max_patch_bytes
+            || (GLOBAL_PATCH_BYTES.load(Ordering::Relaxed) > GLOBAL_PATCH_BUDGET_BYTES
+                && !self.patches.entries.is_empty())
         {
             if let Some((_, evicted)) = self.patches.entries.pop_front() {
                 self.patch_bytes = self.patch_bytes.saturating_sub(evicted.bytes);
+                let _ = GLOBAL_PATCH_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(evicted.bytes))
+                });
             } else {
                 self.patch_bytes = 0;
                 break;
@@ -215,8 +226,12 @@ impl GitCache {
             && let Some((_, old)) = self.patches.entries.remove(pos)
         {
             self.patch_bytes = self.patch_bytes.saturating_sub(old.bytes);
+            let _ = GLOBAL_PATCH_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(old.bytes))
+            });
         }
         self.patch_bytes = self.patch_bytes.saturating_add(patch.bytes);
+        GLOBAL_PATCH_BYTES.fetch_add(patch.bytes, Ordering::Relaxed);
         self.patches.entries.push_back((key, patch));
         self.evict_patches();
     }
@@ -248,8 +263,26 @@ impl GitCache {
     pub(super) fn clear_all(&mut self) {
         self.files.clear();
         self.patches.clear();
+        let released = self.patch_bytes;
         self.patch_bytes = 0;
+        if released > 0 {
+            let _ = GLOBAL_PATCH_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(released))
+            });
+        }
         self.origins.clear();
+    }
+}
+
+impl Drop for GitCache {
+    fn drop(&mut self) {
+        let released = self.patch_bytes;
+        self.patch_bytes = 0;
+        if released > 0 {
+            let _ = GLOBAL_PATCH_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(released))
+            });
+        }
     }
 }
 

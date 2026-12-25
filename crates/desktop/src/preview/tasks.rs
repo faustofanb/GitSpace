@@ -3,11 +3,13 @@
 use gitspace_workspace::CancelToken;
 use gpui_kit::Task;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    future::Future,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    task::{Context, Poll, Waker},
 };
 
 /// 后台读取通道。每个通道独立追踪加载状态与取消令牌，避免局部读取阻塞全窗交互。
@@ -52,6 +54,24 @@ struct LimiterState {
     active: usize,
     waiting_high: usize,
     max_concurrent: usize,
+    next_waiter_id: u64,
+    high_wakers: VecDeque<(u64, Waker)>,
+    low_wakers: VecDeque<(u64, Waker)>,
+}
+
+fn wake_waiters(guard: &mut LimiterState) {
+    let mut to_wake = Vec::new();
+    while let Some((_, w)) = guard.high_wakers.pop_front() {
+        to_wake.push(w);
+    }
+    if guard.waiting_high == 0 {
+        while let Some((_, w)) = guard.low_wakers.pop_front() {
+            to_wake.push(w);
+        }
+    }
+    for w in to_wake {
+        w.wake();
+    }
 }
 
 /// 全局共享的只读并发门禁，约束同时执行的 Git 与磁盘读取数量以匹配 16 GB 本机内存预算。
@@ -60,15 +80,18 @@ pub(super) struct ReadLimiter {
 }
 
 /// 高优等待计数守卫，确保取消或异常退出时正确回收等待计数。
+#[cfg(test)]
 struct HighWaitGuard<'a> {
     state: &'a (Mutex<LimiterState>, Condvar),
 }
 
+#[cfg(test)]
 impl Drop for HighWaitGuard<'_> {
     fn drop(&mut self) {
         let (lock, cvar) = self.state;
         let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.waiting_high = guard.waiting_high.saturating_sub(1);
+        wake_waiters(&mut guard);
         cvar.notify_all();
     }
 }
@@ -83,6 +106,92 @@ impl Drop for ReadPermit {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.active = guard.active.saturating_sub(1);
+        wake_waiters(&mut guard);
+        cvar.notify_all();
+    }
+}
+
+/// 零线程阻塞的异步槽位获取 `Future`（避免在 `cx.background_spawn` 内同步 `Condvar::wait_timeout` 占满执行器）。
+struct AcquireFuture {
+    state: Arc<(Mutex<LimiterState>, Condvar)>,
+    high_priority: bool,
+    cancel: CancelToken,
+    waiter_id: Option<u64>,
+    registered_high: bool,
+}
+
+impl Future for AcquireFuture {
+    type Output = io::Result<ReadPermit>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.cancel.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "已取消查询",
+            )));
+        }
+        let state = self.state.clone();
+        let (lock, _) = &*state;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let blocked_by_high =
+            !self.high_priority && (guard.waiting_high > 0 || !guard.high_wakers.is_empty());
+        if guard.active < guard.max_concurrent && !blocked_by_high {
+            guard.active += 1;
+            if self.registered_high {
+                guard.waiting_high = guard.waiting_high.saturating_sub(1);
+                self.registered_high = false;
+            }
+            if let Some(id) = self.waiter_id.take() {
+                guard.high_wakers.retain(|(wid, _)| *wid != id);
+                guard.low_wakers.retain(|(wid, _)| *wid != id);
+            }
+            return Poll::Ready(Ok(ReadPermit {
+                state: self.state.clone(),
+            }));
+        }
+        if self.high_priority && !self.registered_high {
+            guard.waiting_high += 1;
+            self.registered_high = true;
+        }
+        let id = match self.waiter_id {
+            Some(id) => id,
+            None => {
+                guard.next_waiter_id = guard.next_waiter_id.wrapping_add(1);
+                let id = guard.next_waiter_id;
+                self.waiter_id = Some(id);
+                id
+            }
+        };
+        let queue = if self.high_priority {
+            &mut guard.high_wakers
+        } else {
+            &mut guard.low_wakers
+        };
+        if let Some((_, existing)) = queue.iter_mut().find(|(wid, _)| *wid == id) {
+            existing.clone_from(cx.waker());
+        } else {
+            queue.push_back((id, cx.waker().clone()));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for AcquireFuture {
+    fn drop(&mut self) {
+        if !self.registered_high && self.waiter_id.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.registered_high {
+            guard.waiting_high = guard.waiting_high.saturating_sub(1);
+            self.registered_high = false;
+        }
+        if let Some(id) = self.waiter_id.take() {
+            guard.high_wakers.retain(|(wid, _)| *wid != id);
+            guard.low_wakers.retain(|(wid, _)| *wid != id);
+        }
+        wake_waiters(&mut guard);
         cvar.notify_all();
     }
 }
@@ -96,9 +205,27 @@ impl ReadLimiter {
                     active: 0,
                     waiting_high: 0,
                     max_concurrent: max_concurrent.clamp(1, 8),
+                    next_waiter_id: 0,
+                    high_wakers: VecDeque::new(),
+                    low_wakers: VecDeque::new(),
                 }),
                 Condvar::new(),
             )),
+        }
+    }
+
+    /// 异步等待可用槽位（不阻塞后台执行器工作线程）；等待期间被取消则返回 `Interrupted`。
+    pub(super) fn acquire_async(
+        &self,
+        high_priority: bool,
+        cancel: &CancelToken,
+    ) -> impl Future<Output = io::Result<ReadPermit>> {
+        AcquireFuture {
+            state: self.state.clone(),
+            high_priority,
+            cancel: cancel.clone(),
+            waiter_id: None,
+            registered_high: false,
         }
     }
 
@@ -107,10 +234,12 @@ impl ReadLimiter {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.max_concurrent = limit.clamp(1, 8);
+        wake_waiters(&mut guard);
         cvar.notify_all();
     }
 
-    /// 阻塞等待可用槽位；若等待期间收到取消令牌则立即退出。
+    /// 阻塞等待可用槽位；若等待期间收到取消令牌则立即退出（当前仅由同步单测复用）。
+    #[cfg(test)]
     pub(super) fn acquire(
         &self,
         high_priority: bool,
@@ -147,7 +276,7 @@ impl ReadLimiter {
                 });
             }
             let (next, _) = cvar
-                .wait_timeout(guard, Duration::from_millis(25))
+                .wait_timeout(guard, std::time::Duration::from_millis(25))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard = next;
         }
@@ -349,6 +478,7 @@ impl TaskHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// 验证并发门禁在满载时会阻塞低优/新请求，高优争用与取消唤醒均不死锁。
     #[test]
@@ -495,5 +625,39 @@ mod tests {
         hub.invalidate_read_lane(Lane::Work);
         assert!(tok2.is_cancelled());
         assert_eq!(hub.finish_read_with_rerun(Lane::Work, ep2), (false, false));
+    }
+
+    #[test]
+    fn limiter_acquire_async_respects_slots_priority_and_cancel() {
+        let limiter = ReadLimiter::new(1);
+        let tok_hold = CancelToken::new();
+        let permit = limiter.acquire(true, &tok_hold);
+        assert!(permit.is_ok());
+
+        let tok_cancelled = CancelToken::new();
+        tok_cancelled.cancel();
+        let fut_cancel = limiter.acquire_async(false, &tok_cancelled);
+        let err = futures_util_noop_poll(fut_cancel);
+        assert!(matches!(
+            err,
+            Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::Interrupted
+        ));
+
+        let tok_wait = CancelToken::new();
+        let mut fut_wait = Box::pin(limiter.acquire_async(true, &tok_wait));
+        assert!(matches!(poll_once(fut_wait.as_mut()), Poll::Pending));
+        drop(permit);
+        assert!(matches!(poll_once(fut_wait.as_mut()), Poll::Ready(Ok(_))));
+    }
+
+    fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        fut.poll(&mut cx)
+    }
+
+    fn futures_util_noop_poll<F: Future>(fut: F) -> Poll<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        poll_once(fut.as_mut())
     }
 }

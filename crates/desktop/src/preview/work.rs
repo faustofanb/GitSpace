@@ -399,17 +399,34 @@ fn snapshot_cancellable(
     })
 }
 
-/// 读取 `原始需求.md` 的有界文本预览（最多 64 KiB，仅在后台线程执行）。
-fn read_original_capped(req_dir: &Path) -> Option<String> {
+/// 读取 `原始需求.md` 的有界预览（最多 64 KiB）与完整文件（上限 4 MiB）摘要；拒绝符号链接与非普通文件。
+fn read_original_capped_with_digest(req_dir: &Path) -> Option<(Option<String>, String)> {
+    use std::io::Read;
     let path = req_dir.join("原始需求.md");
-    let raw = std::fs::read(&path).ok()?;
-    let slice = if raw.len() > 64 * 1024 {
-        &raw[..64 * 1024]
-    } else {
-        &raw
-    };
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    let digest = gitspace_application::sha256_hex(&bytes);
+    let slice = &bytes[..bytes.len().min(64 * 1024)];
     let text = String::from_utf8_lossy(slice).into_owned();
-    (!text.trim().is_empty()).then_some(text)
+    let preview = (!text.trim().is_empty()).then_some(text);
+    Some((preview, digest))
+}
+
+/// 后台预聚合的三层产物缓存集合（供异步摘要刷新回填 `Board`）。
+struct PopulatedCaches {
+    summaries: BTreeMap<String, RequirementSummary>,
+    handoff_cache: BTreeMap<String, Option<String>>,
+    original_cache: BTreeMap<String, Option<String>>,
+    artifacts_cache: BTreeMap<String, RequirementArtifacts>,
+    spec_versions_cache: BTreeMap<String, gitspace_domain::spec_versions::SpecVersionLedger>,
+    handoff_state_cache: BTreeMap<String, gitspace_application::handoff::HandoffState>,
+    handoff_staleness_cache: BTreeMap<String, gitspace_application::handoff::HandoffStaleness>,
+    checkpoints_cache: BTreeMap<String, Vec<gitspace_domain::checkpoints::CheckpointEntry>>,
 }
 
 /// 统一在后台线程预取三层产物缓存与 `RequirementSummary`。
@@ -446,11 +463,10 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
                 .push(entry);
         }
     }
-    let ws_ref_opt = db.and_then(|reg| {
-        gitspace_application::Registry::load(reg)
-            .ok()
-            .and_then(|cat| cat.find(ws_key).cloned().ok())
-    });
+    let all_cicd_runs = db
+        .and_then(|reg| reg.load_cicd_runs(ws_key).ok())
+        .unwrap_or_default();
+    let mut wt_probe_cache = std::collections::HashMap::new();
 
     let validation_policy = db
         .map(|reg| gitspace_workspace::validation_policy_for_workspace(reg, ws_key))
@@ -519,9 +535,15 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
                 extra_doc_count: a.extra_docs.len(),
             })
             .unwrap_or_default();
+        let mut orig_digest = None;
         if let Some(a) = artifacts_raw {
             if a.has_original {
-                original_cache.insert(id.clone(), read_original_capped(&a.req_dir));
+                let (preview, digest) = match read_original_capped_with_digest(&a.req_dir) {
+                    Some((p, d)) => (p, Some(d)),
+                    None => (None, None),
+                };
+                original_cache.insert(id.clone(), preview);
+                orig_digest = digest;
             }
             if a.has_handoff {
                 let text = data.vault.read_requirement_handoff(id).ok().flatten();
@@ -533,19 +555,30 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
             if let Ok(Some(sv)) = reg.load_spec_version_ledger(ws_key, id) {
                 spec_versions_cache.insert(id.clone(), sv);
             }
-            let has_state = reg
-                .load_handoff_state(ws_key, id)
-                .ok()
-                .flatten()
-                .inspect(|st| {
-                    handoff_state_cache.insert(id.clone(), st.clone());
-                })
-                .is_some();
-            if (has_state || artifacts_cache.get(id).is_some_and(|a| a.has_handoff))
-                && let Some(ws_ref) = ws_ref_opt.as_ref()
-            {
-                handoff_staleness_cache
-                    .insert(id.clone(), reg.evaluate_handoff_staleness(ws_ref, id));
+            let stored_state = reg.load_handoff_state(ws_key, id).ok().flatten();
+            if let Some(ref st_val) = stored_state {
+                handoff_state_cache.insert(id.clone(), st_val.clone());
+            }
+            let has_handoff_md = artifacts_cache.get(id).is_some_and(|a| a.has_handoff);
+            if stored_state.is_some() || has_handoff_md {
+                let doc_digest = gitspace_application::sha256_hex(page.body().as_bytes());
+                let spec_ver = spec_versions_cache.get(id).map(|l| l.current_version);
+                let wt_tuples: Vec<(String, String, PathBuf)> = linked_wts
+                    .iter()
+                    .map(|w| (w.repo.clone(), w.branch.clone(), PathBuf::from(&w.path)))
+                    .collect();
+                let cps = checkpoints_cache.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                let staleness = LocalRegistry::evaluate_handoff_staleness_from_live(
+                    stored_state.as_ref(),
+                    has_handoff_md,
+                    &doc_digest,
+                    orig_digest.as_deref(),
+                    spec_ver,
+                    &wt_tuples,
+                    cps,
+                    &mut wt_probe_cache,
+                );
+                handoff_staleness_cache.insert(id.clone(), staleness);
             }
         }
 
@@ -563,10 +596,16 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
         };
 
         let mut latest_cicd: Vec<CicdLinkSummary> = Vec::new();
-        if let Some(reg) = db {
+        if db.is_some() && !all_cicd_runs.is_empty() {
             let mut seen_cicd = BTreeSet::new();
             for wt in &linked_wts {
-                for link in reg.cicd_links_for_repo(ws_key, &wt.repo, &wt.branch, None, 2) {
+                for link in LocalRegistry::cicd_links_from_runs(
+                    &all_cicd_runs,
+                    &wt.repo,
+                    &wt.branch,
+                    None,
+                    2,
+                ) {
                     if seen_cicd.insert((link.run_id.clone(), link.repo_rel.clone())) {
                         latest_cicd.push(link);
                     }
@@ -1182,6 +1221,8 @@ pub(super) struct Board {
     pub(super) expanded_rounds: BTreeSet<u64>,
     pub(super) review: Option<Review>,
     pub(super) changes: Option<changes::Panel>,
+    /// 需求正文、交接摘要与原始需求的预编译 Markdown LRU 缓存（避免逐帧重新解析）。
+    md_cache: std::cell::RefCell<super::documents::DocLru<Arc<super::documents::CompiledMarkdown>>>,
     repo: usize,
     pick_seq: u64,
     _pick_save: Option<Task<()>>,
@@ -1231,10 +1272,7 @@ impl Board {
 
     /// 根据需求编号查询预计算的 `WorkBucket`（供命令中心等跨视图复用）。
     pub(super) fn bucket_for_id(&self, id: &str) -> Option<WorkBucket> {
-        self.entries
-            .iter()
-            .find(|e| e.id == id)
-            .map(Entry::bucket)
+        self.entries.iter().find(|e| e.id == id).map(Entry::bucket)
     }
 
     /// 返回当前筛选结果下所有可批量修改状态的已建档需求 ID（按展示顺序）。
@@ -1301,6 +1339,33 @@ impl Board {
     /// 只读访问当前需求库中已出现的业务标签及频次统计（频次降序）。
     pub(super) fn available_tags(&self) -> &[(String, usize)] {
         &self.available_tags
+    }
+
+    /// 读取或预编译需求详情页 Markdown 缓存（16 条 / 4 MiB，原文 > 512 KiB 不常驻）。
+    pub(super) fn compiled_markdown(
+        &self,
+        slot: &str,
+        text: &str,
+        dark: bool,
+    ) -> Arc<super::documents::CompiledMarkdown> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let ver = format!("{}:{:016x}", text.len(), hasher.finish());
+        let key = (slot.to_owned(), ver, dark);
+        if let Ok(mut cache) = self.md_cache.try_borrow_mut()
+            && let Some(hit) = cache.get(&key)
+        {
+            return hit;
+        }
+        let compiled = Arc::new(super::documents::CompiledMarkdown::compile(text, 0, dark));
+        if text.len() <= 512 * 1024
+            && let Ok(mut cache) = self.md_cache.try_borrow_mut()
+        {
+            let est_bytes = text.len().saturating_mul(4).max(1024);
+            cache.insert(key, Arc::clone(&compiled), est_bytes);
+        }
+        compiled
     }
 
     /// 按需求 ID 读取预聚合的 `RequirementSummary`。
@@ -1395,7 +1460,12 @@ impl Board {
             .values()
             .map(|s| s.idle_worktree_count)
             .sum();
-        (counts.triage, counts.total_drafts(), idle_wts, counts.active())
+        (
+            counts.triage,
+            counts.total_drafts(),
+            idle_wts,
+            counts.active(),
+        )
     }
 
     /// 返回当前生效的多选标签筛选个数。
@@ -1600,7 +1670,8 @@ impl Board {
             let drift_count = summary.map_or(0, |s| s.drift_warnings.len());
             let is_blocked = summary.is_some_and(|s| s.block_drift_count > 0)
                 || (d.project.is_some() && !self.data.approved.contains(id));
-            let has_pending_draft = d.project.is_none() && summary.is_some_and(|s| s.plan_draft.is_some());
+            let has_pending_draft =
+                d.project.is_none() && summary.is_some_and(|s| s.plan_draft.is_some());
             let governance = summary.map(|s| s.governance);
             let bucket = classify_work_item(&WorkItemMeta {
                 id: id.clone(),
@@ -1917,6 +1988,73 @@ impl Board {
 }
 
 impl WorkspacePreview {
+    /// 在后台线程异步重算需求板三层产物缓存与摘要，避免 UI 线程阻塞；回填前核对工作区与代次。
+    fn refresh_board_summaries_async(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &self.board else {
+            return;
+        };
+        let ws_key = b.data.book.workspace;
+        let db = self.workspace_db().ok();
+        let mut tmp_snap = Snapshot {
+            vault: b.data.vault.clone(),
+            shelf: b.data.shelf.clone(),
+            approved: b.data.approved.clone(),
+            book: b.data.book.clone(),
+            worktree_reqs: b.data.worktree_reqs.clone(),
+            template_worktrees: b.data.template_worktrees.clone(),
+            worktrees_scanned: b.data.worktrees_scanned,
+            live_worktrees: b.data.live_worktrees.clone(),
+            summaries: BTreeMap::new(),
+            handoff_cache: BTreeMap::new(),
+            original_cache: BTreeMap::new(),
+            artifacts_cache: BTreeMap::new(),
+            spec_versions_cache: BTreeMap::new(),
+            handoff_state_cache: BTreeMap::new(),
+            handoff_staleness_cache: BTreeMap::new(),
+            checkpoints_cache: BTreeMap::new(),
+            require_manual_approval: b.data.require_manual_approval,
+            approval_policy_source: b.data.approval_policy_source.clone(),
+        };
+        self.board_summary_seq = self.board_summary_seq.wrapping_add(1);
+        let seq = self.board_summary_seq;
+        let task = cx.background_spawn(async move {
+            populate_summaries_and_caches(&mut tmp_snap, db.as_ref());
+            PopulatedCaches {
+                summaries: tmp_snap.summaries,
+                handoff_cache: tmp_snap.handoff_cache,
+                original_cache: tmp_snap.original_cache,
+                artifacts_cache: tmp_snap.artifacts_cache,
+                spec_versions_cache: tmp_snap.spec_versions_cache,
+                handoff_state_cache: tmp_snap.handoff_state_cache,
+                handoff_staleness_cache: tmp_snap.handoff_staleness_cache,
+                checkpoints_cache: tmp_snap.checkpoints_cache,
+            }
+        });
+        cx.spawn(async move |owner, cx| {
+            let caches = task.await;
+            let _ = owner.update(cx, |v, cx| {
+                if v.workspace_key() != Some(ws_key) || v.board_summary_seq != seq {
+                    return;
+                }
+                if let Some(b) = &mut v.board {
+                    b.data.summaries = caches.summaries;
+                    b.data.handoff_cache = caches.handoff_cache;
+                    b.data.original_cache = caches.original_cache;
+                    b.data.artifacts_cache = caches.artifacts_cache;
+                    b.data.spec_versions_cache = caches.spec_versions_cache;
+                    b.data.handoff_state_cache = caches.handoff_state_cache;
+                    b.data.handoff_staleness_cache = caches.handoff_staleness_cache;
+                    b.data.checkpoints_cache = caches.checkpoints_cache;
+                    b.update(cx);
+                    let (triage, drafts, idle, active) = b.projection_counts();
+                    v.runtime.sync_work_projection(triage, drafts, idle, active);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 草稿保护覆盖系统关窗、选择目录和切换客户。
     pub(super) fn editing_work(&self) -> bool {
         self.board.as_ref().is_some_and(|b| {
@@ -2415,6 +2553,10 @@ impl WorkspacePreview {
                         expanded_rounds: BTreeSet::new(),
                         review: None,
                         changes: None,
+                        md_cache: std::cell::RefCell::new(super::documents::DocLru::new(
+                            16,
+                            4 * 1024 * 1024,
+                        )),
                         repo: 0,
                         pick_seq: 0,
                         _pick_save: None,
@@ -2442,6 +2584,7 @@ impl WorkspacePreview {
                     req_count,
                 });
                 self.board = Some(b);
+                self.board_summary_seq = self.board_summary_seq.wrapping_add(1);
                 self.rebind_anchor_watcher_if_docs_changed(window, cx);
                 self.board_rev = self.board_rev.wrapping_add(1);
                 if new {
@@ -2460,7 +2603,7 @@ impl WorkspacePreview {
                 }
             }
             Response::Changed(book, close) => {
-                let db = self.workspace_db().ok();
+                let mut need_refresh = false;
                 if let Some(b) = &mut self.board {
                     let changed = b.form.is_some();
                     b.form = None;
@@ -2473,11 +2616,14 @@ impl WorkspacePreview {
                         b.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
-                    populate_summaries_and_caches(&mut b.data, db.as_ref());
                     b.update(cx);
                     let (triage, drafts, idle, active) = b.projection_counts();
                     self.runtime
                         .sync_work_projection(triage, drafts, idle, active);
+                    need_refresh = true;
+                }
+                if need_refresh {
+                    self.refresh_board_summaries_async(cx);
                 }
                 if close {
                     self.finish_saved_close(true, window, cx)
@@ -2488,7 +2634,7 @@ impl WorkspacePreview {
             Response::Verify(plan) => self.confirm_jobs(None, *plan, window, cx),
             Response::DeliveryPlan(plan) => self.confirm_delivery(*plan, window, cx),
             Response::Delivered(snapshot, panel, message) => {
-                let db = self.workspace_db().ok();
+                let mut need_refresh = false;
                 if let Some(b) = &mut self.board {
                     if b.data.book.workspace != snapshot.book.workspace {
                         return;
@@ -2502,7 +2648,6 @@ impl WorkspacePreview {
                         b.data.template_worktrees = prev_tpl;
                         b.data.live_worktrees = prev_live;
                     }
-                    populate_summaries_and_caches(&mut b.data, db.as_ref());
                     b.review = panel.map(Review::Delivery);
                     b.update(cx);
                     self.shelf_seq = self.shelf_seq.wrapping_add(1);
@@ -2510,19 +2655,22 @@ impl WorkspacePreview {
                     let (triage, drafts, idle, active) = b.projection_counts();
                     self.runtime
                         .sync_work_projection(triage, drafts, idle, active);
+                    need_refresh = true;
+                }
+                if need_refresh {
+                    self.refresh_board_summaries_async(cx);
                 }
                 self.receipt = Some(message);
                 self.focus_if_active(window, cx)
             }
             Response::BatchStateUpdated(shelf, message) => {
-                let db = self.workspace_db().ok();
+                let mut need_refresh = false;
                 if let Some(b) = &mut self.board {
                     let workspace = b.data.book.workspace;
                     b.data.shelf = shelf.clone();
                     b.selected_ids.clear();
                     b.last_selected_id = None;
                     b.batch_mode = false;
-                    populate_summaries_and_caches(&mut b.data, db.as_ref());
                     b.update(cx);
                     let doc_count = shelf.library.pages.len();
                     let req_count = b.requirement_counts().total_requirements;
@@ -2543,8 +2691,12 @@ impl WorkspacePreview {
                         self.desk_shelf_seq = self.shelf_seq;
                         d.filter(cx);
                     }
+                    need_refresh = true;
                 }
                 self.board_rev = self.board_rev.wrapping_add(1);
+                if need_refresh {
+                    self.refresh_board_summaries_async(cx);
+                }
                 self.receipt = Some(message);
                 self.focus_if_active(window, cx)
             }
@@ -4050,10 +4202,10 @@ pub(super) fn compute_requirement_counts(
 #[cfg(test)]
 mod tests {
     use super::{compute_requirement_counts, parse_handoff_section};
+    use gitspace_application::review::Uuid;
     use gitspace_application::work::{Action, Proposal};
     use gitspace_domain::{WorkspaceKey, documents::Layout};
     use std::{collections::BTreeMap, sync::Arc};
-    use gitspace_application::review::Uuid;
 
     fn make_req_page(
         ws: WorkspaceKey,
@@ -4120,7 +4272,8 @@ mod tests {
         drafts.insert(conclude.token, conclude);
 
         // 54 已完成 + 1 新建（附着 1 份 Adopt + 1 份 Conclude）：需求总数必须为 55，绝不出现 56/57。
-        let before = compute_requirement_counts(&pages, &drafts, &BTreeMap::new(), &BTreeMap::new());
+        let before =
+            compute_requirement_counts(&pages, &drafts, &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(before.total_requirements, 55);
         assert_eq!(before.triage, 1);
         assert_eq!(before.attached_plan_drafts, 2);

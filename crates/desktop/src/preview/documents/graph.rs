@@ -285,6 +285,9 @@ pub(super) fn render_local_graph(
             .justify_between()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(10.5))
                     .text_color(t.muted_foreground)
                     .child(count_label),

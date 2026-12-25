@@ -145,8 +145,13 @@ impl WorkspaceMcpHandler<'_> {
             },
         };
         let global = self.db.load_global_policy_layer().ok();
-        let effective =
-            policy.resolve_with_global(global.as_ref(), repo_rel, None, &Evidence::default(), &[])?;
+        let effective = policy.resolve_with_global(
+            global.as_ref(),
+            repo_rel,
+            None,
+            &Evidence::default(),
+            &[],
+        )?;
         Ok((policy, effective))
     }
 
@@ -253,7 +258,11 @@ impl WorkspaceMcpHandler<'_> {
         let (require_manual_project_approval, approval_policy_source, approval_policy_error) =
             match self.db.effective_manual_project_approval(entry.key) {
                 Ok((flag, src)) => (flag, src, None),
-                Err(e) => (true, format!("策略异常（已保护）：{e}"), Some(e.to_string())),
+                Err(e) => (
+                    true,
+                    format!("策略异常（已保护）：{e}"),
+                    Some(e.to_string()),
+                ),
             };
         let (vault_ready, vault_root, req_counts, unified_counts, doc_counts) =
             match self.db.scoped(entry.clone()).inspect_vault(&entry) {
@@ -279,11 +288,11 @@ impl WorkspaceMcpHandler<'_> {
                                         .iter()
                                         .filter(|wt| {
                                             wt.owner_req_id.as_deref() == Some(id.as_str())
-                                                || gitspace_domain::documents::matches_requirement_id(
-                                                    id,
-                                                    &wt.branch,
-                                                    Path::new(&wt.path),
-                                                )
+                                            || gitspace_domain::documents::matches_requirement_id(
+                                                id,
+                                                &wt.branch,
+                                                Path::new(&wt.path),
+                                            )
                                         })
                                         .count();
                                     if cnt > 0 {
@@ -439,7 +448,9 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 {
                     map.insert(
                         "refresh_warning".into(),
-                        json!(format!("刷新信号写入失败，桌面端将在后续扫描时补偿 · {err}")),
+                        json!(format!(
+                            "刷新信号写入失败，桌面端将在后续扫描时补偿 · {err}"
+                        )),
                     );
                 }
             }

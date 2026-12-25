@@ -569,6 +569,48 @@ impl WorkspacePreview {
 
         let mut shown_any = false;
         let mut card_seq = 0usize;
+        if all_scope && !report.parse_issues.is_empty() {
+            shown_any = true;
+            out = out.child(shell::section_header(
+                "解析与身份异常",
+                Some(report.parse_issues.len()),
+                cx,
+            ));
+            for (path, err_msg) in report.parse_issues.iter().take(40) {
+                out = out.child(
+                    v_flex()
+                        .mx_2()
+                        .p_2()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(t.danger.opacity(0.35))
+                        .bg(t.danger.opacity(0.05))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(shell::icon("circle-x").size(px(11.)).text_color(t.danger))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(path.display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(t.muted_foreground)
+                                .child(err_msg.clone()),
+                        ),
+                );
+            }
+        }
         for doc_id in &target_ids {
             let Some(page) = library.pages.get(doc_id) else {
                 continue;
@@ -668,12 +710,9 @@ impl WorkspacePreview {
                     let target_name = brk.target.clone();
                     let target_create = brk.target.clone();
                     let cand_opt = brk.candidates.first().cloned().or_else(|| {
-                        gitspace_application::documents::suggest_link_candidates_for(
-                            library,
-                            &brk.target,
-                        )
-                        .into_iter()
-                        .next()
+                        desk.broken_link_candidates
+                            .get(&brk.target)
+                            .and_then(|c| c.clone())
                     });
                     let p_fix = page.clone();
                     let v_fix = desk.opened.vault.clone();
@@ -1096,7 +1135,13 @@ impl WorkspacePreview {
                                 .child(
                                     div()
                                         .id("qf-before")
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .min_h_0()
                                         .overflow_y_scroll()
+                                        .overflow_x_hidden()
+                                        .whitespace_normal()
                                         .text_xs()
                                         .font_family(t.mono_font_family.clone())
                                         .child(before_snip.clone()),
@@ -1120,7 +1165,13 @@ impl WorkspacePreview {
                                 .child(
                                     div()
                                         .id("qf-after")
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .min_h_0()
                                         .overflow_y_scroll()
+                                        .overflow_x_hidden()
+                                        .whitespace_normal()
                                         .text_xs()
                                         .font_family(t.mono_font_family.clone())
                                         .child(after_snip.clone()),

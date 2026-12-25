@@ -75,7 +75,9 @@ impl LocalVault {
                 .effective_manual_project_approval(Some(&inputs.global))
                 .map_err(io::Error::other)?;
             if require_manual {
-                return Err(io::Error::other("生效策略已切换为要求人工审核，已拒绝写入自动立项收据"));
+                return Err(io::Error::other(
+                    "生效策略已切换为要求人工审核，已拒绝写入自动立项收据",
+                ));
             }
         }
         let folder = self.data().join("decisions");

@@ -145,7 +145,7 @@ pub fn scan_repo_ops_workspace(
     let profile = db.read(entry)?;
     // 仅命令使用可编辑草稿。检出位置和模板仍由已审批策略决定。
     let command_policy = crate::repo_ops::read_ops_policy(db, key)?;
-    let policy = db.load_effective_policy(key);
+    let policy = db.load_effective_policy_checked(key)?;
     let ui_state = db.load_ui_state(key).unwrap_or_default();
     let origins = db.load_command_origins(key)?;
     let metas = db.load_command_metas(key)?;
@@ -267,7 +267,7 @@ pub fn scan_cicd_workspace(
 ) -> io::Result<CicdWorkspaceSnapshot> {
     let entry = catalog.find(key)?;
     let profile = db.read(entry)?;
-    let policy = Some(db.load_effective_policy(key));
+    let policy = Some(db.load_effective_policy_checked(key)?);
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut repo_pairs = Vec::with_capacity(profile.repositories.len());
     let mut choices = BTreeMap::new();

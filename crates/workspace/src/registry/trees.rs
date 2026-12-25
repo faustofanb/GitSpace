@@ -389,40 +389,7 @@ impl TreePort for LocalWorkspace {
     }
     /// 任何注册或管理目录均不允许交叠。
     fn vacant(&self, task: &Task, path: &Path) -> io::Result<()> {
-        let entry = self.catalog.find(task.key.workspace)?;
-        let absolute = files::destination(&entry.root.path, path, false)?;
-        let overlaps = |p: &Path| absolute.starts_with(p) || p.starts_with(&absolute);
-        if self
-            .catalog
-            .workspaces
-            .iter()
-            .any(|e| e.key != entry.key && overlaps(&e.root.path))
-            || overlaps(self.registry.directory())
-        {
-            return Err(io::Error::other("目录与其他工作区或受管数据重叠"));
-        }
-        if let VaultStatus::Ready(v) = self.registry.inspect_vault(entry)?
-            && overlaps(v.root())
-        {
-            return Err(io::Error::other("目录与文档库重叠"));
-        }
-        for primary in self.registry.read(entry)?.repositories {
-            let root = self.checkout_root(&primary)?;
-            if root != entry.root.path && overlaps(&root) {
-                return Err(io::Error::other("目标和登记仓重叠"));
-            }
-            let actual = gitspace_git::inspect(&root)?;
-            if actual.occupied.iter().any(|r| overlaps(&r.path))
-                || self
-                    .journal(&primary)?
-                    .bindings
-                    .iter()
-                    .any(|b| overlaps(&b.location.path))
-            {
-                return Err(io::Error::other("挂载路径已有注册或历史绑定"));
-            }
-        }
-        Ok(())
+        self.ensure_path_vacant(task.key.workspace, path)
     }
     /// 返回白名单文件核对结果（未落盘摘要或已存在且通过核验）。
     fn seed_input(
@@ -607,6 +574,48 @@ impl LocalWorkspace {
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("写入受管工作树凭据失败，请核对现场"))?;
         Ok(binding)
+    }
+
+    /// 校验工作区内目标相对路径未与任何登记仓、受管目录、文档库或历史绑定重叠。
+    pub(super) fn ensure_path_vacant(
+        &self,
+        ws: gitspace_domain::WorkspaceKey,
+        path: &Path,
+    ) -> io::Result<()> {
+        let entry = self.catalog.find(ws)?;
+        let absolute = files::destination(&entry.root.path, path, false)?;
+        let overlaps = |p: &Path| absolute.starts_with(p) || p.starts_with(&absolute);
+        if self
+            .catalog
+            .workspaces
+            .iter()
+            .any(|e| e.key != entry.key && overlaps(&e.root.path))
+            || overlaps(self.registry.directory())
+        {
+            return Err(io::Error::other("目录与其他工作区或受管数据重叠"));
+        }
+        if let VaultStatus::Ready(v) = self.registry.inspect_vault(entry)?
+            && overlaps(v.root())
+        {
+            return Err(io::Error::other("目录与文档库重叠"));
+        }
+        for primary in self.registry.read(entry)?.repositories {
+            let root = self.checkout_root(&primary)?;
+            if root != entry.root.path && overlaps(&root) {
+                return Err(io::Error::other("目标和登记仓重叠"));
+            }
+            let actual = gitspace_git::inspect(&root)?;
+            if actual.occupied.iter().any(|r| overlaps(&r.path))
+                || self
+                    .journal(&primary)?
+                    .bindings
+                    .iter()
+                    .any(|b| overlaps(&b.location.path))
+            {
+                return Err(io::Error::other("挂载路径已有注册或历史绑定"));
+            }
+        }
+        Ok(())
     }
 
     /// 单树只读实况采集（容错，不因单棵离线或异常工作树拖垮整份列表）。
@@ -862,10 +871,9 @@ impl ClaimPort for LocalWorkspace {
 }
 
 impl LocalRegistry {
-    /// 按仓库相对路径与分支/提交号匹配最近的 CI/CD 目标运行记录（只读、零凭据）。
-    pub fn cicd_links_for_repo(
-        &self,
-        key: WorkspaceKey,
+    /// 在内存中按仓库相对路径与分支/提交号筛选最近的 CI/CD 目标运行摘要（避免循环中重复读取运行台账）。
+    pub fn cicd_links_from_runs(
+        runs: &[crate::cicd::CicdRunRecord],
         repo_rel: &str,
         branch: &str,
         commit_oid: Option<&str>,
@@ -875,9 +883,6 @@ impl LocalRegistry {
         if limit == 0 {
             return out;
         }
-        let Ok(runs) = self.load_cicd_runs(key) else {
-            return out;
-        };
         for run in runs {
             for t in &run.targets {
                 if t.repo_rel != repo_rel {
@@ -912,5 +917,23 @@ impl LocalRegistry {
             }
         }
         out
+    }
+
+    /// 按仓库相对路径与分支/提交号匹配最近的 CI/CD 目标运行记录（只读、零凭据）。
+    pub fn cicd_links_for_repo(
+        &self,
+        key: WorkspaceKey,
+        repo_rel: &str,
+        branch: &str,
+        commit_oid: Option<&str>,
+        limit: usize,
+    ) -> Vec<CicdLinkSummary> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(runs) = self.load_cicd_runs(key) else {
+            return Vec::new();
+        };
+        Self::cicd_links_from_runs(&runs, repo_rel, branch, commit_oid, limit)
     }
 }

@@ -820,7 +820,7 @@ impl WorkspacePreview {
                         let c = [2usize, 3, 4][ix];
                         let _ = owner.update(cx, |v, cx| {
                             v.ui_state.read_concurrency = c;
-                            v.limiter.set_max_concurrent(c);
+                            v.ws_limiter.set_max_concurrent(c);
                             v.persist_ui_state(cx);
                             cx.notify();
                         });

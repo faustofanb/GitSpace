@@ -199,6 +199,46 @@ impl LocalVault {
             true,
         )
     }
+
+    /// 当 `review-notes.md` 被外部误改导致核销凭据不符时，先安全备份原文再重建空的有效台账。
+    pub(super) fn recover_external_review_notes(&self, page: &Page) -> io::Result<PathBuf> {
+        let (file, proof) = self.note_paths(page)?;
+        let dir = file
+            .parent()
+            .ok_or_else(|| io::Error::other("批注目录缺失"))?;
+        let raw = read_regular(&file, 4 * 1024 * 1024)?;
+        let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let backup = dir.join(format!("review-notes.external-backup-{stamp}.md"));
+        let mut btmp = tempfile::NamedTempFile::new_in(dir)?;
+        btmp.write_all(&raw)?;
+        btmp.as_file().sync_all()?;
+        btmp.persist_noclobber(&backup).map_err(|e| e.error)?;
+        let empty = render(&page.document.key, &[])?;
+        let after = Fingerprint::bytes(&empty);
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&empty)?;
+        tmp.as_file().sync_all()?;
+        write_json(
+            &proof,
+            &Marker {
+                current: None,
+                pending: Some(after.clone()),
+            },
+            true,
+        )?;
+        tmp.persist(&file).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        write_json(
+            &proof,
+            &Marker {
+                current: Some(after),
+                pending: None,
+            },
+            true,
+        )?;
+        Ok(backup)
+    }
 }
 
 #[cfg(test)]

@@ -1046,10 +1046,12 @@ impl WorkspacePreview {
                         }
                         content = content.child(sv_box);
                     }
+                    let md_key = format!("work-md-{id}");
+                    let compiled = b.compiled_markdown(&md_key, page.body(), cx.theme().is_dark());
                     content = content.child(div().w_full().max_w(px(780.)).child(
-                        crate::preview::documents::render_markdown_interactive(
-                            &format!("work-md-{id}"),
-                            page.body(),
+                        crate::preview::documents::render_compiled_markdown_interactive(
+                            &md_key,
+                            &compiled,
                             link_handler,
                             cx,
                         ),
@@ -1263,10 +1265,12 @@ impl WorkspacePreview {
                         content = content.child(l2);
                     }
                     if let Some(raw) = b.cached_handoff(id) {
+                        let md_key = format!("work-handoff-{id}");
+                        let compiled = b.compiled_markdown(&md_key, raw, cx.theme().is_dark());
                         content = content.child(div().w_full().max_w(px(780.)).child(
-                            crate::preview::documents::render_markdown_interactive(
-                                &format!("work-handoff-{id}"),
-                                raw,
+                            crate::preview::documents::render_compiled_markdown_interactive(
+                                &md_key,
+                                &compiled,
                                 link_handler,
                                 cx,
                             ),
@@ -1298,10 +1302,12 @@ impl WorkspacePreview {
                     ),
                 );
                 if let Some(orig) = b.cached_original(id) {
+                    let md_key = format!("work-orig-{id}");
+                    let compiled = b.compiled_markdown(&md_key, orig, cx.theme().is_dark());
                     content = content.child(div().w_full().max_w(px(780.)).child(
-                        crate::preview::documents::render_markdown_interactive(
-                            &format!("work-orig-{id}"),
-                            orig,
+                        crate::preview::documents::render_compiled_markdown_interactive(
+                            &md_key,
+                            &compiled,
                             link_handler,
                             cx,
                         ),

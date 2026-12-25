@@ -363,11 +363,16 @@ impl WorkspacePreview {
                             .width(px(640.))
                             .description("仅替换同 ID 流水线。保存不执行构建或发布。")
                             .child(
-                                v_flex()
+                                div()
                                     .id("yaml-impact")
+                                    .w_full()
+                                    .min_w_0()
                                     .max_h(px(360.))
                                     .overflow_y_scroll()
-                                    .child(div().whitespace_normal().child(impact.clone())),
+                                    .overflow_x_hidden()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .child(impact.clone()),
                             )
                             .footer(
                                 DialogFooter::new()
@@ -784,14 +789,19 @@ impl WorkspacePreview {
         };
         let rc = &ops.cicd.config_v2.runner;
         let desc = format!(
-            "将按 DAG 拓扑分 {wave_count} 波调度执行 {} 个节点（并发池：构建 {} / 上传 {} / 部署 {} · {barrier_note}）；启动后自动切换至「战情」视图。\n{}",
+            "将按 DAG 拓扑分 {wave_count} 波调度执行 {} 个节点（并发池：构建 {} / 上传 {} / 部署 {} · {barrier_note}）；启动后自动切换至「战情」视图。",
             compiled.len(),
             rc.build_jobs.clamp(1, 8),
             rc.upload_jobs.clamp(1, 6),
             rc.deploy_jobs.clamp(1, 8),
-            waves_summary
         );
-        let details = compiled
+        let wave_lines: Vec<String> = waves_summary
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let detail_rows: Vec<(String, String)> = compiled
             .iter()
             .flat_map(|j| {
                 j.steps
@@ -820,17 +830,28 @@ impl WorkspacePreview {
                 )
             })
             .map(|(j, s)| {
-                format!(
-                    "{} / {} · {}",
-                    j.name,
-                    s.name,
-                    gitspace_workspace::cicd::v2::settings::step_preview(&s.kind, &env)
+                (
+                    format!("{} / {}", j.name, s.name),
+                    gitspace_workspace::cicd::v2::settings::step_preview(&s.kind, &env),
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let recovery=plan.as_ref().map(|p|format!("复用 {}\n本次范围 {}\n局部恢复 {}\n告警 {}\n须核验 {}\n历史制品 {}\n潜在操作 {}\n外部发布与线上版本未核实。确认前请核实版本与副作用。",
-            p.reuse.join("、"),initial_scope,p.verify.join("、"),p.warnings.join("、"),p.blocked.join("、"),p.sources.join("\n"),p.effects.join("\n")));
+            .collect();
+        let step_detail_count = detail_rows.len();
+        let show_plan = cx.new(|_| false);
+        let show_scope =
+            cx.new(|_| prior_run.is_some() || only_job_ids.is_some() || !omitted.is_empty());
+        let recovery = plan.as_ref().map(|p| {
+            format!(
+                "复用：{}\n本次范围：{}\n局部恢复：{}\n告警：{}\n须核验：{}\n历史制品：{}\n潜在操作：{}\n外部发布与线上版本未核实，确认前请核实版本与副作用。",
+                p.reuse.join("、"),
+                initial_scope,
+                p.verify.join("、"),
+                p.warnings.join("、"),
+                p.blocked.join("、"),
+                p.sources.join("\n"),
+                p.effects.join("\n")
+            )
+        });
         let review_input = (!manual.is_empty()).then(|| {
             cx.new(|cx| InputState::new(w, cx).placeholder("填入外部核验工单号，勿填凭据"))
         });
@@ -853,24 +874,26 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
 
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let mut body = v_flex()
-                .id("cicd-v2-confirm-scroll")
-                .w_full()
-                .max_h(px(520.))
-                .overflow_y_scroll()
-                .pr_1()
-                .gap_2p5();
-            if let Some(note)=&recovery{
-                body=body.child(div().text_sm().whitespace_normal().text_color(if blocked{cx.theme().danger}else{cx.theme().warning}).child(note.clone()));
+            let mut inner = v_flex().w_full().min_w_0().gap_2p5();
+            if let Some(note) = &recovery {
+                inner = inner.child(shell::dialog_notice(
+                    "shield-alert",
+                    note.clone(),
+                    if blocked {
+                        shell::Tone::Danger
+                    } else {
+                        shell::Tone::Warning
+                    },
+                    cx,
+                ));
             }
-            if !details.is_empty(){body=body.child(div().text_xs().whitespace_normal().child(details.clone()));}
             if !approval_gates.is_empty() {
                 let detail = approval_gates
                     .iter()
                     .map(|(jn, msg)| format!("• {jn}：{msg}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                body = body.child(shell::dialog_notice(
+                inner = inner.child(shell::dialog_notice(
                     "shield-alert",
                     format!("检测到人工审批闸门，需确认后方可放行：\n{detail}"),
                     if is_prod_deploy {
@@ -881,18 +904,44 @@ impl WorkspacePreview {
                     cx,
                 ));
             }
+            if any_discard_dirty {
+                inner = inner.child(shell::dialog_notice(
+                    "triangle-alert",
+                    "部分节点使用「丢弃未提交变更并继续」，执行前将运行 git reset --hard 与 git clean -fd。",
+                    shell::Tone::Warning,
+                    cx,
+                ));
+            }
+            if any_bump_push {
+                let msg = if allow_push {
+                    "已授权 CI 自动推送：含 VersionBump 的节点将在升位后执行 git commit && git push。"
+                } else {
+                    "检测到节点勾选了 VersionBump 自动推送，但全局推送保护未开启，运行时将安全拦截推送。"
+                };
+                inner = inner.child(shell::dialog_notice(
+                    "shield",
+                    msg,
+                    shell::Tone::Warning,
+                    cx,
+                ));
+            }
             if mode != CicdRunMode::BuildOnly && !conn_rows.is_empty() {
                 let mut conn_card = v_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .rounded(px(7.))
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().muted.opacity(0.25))
                     .overflow_hidden();
                 for (i, (k, val)) in conn_rows.iter().enumerate() {
+                    let tip = val.clone();
                     conn_card = conn_card.child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .px_3()
                             .py_1p5()
                             .gap_2()
@@ -901,55 +950,31 @@ impl WorkspacePreview {
                             })
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(k.clone()),
                             )
                             .child(
                                 div()
+                                    .id(("cicd-conn-val", i))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                     .child(val.clone()),
                             ),
                     );
                 }
-                body = body.child(conn_card);
-            }
-            let edit_scope=scope_input.clone();
-            let owner_scope=owner.clone();
-            let prior_scope=prior_run.clone();
-            let pipe_scope=pipe.clone();
-            let scope_error=input_err.clone();
-            body=body.child(div().text_xs().whitespace_normal().child("仅本次运行 · 逗号分隔节点 ID，开头加 + 包含声明的上游。栅栏在所选范围内生效。先重算范围，再填运行参数。"))
-                .child(Input::new(&scope_input).small())
-                .child(Button::new("replan-scope").small().outline().label("重算本次范围").on_click(move|_,w,cx|{
-                    let raw=edit_scope.read(cx).value().to_string();
-                    match cicd_v2::temporary_scope(&pipe_scope,&raw,prior_scope.as_ref()){
-                        Ok(ids)=>{
-                            let _=owner_scope.update(cx,|v,cx|{
-                                if v.ops.as_ref().and_then(|o|o.cicd.active_pipeline())!=Some(&pipe_scope){
-                                    *scope_error.borrow_mut()=Some("流水线已变，请重新打开计划".into());w.refresh();return;
-                                }
-                                w.close_dialog(cx);
-                                v.confirm_cicd_run_v2(mode,Some(ids),prior_scope.clone(),w,cx);
-                            });
-                        }
-                        Err(e)=>{*scope_error.borrow_mut()=Some(e);w.refresh();}
-                    }
-                }));
-            if !omitted.is_empty(){
-                body=body.child(shell::dialog_notice("shield-alert",format!("缺少依赖或可复用记录，请补齐范围 · {}",omitted.join("、")),shell::Tone::Danger,cx));
-            }
-            if let Some(ent)=&review_input {
-                body=body.child(shell::dialog_notice("shield-alert",format!("{} 缺少完整回执。仅在独立核实部署已完成、线上摘要及健康状态与本次一致、无后续发布后，填写对应工单。确认将跳过这些部署并执行下游，原记录仍为未知。",manual.join("、")),shell::Tone::Danger,cx))
-                    .child(Input::new(ent).small());
+                inner = inner.child(conn_card);
             }
             if !input_states.is_empty() {
                 let mut inputs_card = v_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .p_3()
                     .gap_2()
                     .rounded(px(7.))
@@ -971,6 +996,7 @@ impl WorkspacePreview {
                     inputs_card = inputs_card.child(
                         v_flex()
                             .w_full()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
@@ -981,55 +1007,307 @@ impl WorkspacePreview {
                             .child(Input::new(ent).small()),
                     );
                 }
-                body = body.child(inputs_card);
+                inner = inner.child(inputs_card);
+            }
+            if !omitted.is_empty() {
+                inner = inner.child(shell::dialog_notice(
+                    "shield-alert",
+                    format!("缺少依赖或可复用记录，请补齐范围 · {}", omitted.join("、")),
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            }
+            if let Some(ent) = &review_input {
+                inner = inner
+                    .child(shell::dialog_notice(
+                        "shield-alert",
+                        format!(
+                            "{} 缺少完整回执。仅在独立核实部署已完成、线上摘要及健康状态与本次一致、无后续发布后，填写对应工单。确认将跳过这些部署并执行下游，原记录仍为未知。",
+                            manual.join("、")
+                        ),
+                        shell::Tone::Danger,
+                        cx,
+                    ))
+                    .child(Input::new(ent).small());
             }
             if let Some(err_text) = input_err.borrow().as_ref() {
-                body = body.child(shell::dialog_notice(
+                inner = inner.child(shell::dialog_notice(
                     "circle-alert",
                     err_text.clone(),
                     shell::Tone::Danger,
                     cx,
                 ));
             }
-            if any_discard_dirty {
-                body = body.child(shell::dialog_notice(
-                    "triangle-alert",
-                    "部分节点使用「丢弃未提交变更并继续」，执行前将运行 git reset --hard 与 git clean -fd。",
-                    shell::Tone::Warning,
-                    cx,
-                ));
+            // 可折叠的执行拓扑与步骤命令预览（避免超长命令水平溢出或大段文本压扁底部按钮）。
+            if !wave_lines.is_empty() || !detail_rows.is_empty() {
+                let expanded_plan = *show_plan.read(cx);
+                let toggle_plan = show_plan.clone();
+                let mut plan_card = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .id("cicd-v2-toggle-plan")
+                            .w_full()
+                            .h(px(30.))
+                            .px_3()
+                            .gap_1p5()
+                            .items_center()
+                            .bg(cx.theme().muted.opacity(0.2))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().muted.opacity(0.35)))
+                            .on_click(move |_, w, cx| {
+                                toggle_plan.update(cx, |open, cx| {
+                                    *open = !*open;
+                                    cx.notify();
+                                });
+                                w.refresh();
+                            })
+                            .child(
+                                shell::icon(if expanded_plan {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                })
+                                .size(px(12.))
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "执行拓扑与步骤命令预览（{wave_count} 波 · {step_detail_count} 步）"
+                                    )),
+                            ),
+                    );
+                if expanded_plan {
+                    let mut preview_rows = v_flex().w_full().min_w_0().gap_1p5();
+                    if !wave_lines.is_empty() {
+                        preview_rows = preview_rows.child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .p_2()
+                                .gap_1()
+                                .rounded(px(6.))
+                                .bg(cx.theme().muted.opacity(0.22))
+                                .children(wave_lines.iter().map(|wl| {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .overflow_hidden()
+                                        .child(wl.clone())
+                                })),
+                        );
+                    }
+                    for (idx, (step_head, step_desc)) in detail_rows.iter().enumerate() {
+                        let full_tip = format!("{step_head}\n{step_desc}");
+                        preview_rows = preview_rows.child(
+                            v_flex()
+                                .id(("cicd-step-prev", idx))
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .pt_1()
+                                .when(idx > 0, |c| {
+                                    c.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                                })
+                                .gap(px(2.))
+                                .tooltip(move |w, cx| Tooltip::new(full_tip.clone()).build(w, cx))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(step_head.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_x_hidden()
+                                        .whitespace_normal()
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(step_desc.clone()),
+                                ),
+                        );
+                    }
+                    plan_card = plan_card.child(
+                        div()
+                            .id("cicd-v2-plan-scroll")
+                            .w_full()
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .border_t_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .p_2p5()
+                            .child(preview_rows),
+                    );
+                }
+                inner = inner.child(plan_card);
             }
-            if any_bump_push {
-                let msg = if allow_push {
-                    "已授权 CI 自动推送：含 VersionBump 的节点将在升位后执行 git commit && git push。"
-                } else {
-                    "检测到节点勾选了 VersionBump 自动推送，但全局推送保护未开启，运行时将安全拦截推送。"
-                };
-                body = body.child(shell::dialog_notice(
-                    "shield",
-                    msg,
-                    shell::Tone::Warning,
-                    cx,
-                ));
+            // 可折叠的临时节点范围覆盖（常规运行默认收起，恢复或已定制时自动展开）。
+            {
+                let expanded_scope = *show_scope.read(cx);
+                let toggle_scope = show_scope.clone();
+                let edit_scope = scope_input.clone();
+                let owner_scope = owner.clone();
+                let prior_scope = prior_run.clone();
+                let pipe_scope = pipe.clone();
+                let scope_error = input_err.clone();
+                let mut scope_card = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .id("cicd-v2-toggle-scope")
+                            .w_full()
+                            .h(px(30.))
+                            .px_3()
+                            .gap_1p5()
+                            .items_center()
+                            .bg(cx.theme().muted.opacity(0.2))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().muted.opacity(0.35)))
+                            .on_click(move |_, w, cx| {
+                                toggle_scope.update(cx, |open, cx| {
+                                    *open = !*open;
+                                    cx.notify();
+                                });
+                                w.refresh();
+                            })
+                            .child(
+                                shell::icon(if expanded_scope {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                })
+                                .size(px(12.))
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("临时调整本次节点范围（可选）"),
+                            ),
+                    );
+                if expanded_scope {
+                    scope_card = scope_card.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p_2p5()
+                            .gap_1p5()
+                            .border_t_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .whitespace_normal()
+                                    .child("仅本次运行 · 逗号分隔节点 ID，开头加 + 包含声明的上游。栅栏在所选范围内生效。先重算范围，再填运行参数。"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&scope_input).small()))
+                                    .child(
+                                        Button::new("replan-scope")
+                                            .small()
+                                            .outline()
+                                            .flex_shrink_0()
+                                            .label("重算本次范围")
+                                            .on_click(move |_, w, cx| {
+                                                let raw = edit_scope.read(cx).value().to_string();
+                                                match cicd_v2::temporary_scope(
+                                                    &pipe_scope,
+                                                    &raw,
+                                                    prior_scope.as_ref(),
+                                                ) {
+                                                    Ok(ids) => {
+                                                        let _ = owner_scope.update(cx, |v, cx| {
+                                                            if v.ops
+                                                                .as_ref()
+                                                                .and_then(|o| {
+                                                                    o.cicd.active_pipeline()
+                                                                })
+                                                                != Some(&pipe_scope)
+                                                            {
+                                                                *scope_error.borrow_mut() = Some(
+                                                                    "流水线已变，请重新打开计划"
+                                                                        .into(),
+                                                                );
+                                                                w.refresh();
+                                                                return;
+                                                            }
+                                                            w.close_dialog(cx);
+                                                            v.confirm_cicd_run_v2(
+                                                                mode,
+                                                                Some(ids),
+                                                                prior_scope.clone(),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        *scope_error.borrow_mut() = Some(e);
+                                                        w.refresh();
+                                                    }
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+                inner = inner.child(scope_card);
             }
-            let mut job_list = v_flex()
-                .id("cicd-v2-confirm-jobs")
-                .w_full()
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(cx.theme().border);
+            let mut job_rows = v_flex().w_full().min_w_0();
             for (i, (lbl, src)) in summary_rows.iter().enumerate() {
-                job_list = job_list.child(
+                let job_tip = format!("{lbl}\n源码：{src}");
+                job_rows = job_rows.child(
                     h_flex()
+                        .id(("cicd-job-row", i))
                         .w_full()
-                        .px_3()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px_2()
                         .py_1p5()
                         .gap_2()
                         .when(i > 0, |r| {
                             r.border_t_1().border_color(cx.theme().border.opacity(0.5))
                         })
+                        .tooltip(move |w, cx| Tooltip::new(job_tip.clone()).build(w, cx))
                         .child(
                             div()
                                 .flex_1()
@@ -1039,25 +1317,46 @@ impl WorkspacePreview {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(lbl.clone()),
                         )
-                        .child(shell::badge(src.clone(), shell::Tone::Neutral, cx)),
+                        .child(
+                            div()
+                                .max_w(px(240.))
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(shell::badge(src.clone(), shell::Tone::Neutral, cx)),
+                        ),
                 );
             }
-            body = body.child(job_list);
+            inner = inner.child(shell::dialog_scroll_card(
+                "cicd-v2-confirm-jobs",
+                px(200.),
+                job_rows,
+                cx,
+            ));
+
+            let body = div()
+                .id("cicd-v2-confirm-scroll")
+                .w_full()
+                .max_h(px(480.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .pr_1()
+                .child(inner);
 
             let o = owner.clone();
             let e_c = env.clone();
             let p_c = pipe.clone();
             let only_c = only_job_ids.clone();
             let prior_c = prior_run.clone();
-            let review_c=review_input.clone();
-            let planned=initial_scope.clone();
-            let scope_c=scope_input.clone();
+            let review_c = review_input.clone();
+            let planned = initial_scope.clone();
+            let scope_c = scope_input.clone();
             let inputs_c = input_states.clone();
             let err_c = input_err.clone();
             dialog
                 .title(title.clone())
                 .description(desc.clone())
-                .width(px(640.))
+                .width(px(680.))
                 .child(body)
                 .footer(
                     DialogFooter::new()
@@ -1200,7 +1499,14 @@ impl WorkspacePreview {
         for (k, v) in user_inputs {
             inputs.insert(k, v);
         }
-        let effective_policy = db.load_effective_policy(key);
+        let effective_policy = match db.load_effective_policy_checked(key) {
+            Ok(pol) => pol,
+            Err(e) => {
+                self.error = Some(format!("读取生效策略失败，已阻止启动流水线：{e}"));
+                cx.notify();
+                return;
+            }
+        };
         let generated_files_by_repo: BTreeMap<String, Vec<String>> = pipeline
             .jobs
             .iter()

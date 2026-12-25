@@ -184,12 +184,25 @@ fn renamed_paths_and_removed_volume_keep_identity() -> io::Result<()> {
     )?;
     assert!(deleted.library.pages.is_empty() && deleted.warning.is_none());
     let db = Connection::open(vault.cache_path()).map_err(io::Error::other)?;
-    let count: i64 = db
-        .query_row("SELECT count(*) FROM tombstones WHERE id='A'", [], |row| {
+    let doc_count: i64 = db
+        .query_row("SELECT count(*) FROM docs WHERE id='A'", [], |row| {
             row.get(0)
         })
         .map_err(io::Error::other)?;
-    assert_eq!(count, 2);
+    let sec_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sections WHERE doc_id='A'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    assert_eq!(doc_count, 0);
+    assert_eq!(sec_count, 0);
+    db.execute(
+        "INSERT INTO sections_fts(sections_fts) VALUES('integrity-check')",
+        [],
+    )
+    .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -861,7 +874,7 @@ fn sqlite_v2_bm25_section_search_and_index_stats() -> io::Result<()> {
     assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
     let stats = vault.index_stats();
     assert!(stats.exists);
-    assert_eq!(stats.schema_version, 2);
+    assert_eq!(stats.schema_version, 3);
     assert_eq!(stats.doc_count, 2);
 
     // 标题命中必须排在仅正文命中之前（BM25 权重 10.0 > 1.0）。
@@ -995,7 +1008,7 @@ fn pasted_image_saves_into_assets_and_blocks_traversal() -> io::Result<()> {
     fs::write(vault.cache_path(), b"not-a-valid-sqlite-database")?;
     let healed = vault.refresh(None, false)?;
     assert!(healed.warning.is_none(), "{:?}", healed.warning);
-    assert_eq!(vault.index_stats().schema_version, 2);
+    assert_eq!(vault.index_stats().schema_version, 3);
 
     // 1–2 字中文 `section_mode` 正常返回匹配章节与行号。
     let (short_hits, fb) = vault.search_ranked(

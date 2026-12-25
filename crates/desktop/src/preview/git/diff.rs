@@ -2629,6 +2629,9 @@ impl WorkspacePreview {
     /// 由用户显式请求一次行来源（支持已提交、工作区、冲突与暂存区；仅缓存已提交版本）。
     fn toggle_origins(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.git else { return };
+        if p.checkpoints.active_diff.is_some() {
+            return;
+        }
         let Some(file) = p.detail.row.and_then(|i| p.detail.files.get(i)).cloned() else {
             return;
         };
@@ -3575,15 +3578,20 @@ impl WorkspacePreview {
                             .as_ref()
                             .is_some_and(|c| c.0.iter().any(|l| l.new.is_some())),
                     |bar| {
+                        let cp_active = p.checkpoints.active_diff.is_some();
                         bar.child(
                             Button::new("annotate")
                                 .xsmall()
-                                .when(patch.annotate, Button::primary)
-                                .when(!patch.annotate, Button::ghost)
+                                .when(patch.annotate && !cp_active, Button::primary)
+                                .when(!patch.annotate || cp_active, Button::ghost)
                                 .icon(shell::icon("user-round-search"))
                                 .label("Blame")
-                                .tooltip("显示或隐藏逐行提交信息（Blame），悬停看详情、点击跳提交")
-                                .disabled(self.git_busy())
+                                .tooltip(if cp_active {
+                                    "检查点对比暂不支持逐行 Blame"
+                                } else {
+                                    "显示或隐藏逐行提交信息（Blame），悬停看详情、点击跳提交"
+                                })
+                                .disabled(self.git_busy() || cp_active)
                                 .on_click(cx.listener(|v, _, w, cx| v.toggle_origins(w, cx))),
                         )
                     },
@@ -4606,11 +4614,16 @@ impl WorkspacePreview {
                         .when(
                             scope_all
                                 || note.linked_note_id.is_some()
+                                || note.sync_state
+                                    != gitspace_workspace::AnnotationSyncState::LocalOnly
                                 || matches!(
                                     anchor_status,
                                     Some(AnchorStatus::Shifted(_) | AnchorStatus::Orphaned)
                                 ),
                             |card| {
+                                let sync_state = note.sync_state;
+                                let sync_err_tip = note.sync_error.clone();
+                                let id_retry = note.id;
                                 card.child(
                                     h_flex()
                                         .gap_1()
@@ -4623,13 +4636,86 @@ impl WorkspacePreview {
                                                 cx,
                                             ))
                                         })
-                                        .when(note.linked_note_id.is_some(), |row| {
-                                            row.child(shell::badge(
-                                                "已同步需求审阅",
-                                                shell::Tone::Primary,
-                                                cx,
-                                            ))
-                                        })
+                                        .when(
+                                            note.linked_note_id.is_some()
+                                                && sync_state
+                                                    == gitspace_workspace::AnnotationSyncState::Synced,
+                                            |row| {
+                                                row.child(shell::badge(
+                                                    "已同步需求审阅",
+                                                    shell::Tone::Primary,
+                                                    cx,
+                                                ))
+                                            },
+                                        )
+                                        .when(
+                                            sync_state
+                                                == gitspace_workspace::AnnotationSyncState::Pending,
+                                            |row| {
+                                                row.child(shell::badge(
+                                                    "同步中",
+                                                    shell::Tone::Warning,
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    Button::new(("anno-retry-p", ni))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("重试同步")
+                                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                                            v.retry_annotation_sync(id_retry, w, cx);
+                                                        })),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            sync_state
+                                                == gitspace_workspace::AnnotationSyncState::Failed,
+                                            |row| {
+                                                let tip = sync_err_tip
+                                                    .clone()
+                                                    .unwrap_or_else(|| "同步失败".into());
+                                                row.child(shell::badge(
+                                                    "同步失败",
+                                                    shell::Tone::Danger,
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    Button::new(("anno-retry-f", ni))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("重试同步")
+                                                        .tooltip(tip)
+                                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                                            v.retry_annotation_sync(id_retry, w, cx);
+                                                        })),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            sync_state
+                                                == gitspace_workspace::AnnotationSyncState::Diverged,
+                                            |row| {
+                                                let tip = sync_err_tip
+                                                    .clone()
+                                                    .unwrap_or_else(|| "本地与官方审阅文档分歧".into());
+                                                row.child(shell::badge(
+                                                    "已分歧",
+                                                    shell::Tone::Danger,
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    Button::new(("anno-recover", ni))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("备份并重置审阅文档")
+                                                        .tooltip(tip)
+                                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                                            v.recover_review_notes(w, cx);
+                                                        })),
+                                                )
+                                            },
+                                        )
                                         .when_some(anchor_status, |row, st| match st {
                                             AnchorStatus::Exact(_) => row,
                                             AnchorStatus::Shifted(new_ln) => {

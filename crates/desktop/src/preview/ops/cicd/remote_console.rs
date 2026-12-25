@@ -73,31 +73,46 @@ impl Render for RemoteOpsConsoleView {
             )
         });
         let copy_out = self.output.join("\n");
-        let mut out_box = v_flex()
-            .id("rops-output-scroll")
+        let mut out_inner = v_flex()
             .w_full()
-            .min_h(px(220.))
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .min_w_0()
             .p_2p5()
             .pr(px(16.))
             .gap(px(2.))
             .font_family(t.mono_font_family.clone())
             .text_xs()
-            .line_height(px(17.))
-            .bg(t.muted.opacity(0.24));
+            .line_height(px(17.));
         if self.output.is_empty() {
-            out_box = out_box.child(
+            out_inner = out_inner.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
                     .text_color(t.muted_foreground)
                     .child("选择上方操作按钮执行远端运维命令，输出自动脱敏并去除 ANSI 控制符。"),
             );
         } else {
             for line in &self.output {
-                out_box = out_box.child(div().whitespace_normal().child(line.clone()));
+                out_inner = out_inner.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .child(line.clone()),
+                );
             }
         }
+        let out_box = div()
+            .id("rops-output-scroll")
+            .w_full()
+            .min_h(px(220.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.scroll)
+            .bg(t.muted.opacity(0.24))
+            .child(out_inner);
         let out_panel = div().relative().w_full().child(out_box).child(
             div().absolute().inset_0().child(
                 Scrollbar::vertical(&self.scroll)

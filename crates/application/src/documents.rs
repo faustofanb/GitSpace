@@ -125,14 +125,16 @@ pub struct VaultHealthReport {
     pub orphans: Vec<String>,
     /// 按文档 ID 分组的规范告警（含 H1、畸形双链等）。
     pub warnings: BTreeMap<String, Vec<HealthDiagnostic>>,
+    /// 解析或身份校验异常文档（相对路径 → 原因）。
+    pub parse_issues: BTreeMap<PathBuf, String>,
 }
 
 impl VaultHealthReport {
-    /// 返回全库健康告警总数（断链 + 孤立 + 规范告警）。
+    /// 返回全库健康告警总数（断链 + 孤立 + 规范告警 + 解析异常）。
     pub fn total_issues(&self) -> usize {
         let broken: usize = self.broken_links.values().map(Vec::len).sum();
         let warns: usize = self.warnings.values().map(Vec::len).sum();
-        broken + self.orphans.len() + warns
+        broken + self.orphans.len() + warns + self.parse_issues.len()
     }
 
     /// 返回单篇文档的健康问题数。
@@ -472,6 +474,7 @@ impl Library {
         }
         result.health.broken_links = result.unresolved_by_doc.clone();
         result.health.orphans = orphans;
+        result.health.parse_issues = result.issues.clone();
         // 清理已成环/删除节点的无效反链摘录并稳定排序。
         let valid_edges = &result.edges;
         for (to, mentions) in &mut result.backlink_mentions {

@@ -351,12 +351,9 @@ impl WorkspacePreview {
                     )
             };
 
-            let mut body = v_flex()
-                .id("cicd-rel-picker-body")
+            let mut body_inner = v_flex()
                 .w_full()
-                .max_h(px(480.))
-                .overflow_y_scroll()
-                .pr_2()
+                .min_w_0()
                 .gap_2p5()
                 .child(deployed_banner)
                 .when(!report.server_only.is_empty(), |v| {
@@ -371,6 +368,8 @@ impl WorkspacePreview {
                 })
                 .child(
                     h_flex()
+                        .w_full()
+                        .flex_shrink_0()
                         .gap_2()
                         .items_center()
                         .child(
@@ -379,9 +378,10 @@ impl WorkspacePreview {
                                 .when(!state_snap.selective_mode, |b| b.primary())
                                 .when(state_snap.selective_mode, |b| b.outline())
                                 .label("模式 1：开发分支最新提交")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, w, cx| {
                                     d_m0.borrow_mut().selective_mode = false;
                                     let _ = o_m0.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
                                 }),
                         )
                         .child(
@@ -390,30 +390,44 @@ impl WorkspacePreview {
                                 .when(state_snap.selective_mode, |b| b.primary())
                                 .when(!state_snap.selective_mode, |b| b.outline())
                                 .label("模式 2：挑提交新建发布分支")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, w, cx| {
                                     d_m1.borrow_mut().selective_mode = true;
                                     let _ = o_m1.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
                                 }),
                         ),
                 )
                 .child(
                     h_flex()
                         .w_full()
+                        .flex_shrink_0()
                         .gap_2()
                         .items_end()
-                        .child(div().w(px(110.)).child(field("远端名", &remote_in)))
-                        .child(div().flex_1().child(field("基准开发分支", &dev_in)))
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .flex_shrink_0()
+                                .child(field("远端名", &remote_in)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(field("基准开发分支", &dev_in)),
+                        )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_1p5()
                                 .pb_1()
                                 .items_center()
                                 .child(
                                     Switch::new("rel-fetch")
                                         .checked(state_snap.fetch_remote)
-                                        .on_click(move |on, _, cx| {
+                                        .on_click(move |on, w, cx| {
                                             d_fetch.borrow_mut().fetch_remote = *on;
                                             let _ = o_fetch.update(cx, |_, cx| cx.notify());
+                                            w.refresh();
                                         }),
                                 )
                                 .child(div().text_xs().child("构建前 fetch")),
@@ -421,6 +435,9 @@ impl WorkspacePreview {
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .child(
@@ -435,9 +452,10 @@ impl WorkspacePreview {
                                 .when(state_snap.strategy_kind == 0, |b| b.primary())
                                 .when(state_snap.strategy_kind != 0, |b| b.outline())
                                 .label("复用独立部署目录（省空间）")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, w, cx| {
                                     d_s0.borrow_mut().strategy_kind = 0;
                                     let _ = o_s0.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
                                 }),
                         )
                         .child(
@@ -446,9 +464,10 @@ impl WorkspacePreview {
                                 .when(state_snap.strategy_kind == 1, |b| b.primary())
                                 .when(state_snap.strategy_kind != 1, |b| b.outline())
                                 .label("按需隔离工作树")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, w, cx| {
                                     d_s1.borrow_mut().strategy_kind = 1;
                                     let _ = o_s1.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
                                 }),
                         )
                         .child(
@@ -457,9 +476,10 @@ impl WorkspacePreview {
                                 .when(state_snap.strategy_kind == 2, |b| b.primary())
                                 .when(state_snap.strategy_kind != 2, |b| b.outline())
                                 .label("原地检出")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, w, cx| {
                                     d_s2.borrow_mut().strategy_kind = 2;
                                     let _ = o_s2.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
                                 }),
                         ),
                 )
@@ -469,17 +489,20 @@ impl WorkspacePreview {
                     v.child(
                         h_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .gap_2()
                             .items_end()
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .child(field("独立部署克隆目录绝对路径", &reusable_in)),
                             )
                             .child(
                                 Button::new("rel-pick-rdir")
                                     .small()
                                     .outline()
+                                    .flex_shrink_0()
                                     .label("选取…")
                                     .on_click(move |_, w, cx| {
                                         let inp = ri_pick.clone();
@@ -499,14 +522,16 @@ impl WorkspacePreview {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_2()
                             .items_center()
                             .child(
                                 Switch::new("rel-allow-reset")
                                     .checked(state_snap.allow_clean_reset)
-                                    .on_click(move |on, _, cx| {
+                                    .on_click(move |on, w, cx| {
                                         d_rst.borrow_mut().allow_clean_reset = *on;
                                         let _ = o_rst.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
                                     }),
                             )
                             .child(
@@ -519,14 +544,16 @@ impl WorkspacePreview {
                 .when(state_snap.strategy_kind == 1, |v| {
                     v.child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_2()
                             .items_center()
                             .child(
                                 Switch::new("rel-keep-wt")
                                     .checked(state_snap.keep_worktree)
-                                    .on_click(move |on, _, cx| {
+                                    .on_click(move |on, w, cx| {
                                         d_kwt.borrow_mut().keep_worktree = *on;
                                         let _ = o_kwt.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
                                     }),
                             )
                             .child(div().text_xs().child("完成后保留隔离工作树")),
@@ -543,14 +570,7 @@ impl WorkspacePreview {
                 let o_prev = owner.clone();
                 let prev_drop_copy = prev_dropped_snapshot.clone();
 
-                let mut commit_list = v_flex()
-                    .id("rel-commit-list")
-                    .w_full()
-                    .max_h(px(230.))
-                    .overflow_y_scroll()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().border);
+                let mut commit_rows = v_flex().w_full().min_w_0();
 
                 for (cidx, item) in report.commits.iter().enumerate() {
                     let oid = item.commit.oid.clone();
@@ -573,9 +593,11 @@ impl WorkspacePreview {
                             CommitDeployStatus::ServerOnly => ("仅线上", shell::Tone::Warning),
                         }
                     };
-                    commit_list = commit_list.child(
+                    commit_rows = commit_rows.child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .px_2p5()
                             .py_1p5()
                             .gap_2()
@@ -584,7 +606,7 @@ impl WorkspacePreview {
                                 r.border_t_1().border_color(cx.theme().border.opacity(0.6))
                             })
                             .child(Checkbox::new(("rel-c", cidx)).checked(included).on_click(
-                                move |checked, _, cx| {
+                                move |checked, w, cx| {
                                     let mut dr = d_chk.borrow_mut();
                                     if *checked {
                                         dr.dropped_oids.remove(&oid_chk);
@@ -593,6 +615,7 @@ impl WorkspacePreview {
                                     }
                                     drop(dr);
                                     let _ = o_chk.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
                                 },
                             ))
                             .child(
@@ -621,25 +644,44 @@ impl WorkspacePreview {
                             .child(shell::badge(status_text, status_tone, cx)),
                     );
                 }
+                let commit_list = div()
+                    .id("rel-commit-list")
+                    .w_full()
+                    .flex_shrink_0()
+                    .max_h(px(230.))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(commit_rows);
 
-                body = body
+                body_inner = body_inner
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .gap_2()
                             .items_end()
-                            .child(div().flex_1().child(field("新建发布分支名", &new_br_in)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field("新建发布分支名", &new_br_in)),
+                            )
                             .child(
                                 h_flex()
+                                    .flex_shrink_0()
                                     .gap_1p5()
                                     .pb_1()
                                     .items_center()
                                     .child(
                                         Switch::new("rel-keep-br")
                                             .checked(state_snap.keep_branch)
-                                            .on_click(move |on, _, cx| {
+                                            .on_click(move |on, w, cx| {
                                                 d_kbr.borrow_mut().keep_branch = *on;
                                                 let _ = o_kbr.update(cx, |_, cx| cx.notify());
+                                                w.refresh();
                                             }),
                                     )
                                     .child(div().text_xs().child("保留新建分支")),
@@ -647,6 +689,8 @@ impl WorkspacePreview {
                     )
                     .child(
                         h_flex()
+                            .w_full()
+                            .flex_shrink_0()
                             .gap_2()
                             .items_center()
                             .child(
@@ -664,9 +708,10 @@ impl WorkspacePreview {
                                     .xsmall()
                                     .ghost()
                                     .label("全选")
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, w, cx| {
                                         d_all.borrow_mut().dropped_oids.clear();
                                         let _ = o_all.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
                                     }),
                             )
                             .child(
@@ -674,7 +719,7 @@ impl WorkspacePreview {
                                     .xsmall()
                                     .ghost()
                                     .label("仅保留已部署")
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, w, cx| {
                                         let mut dr = d_pending.borrow_mut();
                                         dr.dropped_oids.clear();
                                         for c in &rep_for_pending {
@@ -684,6 +729,7 @@ impl WorkspacePreview {
                                         }
                                         drop(dr);
                                         let _ = o_pending.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
                                     }),
                             )
                             .child(
@@ -691,14 +737,23 @@ impl WorkspacePreview {
                                     .xsmall()
                                     .ghost()
                                     .label("恢复上次剔除")
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, w, cx| {
                                         d_prev.borrow_mut().dropped_oids = prev_drop_copy.clone();
                                         let _ = o_prev.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
                                     }),
                             ),
                     )
                     .child(commit_list);
             }
+            let body = div()
+                .id("cicd-rel-picker-body")
+                .w_full()
+                .max_h(px(480.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .pr_2()
+                .child(body_inner);
 
             dialog
                 .title(format!("发布分支与线上版本对比 · {target_label}"))

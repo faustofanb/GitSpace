@@ -601,28 +601,38 @@ impl WorkspacePreview {
             })
             .collect::<Vec<_>>();
         let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, _| {
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
             let o = owner.clone();
             let repo = repo.clone();
             let targets = targets.clone();
             dialog
                 .title(format!("确认移除 {count} 条命令配置"))
+                .width(px(580.))
                 .child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
                         .text_sm()
                         .child(scope.clone())
-                        .child(
+                        .child(shell::dialog_scroll_card(
+                            "ops-remove-preview",
+                            px(240.),
                             v_flex()
-                                .id("ops-remove-preview")
-                                .max_h(px(240.))
-                                .overflow_y_scroll()
-                                .children(
-                                    labels
-                                        .iter()
-                                        .map(|line| div().text_xs().child(line.clone())),
-                                ),
-                        )
+                                .w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .children(labels.iter().map(|line| {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .child(line.clone())
+                                })),
+                            cx,
+                        ))
                         .child(
                             "保留代码、历史记录和运行中的进程。存在引用或配置已变化时整批取消。",
                         ),
@@ -775,7 +785,7 @@ impl WorkspacePreview {
                                     }
                                 }
                             }
-                            v.reload_git_quick_commands();
+                            v.reload_git_quick_commands(cx);
                             v.refresh_changes_context(w, cx);
                             v.receipt = Some(receipt);
                         }
@@ -1211,7 +1221,10 @@ impl WorkspacePreview {
                             })
                             .size(px(12.)),
                         )
-                        .label(format!("{active_co_label} ▾"))
+                        .label(format!(
+                            "{} ▾",
+                            super::cicd::truncate_chars(active_co_label, 28)
+                        ))
                         .tooltip(active_co_path.display().to_string())
                         .dropdown_menu(move |mut menu, _, _| {
                             for (ci, (label, path)) in checkouts_for_menu.iter().enumerate() {
@@ -1318,7 +1331,7 @@ impl WorkspacePreview {
                                         }),
                                 );
                             }
-                            menu
+                            menu.scrollable(true).max_h(px(360.))
                         }),
                 )
                 .when_some(tpl_co_idx, |bar, (ci, tpl_path)| {

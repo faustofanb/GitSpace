@@ -74,6 +74,23 @@ impl Default for DocSettingsDraft {
     }
 }
 
+/// 行级代码批注与受管需求审阅文档 `review-notes.md` 的同步状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationSyncState {
+    /// 仅保存在本地工作区（非受管需求树或未触发同步）。
+    #[default]
+    LocalOnly,
+    /// 正在同步或等待重试。
+    Pending,
+    /// 已同步至受管需求审阅文档。
+    Synced,
+    /// 同步失败（本地批注仍安全保留）。
+    Failed,
+    /// 本地与官方审阅文档状态已分歧，需人工复核或恢复。
+    Diverged,
+}
+
 /// 单工作区可持久化的 Git 差异行级批注，存储于 `<workspace_uid>/git-annotations.json`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +129,12 @@ pub struct GitLineAnnotation {
     /// 可选关联的需求审阅文档 `review-notes.md` 批注唯一标识。
     #[serde(default)]
     pub linked_note_id: Option<uuid::Uuid>,
+    /// 与官方需求审阅文档的同步状态（旧版 JSON 缺失时默认为 `local_only`）。
+    #[serde(default)]
+    pub sync_state: AnnotationSyncState,
+    /// 最近一次同步失败或分歧原因摘要。
+    #[serde(default)]
+    pub sync_error: Option<String>,
     /// 创建时间（可读本地时间戳）。
     pub created_at: String,
 }
@@ -823,17 +846,27 @@ impl LocalRegistry {
         }
     }
 
-    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录。
-    pub fn save_ui_state(&self, key: WorkspaceKey, state: &WorkspaceUiState) -> io::Result<()> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
+    /// 内部无锁写入单工作区界面布局状态（调用方必须已持有 `lock_workspace(key)`）。
+    fn save_ui_state_unlocked(
+        &self,
+        key: WorkspaceKey,
+        state: &WorkspaceUiState,
+    ) -> io::Result<()> {
         if state.schema_version != 1 {
             return Err(io::Error::other("不支持的界面状态版本"));
         }
         let dir = self.folder(key);
         require_directory(&dir)?;
         write_json(&dir.join("ui-state.json"), state, true)
+    }
+
+    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录并持有工作区短锁防并发覆写。
+    pub fn save_ui_state(&self, key: WorkspaceKey, state: &WorkspaceUiState) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let _lock = self.lock_workspace(key)?;
+        self.save_ui_state_unlocked(key, state)
     }
 
     /// 返回指定授权工作区在应用数据目录下的独立状态目录路径。
@@ -928,9 +961,7 @@ impl LocalRegistry {
             .take(64)
             .map(ToOwned::to_owned)
             .collect();
-        let mut recent_paths = prev
-            .map(|s| s.recent_paths)
-            .unwrap_or_default();
+        let mut recent_paths = prev.map(|s| s.recent_paths).unwrap_or_default();
         for p in &normalized_paths {
             recent_paths.push(RefreshPathEvent {
                 seq: new_seq,
@@ -1268,7 +1299,7 @@ impl LocalRegistry {
         )
     }
 
-    /// 更新 `ui-state.json` 中某仓库的命令自定义排序列表（供重命名、删除时同步维护）。
+    /// 更新 `ui-state.json` 中某仓库的命令自定义排序列表（供重命名、删除时同步维护，持工作区短锁防丢失更新）。
     pub fn update_repo_command_order(
         &self,
         key: WorkspaceKey,
@@ -1278,13 +1309,14 @@ impl LocalRegistry {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
+        let _lock = self.lock_workspace(key)?;
         let mut state = self.load_ui_state(key)?;
         if let Some(order) = state.repo_command_order.get_mut(repo_rel) {
             transform(order);
             if order.is_empty() {
                 state.repo_command_order.remove(repo_rel);
             }
-            self.save_ui_state(key, &state)?;
+            self.save_ui_state_unlocked(key, &state)?;
         }
         Ok(())
     }
@@ -1708,7 +1740,10 @@ impl LocalRegistry {
                 Ok(()) => return Ok(lock),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if cancel.is_some_and(crate::CancelToken::is_cancelled) {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "等待文件锁已取消"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "等待文件锁已取消",
+                        ));
                     }
                     let elapsed = started.elapsed();
                     if elapsed >= max_wait {
@@ -1748,6 +1783,53 @@ impl LocalRegistry {
     }
 }
 
+/// 进程内按 `index.json` 的 `(inode, size, mtime_ns)` 缓存已验证 `Catalog`，避免高频 `checked_folder` 重复解析。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexStamp {
+    inode: u64,
+    size: u64,
+    mtime_nanos: u128,
+}
+
+fn index_stamp(path: &Path) -> Option<IndexStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    Some(IndexStamp {
+        inode,
+        size: meta.len(),
+        mtime_nanos,
+    })
+}
+
+fn catalog_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (IndexStamp, Catalog)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (IndexStamp, Catalog)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn invalidate_catalog_cache(dir: &Path) {
+    if let Ok(mut map) = catalog_cache().lock() {
+        map.remove(dir);
+    }
+}
+
 impl Registry for LocalRegistry {
     /// 新用户只得到空列表。已有未知目录或失效活动指针保留现场。
     fn load(&self) -> io::Result<Catalog> {
@@ -1755,20 +1837,38 @@ impl Registry for LocalRegistry {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Catalog::default()),
             result => result?,
         }
-        let index: Index = read_json(&self.directory.join("index.json")).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "登记索引不可读，请检查 {} · {error}",
-                    self.directory.display()
-                ),
-            )
-        })?;
-        if index.format != "gitspace-native" || index.schema_version != 1 {
-            return Err(io::Error::other("登记格式或版本不受支持，已保留原文件"));
-        }
-        index.catalog.validate()?;
-        let mut catalog = index.catalog;
+        let idx_path = self.directory.join("index.json");
+        let stamp_opt = index_stamp(&idx_path);
+        let mut catalog = if let Some(ref stamp) = stamp_opt
+            && let Ok(map) = catalog_cache().lock()
+            && let Some((cached_stamp, cached_cat)) = map.get(&self.directory)
+            && cached_stamp == stamp
+        {
+            cached_cat.clone()
+        } else {
+            let index: Index = read_json(&idx_path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "登记索引不可读，请检查 {} · {error}",
+                        self.directory.display()
+                    ),
+                )
+            })?;
+            if index.format != "gitspace-native" || index.schema_version != 1 {
+                return Err(io::Error::other("登记格式或版本不受支持，已保留原文件"));
+            }
+            index.catalog.validate()?;
+            if let Some(stamp) = stamp_opt
+                && let Ok(mut map) = catalog_cache().lock()
+            {
+                if map.len() >= 16 {
+                    map.clear();
+                }
+                map.insert(self.directory.clone(), (stamp, index.catalog.clone()));
+            }
+            index.catalog
+        };
         if let Some(entry) = &self.pinned {
             if catalog.find(entry.key)? != entry {
                 return Err(io::Error::other("工作区已重新登记"));
@@ -1843,6 +1943,7 @@ impl Registry for LocalRegistry {
             return Err(io::Error::other("索引已变更，请重新加载"));
         }
         write_json(&self.directory.join("index.json"), &Index::new(after), true)?;
+        invalidate_catalog_cache(&self.directory);
         if &self.load()? != after {
             return Err(io::Error::other("发布后索引不一致，请重新加载核对"));
         }
@@ -2598,6 +2699,8 @@ mod tests {
             resolved: false,
             linked_req_id: None,
             linked_note_id: None,
+            sync_state: AnnotationSyncState::LocalOnly,
+            sync_error: None,
             created_at: "2026-12-21 10:55".into(),
         };
         db.save_git_annotations(a.workspace.key, std::slice::from_ref(&note))?;

@@ -1215,7 +1215,7 @@ fn mcp_v2_section_search_slice_read_cas_readonly_and_stats() -> io::Result<()> {
     assert_eq!(replies[6]["result"]["isError"], true);
 
     let cfg = call_payload(&replies[7]).map_err(io::Error::other)?;
-    assert_eq!(cfg["index_status"]["schema_version"], 2, "cfg={cfg}");
+    assert_eq!(cfg["index_status"]["schema_version"], 3, "cfg={cfg}");
     assert!(cfg["health_summary"]["total"].is_u64());
 
     // 回归：@project Frontmatter 含敏感凭据时，line_start/line_end 切片读取也必须拒绝；

@@ -201,6 +201,12 @@ impl WorkspaceMcpHandler<'_> {
             .get("include_snapshots")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let diff_from = args.get("diff_from").and_then(Value::as_u64);
         let diff_to = args.get("diff_to").and_then(Value::as_u64);
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
@@ -218,9 +224,13 @@ impl WorkspaceMcpHandler<'_> {
             (None, None) => None,
             _ => return Err("diff_from 与 diff_to 需同时传入".into()),
         };
+        const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
+        let total_versions = ledger.versions.len();
         let versions: Vec<Value> = ledger
             .versions
             .iter()
+            .skip(offset)
+            .take(limit)
             .map(|v| {
                 let mut obj = json!({
                     "spec_version": v.spec_version,
@@ -235,15 +245,26 @@ impl WorkspaceMcpHandler<'_> {
                     "changes": v.changes,
                 });
                 if include_snapshots {
-                    obj["snapshot_body"] = Value::String(v.snapshot_body.clone());
+                    let truncated = v.snapshot_body.len() > MAX_SNAPSHOT_BYTES;
+                    let mut end = v.snapshot_body.len().min(MAX_SNAPSHOT_BYTES);
+                    while end > 0 && !v.snapshot_body.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    obj["snapshot_body"] = Value::String(v.snapshot_body[..end].to_owned());
+                    obj["snapshot_truncated"] = Value::Bool(truncated);
                 }
                 obj
             })
             .collect();
+        let has_more = offset.saturating_add(versions.len()) < total_versions;
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "req_id": req_id,
             "current_version": ledger.current_version,
+            "total_versions": total_versions,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
             "effective_spec": effective,
             "versions": versions,
             "diff": diff,

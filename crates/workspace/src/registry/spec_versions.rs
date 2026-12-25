@@ -8,7 +8,7 @@ use super::{LocalRegistry, read_json, read_regular, require_directory, write_jso
 use crate::{LocalVault, VaultStatus};
 use gitspace_application::{
     WorkspaceRef,
-    documents::Library,
+    documents::{DocumentStore, Library},
     sha256_hex,
     spec_versions::{RecordSpecVersionRequest, SpecVersionSummary},
 };
@@ -55,7 +55,7 @@ impl LocalRegistry {
         }
     }
 
-    /// 读取指定需求的 `需求.md` 正文、SHA-256、交付轮次与 `原始需求.md` SHA-256。
+    /// 读取指定需求的 `需求.md` 正文、SHA-256、交付轮次与 `原始需求.md` SHA-256（优先单文件直读，避免全库扫描）。
     pub(crate) fn read_requirement_digests(
         &self,
         entry: &WorkspaceRef,
@@ -65,12 +65,55 @@ impl LocalRegistry {
             VaultStatus::Ready(v) => v,
             _ => return Err(io::Error::other("请先确认文档根")),
         };
+        let req_id_trim = req_id.trim();
+        let req_dir = match vault.resolve_requirement_dir(req_id_trim) {
+            Ok(d) => Some(d),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(dir) = &req_dir {
+            let doc_path = dir.join(&vault.layout().primary);
+            if doc_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                let raw_bytes = read_regular(&doc_path, MAX_DOC_BYTES)?;
+                let raw_text = String::from_utf8(raw_bytes)
+                    .map_err(|_| io::Error::other("需求主文档不是有效的 UTF-8"))?;
+                let root_canon = vault.root().canonicalize()?;
+                let rel_path = doc_path
+                    .strip_prefix(&root_canon)
+                    .map(PathBuf::from)
+                    .or_else(|_| {
+                        doc_path
+                            .canonicalize()
+                            .ok()
+                            .and_then(|c| c.strip_prefix(&root_canon).ok().map(PathBuf::from))
+                            .ok_or(())
+                    })
+                    .or_else(|_| doc_path.strip_prefix(vault.root()).map(PathBuf::from))
+                    .unwrap_or_else(|_| PathBuf::from(&vault.layout().primary));
+                let page = gitspace_application::documents::Page::parse(
+                    entry.key,
+                    vault.layout(),
+                    rel_path,
+                    raw_text.into(),
+                )
+                .map_err(io::Error::other)?;
+                if page.document.key.id == req_id_trim {
+                    let body = page.body().to_owned();
+                    let doc_digest = sha256_hex(body.as_bytes());
+                    let delivery_round = page.document.round.unwrap_or(1);
+                    let original_digest = read_regular(&dir.join("原始需求.md"), MAX_DOC_BYTES)
+                        .ok()
+                        .map(|bytes| sha256_hex(&bytes));
+                    return Ok((body, doc_digest, delivery_round, original_digest));
+                }
+            }
+        }
         let srcs = vault.collect(None, None)?;
         let lib = Library::assemble(entry.key, &srcs);
         let page = lib
             .find(&DocKey {
                 workspace: entry.key,
-                id: req_id.trim().to_owned(),
+                id: req_id_trim.to_owned(),
             })
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("未找到需求：{req_id}"))
@@ -78,9 +121,8 @@ impl LocalRegistry {
         let body = page.body().to_owned();
         let doc_digest = sha256_hex(body.as_bytes());
         let delivery_round = page.document.round.unwrap_or(1);
-        let original_digest = vault
-            .resolve_requirement_dir(req_id)
-            .ok()
+        let original_digest = req_dir
+            .as_ref()
             .and_then(|dir| read_regular(&dir.join("原始需求.md"), MAX_DOC_BYTES).ok())
             .map(|bytes| sha256_hex(&bytes));
         Ok((body, doc_digest, delivery_round, original_digest))
@@ -158,11 +200,11 @@ impl LocalRegistry {
                 "变更概要 summary 不能为空",
             ));
         }
-        let (body, doc_digest, delivery_round, original_digest) =
-            self.read_requirement_digests(entry, req_id)?;
         let dir = self.folder(entry.key);
         require_directory(&dir)?;
         let _lock = LocalRegistry::exclusive(&self.spec_versions_lock_path(entry.key))?;
+        let (body, doc_digest, delivery_round, original_digest) =
+            self.read_requirement_digests(entry, req_id)?;
         let now = jiff::Zoned::now()
             .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string();

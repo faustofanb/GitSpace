@@ -1064,8 +1064,12 @@ fn matrix(p: &Panel, r: &Release, locked: bool, cx: &Context<WorkspacePreview>) 
                             .child(
                                 div()
                                     .id(("merge-side", i * 100000 + j * 3 + k))
+                                    .w_full()
+                                    .min_w_0()
                                     .max_h(px(220.))
                                     .overflow_y_scroll()
+                                    .overflow_x_hidden()
+                                    .whitespace_normal()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .child(text),

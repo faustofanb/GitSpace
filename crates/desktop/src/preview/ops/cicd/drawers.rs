@@ -50,7 +50,7 @@ impl WorkspacePreview {
                         .bg(t.muted.opacity(0.14))
                         .cursor_pointer()
                         .hover(|s| s.border_color(t.primary.opacity(0.5)))
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, w, cx| {
                             let rc = rec_clone.clone();
                             let _ = o.update(cx, |v, cx| {
                                 if let Some(o) = &mut v.ops {
@@ -107,9 +107,11 @@ impl WorkspacePreview {
                                             lv.focus_file_log(lbl, path, cx);
                                         }
                                     });
+                                    cx.emit(WorkspaceEvent::CloseOverlay);
                                     cx.notify();
                                 }
                             });
+                            let _ = w;
                         })
                         .child(
                             h_flex()

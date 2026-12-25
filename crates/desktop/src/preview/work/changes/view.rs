@@ -15,17 +15,12 @@ impl WorkspacePreview {
     /// 同一需求内按分工仓切换，不把一仓的选区或批注带到另一仓。
     fn review_files(&self, b: &Board, p: &Panel, cx: &Context<Self>) -> Div {
         let r = &p.data.review;
-        let mut repos = v_flex()
-            .id("review-repos")
-            .flex_shrink_0()
-            .max_h(px(154.))
-            .overflow_y_scroll()
-            .p_1();
+        let mut repos_inner = v_flex().w_full().min_w_0();
         if let Some(project) = b.page().and_then(|page| page.document.project.as_ref()) {
             for (i, scope) in project.repositories.iter().enumerate() {
                 let repo = scope.repo.clone();
                 let selected = p.data.repo == repo;
-                repos = repos.child(
+                repos_inner = repos_inner.child(
                     shell::row(("review-repo", i), selected, false, cx)
                         .child(shell::text(("review-name", i), repo.clone()))
                         .when(!selected && !self.busy(), |row| {
@@ -36,6 +31,15 @@ impl WorkspacePreview {
                 );
             }
         }
+        let repos = div()
+            .id("review-repos")
+            .flex_shrink_0()
+            .w_full()
+            .max_h(px(154.))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p_1()
+            .child(repos_inner);
         let mut panel = shell::panel(cx)
             .w(px(236.))
             .flex_shrink_0()
@@ -372,11 +376,7 @@ impl WorkspacePreview {
                                             .text_color(cx.theme().muted_foreground)
                                             .child(numbers),
                                     )
-                                    .child(
-                                        shell::text(("code", i), text)
-                                            .px_2()
-                                            .text_color(color),
-                                    )
+                                    .child(shell::text(("code", i), text).px_2().text_color(color))
                                     .when(!p.delta && !v.busy(), |row| {
                                         row.on_click(cx.listener(move |v, _, w, cx| {
                                             v.mark_line(i, true, w, cx)

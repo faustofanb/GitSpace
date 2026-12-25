@@ -230,13 +230,11 @@ impl WorkspaceMcpHandler<'_> {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
-        let (require_manual_approval, approval_policy_source) = match self
-            .db
-            .effective_manual_project_approval(entry.key)
-        {
-            Ok(pair) => pair,
-            Err(e) => (true, format!("策略异常（已保护）：{e}")),
-        };
+        let (require_manual_approval, approval_policy_source) =
+            match self.db.effective_manual_project_approval(entry.key) {
+                Ok(pair) => pair,
+                Err(e) => (true, format!("策略异常（已保护）：{e}")),
+            };
         let all_wts = self.collect_all_worktrees_live(&entry);
         let drafts_by_id: BTreeMap<String, Proposal> = vault
             .notebook()
@@ -322,15 +320,11 @@ impl WorkspaceMcpHandler<'_> {
             if only_triage && bucket != WorkBucket::Triage {
                 continue;
             }
-            let approval_mode = doc.project.as_ref().map(|p| {
-                p.approval
-                    .unwrap_or(ProjectApproval::Human)
-            });
-            let managed_ready_repos = summary
-                .worktrees
-                .iter()
-                .filter(|w| w.is_managed)
-                .count();
+            let approval_mode = doc
+                .project
+                .as_ref()
+                .map(|p| p.approval.unwrap_or(ProjectApproval::Human));
+            let managed_ready_repos = summary.worktrees.iter().filter(|w| w.is_managed).count();
             let lifecycle_sync_needed = doc
                 .project
                 .as_ref()
@@ -393,13 +387,11 @@ impl WorkspaceMcpHandler<'_> {
             })
             .filter(|p| p.document.kind == Kind::Requirement)
             .ok_or_else(|| format!("未找到需求：{id}"))?;
-        let (require_manual_approval, approval_policy_source) = match self
-            .db
-            .effective_manual_project_approval(entry.key)
-        {
-            Ok(pair) => pair,
-            Err(e) => (true, format!("策略异常（已保护）：{e}")),
-        };
+        let (require_manual_approval, approval_policy_source) =
+            match self.db.effective_manual_project_approval(entry.key) {
+                Ok(pair) => pair,
+                Err(e) => (true, format!("策略异常（已保护）：{e}")),
+            };
         let all_wts = self.collect_all_worktrees_live(&entry);
         let draft = if page.document.project.is_some() {
             None
@@ -473,11 +465,12 @@ impl WorkspaceMcpHandler<'_> {
         let spec_ledger = self.db.read_spec_versions(&entry, &id).ok();
         let effective_spec = spec_ledger.as_ref().map(|l| l.effective_view());
         let spec_version = spec_ledger.as_ref().map(|l| l.current_version);
-        let latest_checkpoints: Vec<Value> = self
+        let latest_cp_entries = self
             .db
             .latest_checkpoints_by_repo(entry.key, &id)
-            .unwrap_or_default()
-            .into_iter()
+            .unwrap_or_default();
+        let latest_checkpoints: Vec<Value> = latest_cp_entries
+            .iter()
             .map(|c| {
                 json!({
                     "id": c.id.to_string(),
@@ -491,7 +484,37 @@ impl WorkspaceMcpHandler<'_> {
                 })
             })
             .collect();
-        let handoff_staleness = self.db.evaluate_handoff_staleness(&entry, &id);
+        let stored_handoff = self.db.load_handoff_state(entry.key, &id).ok().flatten();
+        let doc_digest = gitspace_application::sha256_hex(page.body().as_bytes());
+        let orig_digest = vault
+            .resolve_requirement_dir(&id)
+            .ok()
+            .and_then(|dir| {
+                crate::registry::read_regular(&dir.join("原始需求.md"), 4 * 1024 * 1024).ok()
+            })
+            .map(|bytes| gitspace_application::sha256_hex(&bytes));
+        let linked_wt_tuples: Vec<(String, String, std::path::PathBuf)> = summary
+            .worktrees
+            .iter()
+            .map(|w| {
+                (
+                    w.repo.clone(),
+                    w.branch.clone(),
+                    std::path::PathBuf::from(&w.path),
+                )
+            })
+            .collect();
+        let mut wt_probe_cache = std::collections::HashMap::new();
+        let handoff_staleness = crate::LocalRegistry::evaluate_handoff_staleness_from_live(
+            stored_handoff.as_ref(),
+            summary.artifacts.has_handoff,
+            &doc_digest,
+            orig_digest.as_deref(),
+            spec_version,
+            &linked_wt_tuples,
+            &latest_cp_entries,
+            &mut wt_probe_cache,
+        );
         let bucket = classify_requirement_bucket(
             page.document.project.is_some(),
             st,
@@ -503,11 +526,7 @@ impl WorkspaceMcpHandler<'_> {
             .project
             .as_ref()
             .map(|p| p.approval.unwrap_or(ProjectApproval::Human));
-        let managed_ready_repos = summary
-            .worktrees
-            .iter()
-            .filter(|w| w.is_managed)
-            .count();
+        let managed_ready_repos = summary.worktrees.iter().filter(|w| w.is_managed).count();
         let lifecycle_sync_needed = page
             .document
             .project
@@ -1007,7 +1026,10 @@ impl WorkspaceMcpHandler<'_> {
                 .get(req_id)
                 .cloned()
                 .ok_or_else(|| format!("未找到需求：{req_id}"))?;
-            let parse_repos = |items: &[String]| -> Result<(std::collections::BTreeMap<String, TaskInput>, Vec<Value>), String> {
+            let parse_repos = |items: &[String]| -> Result<
+                (std::collections::BTreeMap<String, TaskInput>, Vec<Value>),
+                String,
+            > {
                 let mut tasks = std::collections::BTreeMap::new();
                 let mut repos_out = Vec::with_capacity(items.len());
                 for raw in items {
@@ -1026,8 +1048,8 @@ impl WorkspaceMcpHandler<'_> {
                     if tasks.contains_key(&repo_rel) {
                         return Err(format!("分工仓重复：{repo_rel}"));
                     }
-                    let mut task =
-                        TaskInput::for_checkout(co).map_err(|e| format!("构造仓库身份失败 · {e}"))?;
+                    let mut task = TaskInput::for_checkout(co)
+                        .map_err(|e| format!("构造仓库身份失败 · {e}"))?;
                     task.item = if desc.is_empty() {
                         format!("{} · {repo_rel} 实现", page.document.title)
                     } else {
@@ -1042,50 +1064,52 @@ impl WorkspaceMcpHandler<'_> {
                 Ok((tasks, repos_out))
             };
 
-            let initiated_matches = |proj: &gitspace_domain::documents::Project| -> Result<bool, String> {
-                let existing_repos: std::collections::BTreeSet<String> =
-                    proj.repositories.iter().map(|r| r.repo.clone()).collect();
-                if !creating && !raw_repos_specified {
-                    Ok(workflow_explicit.is_none() || proj.workflow == requested_workflow)
-                } else {
-                    let (parsed, _) = parse_repos(&raw_repos)?;
-                    let req_set: std::collections::BTreeSet<String> =
-                        parsed.keys().cloned().collect();
-                    Ok(proj.workflow == requested_workflow && req_set == existing_repos)
-                }
-            };
-            let build_initiated_reply = |proj: &gitspace_domain::documents::Project, next_step: &str| -> Value {
-                let repos_json: Vec<Value> = proj
-                    .repositories
-                    .iter()
-                    .map(|r| json!({"repo": r.repo, "item": r.item}))
-                    .collect();
-                let mode = proj.approval.unwrap_or(ProjectApproval::Human);
-                let gov = if proj.workflow == Workflow::Investigation {
-                    "investigation"
-                } else {
-                    "managed_delivery"
+            let initiated_matches =
+                |proj: &gitspace_domain::documents::Project| -> Result<bool, String> {
+                    let existing_repos: std::collections::BTreeSet<String> =
+                        proj.repositories.iter().map(|r| r.repo.clone()).collect();
+                    if !creating && !raw_repos_specified {
+                        Ok(workflow_explicit.is_none() || proj.workflow == requested_workflow)
+                    } else {
+                        let (parsed, _) = parse_repos(&raw_repos)?;
+                        let req_set: std::collections::BTreeSet<String> =
+                            parsed.keys().cloned().collect();
+                        Ok(proj.workflow == requested_workflow && req_set == existing_repos)
+                    }
                 };
-                json!({
-                    "workspace": entry.key.0.to_string(),
-                    "req_id": req_id,
-                    "status": "already_initiated",
-                    "idempotent": true,
-                    "managed": true,
-                    "governance_mode": gov,
-                    "workflow": match proj.workflow {
-                        Workflow::Development => "development",
-                        Workflow::Investigation => "investigation",
-                    },
-                    "approval_mode": mode.key(),
-                    "approval_label": mode.label(),
-                    "require_manual_project_approval": require_manual,
-                    "approval_policy_source": policy_source,
-                    "repos": repos_json,
-                    "blockers": [],
-                    "next_step": next_step,
-                })
-            };
+            let build_initiated_reply =
+                |proj: &gitspace_domain::documents::Project, next_step: &str| -> Value {
+                    let repos_json: Vec<Value> = proj
+                        .repositories
+                        .iter()
+                        .map(|r| json!({"repo": r.repo, "item": r.item}))
+                        .collect();
+                    let mode = proj.approval.unwrap_or(ProjectApproval::Human);
+                    let gov = if proj.workflow == Workflow::Investigation {
+                        "investigation"
+                    } else {
+                        "managed_delivery"
+                    };
+                    json!({
+                        "workspace": entry.key.0.to_string(),
+                        "req_id": req_id,
+                        "status": "already_initiated",
+                        "idempotent": true,
+                        "managed": true,
+                        "governance_mode": gov,
+                        "workflow": match proj.workflow {
+                            Workflow::Development => "development",
+                            Workflow::Investigation => "investigation",
+                        },
+                        "approval_mode": mode.key(),
+                        "approval_label": mode.label(),
+                        "require_manual_project_approval": require_manual,
+                        "approval_policy_source": policy_source,
+                        "repos": repos_json,
+                        "blockers": [],
+                        "next_step": next_step,
+                    })
+                };
 
             // 若目标需求已正式立项且收据有效：匹配分工幂等返回，冲突分工明确拦截。
             if let Some(proj) = page.document.project.as_ref() {
@@ -1099,9 +1123,13 @@ impl WorkspaceMcpHandler<'_> {
                         };
                         return Ok(build_initiated_reply(proj, next_step));
                     }
-                    return Err(format!("需求 {req_id} 已正式立项，不可通过草案覆盖既有分工"));
+                    return Err(format!(
+                        "需求 {req_id} 已正式立项，不可通过草案覆盖既有分工"
+                    ));
                 }
-                return Err(format!("需求 {req_id} 存在未核实的立项声明，请先在桌面端核对收据"));
+                return Err(format!(
+                    "需求 {req_id} 存在未核实的立项声明，请先在桌面端核对收据"
+                ));
             }
 
             let mut draft = Proposal::from_page(&page).map_err(|e| e.to_string())?;
@@ -1121,51 +1149,52 @@ impl WorkspaceMcpHandler<'_> {
             }
 
             // 续办历史待审草案时，仅在未显式传 `repos` 且目标不是只读调查时才复用既有草案分工。
-            let (workflow, repos_out) = if requested_workflow == Workflow::Investigation
-                && !raw_repos_specified
-            {
-                if let Some(old) = existing_draft.as_ref() {
+            let (workflow, repos_out) =
+                if requested_workflow == Workflow::Investigation && !raw_repos_specified {
+                    if let Some(old) = existing_draft.as_ref() {
+                        if opt_str(args, "rationale").is_none() {
+                            draft.rationale = old.rationale.clone();
+                        }
+                        if args.get("uncertainties").is_none() {
+                            draft.uncertainties = old.uncertainties.clone();
+                        }
+                    }
+                    draft.tasks.clear();
+                    (Workflow::Investigation, Vec::new())
+                } else if !creating && !raw_repos_specified && existing_draft.is_some() {
+                    let old = existing_draft
+                        .as_ref()
+                        .ok_or_else(|| "草稿读取异常".to_owned())?;
+                    let wf = if workflow_explicit.is_some() {
+                        requested_workflow
+                    } else {
+                        old.workflow
+                    };
+                    if wf == Workflow::Investigation {
+                        draft.tasks.clear();
+                    } else {
+                        draft.tasks = old.tasks.clone();
+                    }
                     if opt_str(args, "rationale").is_none() {
                         draft.rationale = old.rationale.clone();
                     }
                     if args.get("uncertainties").is_none() {
                         draft.uncertainties = old.uncertainties.clone();
                     }
-                }
-                draft.tasks.clear();
-                (Workflow::Investigation, Vec::new())
-            } else if !creating && !raw_repos_specified && existing_draft.is_some() {
-                let old = existing_draft.as_ref().ok_or_else(|| "草稿读取异常".to_owned())?;
-                let wf = if workflow_explicit.is_some() {
-                    requested_workflow
+                    let out: Vec<Value> = draft
+                        .tasks
+                        .iter()
+                        .map(|(repo, task)| json!({"repo": repo, "item": task.item}))
+                        .collect();
+                    (wf, out)
                 } else {
-                    old.workflow
+                    let (tasks, out) = parse_repos(&raw_repos)?;
+                    if requested_workflow == Workflow::Investigation && !tasks.is_empty() {
+                        return Err("只读调查（investigation）不可携带研发分工仓库".to_owned());
+                    }
+                    draft.tasks = tasks;
+                    (requested_workflow, out)
                 };
-                if wf == Workflow::Investigation {
-                    draft.tasks.clear();
-                } else {
-                    draft.tasks = old.tasks.clone();
-                }
-                if opt_str(args, "rationale").is_none() {
-                    draft.rationale = old.rationale.clone();
-                }
-                if args.get("uncertainties").is_none() {
-                    draft.uncertainties = old.uncertainties.clone();
-                }
-                let out: Vec<Value> = draft
-                    .tasks
-                    .iter()
-                    .map(|(repo, task)| json!({"repo": repo, "item": task.item}))
-                    .collect();
-                (wf, out)
-            } else {
-                let (tasks, out) = parse_repos(&raw_repos)?;
-                if requested_workflow == Workflow::Investigation && !tasks.is_empty() {
-                    return Err("只读调查（investigation）不可携带研发分工仓库".to_owned());
-                }
-                draft.tasks = tasks;
-                (requested_workflow, out)
-            };
             draft.workflow = workflow;
             draft.source = ProposalSource::ExternalMcp;
             if let Some(r) = opt_str(args, "rationale") {

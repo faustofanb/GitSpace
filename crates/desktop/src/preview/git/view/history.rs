@@ -1205,25 +1205,36 @@ impl WorkspacePreview {
                 );
             msg_box = msg_box.child(top_row);
             if has_body && expanded {
-                let mut body_el = v_flex()
-                    .id("commit-msg-body")
+                let mut body_inner = v_flex()
                     .w_full()
-                    .pl(px(19.))
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
+                    .min_w_0()
                     .gap(px(2.))
                     .text_xs()
                     .line_height(px(17.))
                     .text_color(t.foreground.opacity(0.88));
                 for line_text in full_body.lines() {
-                    body_el = body_el.child(div().w_full().whitespace_normal().child(
-                        if line_text.is_empty() {
-                            " ".to_owned()
-                        } else {
-                            line_text.to_owned()
-                        },
-                    ));
+                    body_inner = body_inner.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .whitespace_normal()
+                            .child(if line_text.is_empty() {
+                                " ".to_owned()
+                            } else {
+                                line_text.to_owned()
+                            }),
+                    );
                 }
+                let body_el = div()
+                    .id("commit-msg-body")
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(19.))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .child(body_inner);
                 msg_box = msg_box.child(body_el);
             }
             panel = panel.child(msg_box);

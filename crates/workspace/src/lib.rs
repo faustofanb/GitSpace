@@ -89,8 +89,8 @@ pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
 pub use registry::trees::validation_policy_for_workspace;
 pub use registry::{
-    AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs,
-    WorkspaceRefreshSignal, WorkspaceUiState,
+    AnnotationSyncState, AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry,
+    WindowTabs, WorkspaceRefreshSignal, WorkspaceUiState,
 };
 pub use repo_ops::{
     CommandOrigin, CommandOrigins, LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput,
