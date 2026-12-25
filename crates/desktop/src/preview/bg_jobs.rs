@@ -131,6 +131,7 @@ impl WorkspacePreview {
             )
         });
         let running = terminal.read(cx).running_flag();
+        let wake = terminal.read(cx).exit_wake();
         let focus = terminal.read(cx).focus_handle();
         let watch = running.clone();
 
@@ -148,7 +149,7 @@ impl WorkspacePreview {
         });
         self.prune_finished_bg_runs();
         self.publish_bg_projection();
-        self.spawn_bg_exit_watcher(watch, true, None, w, cx);
+        self.spawn_bg_exit_watcher(watch, wake, true, None, w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -248,6 +249,7 @@ impl WorkspacePreview {
             )
         });
         let running = terminal.read(cx).running_flag();
+        let wake = terminal.read(cx).exit_wake();
         let focus = terminal.read(cx).focus_handle();
         let watch = running.clone();
 
@@ -265,7 +267,7 @@ impl WorkspacePreview {
         });
         self.prune_finished_bg_runs();
         self.publish_bg_projection();
-        self.spawn_bg_exit_watcher(watch, false, Some(gen_slot), w, cx);
+        self.spawn_bg_exit_watcher(watch, wake, false, Some(gen_slot), w, cx);
         self.ensure_bg_ticker(w, cx);
         w.focus(&focus, cx);
         cx.notify();
@@ -343,7 +345,9 @@ impl WorkspacePreview {
                 let keep = cx.update(|_, cx| {
                     owner.update(cx, |v, cx| {
                         if v.bg_runs.iter().any(BackgroundRun::is_active_command) {
-                            cx.notify();
+                            if v.tab_active {
+                                cx.notify();
+                            }
                             true
                         } else {
                             v.bg_ticker = None;
@@ -363,17 +367,16 @@ impl WorkspacePreview {
     fn spawn_bg_exit_watcher(
         &self,
         running: Arc<AtomicBool>,
-        is_shell: bool,
+        exit_wake: Arc<super::terminal::AsyncWakeSignal>,
+        _is_shell: bool,
         gen_slot: Option<GenFilesSlot>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let poll_ms = if is_shell { 1000 } else { 400 };
         cx.spawn_in(w, async move |owner, cx| {
+            let mut seen = 0u64;
             while running.load(Ordering::Acquire) {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(poll_ms))
-                    .await;
+                seen = exit_wake.wait_since(seen).await;
             }
             let restored_names = if let Some(slot) = gen_slot
                 && let Some((cwd, patterns, pre_dirty)) =
@@ -678,7 +681,7 @@ impl WorkspacePreview {
             .gap_1()
             .items_center()
             .when(running_count > 0, |el| {
-                el.child(shell::pulse_dot("status-bg-dot", cx.theme().success))
+                el.child(shell::static_dot(cx.theme().success))
             })
             .child(menu_el);
         Some(wrapper.into_any_element())

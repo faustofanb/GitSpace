@@ -8,7 +8,26 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
+
+/// 本机已安装外部软件探测缓存有效期（60 秒）。
+const DETECT_APPS_TTL: Duration = Duration::from_secs(60);
+
+type InstalledAppsCache = Mutex<Option<(Instant, Vec<ExternalApp>)>>;
+
+fn detected_apps_cache() -> &'static InstalledAppsCache {
+    static CACHE: OnceLock<InstalledAppsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 主动失效本机已安装外部软件探测缓存（保存设置或用户触发重新探测时调用）。
+pub fn invalidate_installed_apps_cache() {
+    if let Ok(mut guard) = detected_apps_cache().lock() {
+        *guard = None;
+    }
+}
 
 /// 外部软件分类。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,12 +146,19 @@ impl LocalRegistry {
         }
         let mut clean = cfg.clone();
         clean.schema_version = 1;
+        invalidate_installed_apps_cache();
         write_json(&self.external_apps_path(), &clean, true)
     }
 }
 
-/// 只读探测常见已安装终端、编辑器/IDE 与访达（绝不启动外部进程）。
+/// 只读探测常见已安装终端、编辑器/IDE 与访达（绝不启动外部进程，进程内缓存 60 秒）。
 pub fn detect_installed_apps() -> Vec<ExternalApp> {
+    if let Ok(guard) = detected_apps_cache().lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < DETECT_APPS_TTL
+    {
+        return cached.clone();
+    }
     let candidates: &[(&str, &str, ExternalAppKind, &[&str])] = &[
         // 终端
         (
@@ -344,6 +370,9 @@ pub fn detect_installed_apps() -> Vec<ExternalApp> {
                 custom: false,
             });
         }
+    }
+    if let Ok(mut guard) = detected_apps_cache().lock() {
+        *guard = Some((Instant::now(), found.clone()));
     }
     found
 }

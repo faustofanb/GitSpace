@@ -120,28 +120,34 @@ impl WorkspacePreview {
             } else {
                 page
             };
-            if applied_ok && notice.as_ref().is_some_and(Result::is_ok) {
-                let _ = db.emit_refresh_signal_with_paths(
+            let sig = if applied_ok && notice.as_ref().is_some_and(Result::is_ok) {
+                Some(db.emit_refresh_signal_with_paths(
                     ws_key,
                     &["work", "documents", "git"],
                     Some(&repo),
                     Some("confirm_tree"),
                     &[],
-                );
-            }
+                ))
+            } else {
+                None
+            };
             let plan = if fresh_page.document.state.as_deref() == Some("done") {
                 gitspace_application::trees::preview_reopen(&reader, fresh_page, &repo, sync)
             } else {
                 preview_tree(&reader, fresh_page, &repo, sync)
             }
             .map_err(|e| e.to_string());
-            Ok(Response::Review(Review::Trees(Box::new(Panel {
+            let out = Response::Review(Review::Trees(Box::new(Panel {
                 repo,
                 sync,
                 plan,
                 notice,
             })))
-            .outcome())
+            .outcome();
+            Ok(match sig {
+                Some(s) => out.with_signal(s, &["work", "documents", "git"]),
+                None => out,
+            })
         });
     }
 

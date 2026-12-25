@@ -21,6 +21,8 @@ pub(super) enum Lane {
     Documents,
     /// 单仓 Git 快照与引用树读取。
     GitRepo,
+    /// 轻量工作区/暂存区状态刷新（不重扫历史提交）。
+    GitStatus,
     /// 提交历史增量分页。
     GitPageMore,
     /// 引用或工作树最新提交定位、页签恢复与检出选择器解析。
@@ -659,5 +661,68 @@ mod tests {
     fn futures_util_noop_poll<F: Future>(fut: F) -> Poll<F::Output> {
         let mut fut = std::pin::pin!(fut);
         poll_once(fut.as_mut())
+    }
+
+    /// 压力测试：高频 200 次通道取消/去重、活跃标签高优先级抢占 8 个后台等待者及按物理仓写锁隔离。
+    #[test]
+    fn task_hub_and_read_limiter_high_contention_stress() {
+        let mut hub = TaskHub::default();
+        let t0 = std::time::Instant::now();
+        for i in 0..200usize {
+            let key = format!("dedup-{}", i % 10);
+            let started = hub.begin_read(Lane::GitDiff, "差异读取", Some(key.clone()));
+            assert!(started.is_some());
+            // 同一 dedup 键在途时应直接去重
+            let dup = hub.begin_read(Lane::GitDiff, "差异读取", Some(key));
+            assert!(dup.is_none());
+            if let Some((epoch, cancel)) = started {
+                assert!(!cancel.is_cancelled());
+                hub.cancel_lane(Lane::GitDiff);
+                assert!(cancel.is_cancelled());
+                assert!(!hub.finish_read_with_rerun(Lane::GitDiff, epoch).0);
+            }
+        }
+        // 不同物理仓写通道互不干扰
+        let w1 = hub.begin_repo_write(PathBuf::from("/tmp/repo-a/.git"), "写 A");
+        let w2 = hub.begin_repo_write(PathBuf::from("/tmp/repo-b/.git"), "写 B");
+        let w1_dup = hub.begin_repo_write(PathBuf::from("/tmp/repo-a/.git"), "写 A 冲突");
+        assert!(w1.is_some());
+        assert!(w2.is_some());
+        assert!(w1_dup.is_none());
+        if let Some(ep) = w1 {
+            hub.finish_repo_write(Path::new("/tmp/repo-a/.git"), ep);
+        }
+        if let Some(ep) = w2 {
+            hub.finish_repo_write(Path::new("/tmp/repo-b/.git"), ep);
+        }
+
+        // 高优先级活跃标签抢占 8 个低优先级后台等待者
+        let limiter = ReadLimiter::new(1);
+        let hold_tok = CancelToken::new();
+        let hold = limiter.acquire(true, &hold_tok);
+        assert!(hold.is_ok());
+
+        let low_tok = CancelToken::new();
+        let mut low_futs: Vec<_> = (0..8)
+            .map(|_| Box::pin(limiter.acquire_async(false, &low_tok)))
+            .collect();
+        for f in &mut low_futs {
+            assert!(matches!(poll_once(f.as_mut()), Poll::Pending));
+        }
+        let high_tok = CancelToken::new();
+        let mut high_fut = Box::pin(limiter.acquire_async(true, &high_tok));
+        assert!(matches!(poll_once(high_fut.as_mut()), Poll::Pending));
+
+        drop(hold);
+        let high_permit = poll_once(high_fut.as_mut());
+        assert!(matches!(high_permit, Poll::Ready(Ok(_))));
+        for f in &mut low_futs {
+            assert!(matches!(poll_once(f.as_mut()), Poll::Pending));
+        }
+        drop(high_permit);
+        eprintln!(
+            "[STRESS][desktop::tasks] 200 cancel/dedup cycles + 8-waiter preemption elapsed={:?}",
+            t0.elapsed()
+        );
     }
 }

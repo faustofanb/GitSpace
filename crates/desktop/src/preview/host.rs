@@ -555,7 +555,12 @@ impl AppShell {
         let ui_state_seq = self.ui_state_seq.clone();
         let ui_state_lock = self.ui_state_lock.clone();
         let db = db.clone();
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(300));
         cx.background_spawn(async move {
+            // 300ms 尾随防抖，合并连续页签切换/折叠/拖拽造成的密集落盘。
+            timer.await;
             let _guard = ui_state_lock.lock().unwrap_or_else(|p| p.into_inner());
             let is_latest = ui_state_seq
                 .lock()
@@ -663,6 +668,8 @@ impl AppShell {
                     v.set_tab_active(is_target, window, cx);
                     if is_target {
                         active_shortcuts = Some(v.ui_state.custom_shortcuts.clone());
+                    } else {
+                        v.trim_inactive_caches_if_stale(std::time::Duration::from_secs(180));
                     }
                 });
             }

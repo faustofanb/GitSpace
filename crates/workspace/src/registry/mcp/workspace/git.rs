@@ -663,6 +663,8 @@ impl WorkspaceMcpHandler<'_> {
         // 写前落盘意图记录，确保中断时可核对现场，绝不无记录产生副作用。
         port.begin_mcp_managed_step(primary, &task, operation, &plan_digest)
             .map_err(|e| format!("写入建树意图记录失败 · {e}"))?;
+        // 意图落盘后释放工作区锁，避免慢 Git 建树阻塞其他操作；物理仓锁 `_repo_lock` 仍独占。
+        drop(_reg_lock);
         if let Err(e) =
             gitspace_git::trees::mount(primary_root, &target_path, &layout.branch, &base_oid, true)
         {
@@ -686,6 +688,12 @@ impl WorkspaceMcpHandler<'_> {
                 plan_digest,
             )
             .map_err(|e| format!("登记受管工作树凭据失败 · {e}"))?;
+        // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁推进需求生命周期状态。
+        drop(_repo_lock);
+        let _reg_lock = self
+            .db
+            .lock_workspace(primary.repo.workspace)
+            .map_err(|e| format!("获取工作区锁失败 · {e}"))?;
         let (synced_state, transitioned, sync_warning) =
             port.try_sync_managed_start_locked(page.document.key.clone());
         let mut payload = json!({

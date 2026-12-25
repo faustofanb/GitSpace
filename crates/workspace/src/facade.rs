@@ -127,60 +127,83 @@ pub fn scan_repo_ops_workspace(
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let canon_want = preferred_checkout.and_then(|p| p.canonicalize().ok());
     let mut repos = Vec::with_capacity(profile.repositories.len());
-    for co in &profile.repositories {
-        let rel = co.relative_path.display().to_string();
-        let tpl_path = gitspace_domain::policy::resolved_template_path(&policy, &rel);
-        let configured_default = gitspace_domain::policy::resolved_default_checkout(&policy, &rel);
-        let primary_root = entry.root.path.join(&co.relative_path);
-        let checkout_options = port
-            .repo_checkout_options_with_template(co, tpl_path.as_deref())
-            .unwrap_or_else(|_| {
-                vec![CheckoutOption {
-                    label: rel.clone(),
-                    path: primary_root.clone(),
-                    branch: "当前".into(),
-                    is_primary: true,
-                    is_template: false,
-                }]
-            });
-        let checkouts: Vec<(String, PathBuf)> = checkout_options
-            .iter()
-            .map(|o| (o.label.clone(), o.path.clone()))
-            .collect();
-        let root = checkout_options
-            .first()
-            .map(|o| o.path.clone())
-            .unwrap_or(primary_root);
-        let active_co = preferred_checkout
-            .and_then(|want| {
-                checkouts.iter().position(|(_, p)| {
-                    p == want || canon_want.is_some() && p.canonicalize().ok() == canon_want
+    for chunk in profile.repositories.chunks(3) {
+        let chunk_results: Vec<RepoOpsSnapshotEntry> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|co| {
+                    let port = &port;
+                    let policy = &policy;
+                    let command_policy = &command_policy;
+                    let ui_state = &ui_state;
+                    let origins = &origins;
+                    let metas = &metas;
+                    let canon_want = &canon_want;
+                    s.spawn(move || {
+                        let rel = co.relative_path.display().to_string();
+                        let tpl_path =
+                            gitspace_domain::policy::resolved_template_path(policy, &rel);
+                        let configured_default =
+                            gitspace_domain::policy::resolved_default_checkout(policy, &rel);
+                        let primary_root = entry.root.path.join(&co.relative_path);
+                        let checkout_options = port
+                            .repo_checkout_options_with_template(co, tpl_path.as_deref())
+                            .unwrap_or_else(|_| {
+                                vec![CheckoutOption {
+                                    label: rel.clone(),
+                                    path: primary_root.clone(),
+                                    branch: "当前".into(),
+                                    is_primary: true,
+                                    is_template: false,
+                                }]
+                            });
+                        let checkouts: Vec<(String, PathBuf)> = checkout_options
+                            .iter()
+                            .map(|o| (o.label.clone(), o.path.clone()))
+                            .collect();
+                        let root = checkout_options
+                            .first()
+                            .map(|o| o.path.clone())
+                            .unwrap_or(primary_root);
+                        let active_co = preferred_checkout
+                            .and_then(|want| {
+                                checkouts.iter().position(|(_, p)| {
+                                    p == want
+                                        || canon_want.is_some()
+                                            && p.canonicalize().ok() == *canon_want
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                crate::history::pick_default_checkout(
+                                    &root,
+                                    Some(&entry.root.path),
+                                    &checkout_options,
+                                    configured_default.as_deref(),
+                                )
+                            });
+                        let (mut commands, detected) =
+                            assemble_repo_commands(&root, &rel, command_policy);
+                        apply_command_origins(&mut commands, &rel, origins);
+                        crate::repo_ops::apply_command_metas(&mut commands, &rel, metas);
+                        if let Some(order) = ui_state.repo_command_order.get(&rel) {
+                            apply_repo_command_order(&mut commands, order);
+                        }
+                        RepoOpsSnapshotEntry {
+                            rel,
+                            checkout: co.clone(),
+                            checkouts,
+                            checkout_options,
+                            active_co,
+                            configured_default_checkout: configured_default,
+                            commands,
+                            detected,
+                        }
+                    })
                 })
-            })
-            .unwrap_or_else(|| {
-                crate::history::pick_default_checkout(
-                    &root,
-                    Some(&entry.root.path),
-                    &checkout_options,
-                    configured_default.as_deref(),
-                )
-            });
-        let (mut commands, detected) = assemble_repo_commands(&root, &rel, &command_policy);
-        apply_command_origins(&mut commands, &rel, &origins);
-        crate::repo_ops::apply_command_metas(&mut commands, &rel, &metas);
-        if let Some(order) = ui_state.repo_command_order.get(&rel) {
-            apply_repo_command_order(&mut commands, order);
-        }
-        repos.push(RepoOpsSnapshotEntry {
-            rel,
-            checkout: co.clone(),
-            checkouts,
-            checkout_options,
-            active_co,
-            configured_default_checkout: configured_default,
-            commands,
-            detected,
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
+        repos.extend(chunk_results);
     }
     let active_repo = preferred_rel
         .and_then(|want| repos.iter().position(|r| r.rel == want))
@@ -246,59 +269,74 @@ pub fn scan_cicd_workspace(
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut repo_pairs = Vec::with_capacity(profile.repositories.len());
     let mut choices = BTreeMap::new();
-    for co in &profile.repositories {
-        let rel = co.relative_path.display().to_string();
-        let display = if rel.is_empty() || rel == "." {
-            entry
-                .root
-                .path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| entry.root.path.display().to_string())
-        } else {
-            rel.clone()
-        };
-        let root = entry.root.path.join(&co.relative_path);
-        repo_pairs.push((rel.clone(), root.clone()));
-        let tpl_path = policy
-            .as_ref()
-            .and_then(|p| gitspace_domain::policy::resolved_template_path(p, &rel));
-        let configured_default = policy
-            .as_ref()
-            .and_then(|p| gitspace_domain::policy::resolved_default_checkout(p, &rel));
-        let generated_files = policy
-            .as_ref()
-            .map(|p| gitspace_domain::policy::resolved_generated_files(p, &rel))
-            .unwrap_or_default();
-        let checkouts = port
-            .repo_checkout_options_with_template(co, tpl_path.as_deref())
-            .unwrap_or_else(|_| {
-                vec![CheckoutOption {
-                    label: format!("主检出 · {display}"),
-                    path: root.clone(),
-                    branch: "当前".into(),
-                    is_primary: true,
-                    is_template: false,
-                }]
-            });
-        let default_checkout_idx = crate::history::pick_default_checkout(
-            &root,
-            Some(&entry.root.path),
-            &checkouts,
-            configured_default.as_deref(),
-        );
-        let branches = port.repo_local_branches(co).unwrap_or_default();
-        choices.insert(
-            rel,
-            CicdRepoChoices {
-                repo_root: root,
-                checkouts,
-                branches,
-                default_checkout_idx,
-                generated_files,
-            },
-        );
+    for chunk in profile.repositories.chunks(3) {
+        let chunk_results: Vec<((String, PathBuf), CicdRepoChoices)> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|co| {
+                    let port = &port;
+                    let policy = &policy;
+                    s.spawn(move || {
+                        let rel = co.relative_path.display().to_string();
+                        let display = if rel.is_empty() || rel == "." {
+                            entry
+                                .root
+                                .path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| entry.root.path.display().to_string())
+                        } else {
+                            rel.clone()
+                        };
+                        let root = entry.root.path.join(&co.relative_path);
+                        let tpl_path = policy
+                            .as_ref()
+                            .and_then(|p| gitspace_domain::policy::resolved_template_path(p, &rel));
+                        let configured_default = policy.as_ref().and_then(|p| {
+                            gitspace_domain::policy::resolved_default_checkout(p, &rel)
+                        });
+                        let generated_files = policy
+                            .as_ref()
+                            .map(|p| gitspace_domain::policy::resolved_generated_files(p, &rel))
+                            .unwrap_or_default();
+                        let checkouts = port
+                            .repo_checkout_options_with_template(co, tpl_path.as_deref())
+                            .unwrap_or_else(|_| {
+                                vec![CheckoutOption {
+                                    label: format!("主检出 · {display}"),
+                                    path: root.clone(),
+                                    branch: "当前".into(),
+                                    is_primary: true,
+                                    is_template: false,
+                                }]
+                            });
+                        let default_checkout_idx = crate::history::pick_default_checkout(
+                            &root,
+                            Some(&entry.root.path),
+                            &checkouts,
+                            configured_default.as_deref(),
+                        );
+                        let branches = port.repo_local_branches(co).unwrap_or_default();
+                        (
+                            (rel, root.clone()),
+                            CicdRepoChoices {
+                                repo_root: root,
+                                checkouts,
+                                branches,
+                                default_checkout_idx,
+                                generated_files,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (pair, choice) in chunk_results {
+            choices.insert(pair.0.clone(), choice);
+            repo_pairs.push(pair);
+        }
     }
     let raw_v2 = db.load_cicd_config_v2(key)?;
     let config_v2 = if raw_v2.revision.is_none() {

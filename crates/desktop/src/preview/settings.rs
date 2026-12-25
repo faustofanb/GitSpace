@@ -301,7 +301,15 @@ pub(super) struct SettingsPage {
     docs: DocSettingsDraft,
     doc_index_stats: Option<IndexStats>,
     external_apps: gitspace_workspace::ExternalAppsConfig,
+    /// 后台异步探测缓存的可用外部软件列表（避免 `render()` 内执行数十次 `stat()`）。
+    cached_available_apps: Vec<gitspace_workspace::ExternalApp>,
+    /// 后台异步解析的各仓库打开方式缓存。
+    cached_repo_openers: BTreeMap<String, gitspace_workspace::ResolvedOpeners>,
+    probing_apps: bool,
     ai_agents: gitspace_workspace::AiAgentsConfig,
+    /// 后台异步探测缓存的可用 AI Agent 列表（避免 `render()` 内触发 `mdfind`/登录 Shell）。
+    cached_available_agents: Vec<gitspace_workspace::AiAgentProfile>,
+    probing_agents: bool,
     appearance: gitspace_workspace::AppearanceConfig,
     installed_fonts: Arc<Vec<String>>,
     ai_api_kind: gitspace_workspace::AiAgentKind,
@@ -867,9 +875,15 @@ impl WorkspacePreview {
             inputs
                 .capsule_hex
                 .update(cx, |s, cx| s.set_value(hex_init, w, cx));
-            let mut installed_fonts = cx.text_system().all_font_names();
-            installed_fonts.sort_unstable();
-            installed_fonts.dedup();
+            let installed_fonts = {
+                static FONTS: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+                Arc::clone(FONTS.get_or_init(|| {
+                    let mut names = cx.text_system().all_font_names();
+                    names.sort_unstable();
+                    names.dedup();
+                    Arc::new(names)
+                }))
+            };
             self.settings = Some(SettingsPage {
                 section,
                 panes,
@@ -891,13 +905,18 @@ impl WorkspacePreview {
                     .ok()
                     .and_then(|db| db.load_external_apps().ok())
                     .unwrap_or_default(),
+                cached_available_apps: Vec::new(),
+                cached_repo_openers: BTreeMap::new(),
+                probing_apps: false,
                 ai_agents: self
                     .workspace_db()
                     .ok()
                     .and_then(|db| db.load_ai_agents().ok())
                     .unwrap_or_default(),
+                cached_available_agents: Vec::new(),
+                probing_agents: false,
                 appearance,
-                installed_fonts: Arc::new(installed_fonts),
+                installed_fonts,
                 ai_api_kind: gitspace_workspace::AiAgentKind::OpenAiCompat,
                 ai_testing: false,
                 preview: None,
@@ -920,10 +939,133 @@ impl WorkspacePreview {
         if section == SettingsSection::Automation && self.ops.is_none() {
             self.ensure_ops_loaded(w, cx);
         }
+        if section == SettingsSection::ExternalApps {
+            self.refresh_settings_external_apps_cache(false, w, cx);
+        }
+        if section == SettingsSection::AiAgents {
+            self.refresh_settings_ai_agents_cache(false, w, cx);
+        }
         self.load_settings_files(w, cx);
         self.refresh_settings_preview(w, cx);
         self.focus_if_active(w, cx);
         cx.notify();
+    }
+
+    /// 异步探测外部软件及各仓库打开方式并回填至 `SettingsPage` 快照。
+    pub(super) fn refresh_settings_external_apps_cache(
+        &mut self,
+        force: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = &mut self.settings else {
+            return;
+        };
+        if page.probing_apps {
+            return;
+        }
+        let cfg = page.external_apps.clone();
+        let policy = page.policy.clone();
+        let repos: Vec<(String, PathBuf)> = self
+            .session
+            .profile
+            .as_ref()
+            .map(|prof| {
+                prof.repositories
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.relative_path.display().to_string(),
+                            prof.workspace.root.path.join(&r.relative_path),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        page.probing_apps = true;
+        let task = cx.background_spawn(async move {
+            if force {
+                gitspace_workspace::invalidate_installed_apps_cache();
+            }
+            let available = gitspace_workspace::merge_available_apps(&cfg);
+            let mut per_repo = BTreeMap::new();
+            for (rel, dir) in repos {
+                let mut features = Vec::new();
+                for name in [
+                    "pom.xml",
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "package.json",
+                    "pnpm-lock.yaml",
+                    "pages.config.ts",
+                    "manifest.config.ts",
+                    "Cargo.toml",
+                    "go.mod",
+                ] {
+                    if dir.join(name).exists() {
+                        features.push(name.to_owned());
+                    }
+                }
+                if dir.join("src/manifest.json").exists() {
+                    features.push("uniapp".into());
+                }
+                per_repo.insert(
+                    rel.clone(),
+                    gitspace_workspace::resolve_repo_openers(&cfg, Some(&policy), &rel, &features),
+                );
+            }
+            (available, per_repo)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let (available, per_repo) = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if let Some(s) = &mut v.settings {
+                        s.probing_apps = false;
+                        s.cached_available_apps = available;
+                        s.cached_repo_openers = per_repo;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 异步探测可用第三方 AI Agent CLI 并合并用户自定义档案。
+    pub(super) fn refresh_settings_ai_agents_cache(
+        &mut self,
+        force: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = &mut self.settings else {
+            return;
+        };
+        if page.probing_agents {
+            return;
+        }
+        let cfg = page.ai_agents.clone();
+        page.probing_agents = true;
+        let task = cx.background_spawn(async move {
+            if force {
+                gitspace_workspace::invalidate_cli_agents_cache();
+            }
+            gitspace_workspace::merge_available_agents(&cfg)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let available = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if let Some(s) = &mut v.settings {
+                        s.probing_agents = false;
+                        s.cached_available_agents = available;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// 静默在后台计算当前工作区策略预览并采集各仓本地分支与检出列表（供分支/目录友好下拉复用）。
@@ -1961,6 +2103,12 @@ impl WorkspacePreview {
                             }
                             if section == SettingsSection::Automation && v.ops.is_none() {
                                 v.ensure_ops_loaded(w, cx);
+                            }
+                            if section == SettingsSection::ExternalApps {
+                                v.refresh_settings_external_apps_cache(false, w, cx);
+                            }
+                            if section == SettingsSection::AiAgents {
+                                v.refresh_settings_ai_agents_cache(false, w, cx);
                             }
                             cx.notify();
                         })),

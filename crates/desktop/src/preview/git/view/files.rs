@@ -350,12 +350,11 @@ impl WorkspacePreview {
         let hist_path = path.clone();
         let ed_rel_path = path.clone();
         let reveal_rel_path = path.clone();
-        let copy_all_text = p
+        let has_copy_all = p
             .repo_files
             .preview
             .as_ref()
-            .filter(|prev| !prev.binary)
-            .and_then(|prev| prev.text.clone());
+            .is_some_and(|prev| !prev.binary && prev.text.is_some());
         let copy_all_name = file_name.clone();
         let rf_has_sel = p.repo_files.selection.has_selection();
         let rf_sel_lines = p
@@ -405,7 +404,7 @@ impl WorkspacePreview {
                         })),
                 )
             })
-            .when_some(copy_all_text, |bar, text| {
+            .when(has_copy_all, |bar| {
                 bar.child(
                     Button::new("rf-copy-all")
                         .xsmall()
@@ -414,10 +413,19 @@ impl WorkspacePreview {
                         .label("全部复制")
                         .tooltip("复制当前文件全部预览文本")
                         .on_click(cx.listener(move |v, _, _, cx| {
+                            let Some(text) = v
+                                .git
+                                .as_ref()
+                                .and_then(|p| p.repo_files.preview.as_ref())
+                                .filter(|prev| !prev.binary)
+                                .and_then(|prev| prev.text.clone())
+                            else {
+                                return;
+                            };
                             let lines = text.lines().count();
                             let chars = text.chars().count();
                             v.copy_with_receipt(
-                                text.clone(),
+                                text,
                                 format!(
                                     "已复制全部内容 · {copy_all_name}（{lines} 行，{chars} 字符）"
                                 ),
@@ -553,7 +561,7 @@ impl WorkspacePreview {
         }
         let annotate = p.repo_files.annotate;
         let origins: Arc<Vec<LineOrigin>> = if annotate {
-            Arc::new(p.repo_files.origins.clone())
+            Arc::clone(&p.repo_files.origins)
         } else {
             Arc::new(Vec::new())
         };

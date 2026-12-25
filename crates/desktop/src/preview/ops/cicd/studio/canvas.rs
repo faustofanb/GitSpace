@@ -278,24 +278,32 @@ impl WorkspacePreview {
                     }
                 }
 
-                // 点阵网格
+                // 细线网格（以垂直/水平整线替代数千个点阵 `paint_quad`，显著降低 GPU 绘制调用）。
                 let step = (24.0 * zoom).max(16.0);
+                let line_color = dot_color.opacity(0.45);
                 let ox = pan.0.rem_euclid(step);
                 let oy = pan.1.rem_euclid(step);
                 let mut gx = ox;
                 while gx < bw {
-                    let mut gy = oy;
-                    while gy < bh {
-                        w.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.origin.x + px(gx), bounds.origin.y + px(gy)),
-                                size(px(1.5), px(1.5)),
-                            ),
-                            dot_color,
-                        ));
-                        gy += step;
-                    }
+                    w.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(gx), bounds.origin.y),
+                            size(px(1.0), px(bh)),
+                        ),
+                        line_color,
+                    ));
                     gx += step;
+                }
+                let mut gy = oy;
+                while gy < bh {
+                    w.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x, bounds.origin.y + px(gy)),
+                            size(px(bw), px(1.0)),
+                        ),
+                        line_color,
+                    ));
+                    gy += step;
                 }
 
                 // 已有 DAG 依赖曲线与终点箭头

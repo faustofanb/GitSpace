@@ -1941,29 +1941,28 @@ impl LocalVault {
             plan.compare(disk)
         };
         compare()?;
-        // 优先借助 v2/v3 SQLite 索引的 FileStamp 快速校验 ID 唯一性；若索引不可用或存在任何变动则回退全量核对。
+        // 优先借助 v2/v3/v4 SQLite 索引的 FileStamp 快速校验 ID 唯一性；若索引不可用或存在任何变动则回退全量核对。
         let fast_ok = if let Some(idx_entries) = self.load_index_entries() {
             let root_canon = self.root().canonicalize().ok();
             let current_paths = self.paths(None)?.paths;
             let all_match = root_canon.is_some_and(|rc| {
                 current_paths.len() == idx_entries.len()
                     && current_paths.iter().all(|p| {
-                        let safe_rel = p
-                            .components()
-                            .all(|c| matches!(c, std::path::Component::Normal(_)));
-                        safe_rel
-                            && idx_entries.get(p).is_some_and(|(_, _, stamp)| {
-                                rc.join(p).symlink_metadata().is_ok_and(|m| {
-                                    #[cfg(unix)]
-                                    let single_link = {
-                                        use std::os::unix::fs::MetadataExt;
-                                        m.nlink() == 1
-                                    };
-                                    #[cfg(not(unix))]
-                                    let single_link = true;
-                                    m.is_file() && single_link && FileStamp::from_meta(&m) == *stamp
-                                })
+                        let Some(disk_path) = self.resolve_indexed_disk_path(&rc, p) else {
+                            return false;
+                        };
+                        idx_entries.get(p).is_some_and(|(_, _, stamp)| {
+                            disk_path.symlink_metadata().is_ok_and(|m| {
+                                #[cfg(unix)]
+                                let single_link = {
+                                    use std::os::unix::fs::MetadataExt;
+                                    m.nlink() == 1
+                                };
+                                #[cfg(not(unix))]
+                                let single_link = true;
+                                m.is_file() && single_link && FileStamp::from_meta(&m) == *stamp
                             })
+                        })
                     })
             });
             if all_match {
@@ -2642,10 +2641,84 @@ impl LocalVault {
         ))
     }
 
+    /// 将索引中的相对路径（含库内、`@project/` 与 `@extra/<id>/`）安全映射为真实磁盘路径。
+    fn resolve_indexed_disk_path(&self, vault_root_canon: &Path, rel: &Path) -> Option<PathBuf> {
+        if let Some(sub) = strip_project_prefix(rel) {
+            if !sub.components().all(|c| matches!(c, Component::Normal(_))) {
+                return None;
+            }
+            return Some(self.entry.root.path.join(sub));
+        }
+        if let Some((extra_id, sub)) = parse_extra_path(rel) {
+            if !sub.components().all(|c| matches!(c, Component::Normal(_))) {
+                return None;
+            }
+            let (base, _) = self.resolve_extra_dir(extra_id).ok()?;
+            return Some(base.join(sub));
+        }
+        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            return None;
+        }
+        Some(vault_root_canon.join(rel))
+    }
+
     /// 检查指定需求的三层产物存在状态与附件清单。
     pub fn inspect_requirement_artifacts(&self, req_id: &str) -> io::Result<RequirementArtifacts> {
         let dir = self.resolve_requirement_dir(req_id)?;
         Ok(inspect_requirement_dir_artifacts(req_id.trim(), &dir))
+    }
+
+    /// 直接按已知相对需求目录路径检查产物（避免重复遍历整棵 `knowledge/需求/`）。
+    pub fn inspect_requirement_dir_artifacts_at(
+        &self,
+        req_id: &str,
+        req_dir_rel: &Path,
+    ) -> io::Result<RequirementArtifacts> {
+        if !req_dir_rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return self.inspect_requirement_artifacts(req_id);
+        }
+        let candidate = self.root().join(req_dir_rel);
+        if candidate.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            Ok(inspect_requirement_dir_artifacts(req_id.trim(), &candidate))
+        } else {
+            self.inspect_requirement_artifacts(req_id)
+        }
+    }
+
+    /// 直接按已知相对需求目录路径读取 `handoff.md`（不存在返回 `Ok(None)`，避免全树遍历）。
+    pub fn read_requirement_handoff_at(
+        &self,
+        req_id: &str,
+        req_dir_rel: &Path,
+    ) -> io::Result<Option<String>> {
+        if !req_dir_rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return self.read_requirement_handoff(req_id);
+        }
+        let dir = self.root().join(req_dir_rel);
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return self.read_requirement_handoff(req_id);
+        }
+        let path = dir.join("handoff.md");
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+            Ok(meta) if !meta.is_file() => Err(io::Error::other(format!(
+                "handoff.md 不是普通文件或为符号链接：{}",
+                path.display()
+            ))),
+            Ok(_) => {
+                let bytes = read_regular(&path, 128 * 1024)?;
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            }
+        }
     }
 
     /// 读取指定需求的 `handoff.md` 内容（不存在时返回 `Ok(None)`）。

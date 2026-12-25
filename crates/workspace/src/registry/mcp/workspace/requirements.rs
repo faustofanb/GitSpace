@@ -76,6 +76,7 @@ fn summarize_requirement(
     page: &gitspace_application::documents::Page,
     all_wts: &[WorktreeLiveStatus],
     draft: Option<&Proposal>,
+    validation_policy: &str,
     include_cicd: bool,
 ) -> RequirementSummary {
     let doc = &page.document;
@@ -163,11 +164,10 @@ fn summarize_requirement(
         && !assigned_repos.is_empty()
         && assigned_repos.iter().all(|r| finished_repos.contains(r));
 
-    let validation_policy = crate::registry::trees::validation_policy_for_workspace(db, entry.key);
     let (machine, human, evidence_stale) = derive_delivery_signals(
         doc.project.as_ref().and_then(|p| p.delivery.as_ref()),
         &assigned_repos,
-        &validation_policy,
+        validation_policy,
         is_managed,
     );
     let open_notes = if is_managed {
@@ -196,7 +196,7 @@ fn summarize_requirement(
         plan_draft,
         machine,
         human,
-        validation_policy: &validation_policy,
+        validation_policy,
         missing_checks: &[],
         open_notes,
         evidence_stale,
@@ -268,6 +268,8 @@ impl WorkspaceMcpHandler<'_> {
             })
             .unwrap_or_default();
 
+        let validation_policy =
+            crate::registry::trees::validation_policy_for_workspace(self.db, entry.key);
         let mut available_tags_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
         let mut items = Vec::new();
         for page in library.pages.values() {
@@ -307,6 +309,7 @@ impl WorkspaceMcpHandler<'_> {
                 page,
                 &all_wts,
                 drafts_by_id.get(&doc.key.id),
+                &validation_policy,
                 false,
             );
             if let Some(want_year) = year_filter
@@ -438,6 +441,8 @@ impl WorkspaceMcpHandler<'_> {
                     .find(|d| d.action == WorkAction::Adopt && d.id == id)
             })
         };
+        let validation_policy =
+            crate::registry::trees::validation_policy_for_workspace(self.db, entry.key);
         let summary = summarize_requirement(
             self.db,
             &entry,
@@ -445,6 +450,7 @@ impl WorkspaceMcpHandler<'_> {
             page,
             &all_wts,
             draft.as_ref(),
+            &validation_policy,
             true,
         );
         let linked_wts = self.worktrees_json_from_live(&summary.worktrees);
@@ -1886,7 +1892,7 @@ impl WorkspaceMcpHandler<'_> {
             None => gitspace_application::handoff::HandoffTier::Summary,
         };
         let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
-        let (vault, _) = self.open_vault_and_library(&entry)?;
+        let vault = self.open_vault_only(&entry)?;
         let artifacts = vault
             .inspect_requirement_artifacts(&req_id)
             .map_err(|e| format!("检查需求产物失败 · {e}"))?;

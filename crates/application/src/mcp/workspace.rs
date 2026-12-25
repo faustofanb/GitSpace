@@ -1253,6 +1253,7 @@ pub trait WorkspaceHandler {
 }
 
 /// 工作区级常驻 MCP 会话状态机（无 I/O、无状态持久化）。
+#[derive(Clone)]
 pub struct WorkspaceSession {
     client: Uuid,
     initialized: bool,

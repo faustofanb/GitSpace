@@ -174,6 +174,14 @@ impl StepExecCtx<'_> {
             .unwrap_or(self.default_ssh_creds)
     }
 
+    /// 在持有锁期间直接对文本脱敏，避免每行日志深拷贝 `SecretScrubber`。
+    pub fn scrub_line(&self, raw: &str) -> String {
+        self.scrubber
+            .lock()
+            .map(|sc| sc.scrub(raw))
+            .unwrap_or_else(|_| raw.to_owned())
+    }
+
     /// 获取当前脱敏器快照。
     pub fn current_scrubber(&self) -> SecretScrubber {
         self.scrubber.lock().map(|g| g.clone()).unwrap_or_default()
@@ -204,9 +212,9 @@ impl StepExecCtx<'_> {
         Ok(ev.text)
     }
 
-    /// 脱敏后同时写入步骤日志、节点日志与流式回调。
+    /// 脱敏后同时写入步骤日志、节点日志与流式回调（复用缓冲句柄避免每行开关文件）。
     pub fn emit(&self, line: impl AsRef<str>) {
-        let clean = self.current_scrubber().scrub(line.as_ref());
+        let clean = self.scrub_line(line.as_ref());
         if let Some(ref p) = self.step_log_path {
             append_line(p, &clean);
         }
@@ -261,8 +269,75 @@ pub struct CheckoutUpdate {
     pub dropped_commits: Vec<String>,
 }
 
-/// 追加单行至指定日志文件（自动创建父目录）。
+/// 缓冲日志句柄池（最多保留 32 个活跃日志文件，超过 100ms 自动刷盘，运行结束统一释放）。
+struct BufferedLogEntry {
+    writer: std::io::BufWriter<fs::File>,
+    last_flush: std::time::Instant,
+    pending_lines: usize,
+}
+
+fn log_writer_pool() -> &'static Mutex<BTreeMap<PathBuf, BufferedLogEntry>> {
+    static POOL: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, BufferedLogEntry>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 刷新并释放指定运行目录下的全部缓冲日志句柄。
+pub(super) fn flush_log_dir(dir: &Path) {
+    let Ok(mut pool) = log_writer_pool().lock() else {
+        return;
+    };
+    let keys: Vec<PathBuf> = pool
+        .keys()
+        .filter(|p| p.starts_with(dir))
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(mut entry) = pool.remove(&key) {
+            let _ = entry.writer.flush();
+        }
+    }
+}
+
+/// 追加单行至指定日志文件（复用缓冲写句柄，每 100ms 或 64 行自动 flush，消除逐行 open/close）。
 pub(super) fn append_line(path: &Path, line: &str) {
+    let now = std::time::Instant::now();
+    if let Ok(mut pool) = log_writer_pool().lock() {
+        if !pool.contains_key(path) {
+            if pool.len() >= 32
+                && let Some(oldest_key) = pool.keys().next().cloned()
+                && let Some(mut evicted) = pool.remove(&oldest_key)
+            {
+                let _ = evicted.writer.flush();
+            }
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
+                pool.insert(
+                    path.to_path_buf(),
+                    BufferedLogEntry {
+                        writer: std::io::BufWriter::with_capacity(8 * 1024, f),
+                        last_flush: now,
+                        pending_lines: 0,
+                    },
+                );
+            }
+        }
+        if let Some(entry) = pool.get_mut(path) {
+            let _ = writeln!(entry.writer, "{line}");
+            entry.pending_lines += 1;
+            if entry.pending_lines >= 64
+                || now.saturating_duration_since(entry.last_flush)
+                    >= std::time::Duration::from_millis(100)
+            {
+                let _ = entry.writer.flush();
+                entry.last_flush = now;
+                entry.pending_lines = 0;
+            }
+            return;
+        }
+    }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

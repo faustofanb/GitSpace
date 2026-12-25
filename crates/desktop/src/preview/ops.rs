@@ -1604,7 +1604,7 @@ impl WorkspacePreview {
                         el.border_color(t.warning.opacity(0.55))
                             .bg(t.warning.opacity(0.14))
                             .text_color(t.warning)
-                            .child(shell::pulse_dot("manual-guard-dot", t.warning))
+                            .child(shell::static_dot(t.warning))
                             .child(shell::icon("shield-check").size(px(13.)))
                             .child("验收保护中 · 点击解除")
                     })

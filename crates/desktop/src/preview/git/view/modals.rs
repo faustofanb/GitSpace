@@ -19,10 +19,10 @@ impl WorkspacePreview {
             .changes
             .iter()
             .any(|c| c.side == Side::Conflict);
-        let active_op = p.snapshot.status.operation.clone();
-        let total_changes = p.snapshot.status.changes.len();
+        let active_op = p.status.operation.clone();
+        let total_changes = p.status.changes.len();
         let is_dirty_only_pull = plan.intent.action == GitAction::Pull
-            && !p.snapshot.status.changes.is_empty()
+            && !p.status.changes.is_empty()
             && active_op.is_none()
             && !has_conflict
             && plan.reasons.len() == 1
@@ -64,7 +64,7 @@ impl WorkspacePreview {
         } else {
             format!(
                 "{} 条变更 · {occupied_n} 处其他检出",
-                p.snapshot.status.changes.len()
+                p.status.changes.len()
             )
         };
         let is_commit_op = matches!(
@@ -1154,7 +1154,7 @@ impl WorkspacePreview {
         let Some(p) = &self.git else { return };
         let plan = action.preview();
         let remote = plan.intent.parameter.clone();
-        let changes = p.snapshot.status.changes.clone();
+        let changes = p.status.changes.clone();
         let full_repo_title = p.title_with_root(self.workspace_root_path());
         let repo_name_only = match self.workspace_root_path() {
             Some(root) => super::format_repo_display(root, &p.snapshot.checkout.relative_path),

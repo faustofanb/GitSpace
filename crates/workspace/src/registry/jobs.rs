@@ -190,6 +190,8 @@ impl LocalWorkspace {
         ));
         write_json(&archive, &record, false)?;
         write_json(&path, &record, true)?;
+        // 意图与运行态落盘后立即释放工作区锁，避免长命令阻塞文档/其他仓库；物理仓与重任务槽仍保持独占。
+        drop(_guard);
         let mut lines = vec![];
         let start = std::time::Instant::now();
         record.state = match run::execute(&root.cwd, workspace, &job.args, self.cancel.flag()) {

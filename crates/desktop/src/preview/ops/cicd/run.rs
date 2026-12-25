@@ -34,6 +34,9 @@ impl WorkspacePreview {
             ops.cicd.config_section = section;
             ops.cicd.config_env_idx = ops.cicd.active_env;
             self.set_active_view(PrimaryView::Ops, cx);
+            if section == CicdConfigSection::Toolchain {
+                self.refresh_cicd_toolchains_async(false, w, cx);
+            }
             cx.notify();
             return;
         }
@@ -81,27 +84,55 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 持久化保存当前工作区 CI/CD v2 配置并同步 v1 兼容投影。
+    /// 持久化保存当前工作区 CI/CD v2 配置并同步 v1 兼容投影（后台串行队列，避免并发 CAS 冲突与 UI 阻塞）。
     pub(in crate::preview) fn persist_cicd_config_v2(&mut self, msg: &str, cx: &mut Context<Self>) {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
         };
+        ops.cicd.sync_v1_projection();
+        if ops.cicd.persist_in_flight {
+            ops.cicd.persist_pending_msg = Some(msg.to_owned());
+            cx.notify();
+            return;
+        }
         let key = ops.key;
         let cfg = ops.cicd.config_v2.clone();
-        match db.persist_cicd_checked(key, &cfg) {
-            Ok(revision) => {
-                ops.cicd.unsaved = false;
-                ops.cicd.config_v2.revision = Some(revision);
-                ops.cicd.sync_v1_projection();
-                self.error = None;
-                self.receipt = Some(msg.to_owned());
-            }
-            Err(e) => {
-                ops.cicd.unsaved = true;
-                self.error = Some(format!("保存 CI/CD v2 配置失败，已保留草稿 · {e}"));
-            }
-        }
-        cx.notify();
+        ops.cicd.persist_in_flight = true;
+        let msg_owned = msg.to_owned();
+        let save_task = cx.background_spawn(async move { db.persist_cicd_checked(key, &cfg) });
+        cx.spawn(async move |owner, cx| {
+            let res = save_task.await;
+            let _ = owner.update(cx, |v, cx| {
+                let pending_next = if let Some(ops) = &mut v.ops
+                    && ops.key == key
+                {
+                    ops.cicd.persist_in_flight = false;
+                    match res {
+                        Ok(revision) => {
+                            ops.cicd.unsaved = false;
+                            ops.cicd.config_v2.revision = Some(revision);
+                            v.error = None;
+                            v.receipt = Some(msg_owned);
+                            ops.cicd.persist_pending_msg.take()
+                        }
+                        Err(e) => {
+                            ops.cicd.unsaved = true;
+                            ops.cicd.persist_pending_msg = None;
+                            v.error = Some(format!("保存 CI/CD v2 配置失败，已保留草稿 · {e}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(next_msg) = pending_next {
+                    v.persist_cicd_config_v2(&next_msg, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 主动放弃草稿前核对工作区与编辑内容，读取失败时保持原草稿。
@@ -455,17 +486,34 @@ impl WorkspacePreview {
                 .map(|j| j.id.clone());
         }
         ops.cicd.sync_v1_projection();
-        ops.cicd.bash_scripts = discover_bash_deploy_scripts(
-            &entry.root.path,
-            &ops.cicd.config_v2.external_bash_scripts,
-        );
-        ops.cicd.mise_tasks = discover_mise_tasks(&entry.root.path, &ops.cicd.config.toolchain);
+        let ws_root = entry.root.path.clone();
+        let key = ops.key;
+        let extra_bash = ops.cicd.config_v2.external_bash_scripts.clone();
+        let tc = ops.cicd.config.toolchain.clone();
         let msg = if added > 0 {
             format!("已增量探测仓库：新增 {added} 个节点（既有编排已保留）")
         } else {
             "仓库清单无新增节点，既有 DAG 编排未改动".to_owned()
         };
         self.persist_cicd_config_v2(&msg, cx);
+        let bg = cx.background_spawn(async move {
+            let scripts = discover_bash_deploy_scripts(&ws_root, &extra_bash);
+            let mise = discover_mise_tasks(&ws_root, &tc);
+            (scripts, mise)
+        });
+        cx.spawn(async move |owner, cx| {
+            let (scripts, mise) = bg.await;
+            let _ = owner.update(cx, |v, cx| {
+                if let Some(o) = &mut v.ops
+                    && o.key == key
+                {
+                    o.cicd.bash_scripts = scripts;
+                    o.cicd.mise_tasks = mise;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 弹出危险确认对话框，用户明确同意后才用默认探测结果重置全部 DAG 流水线。
@@ -550,12 +598,29 @@ impl WorkspacePreview {
             .map(|j| j.id.clone());
         ops.cicd.selected_edge = None;
         ops.cicd.sync_v1_projection();
-        ops.cicd.bash_scripts = discover_bash_deploy_scripts(
-            &entry.root.path,
-            &ops.cicd.config_v2.external_bash_scripts,
-        );
-        ops.cicd.mise_tasks = discover_mise_tasks(&entry.root.path, &ops.cicd.config.toolchain);
+        let ws_root = entry.root.path.clone();
+        let extra_bash = ops.cicd.config_v2.external_bash_scripts.clone();
+        let tc = ops.cicd.config.toolchain.clone();
+        let key = ops.key;
         self.persist_cicd_config_v2("已按当前仓库清单重置默认 DAG 流水线", cx);
+        let bg = cx.background_spawn(async move {
+            let scripts = discover_bash_deploy_scripts(&ws_root, &extra_bash);
+            let mise = discover_mise_tasks(&ws_root, &tc);
+            (scripts, mise)
+        });
+        cx.spawn(async move |owner, cx| {
+            let (scripts, mise) = bg.await;
+            let _ = owner.update(cx, |v, cx| {
+                if let Some(o) = &mut v.ops
+                    && o.key == key
+                {
+                    o.cicd.bash_scripts = scripts;
+                    o.cicd.mise_tasks = mise;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 从当前工作区 `deploy/` 中的 `.conf`、脚本与锁定清单自动提取非密连接与规则至 v2 配置。
@@ -577,8 +642,8 @@ impl WorkspacePreview {
             }
         }
         let summary = extract_v2_from_deploy_dir(&ws_root, &mut ops.cicd.config_v2, &cur_branches);
-        ops.cicd.bash_scripts =
-            discover_bash_deploy_scripts(&ws_root, &ops.cicd.config_v2.external_bash_scripts);
+        let extra_bash = ops.cicd.config_v2.external_bash_scripts.clone();
+        let key = ops.key;
         let msg = format!(
             "已提取部署配置：更新环境 {} 个、节点 {} 个（CD 规则 {} 个）、锁定清单 {} 条（未写入任何密码）",
             summary.environments_updated,
@@ -587,6 +652,20 @@ impl WorkspacePreview {
             summary.lock_entries_found
         );
         self.persist_cicd_config_v2(&msg, cx);
+        let bg =
+            cx.background_spawn(async move { discover_bash_deploy_scripts(&ws_root, &extra_bash) });
+        cx.spawn(async move |owner, cx| {
+            let scripts = bg.await;
+            let _ = owner.update(cx, |v, cx| {
+                if let Some(o) = &mut v.ops
+                    && o.key == key
+                {
+                    o.cicd.bash_scripts = scripts;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 弹出 v2 DAG 流水线运行确认对话框（展示拓扑波次、连接档案、推送与脏分支风险）。

@@ -204,13 +204,15 @@ impl WorkspaceEventBus {
                 notify_view: true,
                 ..EventReactions::default()
             },
-            DomainEvent::GitWorkingTreeChanged { .. } | DomainEvent::CicdStageUpdated { .. } => {
-                EventReactions {
-                    refresh_work: true,
-                    notify_view: true,
-                    ..EventReactions::default()
-                }
-            }
+            DomainEvent::GitWorkingTreeChanged { .. } => EventReactions {
+                notify_view: true,
+                ..EventReactions::default()
+            },
+            DomainEvent::CicdStageUpdated { .. } => EventReactions {
+                refresh_work: true,
+                notify_view: true,
+                ..EventReactions::default()
+            },
             DomainEvent::ExternalRefreshSignaled {
                 scopes, repo_hint, ..
             } => {
@@ -380,7 +382,7 @@ mod tests {
             repo_rel: "backend".into(),
             dirty_count: 2,
         });
-        assert!(wt_rx.refresh_work);
+        assert!(!wt_rx.refresh_work);
         assert!(wt_rx.notify_view);
 
         let cicd_rx = bus.publish_and_plan(DomainEvent::CicdStageUpdated {
@@ -426,5 +428,39 @@ mod tests {
         });
         assert!(ai_rx.notify_view);
         assert_eq!(ai_rx.refresh_active_git, None);
+    }
+
+    /// 压力测试：发布 5,000 条混合事件验证有界历史、无 `refresh_work` 误触发及代数守卫过期拦截。
+    #[test]
+    fn event_bus_5000_events_and_git_working_tree_no_work_storm_stress() {
+        let mut bus = WorkspaceEventBus::default();
+        let t0 = std::time::Instant::now();
+        for i in 0..5_000usize {
+            if i % 2 == 0 {
+                let rx = bus.publish_and_plan(DomainEvent::GitWorkingTreeChanged {
+                    repo_rel: format!("svc-{}", i % 6),
+                    dirty_count: i % 15,
+                });
+                assert!(!rx.refresh_work, "工作区变动不应触发全量 refresh_work");
+            } else {
+                let rx = bus.publish_and_plan(DomainEvent::DocVaultUpdated {
+                    doc_count: 600,
+                    req_count: 200,
+                });
+                assert!(rx.notify_view);
+            }
+        }
+        assert!(bus.history.len() <= MAX_EVENT_HISTORY);
+
+        let mut guard = GenerationGuard::default();
+        let stale = guard.next("git");
+        let current = guard.next("git");
+        assert!(!guard.is_current("git", stale));
+        assert!(guard.is_current("git", current));
+        eprintln!(
+            "[STRESS][desktop::runtime] 5000 mixed events elapsed={:?} retained_history={}",
+            t0.elapsed(),
+            bus.history.len()
+        );
     }
 }

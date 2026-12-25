@@ -16,6 +16,8 @@ pub(in crate::preview) struct Console {
     tabs: BTreeMap<String, [Option<String>; 2]>,
     scrolls: BTreeMap<String, ScrollHandle>,
     follow: BTreeMap<String, bool>,
+    /// 缓存已拼接的实例日志文本，避免渲染帧每帧 `v.lines.join("\n")`。
+    joined_cache: std::cell::RefCell<BTreeMap<String, (Vec<String>, SharedString)>>,
     monitor: Option<Task<()>>,
 }
 impl Console {
@@ -30,6 +32,9 @@ impl Console {
         self.scrolls
             .retain(|id, _| ops.live.iter().any(|v| v.instance.id.to_string() == *id));
         self.follow
+            .retain(|id, _| ops.live.iter().any(|v| v.instance.id.to_string() == *id));
+        self.joined_cache
+            .borrow_mut()
             .retain(|id, _| ops.live.iter().any(|v| v.instance.id.to_string() == *id));
         for v in &ops.live {
             let sid = v.instance.id.to_string();
@@ -48,7 +53,7 @@ impl Console {
                         .timer(Duration::from_millis(850))
                         .await;
                     let Ok(work) = owner.update(cx, |v, _| {
-                        if !v.is_active_view(PrimaryView::Ops) {
+                        if !v.tab_active || !v.is_active_view(PrimaryView::Ops) {
                             return None;
                         }
                         let p = v.ops.as_ref()?;
@@ -95,10 +100,11 @@ impl Console {
                                             if shell::is_scroll_near_bottom(sh) {
                                                 sh.scroll_to_bottom();
                                             } else {
-                                                v.console.follow.insert(sid, false);
+                                                v.console.follow.insert(sid.clone(), false);
                                             }
                                         }
                                         old.lines = lines;
+                                        v.console.joined_cache.borrow_mut().remove(&sid);
                                         cx.notify();
                                     }
                                 }
@@ -1109,6 +1115,18 @@ impl WorkspacePreview {
         let sid_wheel = sid.clone();
         let scroll_jump = scroll_handle.clone();
         let scroll_wheel = scroll_handle.clone();
+        let joined_text = {
+            let mut cache = self.console.joined_cache.borrow_mut();
+            if let Some((prev_lines, text)) = cache.get(&sid)
+                && *prev_lines == v.lines
+            {
+                text.clone()
+            } else {
+                let text = SharedString::from(v.lines.join("\n"));
+                cache.insert(sid.clone(), (v.lines.clone(), text.clone()));
+                text
+            }
+        };
         let log_div = div()
             .id(SharedString::from(format!("log-{}", it.id)))
             .size_full()
@@ -1133,7 +1151,7 @@ impl WorkspacePreview {
             .pr(px(16.))
             .text_sm()
             .whitespace_normal()
-            .child(v.lines.join("\n"));
+            .child(joined_text);
         let mut panel = v_flex()
             .flex_1()
             .min_w_0()

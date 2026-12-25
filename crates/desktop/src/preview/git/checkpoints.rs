@@ -171,20 +171,26 @@ impl WorkspacePreview {
         };
         self.run("保存编码检查点", None, w, cx, move |db| {
             let outcome = db.capture_checkpoint(&entry, &req)?;
-            if outcome
+            let sig = if outcome
                 .results
                 .iter()
                 .any(|r| matches!(r, RepoCheckpointStatus::Created { .. }))
             {
-                let _ = db.emit_refresh_signal_with_paths(
+                Some(db.emit_refresh_signal_with_paths(
                     entry.key,
                     &["work", "git"],
                     Some(&repo_sig),
                     Some("desktop_checkpoint"),
                     &[],
-                );
-            }
-            Ok(Response::CheckpointCreated { checkout, outcome }.outcome())
+                ))
+            } else {
+                None
+            };
+            let out = Response::CheckpointCreated { checkout, outcome }.outcome();
+            Ok(match sig {
+                Some(s) => out.with_signal(s, &["work", "git"]),
+                None => out,
+            })
         });
     }
 

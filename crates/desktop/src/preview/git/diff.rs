@@ -384,6 +384,12 @@ pub(super) fn side_key(side: &Side) -> String {
     }
 }
 
+type FallbackLinesCache = std::cell::RefCell<Option<(usize, Option<usize>, Arc<Vec<String>>)>>;
+type AnchorSidesCache = std::cell::RefCell<Option<(usize, Arc<Vec<String>>, Arc<Vec<String>>)>>;
+type InlineSpansCache = std::cell::RefCell<
+    std::collections::HashMap<(usize, usize), (Vec<Range<usize>>, Vec<Range<usize>>)>,
+>;
+
 /// 当前文件的不可变比较及可丢弃的视图缓存。
 pub(in crate::preview) struct Patch {
     diff: Option<Arc<Comparison>>,
@@ -414,6 +420,12 @@ pub(in crate::preview) struct Patch {
     tab_lines: Arc<BTreeMap<usize, String>>,
     /// 与主题无关的逐行词法高亮缓存（仅在 `reflow` 中按需离线构建）。
     syntax_cache: Option<(syntax::Lang, Arc<Vec<syntax::LineTokens>>)>,
+    /// 回退纯文本行缓存（避免 `render()` 每帧拆分最高 16 MiB 文本）。
+    fallback_lines_cache: FallbackLinesCache,
+    /// 批注锚点定位用的新旧原始行缓存（按 `Arc<Comparison>` 指针身份复用，避免每帧克隆整文件）。
+    anchor_sides_cache: AnchorSidesCache,
+    /// 成对增删行的词级差异区间缓存（键：`(old_idx, new_idx)`，与布局列宽 `cols` 解耦）。
+    inline_spans_cache: InlineSpansCache,
     origins: Vec<LineOrigin>,
     annotate: bool,
     pub(super) selected_line: Option<SelectedDiffLine>,
@@ -456,6 +468,9 @@ impl Default for Patch {
             no_eof_newline: Arc::default(),
             tab_lines: Arc::default(),
             syntax_cache: None,
+            fallback_lines_cache: std::cell::RefCell::new(None),
+            anchor_sides_cache: std::cell::RefCell::new(None),
+            inline_spans_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             origins: Vec::new(),
             annotate: false,
             selected_line: None,
@@ -582,6 +597,7 @@ impl Patch {
             no_eof_newline: self.no_eof_newline.clone(),
             tab_lines: self.tab_lines.clone(),
             tab_width: self.tab_width.clamp(2, 8),
+            syntax_cache: self.syntax_cache.clone(),
             added: self.added,
             removed: self.removed,
             widest: self.widest,
@@ -600,6 +616,7 @@ impl Patch {
             no_eof_newline: cached.no_eof_newline,
             tab_lines: cached.tab_lines,
             tab_width: cached.tab_width.clamp(2, 8),
+            syntax_cache: cached.syntax_cache,
             added: cached.added,
             removed: cached.removed,
             widest: cached.widest,
@@ -651,6 +668,7 @@ impl Patch {
             self.widest = diff.0.iter().map(|l| l.text.len()).max().unwrap_or(0);
         }
         self.syntax_cache = None;
+        self.inline_spans_cache.borrow_mut().clear();
         self.layout = None;
     }
 
@@ -833,6 +851,7 @@ impl Patch {
         };
         let mut built_diff = None;
         let mut side_sizes: Option<(usize, usize)> = None;
+        let sides_err = sides.is_err();
         match sides {
             Ok(sides) => {
                 side_sizes = Some((sides.left.len(), sides.right.len()));
@@ -862,8 +881,12 @@ impl Patch {
             }
             Err(e) => result.note = e.to_string(),
         }
+        // `read_sides` 在二进制或无差异时已内联调用 `reader.diff`，仅在读取失败或超限大文件时回退。
+        let need_fallback_diff =
+            sides_err || result.note.contains("2 MiB") || result.note.contains("大文件");
         if built_diff.is_none()
             && change.side != Side::Conflict
+            && need_fallback_diff
             && let Ok(bytes) = reader.diff(&h.checkout, change)
             && let Ok(raw) = String::from_utf8(bytes)
             && !raw.is_empty()
@@ -1097,8 +1120,17 @@ impl Patch {
         self.diff.as_ref()?.0.get(idx).map(|l| l.text.clone())
     }
 
-    /// 构造回退纯文本模式的行列表（保留原始 `\t`）。
-    fn fallback_raw_lines(&self) -> Vec<String> {
+    /// 构造并按指针/长度缓存回退纯文本模式的行列表（保留原始 `\t`，避免每帧重复切分克隆）。
+    fn fallback_raw_lines_cached(&self) -> Arc<Vec<String>> {
+        let raw_ptr = self.raw.as_ref().map(|r| r.as_ptr() as usize);
+        let note_len = self.note.len();
+        if let Some((cached_note_len, cached_raw_ptr, lines)) =
+            self.fallback_lines_cache.borrow().as_ref()
+            && *cached_note_len == note_len
+            && *cached_raw_ptr == raw_ptr
+        {
+            return Arc::clone(lines);
+        }
         let mut out = Vec::new();
         if !self.note.is_empty() {
             out.extend(self.note.lines().map(str::to_owned));
@@ -1110,7 +1142,58 @@ impl Patch {
         {
             out.extend(raw.lines().map(str::to_owned));
         }
-        out
+        let arc = Arc::new(out);
+        *self.fallback_lines_cache.borrow_mut() = Some((note_len, raw_ptr, Arc::clone(&arc)));
+        arc
+    }
+
+    /// 缓存并返回批注锚点定位用的 `(旧侧原始行, 新侧原始行)`，避免有批注时每帧克隆整份新旧文件。
+    fn anchor_sides_cached(&self) -> (Arc<Vec<String>>, Arc<Vec<String>>) {
+        let Some(diff) = &self.diff else {
+            return (Arc::new(Vec::new()), Arc::new(Vec::new()));
+        };
+        let key = Arc::as_ptr(diff) as usize;
+        if let Some((cached_key, old_arc, new_arc)) = self.anchor_sides_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return (Arc::clone(old_arc), Arc::clone(new_arc));
+        }
+        let mut old_lines: Vec<String> = Vec::new();
+        let mut new_lines: Vec<String> = Vec::new();
+        for (idx, line) in diff.0.iter().enumerate() {
+            let raw = self
+                .tab_lines
+                .get(&idx)
+                .map_or(line.text.as_str(), String::as_str);
+            if let Some(o) = line.old {
+                if old_lines.len() < o {
+                    old_lines.resize(o, String::new());
+                }
+                old_lines[o - 1] = raw.to_owned();
+            }
+            if let Some(n) = line.new {
+                if new_lines.len() < n {
+                    new_lines.resize(n, String::new());
+                }
+                new_lines[n - 1] = raw.to_owned();
+            }
+        }
+        let old_arc = Arc::new(old_lines);
+        let new_arc = Arc::new(new_lines);
+        *self.anchor_sides_cache.borrow_mut() =
+            Some((key, Arc::clone(&old_arc), Arc::clone(&new_arc)));
+        (old_arc, new_arc)
+    }
+
+    /// 零拷贝判断是否具备可复制的全文内容（替代 `full_copy_text().is_some()` 避免每帧克隆大文本）。
+    pub(super) fn has_full_copy_text(&self) -> bool {
+        if self.hunk_only {
+            return self.raw.as_ref().is_some_and(|s| !s.is_empty());
+        }
+        if let Some(diff) = &self.diff {
+            return diff.0.iter().any(|l| l.new.is_some() || l.old.is_some());
+        }
+        self.raw.as_ref().is_some_and(|s| !s.is_empty()) || !self.note.is_empty()
     }
 
     /// 在当前差异行中执行大小写不敏感查找（上限 10,000 条命中），返回 `(line_idx, display_byte_range)`。
@@ -1298,7 +1381,7 @@ impl Patch {
     /// 按当前单栏或双栏视图全选可见侧全部代码。
     pub(super) fn select_all(&mut self, split: bool) -> bool {
         let Some(diff) = &self.diff else {
-            let lines = self.fallback_raw_lines();
+            let lines = self.fallback_raw_lines_cached();
             return self
                 .fallback_sel
                 .select_all(&lines, self.tab_width.max(1) as usize);
@@ -1367,51 +1450,49 @@ impl Patch {
         self.hunks.clear();
         let Some(diff) = &self.diff else { return };
         let lines = &diff.0;
-        let emit_hunk_lines = |rows: &mut Vec<Row>,
-                               deleted: &[usize],
-                               added: &[usize],
-                               split: bool,
-                               cols: usize| {
-            if !split {
-                for (indices, opposite, left) in [(deleted, added, true), (added, deleted, false)] {
-                    for (n, &index) in indices.iter().enumerate() {
-                        let marks = opposite
-                            .get(n)
-                            .map(|&opp| {
-                                let (os, ns) = gitspace_domain::review::inline_diff_spans(
-                                    &lines[if left { index } else { opp }].text,
-                                    &lines[if left { opp } else { index }].text,
-                                );
-                                if left { os } else { ns }
-                            })
-                            .unwrap_or_default();
-                        for c in segments(lines, Some(index), &marks, cols) {
-                            rows.push(if left {
-                                Row::Code(Some(c), None)
-                            } else {
-                                Row::Code(None, Some(c))
-                            });
+        let mut spans_cache = self.inline_spans_cache.borrow_mut();
+        let mut get_pair_spans = |ai: usize, bi: usize| -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+            if let Some(hit) = spans_cache.get(&(ai, bi)) {
+                return hit.clone();
+            }
+            let pair = gitspace_domain::review::inline_diff_spans(&lines[ai].text, &lines[bi].text);
+            spans_cache.insert((ai, bi), pair.clone());
+            pair
+        };
+        let mut emit_hunk_lines =
+            |rows: &mut Vec<Row>, deleted: &[usize], added: &[usize], split: bool, cols: usize| {
+                let paired_len = deleted.len().min(added.len());
+                let paired_spans: Vec<_> = (0..paired_len)
+                    .map(|n| get_pair_spans(deleted[n], added[n]))
+                    .collect();
+                if !split {
+                    for (n, &index) in deleted.iter().enumerate() {
+                        let marks = paired_spans.get(n).map_or(&[][..], |p| p.0.as_slice());
+                        for c in segments(lines, Some(index), marks, cols) {
+                            rows.push(Row::Code(Some(c), None));
                         }
                     }
-                }
-                return;
-            }
-            for n in 0..deleted.len().max(added.len()) {
-                let a = deleted.get(n).copied();
-                let b = added.get(n).copied();
-                let (old_marks, new_marks) = match (a, b) {
-                    (Some(ai), Some(bi)) => {
-                        gitspace_domain::review::inline_diff_spans(&lines[ai].text, &lines[bi].text)
+                    for (n, &index) in added.iter().enumerate() {
+                        let marks = paired_spans.get(n).map_or(&[][..], |p| p.1.as_slice());
+                        for c in segments(lines, Some(index), marks, cols) {
+                            rows.push(Row::Code(None, Some(c)));
+                        }
                     }
-                    _ => (Vec::new(), Vec::new()),
-                };
-                let l = segments(lines, a, &old_marks, cols);
-                let r = segments(lines, b, &new_marks, cols);
-                for i in 0..l.len().max(r.len()) {
-                    rows.push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
+                    return;
                 }
-            }
-        };
+                for n in 0..deleted.len().max(added.len()) {
+                    let a = deleted.get(n).copied();
+                    let b = added.get(n).copied();
+                    let (old_marks, new_marks) = paired_spans
+                        .get(n)
+                        .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
+                    let l = segments(lines, a, old_marks, cols);
+                    let r = segments(lines, b, new_marks, cols);
+                    for i in 0..l.len().max(r.len()) {
+                        rows.push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
+                    }
+                }
+            };
         if self.hunk_only {
             let mut at = 0;
             while at < lines.len() {
@@ -2753,7 +2834,7 @@ impl WorkspacePreview {
                 let lines = patch.selected_line_count();
                 Some((text, lines))
             } else if patch.diff.is_none() && patch.fallback_sel.has_selection() {
-                let raw = patch.fallback_raw_lines();
+                let raw = patch.fallback_raw_lines_cached();
                 let text = patch
                     .fallback_sel
                     .selected_text(&raw, patch.tab_width.max(1) as usize)?;
@@ -2978,20 +3059,17 @@ impl WorkspacePreview {
                         }
                     })),
             )
-            .when(
-                patch.diff.is_none() && patch.full_copy_text().is_some(),
-                |bar| {
-                    bar.child(
-                        Button::new("diff-fallback-copy-all")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("clipboard-copy"))
-                            .label("全部复制")
-                            .tooltip("复制当前全部文本内容")
-                            .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
-                    )
-                },
-            )
+            .when(patch.diff.is_none() && patch.has_full_copy_text(), |bar| {
+                bar.child(
+                    Button::new("diff-fallback-copy-all")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("clipboard-copy"))
+                        .label("全部复制")
+                        .tooltip("复制当前全部文本内容")
+                        .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
+                )
+            })
             .when(patch.diff.is_some(), |bar| {
                 bar.child(
                     div()
@@ -3114,7 +3192,7 @@ impl WorkspacePreview {
             );
         }
         if patch.diff.is_none() {
-            let fb_lines = Arc::new(patch.fallback_raw_lines());
+            let fb_lines = patch.fallback_raw_lines_cached();
             let fb_count = fb_lines.len();
             let code_size = cx.theme().mono_font_size;
             let code_px = f32::from(code_size).clamp(10.0, 20.0);
@@ -3364,33 +3442,9 @@ impl WorkspacePreview {
             .cloned()
             .collect();
         let (old_side_raw, new_side_raw) = if !file_notes.is_empty() && !patch.hunk_only {
-            if let Some(diff) = &patch.diff {
-                let mut old_lines: Vec<String> = Vec::new();
-                let mut new_lines: Vec<String> = Vec::new();
-                for (idx, line) in diff.0.iter().enumerate() {
-                    let raw = patch
-                        .tab_lines
-                        .get(&idx)
-                        .map_or(line.text.as_str(), String::as_str);
-                    if let Some(o) = line.old {
-                        if old_lines.len() < o {
-                            old_lines.resize(o, String::new());
-                        }
-                        old_lines[o - 1] = raw.to_owned();
-                    }
-                    if let Some(n) = line.new {
-                        if new_lines.len() < n {
-                            new_lines.resize(n, String::new());
-                        }
-                        new_lines[n - 1] = raw.to_owned();
-                    }
-                }
-                (old_lines, new_lines)
-            } else {
-                (Vec::new(), Vec::new())
-            }
+            patch.anchor_sides_cached()
         } else {
-            (Vec::new(), Vec::new())
+            (Arc::new(Vec::new()), Arc::new(Vec::new()))
         };
         let old_refs: Vec<&str> = old_side_raw.iter().map(String::as_str).collect();
         let new_refs: Vec<&str> = new_side_raw.iter().map(String::as_str).collect();
@@ -5557,5 +5611,56 @@ mod tests {
             ..Default::default()
         };
         assert!(!loaded.is_unloaded());
+    }
+
+    /// 压力测试：4,000 行 Rust 源码（400 处改动）验证差异构造、词法高亮缓存与行内词级缓存复用耗时。
+    #[::core::prelude::v1::test]
+    fn large_diff_comparison_syntax_and_inline_cache_stress() {
+        let mut old_buf = String::with_capacity(180_000);
+        let mut new_buf = String::with_capacity(180_000);
+        for i in 0..4_000usize {
+            let old_line = format!("pub fn compute_{i}(value: usize) -> usize {{ value + {i} }}\n");
+            let new_line = if i % 10 == 0 {
+                format!(
+                    "pub fn compute_{i}(value: usize) -> usize {{ value.saturating_mul({i} + 2) }}\n"
+                )
+            } else {
+                old_line.clone()
+            };
+            old_buf.push_str(&old_line);
+            new_buf.push_str(&new_line);
+        }
+        let t_cmp = std::time::Instant::now();
+        let Some(diff) = Comparison::text(old_buf.as_bytes(), new_buf.as_bytes()) else {
+            return;
+        };
+        let cmp_ms = t_cmp.elapsed();
+
+        let mut patch = Patch {
+            diff: Some(Arc::new(diff)),
+            ..Default::default()
+        };
+        let t_lex = std::time::Instant::now();
+        patch.ensure_syntax_cache(syntax::Lang::Rust);
+        let lex_ms = t_lex.elapsed();
+        assert!(patch.syntax_cache.is_some());
+
+        let t_lex_hit = std::time::Instant::now();
+        patch.ensure_syntax_cache(syntax::Lang::Rust);
+        let lex_hit_us = t_lex_hit.elapsed();
+
+        let t_proj = std::time::Instant::now();
+        patch.project(true, true, 0);
+        let proj_cold = t_proj.elapsed();
+        let cached_pairs = patch.inline_spans_cache.borrow().len();
+
+        let t_proj_warm = std::time::Instant::now();
+        patch.project(false, true, 120);
+        let proj_warm = t_proj_warm.elapsed();
+        assert_eq!(patch.inline_spans_cache.borrow().len(), cached_pairs);
+
+        eprintln!(
+            "[STRESS][desktop::diff] 4000 lines/400 edits: cmp={cmp_ms:?}, lex_cold={lex_ms:?}, lex_hit={lex_hit_us:?}, proj_split={proj_cold:?}, proj_unified_cols120={proj_warm:?}, inline_pairs={cached_pairs}"
+        );
     }
 }

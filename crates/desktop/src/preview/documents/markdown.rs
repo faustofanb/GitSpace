@@ -91,9 +91,12 @@ pub(in crate::preview) struct LinkPreviewInfo {
 /// 链接点击回调句柄。
 pub(in crate::preview) type LinkHandler = Rc<dyn Fn(MarkdownLink, &mut Window, &mut App)>;
 
-/// 双链悬停预览解析器。
+/// 双链悬停预览解析器（仅在悬停 Tooltip 回调中惰性执行）。
 pub(in crate::preview) type LinkPreviewResolver =
     Rc<dyn Fn(&MarkdownLink) -> Option<LinkPreviewInfo>>;
+
+/// 轻量链接可达性判定器（零正文读取与摘要分配，仅用于标记断链波浪下划线）。
+pub(in crate::preview) type LinkResolvedChecker = Rc<dyn Fn(&MarkdownLink) -> bool>;
 
 /// 安全本地图片绝对路径解析器。
 pub(in crate::preview) type ImageResolver = Rc<dyn Fn(&str) -> Option<PathBuf>>;
@@ -106,6 +109,7 @@ pub(in crate::preview) type CalloutToggleHandler = Rc<dyn Fn(String, &mut Window
 pub(in crate::preview) struct MarkdownRenderHooks<'a> {
     pub on_link: Option<&'a LinkHandler>,
     pub link_preview: Option<&'a LinkPreviewResolver>,
+    pub link_resolved: Option<&'a LinkResolvedChecker>,
     pub image_resolver: Option<&'a ImageResolver>,
     pub toggled_callouts: Option<&'a BTreeSet<String>>,
     pub on_toggle_callout: Option<&'a CalloutToggleHandler>,
@@ -309,21 +313,18 @@ fn render_inline(inline: &InlineText, rctx: &mut RenderCtx<'_>, cx: &App) -> Any
         return inline.plain.clone().into_any_element();
     }
 
-    let preview_infos: Vec<Option<LinkPreviewInfo>> = inline
-        .links
-        .iter()
-        .map(|(_, l)| {
-            let link = MarkdownLink::from_inline(l);
-            rctx.hooks.link_preview.and_then(|res| res(&link))
-        })
-        .collect();
-
-    let broken_ranges: Vec<&Range<usize>> = inline
-        .links
-        .iter()
-        .zip(&preview_infos)
-        .filter_map(|((r, _), info)| info.as_ref().filter(|i| !i.resolved).map(|_| r))
-        .collect();
+    let broken_ranges: Vec<&Range<usize>> = if let Some(checker) = rctx.hooks.link_resolved {
+        inline
+            .links
+            .iter()
+            .filter_map(|(r, l)| {
+                let link = MarkdownLink::from_inline(l);
+                (!checker(&link)).then_some(r)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let runs: Vec<(Range<usize>, HighlightStyle)> = inline
         .spans
@@ -350,7 +351,8 @@ fn render_inline(inline: &InlineText, rctx: &mut RenderCtx<'_>, cx: &App) -> Any
             .collect();
         let tip_ranges = ranges.clone();
         let tip_targets = targets.clone();
-        let tip_previews = preview_infos;
+        // 仅在真正悬停链接时惰性解析预览卡片与摘要，避免 render() 对整篇文档所有链接提取正文摘要。
+        let tip_resolver = rctx.hooks.link_preview.map(Rc::clone);
         let click_handler = rctx.hooks.on_link.map(Rc::clone);
         let mut text_el = InteractiveText::new(elem_id, styled);
         if let Some(handler) = click_handler {
@@ -363,8 +365,7 @@ fn render_inline(inline: &InlineText, rctx: &mut RenderCtx<'_>, cx: &App) -> Any
         text_el = text_el.tooltip(move |char_idx, window, cx| {
             let hit_idx = tip_ranges.iter().position(|r| r.contains(&char_idx))?;
             let link = tip_targets.get(hit_idx)?;
-            if let Some(Some(info)) = tip_previews.get(hit_idx) {
-                let info = info.clone();
+            if let Some(info) = tip_resolver.as_ref().and_then(|res| res(link)) {
                 return Some(
                     Tooltip::element(move |_, cx| {
                         let t = cx.theme();
@@ -954,5 +955,48 @@ mod tests {
         let web = MarkdownLink::Href("https://example.com".into());
         assert!(web.is_external());
         assert!(web.hint().contains("在浏览器打开"));
+    }
+
+    /// 压力测试：编译 ~650 KiB 大型 Markdown 文档（GFM 表格 / Callout / 代码块 / 双链）并验证惰性断链检查。
+    #[::core::prelude::v1::test]
+    fn large_650kb_markdown_compile_and_link_checker_stress() {
+        let mut md = String::with_capacity(700_000);
+        for i in 0..200usize {
+            md.push_str(&format!(
+                "## 章节 {i}：架构与性能说明\n\n\
+                 > [!NOTE] 提示块 {i}\n> 正文引述 [[DOC-{:03}]] 与外部 [文档](https://example.invalid/{i})。\n\n\
+                 | 模块 | 耗时 | 备注 |\n| --- | --- | --- |\n| 渲染-{i} | 1.2ms | 中文表格单元格压力测试 |\n\n\
+                 ```rust\npub fn sample_{i}(x: usize) -> usize {{ x.saturating_add({i}) }}\n```\n\n",
+                i % 50
+            ));
+        }
+        while md.len() < 650 * 1024 {
+            md.push_str("补充长文本段落用于压测块级 AST 编译器与行号映射表性能。\n\n");
+        }
+        let t0 = std::time::Instant::now();
+        let compiled = CompiledMarkdown::compile(&md, 1, false);
+        let compile_ms = t0.elapsed();
+        assert!(compiled.doc.heading_blocks.len() >= 200);
+        assert!(compiled.code_highlights.len() >= 200);
+        assert!(compiled.block_for_line(10).is_some());
+
+        let checker: LinkResolvedChecker = Rc::new(|link| match link {
+            MarkdownLink::Wiki { target, .. } => target.ends_with("001"),
+            _ => true,
+        });
+        assert!(checker(&MarkdownLink::Wiki {
+            target: "DOC-001".into(),
+            anchor: None,
+        }));
+        assert!(!checker(&MarkdownLink::Wiki {
+            target: "DOC-404".into(),
+            anchor: None,
+        }));
+        eprintln!(
+            "[STRESS][desktop::markdown] bytes={} headings={} code_blocks={} compile={compile_ms:?}",
+            md.len(),
+            compiled.doc.heading_blocks.len(),
+            compiled.code_highlights.len()
+        );
     }
 }

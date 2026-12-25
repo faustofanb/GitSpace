@@ -1215,7 +1215,7 @@ fn mcp_v2_section_search_slice_read_cas_readonly_and_stats() -> io::Result<()> {
     assert_eq!(replies[6]["result"]["isError"], true);
 
     let cfg = call_payload(&replies[7]).map_err(io::Error::other)?;
-    assert_eq!(cfg["index_status"]["schema_version"], 3, "cfg={cfg}");
+    assert_eq!(cfg["index_status"]["schema_version"], 4, "cfg={cfg}");
     assert!(cfg["health_summary"]["total"].is_u64());
 
     // 回归：@project Frontmatter 含敏感凭据时，line_start/line_end 切片读取也必须拒绝；
@@ -3097,5 +3097,93 @@ fn recovery_stale_binding_reattach_external_settle_and_git_remove() -> io::Resul
         &rec_c_after[0].health,
         RepoTreeHealth::ExistingBranchNoBinding { .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn serve_workspace_preserves_order_barrier_and_shelf_cache_freshness() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("CacheWS");
+    fs::create_dir_all(&ws_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+
+    run_git(&ws_canon, &["init", "-b", "main"])?;
+    fs::write(ws_canon.join("README.md"), "# CacheWS\n\n初始说明\n")?;
+    run_git(&ws_canon, &["add", "README.md"])?;
+    run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+    let db = LocalRegistry::at(data_dir);
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let common: DirectoryIdentity = identity(&ws_canon.join(".git"))?;
+    let co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common,
+        },
+        git_dir: ws_canon.join(".git"),
+        relative_path: PathBuf::from("."),
+    };
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let profile = Registration {
+        workspace: entry.clone(),
+        repositories: vec![co],
+    };
+    let before = db.load()?;
+    let mut next = before.clone();
+    next.active = Some(ws_key);
+    next.workspaces.push(entry.clone());
+    db.publish(&before, &next, Some(&profile))?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let _vault = db.enable_vault(plan)?;
+
+    let replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"初始说明"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"KNOW-CACHE-01","title":"缓存测试","body":"因果屏障关键词"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"因果屏障关键词"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"KNOW-CACHE-01"}}}),
+        ],
+    )?;
+
+    let ids: Vec<i64> = replies.iter().filter_map(|r| r["id"].as_i64()).collect();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+    let s1 = call_payload(&replies[2]).map_err(io::Error::other)?;
+    assert!(s1["total"].as_u64().unwrap_or(0) >= 1);
+    let up = call_payload(&replies[3]).map_err(io::Error::other)?;
+    assert_eq!(up["action"], "created");
+    let s2 = call_payload(&replies[4]).map_err(io::Error::other)?;
+    assert!(s2["total"].as_u64().unwrap_or(0) >= 1);
+    let read = call_payload(&replies[5]).map_err(io::Error::other)?;
+    assert!(
+        read["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("因果屏障关键词")
+    );
+
+    // 外部直接新增文件时，目录 mtime 变化应立即击穿 `SHELF_CACHE`。
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(ws_canon.join("EXTERNAL.md"), "# 外部新增\n\n外部击穿词\n")?;
+    let replies2 = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"外部击穿词"}}}),
+        ],
+    )?;
+    let s3 = call_payload(&replies2[1]).map_err(io::Error::other)?;
+    assert!(s3["total"].as_u64().unwrap_or(0) >= 1);
     Ok(())
 }

@@ -10,6 +10,16 @@ use gpui_kit::{
 };
 use std::time::Duration;
 
+/// 静态高对比语义圆点（用于常驻空闲态或减弱动效偏好，避免 60–120Hz 空闲重绘）。
+pub fn static_dot(color: Hsla) -> AnyElement {
+    div()
+        .size(px(6.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(color)
+        .into_any_element()
+}
+
 /// 克制的呼吸圆点，仅用于实时连接或待审批提醒，自动遵循系统减少动态效果设置。
 pub fn pulse_dot(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
     div()

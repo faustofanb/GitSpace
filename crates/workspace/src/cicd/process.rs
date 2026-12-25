@@ -229,26 +229,35 @@ pub(crate) fn is_aborted(cancel: &AtomicBool, fail_abort: Option<&AtomicBool>) -
     cancel.load(Ordering::Acquire) || fail_abort.is_some_and(|f| f.load(Ordering::Acquire))
 }
 
-/// 构造组合取消标志视图（用于向 Git 原语传入单原子标志）。
+/// 构造组合取消标志视图（用于向 Git 原语传入单原子标志；基于 `Condvar` 零延迟退出）。
 pub(crate) struct CombinedCancelGuard {
     combined: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CombinedCancelGuard {
     pub(super) fn spawn(cancel: Arc<AtomicBool>, fail_abort: Arc<AtomicBool>) -> Self {
         let combined = Arc::new(AtomicBool::new(is_aborted(&cancel, Some(&fail_abort))));
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let c_out = Arc::clone(&combined);
-        let d_flag = Arc::clone(&done);
+        let d_pair = Arc::clone(&done);
         let handle = std::thread::spawn(move || {
-            while !d_flag.load(Ordering::Acquire) {
+            let (lock, cvar) = &*d_pair;
+            let mut finished = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            while !*finished {
                 if cancel.load(Ordering::Acquire) || fail_abort.load(Ordering::Acquire) {
                     c_out.store(true, Ordering::SeqCst);
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                let res = cvar.wait_timeout(finished, std::time::Duration::from_millis(50));
+                finished = match res {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
             }
         });
         Self {
@@ -265,7 +274,11 @@ impl CombinedCancelGuard {
 
 impl Drop for CombinedCancelGuard {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

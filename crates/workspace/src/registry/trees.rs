@@ -3,7 +3,7 @@
 mod files;
 pub(super) mod run;
 use super::{LocalRegistry, read_json, read_regular, write_json};
-use crate::{LocalWorkspace, VaultStatus, history::CheckoutOption, identity};
+use crate::{LocalVault, LocalWorkspace, VaultStatus, history::CheckoutOption, identity};
 use gitspace_application::{
     Catalog, Registry,
     documents::{Library, Page},
@@ -27,6 +27,7 @@ use gitspace_domain::{
 };
 use gitspace_git::trees as git;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -56,7 +57,51 @@ pub fn validation_policy_for_workspace(db: &LocalRegistry, key: WorkspaceKey) ->
         .to_owned()
 }
 
-/// 管理目录须位于原仓的 worktrees 下，双向指针要与 Git 的解析一致。
+/// `linked_identity` 物理指纹校验缓存项（5s TTL + 四重物理文件时间戳核验，零 Git 子进程命中）。
+struct LinkedIdentityCacheEntry {
+    checkout: CheckoutIdentity,
+    oid: Oid,
+    marker_stamp: (u64, i128),
+    head_stamp: (u64, i128),
+    commondir_stamp: (u64, i128),
+    gitdir_stamp: (u64, i128),
+    expires_at: std::time::Instant,
+}
+
+fn file_mtime_size(path: &Path) -> Option<(u64, i128)> {
+    let m = path.symlink_metadata().ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    let ns = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as i128;
+    Some((m.len(), ns))
+}
+
+type LinkedIdentityCacheMap =
+    std::collections::HashMap<(PathBuf, PathBuf, String), LinkedIdentityCacheEntry>;
+
+fn linked_identity_cache() -> &'static std::sync::Mutex<LinkedIdentityCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<LinkedIdentityCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 主动失效全部或指定公共目录下的关联工作树身份校验缓存（工作树或分支变更后调用）。
+pub(crate) fn invalidate_linked_identity_cache(common_dir: Option<&Path>) {
+    if let Ok(mut cache) = linked_identity_cache().lock() {
+        match common_dir {
+            Some(dir) => cache.retain(|(_, c, _), _| c != dir),
+            None => cache.clear(),
+        }
+    }
+}
+
+/// 管理目录须位于原仓的 worktrees 下，双向指针要与 Git 的解析一致（带 5s 物理指纹校验缓存）。
 fn linked_identity(
     root: &Path,
     primary: &CheckoutIdentity,
@@ -67,10 +112,22 @@ fn linked_identity(
         return Err(io::Error::other("工作树路径越界"));
     }
     let location = root.join(relative);
+    let common = &primary.repo.common;
+    let cache_key = (location.clone(), common.path.clone(), branch.to_owned());
+    let now = std::time::Instant::now();
+    if let Ok(cache) = linked_identity_cache().lock()
+        && let Some(hit) = cache.get(&cache_key)
+        && hit.expires_at > now
+        && file_mtime_size(&location.join(".git")) == Some(hit.marker_stamp)
+        && file_mtime_size(&hit.checkout.git_dir.join("HEAD")) == Some(hit.head_stamp)
+        && file_mtime_size(&hit.checkout.git_dir.join("commondir")) == Some(hit.commondir_stamp)
+        && file_mtime_size(&hit.checkout.git_dir.join("gitdir")) == Some(hit.gitdir_stamp)
+    {
+        return Ok((hit.checkout.clone(), hit.oid.clone()));
+    }
     if location.canonicalize()? != location {
         return Err(io::Error::other("工作树目录已重定向"));
     }
-    let common = &primary.repo.common;
     let registration = gitspace_git::inspect(
         common
             .path
@@ -118,14 +175,38 @@ fn linked_identity(
     if identity(&actual)? != *common || git_dir.canonicalize()? != control {
         return Err(io::Error::other("Git 回读管理目录不符"));
     }
-    Ok((
-        CheckoutIdentity {
-            repo: primary.repo.clone(),
-            git_dir: control,
-            relative_path: relative.into(),
-        },
-        oid,
-    ))
+    let checkout = CheckoutIdentity {
+        repo: primary.repo.clone(),
+        git_dir: control.clone(),
+        relative_path: relative.into(),
+    };
+    if let (Some(ms), Some(hs), Some(cs), Some(gs)) = (
+        file_mtime_size(&marker),
+        file_mtime_size(&control.join("HEAD")),
+        file_mtime_size(&control.join("commondir")),
+        file_mtime_size(&control.join("gitdir")),
+    ) && let Ok(mut cache) = linked_identity_cache().lock()
+    {
+        if cache.len() >= 128 {
+            cache.retain(|_, v| v.expires_at > now);
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            cache_key,
+            LinkedIdentityCacheEntry {
+                checkout: checkout.clone(),
+                oid: oid.clone(),
+                marker_stamp: ms,
+                head_stamp: hs,
+                commondir_stamp: cs,
+                gitdir_stamp: gs,
+                expires_at: now + std::time::Duration::from_secs(5),
+            },
+        );
+    }
+    Ok((checkout, oid))
 }
 
 impl LocalWorkspace {
@@ -534,7 +615,10 @@ impl TreePort for LocalWorkspace {
         let file = self.tree_file(primary)?;
         journal.steps.push(receipt.clone());
         write_json(&file, &journal, true)?;
+        // 意图落盘后释放工作区锁，避免慢 Git 建树阻塞同工作区其他操作；物理仓锁 `_repo` 仍独占。
+        drop(_guard);
         let result = self.execute_step(data, receipt.operation, &mut journal);
+        invalidate_linked_identity_cache(Some(&primary.repo.common.path));
         receipt.state = if result.is_ok() {
             ResultState::Verified
         } else {
@@ -549,7 +633,9 @@ impl TreePort for LocalWorkspace {
         *last = receipt.clone();
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("执行后凭据未落盘，请保留现场并核对，禁止重复执行"))?;
+        drop(_repo);
         if result.is_ok() {
+            let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
             let (_, _, warn) = self.try_sync_managed_start_locked(data.task.key.clone());
             if let Some(msg) = warn {
                 eprintln!("[gitspace] 建树后自动推进实施状态失败 · {msg}");
@@ -680,6 +766,7 @@ impl LocalWorkspace {
         let file = self.tree_file(primary)?;
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("写入受管工作树凭据失败，请核对现场"))?;
+        invalidate_linked_identity_cache(Some(&primary.repo.common.path));
         Ok(binding)
     }
 
@@ -748,6 +835,17 @@ impl LocalWorkspace {
         opt: &CheckoutOption,
         journal: &Journal,
     ) -> WorktreeLiveStatus {
+        self.inspect_worktree_live_status_with_branch(primary, opt, journal, None)
+    }
+
+    /// 采集工作树实时状态，并支持复用调用方已采集的主仓分支避免重复 `gitspace_git::inspect`。
+    pub fn inspect_worktree_live_status_with_branch(
+        &self,
+        primary: &CheckoutIdentity,
+        opt: &CheckoutOption,
+        journal: &Journal,
+        primary_branch: Option<&str>,
+    ) -> WorktreeLiveStatus {
         let repo = primary.relative_path.display().to_string();
         let path_str = opt.path.display().to_string();
         let ws_root = self
@@ -811,17 +909,20 @@ impl LocalWorkspace {
         let counts = if let Some(b) = matched {
             git::rev_list_counts(&opt.path, b.base.as_str()).ok()
         } else {
-            let base_ref = self.checkout_root(primary).ok().and_then(|p_root| {
-                gitspace_git::inspect(&p_root)
-                    .ok()
-                    .and_then(|snap| match snap.head {
-                        Head::Branch(name) => Some(name),
-                        Head::Detached(oid) => oid.into(),
-                    })
-            });
-            base_ref
-                .as_deref()
-                .and_then(|r| git::rev_list_counts(&opt.path, r).ok())
+            let owned_branch = if primary_branch.is_none() {
+                self.checkout_root(primary).ok().and_then(|p_root| {
+                    gitspace_git::inspect(&p_root)
+                        .ok()
+                        .and_then(|snap| match snap.head {
+                            Head::Branch(name) => Some(name),
+                            Head::Detached(oid) => oid.into(),
+                        })
+                })
+            } else {
+                None
+            };
+            let base_ref = primary_branch.or(owned_branch.as_deref());
+            base_ref.and_then(|r| git::rev_list_counts(&opt.path, r).ok())
         };
         let ahead_known = counts.is_some();
         let (ahead, behind) = counts.unwrap_or((0, 0));
@@ -989,13 +1090,71 @@ impl ClaimPort for LocalWorkspace {
             .path
             .canonicalize()?;
         let wt_abs = ws_root.join(&state.relative_path);
-        gitspace_git::delivery::remove(&primary_root, &wt_abs, &state.branch, &state.head)
+        // 核验完成后释放工作区锁，仅持有物理仓锁执行 `git worktree remove`。
+        drop(_guard);
+        let res =
+            gitspace_git::delivery::remove(&primary_root, &wt_abs, &state.branch, &state.head);
+        invalidate_linked_identity_cache(Some(&primary.repo.common.path));
+        res
     }
 }
 
 impl LocalWorkspace {
+    /// 批量采集工作区全部已登记主仓的当前分支名，供多个活跃需求恢复诊断复用。
+    pub fn collect_primary_branches(
+        &self,
+        workspace: WorkspaceKey,
+    ) -> BTreeMap<String, Option<String>> {
+        let mut out = BTreeMap::new();
+        let Ok(entry) = self.catalog.find(workspace) else {
+            return out;
+        };
+        let Ok(prof) = self.registry.read(entry) else {
+            return out;
+        };
+        for primary in &prof.repositories {
+            let rel = primary.relative_path.display().to_string();
+            let br = self
+                .checkout_root(primary)
+                .ok()
+                .and_then(|root| gitspace_git::inspect(&root).ok())
+                .and_then(|s| match s.head {
+                    Head::Branch(name) => Some(name),
+                    Head::Detached(_) => None,
+                });
+            out.insert(rel, br);
+        }
+        out
+    }
+
     /// 只读诊断受管研发需求全部责任仓的工作树健康态与恢复选项（绝不修改磁盘或 Git）。
     pub fn inspect_requirement_recovery(&self, page: &Arc<Page>) -> Vec<RepoRecoveryInfo> {
+        self.inspect_requirement_recovery_inner(page, None, None, None)
+    }
+
+    /// 复用已加载的 `Library`/`LocalVault` 与主仓分支缓存诊断需求工作树健康态，消除 O(R·K·N) 重复冷扫。
+    pub fn inspect_requirement_recovery_fast(
+        &self,
+        page: &Arc<Page>,
+        library: &Library,
+        vault: &LocalVault,
+        primary_branches: &BTreeMap<String, Option<String>>,
+    ) -> Vec<RepoRecoveryInfo> {
+        self.inspect_requirement_recovery_inner(
+            page,
+            Some(library),
+            Some(vault),
+            Some(primary_branches),
+        )
+    }
+
+    fn inspect_requirement_recovery_inner(
+        &self,
+        page: &Arc<Page>,
+        preloaded_lib: Option<&Library>,
+        preloaded_vault: Option<&LocalVault>,
+        primary_branches: Option<&BTreeMap<String, Option<String>>>,
+    ) -> Vec<RepoRecoveryInfo> {
         let doc = &page.document;
         let Some(project) = doc.project.as_ref() else {
             return Vec::new();
@@ -1005,6 +1164,16 @@ impl LocalWorkspace {
         {
             return Vec::new();
         }
+        let page_verified = if let (Some(lib), Some(vault)) = (preloaded_lib, preloaded_vault) {
+            lib.find(&page.document.key).is_some_and(|current| {
+                current.version == page.version
+                    && current.path == page.path
+                    && current.raw == page.raw
+                    && current.document == page.document
+            }) && vault.approved(page).unwrap_or(false)
+        } else {
+            false
+        };
         let is_done = doc.state.as_deref() == Some("done");
         let mut out = Vec::with_capacity(project.repositories.len());
         for assignment in &project.repositories {
@@ -1031,7 +1200,12 @@ impl LocalWorkspace {
             if is_done {
                 continue;
             }
-            let (task, policy) = match task_for(self, page, &repo) {
+            let task_res = if page_verified {
+                gitspace_application::trees::task_for_verified(self, page, &repo)
+            } else {
+                task_for(self, page, &repo)
+            };
+            let (task, policy) = match task_res {
                 Ok(pair) => pair,
                 Err(e) => {
                     out.push(RepoRecoveryInfo {
@@ -1055,12 +1229,16 @@ impl LocalWorkspace {
                     continue;
                 }
             };
-            let primary_branch = gitspace_git::inspect(&root)
-                .ok()
-                .and_then(|s| match s.head {
-                    Head::Branch(name) => Some(name),
-                    Head::Detached(_) => None,
-                });
+            let primary_branch = if let Some(cached) = primary_branches.and_then(|m| m.get(&repo)) {
+                cached.clone()
+            } else {
+                gitspace_git::inspect(&root)
+                    .ok()
+                    .and_then(|s| match s.head {
+                        Head::Branch(name) => Some(name),
+                        Head::Detached(_) => None,
+                    })
+            };
             let journal = match self.journal(&task.primary) {
                 Ok(j) => j,
                 Err(e) => {
@@ -1257,6 +1435,8 @@ impl RecoveryPort for LocalWorkspace {
         let file = self.tree_file(primary)?;
         journal.steps.push(receipt.clone());
         write_json(&file, &journal, true)?;
+        // 意图落盘后释放工作区锁，避免慢 Git 挂载阻塞其他操作；物理仓锁 `_repo` 仍独占。
+        drop(_guard);
 
         let ws_root = self.catalog.find(primary.repo.workspace)?.root.path.clone();
         let primary_root = self.checkout_root(primary)?;
@@ -1279,6 +1459,7 @@ impl RecoveryPort for LocalWorkspace {
                 claimed: true,
             })
         })();
+        invalidate_linked_identity_cache(Some(&primary.repo.common.path));
         match &verify {
             Ok(binding) => {
                 if plan.replaces_stale() {
@@ -1301,7 +1482,9 @@ impl RecoveryPort for LocalWorkspace {
         }
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("重新挂载后凭据未落盘，请保留现场并核对"))?;
+        drop(_repo);
         if verify.is_ok() {
+            let _guard = self.registry.lock_workspace(primary.repo.workspace)?;
             let (_, _, warn) = self.try_sync_managed_start_locked(plan.task().key.clone());
             if let Some(msg) = warn {
                 eprintln!("[gitspace] 重挂工作树后自动推进实施状态失败 · {msg}");

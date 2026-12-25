@@ -729,16 +729,19 @@ impl WorkspacePreview {
                     )
                 }
             };
-            let _ = db.emit_refresh_signal_with_paths(
-                key,
-                &["ops", "git"],
-                Some(&rel),
-                Some("desktop_repo_ops"),
-                &[],
-            );
+            let sig_seq = db
+                .emit_refresh_signal_with_paths(
+                    key,
+                    &["ops", "git"],
+                    Some(&rel),
+                    Some("desktop_repo_ops"),
+                    &[],
+                )
+                .ok()
+                .map(|s| s.seq);
             let (repos, active) =
                 RepoOpsState::scan(&db, &catalog, key, Some(&rel), selected_checkout.as_deref())?;
-            Ok::<_, io::Error>((repos, active, removed, receipt))
+            Ok::<_, io::Error>((repos, active, removed, receipt, sig_seq))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let result = task.await;
@@ -748,7 +751,10 @@ impl WorkspacePreview {
                         return;
                     }
                     match result {
-                        Ok((mut repos, active, removed, receipt)) => {
+                        Ok((mut repos, active, removed, receipt, sig_seq)) => {
+                            if let Some(seq) = sig_seq {
+                                v.watch.note_self_signal_seq(seq, &["ops", "git"]);
+                            }
                             if let Some(order) = v.ui_state.repo_command_order.get_mut(&repo) {
                                 order.retain(|k| !removed.contains(k));
                             }
@@ -821,14 +827,18 @@ impl WorkspacePreview {
                 let scope_key = if repo_scope { repo_rel.as_str() } else { "" };
                 let _ = db.set_command_origin(ws_key, scope_key, &policy_key, mark);
             }
-            let _ = db.emit_refresh_signal_with_paths(
-                ws_key,
-                &["ops", "git"],
-                Some(&repo_rel),
-                Some("desktop_repo_ops"),
-                &[],
-            );
-            RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_rel), None)
+            let sig_seq = db
+                .emit_refresh_signal_with_paths(
+                    ws_key,
+                    &["ops", "git"],
+                    Some(&repo_rel),
+                    Some("desktop_repo_ops"),
+                    &[],
+                )
+                .ok()
+                .map(|s| s.seq);
+            let scanned = RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_rel), None)?;
+            Ok::<_, io::Error>((scanned.0, scanned.1, sig_seq))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -838,7 +848,10 @@ impl WorkspacePreview {
                         return;
                     }
                     match res {
-                        Ok((mut repos, active_repo)) => {
+                        Ok((mut repos, active_repo, sig_seq)) => {
+                            if let Some(seq) = sig_seq {
+                                v.watch.note_self_signal_seq(seq, &["ops", "git"]);
+                            }
                             for repo in &mut repos {
                                 if let Some(order) = v.ui_state.repo_command_order.get(&repo.rel) {
                                     apply_repo_command_order(&mut repo.commands, order);

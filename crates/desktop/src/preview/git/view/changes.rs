@@ -528,7 +528,7 @@ impl WorkspacePreview {
 
         let mut empty_body: Option<AnyElement> = None;
         if total == 0 {
-            if let Some(op) = &p.snapshot.status.operation {
+            if let Some(op) = &p.status.operation {
                 let t = cx.theme();
                 let caps = gitspace_workspace::operation_capabilities(op);
                 let empty_hint = if op == "索引被锁定" {
@@ -599,7 +599,7 @@ impl WorkspacePreview {
         }
 
         let mut container = pane(cx).child(header);
-        if let Some(op) = &p.snapshot.status.operation {
+        if let Some(op) = &p.status.operation {
             let conflict_count = p
                 .detail
                 .files
@@ -607,7 +607,7 @@ impl WorkspacePreview {
                 .filter(|c| c.side == Side::Conflict)
                 .count();
             let caps = gitspace_workspace::operation_capabilities(op);
-            let op_external = p.snapshot.status.operation_external;
+            let op_external = p.status.operation_external;
             let op_owned = op.clone();
             let hint = if op_external {
                 format!(
@@ -772,7 +772,7 @@ impl WorkspacePreview {
             container = container.child(op_bar);
         }
         let real_total = total.saturating_sub(all_generated_count);
-        if p.primary() && total > 0 && p.snapshot.status.operation.is_none() {
+        if p.primary() && total > 0 && p.status.operation.is_none() {
             let t = cx.theme();
             if real_total == 0 && all_generated_count > 0 {
                 let gen_restore = (*generated_paths).clone();

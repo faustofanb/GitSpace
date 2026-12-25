@@ -613,6 +613,15 @@ impl LocalWorkspace {
             status.operation,
         ))
     }
+
+    /// 轻量读取指定检出位置的当前工作区与暂存区状态（不扫历史提交与引用树）。
+    pub fn checkout_status(
+        &self,
+        checkout: &CheckoutIdentity,
+    ) -> io::Result<gitspace_domain::history::Status> {
+        let root = self.checkout_root(checkout)?;
+        history::read_status(&root, &checkout.git_dir)
+    }
 }
 
 impl ReviewPort for LocalWorkspace {
