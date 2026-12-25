@@ -554,6 +554,23 @@ impl LocalWorkspace {
         })
     }
 
+    /// 读取单仓动作执行后的轻量状态快照（按需仅读 `HEAD` 单笔提交或完全跳过提交图）。
+    pub(crate) fn history_after_action(
+        &self,
+        checkout: &CheckoutIdentity,
+        need_head_commit: bool,
+    ) -> io::Result<History> {
+        let mut history = self.with_checkout(checkout, |root| {
+            if need_head_commit {
+                history::read_head_commit_only(root, checkout, Some(&self.cancel))
+            } else {
+                history::read_metadata_cancellable(root, checkout, &[], Some(&self.cancel))
+            }
+        })?;
+        self.annotate_operation_ownership(checkout, &mut history.status);
+        Ok(history)
+    }
+
     /// 磁盘或登记在读取期间切换时不返回旧快照（尾部改用零子进程文件系统身份复核）。
     fn with_checkout<T>(
         &self,
@@ -592,6 +609,24 @@ impl HistoryReader for LocalWorkspace {
         })?;
         self.annotate_operation_ownership(checkout, &mut history.status);
         Ok(history)
+    }
+    /// 轻量核对检出状态、引用、储藏、引用日志与工作树相对 `shown` 未变化（跳过拓扑 `git log`）。
+    fn verify_unchanged(&self, shown: &History, tips: &[Oid], limit: usize) -> io::Result<bool> {
+        if shown.oid.is_some() && shown.commits.is_empty() && tips.is_empty() {
+            return Ok(&self.history_tips(&shown.checkout, tips, limit)? == shown);
+        }
+        let mut meta = self.with_checkout(&shown.checkout, |root| {
+            history::read_metadata_cancellable(root, &shown.checkout, tips, Some(&self.cancel))
+        })?;
+        self.annotate_operation_ownership(&shown.checkout, &mut meta.status);
+        Ok(meta.head == shown.head
+            && meta.oid == shown.oid
+            && meta.remotes == shown.remotes
+            && meta.occupied == shown.occupied
+            && meta.refs == shown.refs
+            && meta.stashes == shown.stashes
+            && meta.reflog == shown.reflog
+            && meta.status == shown.status)
     }
     /// 比较所选提交与其真实父节点。
     fn changed(

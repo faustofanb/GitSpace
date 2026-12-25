@@ -75,6 +75,11 @@ pub fn preview_rule(
 pub trait WorkspaceReader {
     /// 返回当前根的候选和证据。
     fn inspect(&self, root: &Path) -> io::Result<Preview>;
+    /// 仅探测指定相对路径的仓库集合（默认回退全量 `inspect`，避免无关兄弟仓拖慢单仓操作）。
+    fn inspect_selected(&self, root: &Path, selected: &[PathBuf]) -> io::Result<Preview> {
+        let _ = selected;
+        self.inspect(root)
+    }
     /// 没有本版创建记录的适配器不能把占用当作可复用模板。
     fn owns_template(
         &self,
@@ -86,15 +91,8 @@ pub trait WorkspaceReader {
     }
 }
 
-/// 获取预览。先稳定排序再核对占用，避免目录枚举顺序决定所有权。
-pub fn preview_workspace(reader: &impl WorkspaceReader, root: &Path) -> io::Result<Preview> {
-    if root.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "未指定工作区目录",
-        ));
-    }
-    let mut preview = reader.inspect(root)?;
+/// 对已获取的 `Preview` 执行稳定排序、工作树占用标记与重复仓检测。
+fn finalize_preview(mut preview: Preview) -> Preview {
     preview
         .entries
         .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -123,7 +121,33 @@ pub fn preview_workspace(reader: &impl WorkspaceReader, root: &Path) -> io::Resu
             }
         }
     }
-    Ok(preview)
+    preview
+}
+
+/// 获取预览。先稳定排序再核对占用，避免目录枚举顺序决定所有权。
+pub fn preview_workspace(reader: &impl WorkspaceReader, root: &Path) -> io::Result<Preview> {
+    if root.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "未指定工作区目录",
+        ));
+    }
+    Ok(finalize_preview(reader.inspect(root)?))
+}
+
+/// 仅获取指定仓库集合的预览，并执行与全量预览一致的排序与占用整理。
+pub(crate) fn preview_workspace_selected(
+    reader: &impl WorkspaceReader,
+    root: &Path,
+    selected: &[PathBuf],
+) -> io::Result<Preview> {
+    if root.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "未指定工作区目录",
+        ));
+    }
+    Ok(finalize_preview(reader.inspect_selected(root, selected)?))
 }
 
 /// 全局切换索引的一项，只存身份、位置和当前登记版本。

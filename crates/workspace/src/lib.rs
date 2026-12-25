@@ -214,6 +214,58 @@ impl WorkspaceReader for LocalWorkspace {
             config,
         })
     }
+
+    /// 仅探测指定相对路径的仓库集合，避开工作区内其他兄弟仓的扫描开销。
+    fn inspect_selected(&self, root: &Path, selected: &[PathBuf]) -> io::Result<Preview> {
+        self.check_cancelled()?;
+        let root = identity(root)?;
+        let config = self.registry.discovery(&self.catalog, &root.path)?;
+        let exclude = config.exclusions();
+        if let Some(reason) = exclude.conflict {
+            return Err(io::Error::other(reason));
+        }
+        let mut entries = Vec::with_capacity(selected.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for rel in selected {
+            self.check_cancelled()?;
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            if rel == Path::new(".") {
+                entries.push(observe(&root.path, Path::new("."), &config));
+                continue;
+            }
+            let mut comps = rel.components();
+            let (Some(std::path::Component::Normal(name)), None) = (comps.next(), comps.next())
+            else {
+                continue;
+            };
+            if name.as_encoded_bytes().starts_with(b".")
+                || exclude
+                    .values
+                    .iter()
+                    .any(|skip| name == std::ffi::OsStr::new(skip))
+            {
+                continue;
+            }
+            let full = root.path.join(rel);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) if meta.is_dir() => entries.push(observe(&root.path, rel, &config)),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => entries.push(Observation {
+                    relative_path: rel.clone(),
+                    state: RepositoryState::Unavailable(e.to_string()),
+                }),
+            }
+        }
+        self.check_cancelled()?;
+        Ok(Preview {
+            root,
+            entries,
+            config,
+        })
+    }
 }
 
 impl RuleReader for LocalWorkspace {

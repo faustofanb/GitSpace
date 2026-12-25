@@ -179,7 +179,14 @@ pub fn inspect(port: &impl DeliveryPort, page: Arc<Page>) -> io::Result<Board> {
                 ledger.input.clone(),
             )
         } else {
-            let r = review::open(port, page.clone(), repo, None, None)?;
+            let r = review::open(port, page.clone(), repo, None, None).map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains(repo) {
+                    e
+                } else {
+                    io::Error::new(e.kind(), format!("{repo} · {msg}"))
+                }
+            })?;
             if r.tree != tree
                 || r.facts.stamp.head != actual.head
                 || r.facts.stamp.policy != settings.config
@@ -685,7 +692,10 @@ pub fn evaluate_managed_start(
     } else if !approved {
         (false, Some("立项收据核验未通过，禁止推进".into()))
     } else if ready_repos.is_empty() {
-        (false, Some("尚无已绑定的受管工作树，请先按需创建工作树".into()))
+        (
+            false,
+            Some("尚无已绑定的受管工作树，请先按需创建工作树".into()),
+        )
     } else {
         (true, None)
     };

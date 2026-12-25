@@ -659,19 +659,38 @@ pub fn current_ref_oids(
     current_ref_oids_cancellable(root, git_dir, None)
 }
 
-/// 可协作取消的当前全部引用与储藏选择器映射读取。
+/// 控制 `read_tips_with_mode` 是否拉取拓扑提交图。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitLoadMode<'a> {
+    /// 按正常分页读取拓扑提交图。
+    Full {
+        /// 查询起点引用 OID 列表；为空时遍历全部引用。
+        tips: &'a [Oid],
+        /// 本次最多返回的提交条数。
+        limit: usize,
+    },
+    /// 仅读取 `HEAD` 单笔提交（供独立 `execute_action` 核验 Commit/Amend 后态）。
+    HeadOnly,
+    /// 不读取提交图，仅核对检出、状态、引用、储藏与引用日志。
+    MetadataOnly {
+        /// 需校验仍存在的引用 OID 列表。
+        tips: &'a [Oid],
+    },
+}
+
+/// 可协作取消的当前全部引用与储藏选择器映射读取（不计算 `upstream:track` 图遍历）。
 pub fn current_ref_oids_cancellable(
     root: &Path,
     _git_dir: &Path,
     cancel: Option<&CancelToken>,
 ) -> io::Result<std::collections::BTreeMap<String, Oid>> {
     let mut map = std::collections::BTreeMap::new();
-    let refs = references(&run_cancellable(
+    let raw_refs = run_cancellable(
         root,
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(upstream)%00%(symref)%00%(upstream:track,nobracket)",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -680,13 +699,29 @@ pub fn current_ref_oids_cancellable(
         &[],
         false,
         cancel,
-    )?)?;
-    for r in &refs {
-        if let Some(commit) = &r.commit {
-            map.insert(r.name.clone(), commit.clone());
+    )?;
+    let mut has_stash = false;
+    for line in raw_refs.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let f = line.split(|b| *b == 0).collect::<Vec<_>>();
+        let [name, object, kind, peeled, peeled_kind] = f.as_slice() else {
+            return Err(malformed());
+        };
+        let name = text(name)?;
+        if name == "refs/stash" {
+            has_stash = true;
+        }
+        let commit = if *kind == b"commit" {
+            Some(oid(object)?)
+        } else if *peeled_kind == b"commit" {
+            Some(oid(peeled)?)
+        } else {
+            None
+        };
+        if let Some(commit) = commit {
+            map.insert(name.to_owned(), commit);
         }
     }
-    if refs.iter().any(|r| r.name == "refs/stash")
+    if has_stash
         && let Ok(raw) = run_cancellable(
             root,
             &[
@@ -802,7 +837,7 @@ pub fn read_tips(
     read_tips_cancellable(root, checkout, tips, limit, None)
 }
 
-/// 可取消的多引用历史快照读取。各个 Git 调用之间检查取消令牌。
+/// 可取消的多引用历史快照读取。各个 Git 调用之间检查取消令牌并并发执行独立查询。
 pub fn read_tips_cancellable(
     root: &Path,
     checkout: &CheckoutIdentity,
@@ -810,27 +845,104 @@ pub fn read_tips_cancellable(
     limit: usize,
     cancel: Option<&CancelToken>,
 ) -> io::Result<History> {
-    if let Some(token) = cancel {
-        token.check()?;
-    }
-    let before =
-        inspect_checkout_cancellable(root, checkout.git_dir == checkout.repo.common.path, cancel)?;
-    let state = read_status_cancellable(root, &checkout.git_dir, cancel)?;
-    let refs = references(&run_cancellable(
+    read_tips_with_mode(root, checkout, CommitLoadMode::Full { tips, limit }, cancel)
+}
+
+/// 仅读取检出状态、引用、储藏与引用日志，跳过提交图遍历（供无漂移复核与非提交后态核验）。
+pub fn read_metadata_cancellable(
+    root: &Path,
+    checkout: &CheckoutIdentity,
+    tips: &[Oid],
+    cancel: Option<&CancelToken>,
+) -> io::Result<History> {
+    read_tips_with_mode(
+        root,
+        checkout,
+        CommitLoadMode::MetadataOnly { tips },
+        cancel,
+    )
+}
+
+/// 读取检出元数据及 `HEAD` 单笔提交（供 `CommitIndex` / `AmendCommit` 后态核验）。
+pub fn read_head_commit_only(
+    root: &Path,
+    checkout: &CheckoutIdentity,
+    cancel: Option<&CancelToken>,
+) -> io::Result<History> {
+    read_tips_with_mode(root, checkout, CommitLoadMode::HeadOnly, cancel)
+}
+
+/// 读取单个指定提交的元数据（供过滤视图未包含 `HEAD` 时兜底核验提交父节点与主题）。
+pub fn read_single_commit(root: &Path, target: &Oid) -> io::Result<Option<Commit>> {
+    let raw = run_cancellable(
         root,
         &[
-            "for-each-ref",
-            "--sort=refname",
-            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(upstream)%00%(symref)%00%(upstream:track,nobracket)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-            "refs/stash",
+            "log",
+            "-n",
+            "1",
+            "--no-notes",
+            "-z",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%B",
+            target.as_str(),
+            "--",
         ],
         &[],
         false,
-        cancel,
-    )?)?;
+        None,
+    )?;
+    Ok(commits(&raw)?.into_iter().next())
+}
+
+/// 并发读取多引用历史快照，按 `CommitLoadMode` 决定是否遍历完整提交图。
+pub fn read_tips_with_mode(
+    root: &Path,
+    checkout: &CheckoutIdentity,
+    mode: CommitLoadMode<'_>,
+    cancel: Option<&CancelToken>,
+) -> io::Result<History> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let primary_only = checkout.git_dir == checkout.repo.common.path;
+    let (before_res, state_res, refs_res) = std::thread::scope(|scope| {
+        let before_t = scope.spawn(|| inspect_checkout_cancellable(root, primary_only, cancel));
+        let state_t = scope.spawn(|| read_status_cancellable(root, &checkout.git_dir, cancel));
+        let refs_t = scope.spawn(|| {
+            run_cancellable(
+                root,
+                &[
+                    "for-each-ref",
+                    "--sort=refname",
+                    "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(upstream)%00%(symref)%00%(upstream:track,nobracket)",
+                    "refs/heads",
+                    "refs/remotes",
+                    "refs/tags",
+                    "refs/stash",
+                ],
+                &[],
+                false,
+                cancel,
+            )
+            .and_then(|raw| references(&raw))
+        });
+        (
+            before_t
+                .join()
+                .map_err(|_| io::Error::other("读取检出状态线程异常终止"))
+                .and_then(|r| r),
+            state_t
+                .join()
+                .map_err(|_| io::Error::other("读取工作区状态线程异常终止"))
+                .and_then(|r| r),
+            refs_t
+                .join()
+                .map_err(|_| io::Error::other("读取引用列表线程异常终止"))
+                .and_then(|r| r),
+        )
+    });
+    let before = before_res?;
+    let state = state_res?;
+    let refs = refs_res?;
     let logs = |key: &str| -> io::Result<Vec<LogEntry>> {
         log_entries(&run_cancellable(
             root,
@@ -849,27 +961,20 @@ pub fn read_tips_cancellable(
             cancel,
         )?)
     };
-    let stashes = if refs.iter().any(|r| r.name == "refs/stash") {
-        logs("refs/stash")?
-    } else {
-        vec![]
+    let has_stash = refs.iter().any(|r| r.name == "refs/stash");
+    let has_head = before.oid.is_some();
+    let ref_commits: std::collections::BTreeSet<&Oid> =
+        refs.iter().filter_map(|r| r.commit.as_ref()).collect();
+    let run_full_eager = match mode {
+        CommitLoadMode::Full { tips, .. } => {
+            (has_head || !ref_commits.is_empty())
+                && (tips.is_empty() || tips.iter().all(|id| ref_commits.contains(id)))
+        }
+        _ => false,
     };
-    let reflog = if before.oid.is_some() {
-        logs("HEAD")?
-    } else {
-        vec![]
-    };
-    let available = refs
-        .iter()
-        .filter_map(|r| r.commit.as_ref())
-        .chain(stashes.iter().chain(&reflog).map(|e| &e.oid))
-        .collect::<std::collections::BTreeSet<_>>();
-    if tips.iter().any(|id| !available.contains(id)) {
-        return Err(io::Error::other("所选引用已移动或失效，请刷新"));
-    }
-    let limit = limit.clamp(1, 10000);
-    let mut history = if before.oid.is_some() || !available.is_empty() {
-        let count = format!("--max-count={}", limit + 1);
+    let read_full = |tips: &[Oid], limit: usize| -> io::Result<(Vec<Commit>, bool)> {
+        let clamped = limit.clamp(1, 10000);
+        let count = format!("--max-count={}", clamped + 1);
         let mut args = vec![
             "log",
             "--topo-order",
@@ -884,12 +989,81 @@ pub fn read_tips_cancellable(
             args.extend(tips.iter().map(Oid::as_str));
         }
         args.push("--");
-        commits(&run_cancellable(root, &args, &[], false, cancel)?)?
-    } else {
-        vec![]
+        let mut list = commits(&run_cancellable(root, &args, &[], false, cancel)?)?;
+        let more = list.len() > clamped;
+        list.truncate(clamped);
+        Ok((list, more))
     };
-    let has_more = history.len() > limit;
-    history.truncate(limit);
+    let (stashes_res, reflog_res, eager_commits_res) = std::thread::scope(|scope| {
+        let stash_t = scope.spawn(|| {
+            if has_stash {
+                logs("refs/stash")
+            } else {
+                Ok(vec![])
+            }
+        });
+        let reflog_t = scope.spawn(|| if has_head { logs("HEAD") } else { Ok(vec![]) });
+        let commits_t = scope.spawn(|| match mode {
+            CommitLoadMode::Full { tips, limit } if run_full_eager => read_full(tips, limit),
+            CommitLoadMode::HeadOnly if has_head => {
+                let raw = run_cancellable(
+                    root,
+                    &[
+                        "log",
+                        "-n",
+                        "1",
+                        "--no-notes",
+                        "-z",
+                        "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%B",
+                        "HEAD",
+                        "--",
+                    ],
+                    &[],
+                    false,
+                    cancel,
+                )?;
+                Ok((commits(&raw)?, false))
+            }
+            _ => Ok((vec![], false)),
+        });
+        (
+            stash_t
+                .join()
+                .map_err(|_| io::Error::other("读取储藏日志线程异常终止"))
+                .and_then(|r| r),
+            reflog_t
+                .join()
+                .map_err(|_| io::Error::other("读取引用日志线程异常终止"))
+                .and_then(|r| r),
+            commits_t
+                .join()
+                .map_err(|_| io::Error::other("读取提交历史线程异常终止"))
+                .and_then(|r| r),
+        )
+    });
+    let stashes = stashes_res?;
+    let reflog = reflog_res?;
+    let (mut history, mut has_more) = eager_commits_res?;
+    let tips_to_check: &[Oid] = match mode {
+        CommitLoadMode::Full { tips, .. } | CommitLoadMode::MetadataOnly { tips } => tips,
+        CommitLoadMode::HeadOnly => &[],
+    };
+    let available = refs
+        .iter()
+        .filter_map(|r| r.commit.as_ref())
+        .chain(stashes.iter().chain(&reflog).map(|e| &e.oid))
+        .collect::<std::collections::BTreeSet<_>>();
+    if tips_to_check.iter().any(|id| !available.contains(id)) {
+        return Err(io::Error::other("所选引用已移动或失效，请刷新"));
+    }
+    if let CommitLoadMode::Full { tips, limit } = mode
+        && !run_full_eager
+        && (has_head || !available.is_empty())
+    {
+        let (list, more) = read_full(tips, limit)?;
+        history = list;
+        has_more = more;
+    }
     if !verify_checkout_unchanged(root, &before, cancel)? {
         return Err(io::Error::other("读取期间仓引用变化，请刷新"));
     }

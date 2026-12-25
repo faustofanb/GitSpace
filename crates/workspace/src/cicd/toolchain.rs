@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 fn default_true() -> bool {
@@ -160,6 +160,7 @@ fn probe_shell_args(shell: &str, args: &[&str]) -> BTreeMap<String, String> {
         }
     });
     let deadline = Instant::now() + Duration::from_secs(3);
+    let mut polls = 0u32;
     let mut ok = false;
     loop {
         match child.try_wait() {
@@ -168,7 +169,15 @@ fn probe_shell_args(shell: &str, args: &[&str]) -> BTreeMap<String, String> {
                 break;
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
+                let sleep_ms = if polls < 5 {
+                    2
+                } else if polls < 10 {
+                    5
+                } else {
+                    15
+                };
+                polls = polls.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             _ => {
                 let _ = child.kill();
@@ -335,8 +344,105 @@ fn push_unique_dir(dirs: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &st
     }
 }
 
-/// 按目录调用 `mise env --json` 抓取白名单工具链变量（有界 256 KiB、2 秒超时）。
+type ConfigStamp = Vec<(PathBuf, bool, u64, Option<SystemTime>)>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MiseCacheKey {
+    mise_bin: String,
+    cwd: PathBuf,
+    stamp: ConfigStamp,
+}
+
+struct MiseCacheEntry {
+    env: BTreeMap<String, String>,
+    expires_at: Instant,
+}
+
+/// 采集 `mise` 配置文件的轻量元信息签名（变更后自动失效缓存）。
+fn mise_config_stamp(cwd: &Path) -> ConfigStamp {
+    let mut files = Vec::new();
+    for dir in cwd.ancestors().take(8) {
+        for name in [
+            "mise.toml",
+            ".mise.toml",
+            ".mise.local.toml",
+            ".tool-versions",
+        ] {
+            files.push(dir.join(name));
+        }
+    }
+    if let Some(cfg_dir) = std::env::var_os("MISE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config/mise")))
+    {
+        files.push(cfg_dir.join("config.toml"));
+    }
+    files
+        .into_iter()
+        .map(|p| match std::fs::metadata(&p) {
+            Ok(m) => (p, true, m.len(), m.modified().ok()),
+            Err(_) => (p, false, 0, None),
+        })
+        .collect()
+}
+
+fn mise_env_cache() -> &'static Mutex<HashMap<MiseCacheKey, MiseCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<MiseCacheKey, MiseCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 按目录调用 `mise env --json` 抓取白名单工具链变量（带配置文件签名感知缓存，有界 256 KiB、2 秒超时）。
 fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String> {
+    let key = MiseCacheKey {
+        mise_bin: mise_bin.to_owned(),
+        cwd: cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()),
+        stamp: mise_config_stamp(cwd),
+    };
+    let now = Instant::now();
+    if let Ok(cache) = mise_env_cache().lock()
+        && let Some(entry) = cache.get(&key)
+        && entry.expires_at > now
+    {
+        return entry.env.clone();
+    }
+    let out = probe_mise_env_uncached(mise_bin, cwd);
+    let ttl = if out.is_empty() {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(60)
+    };
+    if let Ok(mut cache) = mise_env_cache().lock() {
+        if cache.len() >= 64 {
+            let expired: Vec<MiseCacheKey> = cache
+                .iter()
+                .filter(|(_, v)| v.expires_at <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                cache.remove(&k);
+            }
+            if cache.len() >= 64
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key,
+            MiseCacheEntry {
+                env: out.clone(),
+                expires_at: now + ttl,
+            },
+        );
+    }
+    out
+}
+
+/// 实际拉起 `mise env --json` 子进程并解析白名单变量。
+fn probe_mise_env_uncached(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(mut child) = Command::new(mise_bin)
         .args(["env", "--json"])
@@ -363,6 +469,7 @@ fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String
         }
     });
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut polls = 0u32;
     let mut ok = false;
     loop {
         match child.try_wait() {
@@ -371,7 +478,15 @@ fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String
                 break;
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                let sleep_ms = if polls < 5 {
+                    2
+                } else if polls < 10 {
+                    5
+                } else {
+                    15
+                };
+                polls = polls.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             _ => {
                 let _ = child.kill();
@@ -1320,5 +1435,18 @@ mod tests {
         assert!(validate_mise_task_name("").is_err());
         assert!(validate_mise_task_name("-bad").is_err());
         assert!(validate_mise_task_name("bad;rm").is_err());
+    }
+
+    #[test]
+    fn mise_config_stamp_changes_when_config_file_mutates() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let s1 = mise_config_stamp(tmp.path());
+        std::fs::write(tmp.path().join("mise.toml"), "[tools]\nnode = \"20\"\n")?;
+        let s2 = mise_config_stamp(tmp.path());
+        assert_ne!(s1, s2);
+        std::fs::write(tmp.path().join("mise.toml"), "[tools]\nnode = \"22.0\"\n")?;
+        let s3 = mise_config_stamp(tmp.path());
+        assert_ne!(s2, s3);
+        Ok(())
     }
 }

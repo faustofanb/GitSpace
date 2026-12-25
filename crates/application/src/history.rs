@@ -2,7 +2,7 @@
 
 use crate::{
     Catalog, WorkspaceReader, invalid,
-    policy::{Fingerprint, PolicyStore, preview_scoped_policy},
+    policy::{Fingerprint, PolicyStore, preview_git_policy},
 };
 use gitspace_domain::{CheckoutIdentity, history::*, policy::Operation};
 use std::io;
@@ -27,6 +27,10 @@ pub trait HistoryReader: WorkspaceReader {
             return Err(invalid("此读取器不支持多引用历史"));
         }
         self.history(checkout, tips.first(), limit)
+    }
+    /// 核对检出状态、引用、储藏、引用日志与工作树相对 `shown` 无漂移（默认回退完整 `history_tips`）。
+    fn verify_unchanged(&self, shown: &History, tips: &[Oid], limit: usize) -> io::Result<bool> {
+        Ok(&self.history_tips(&shown.checkout, tips, limit)? == shown)
     }
     /// 文件列表由实际提交及所选父对象推导。
     fn changed(
@@ -107,26 +111,20 @@ pub fn preview_git_tips(
         .relative_path
         .to_str()
         .ok_or_else(|| invalid("仓名无法表示"))?;
-    let policy = preview_scoped_policy(
-        db,
-        reader,
-        catalog,
-        &[(name.into(), Default::default())].into(),
-    )?;
+    let policy = preview_git_policy(db, reader, catalog, name)?;
     let row = policy
         .repositories()
         .first()
         .filter(|p| p.checkout.repo == checkout.repo && (!is_primary || p.checkout == *checkout))
         .ok_or_else(|| invalid("仓库登记已变化，请重新选择"))?;
-    let fresh = reader.history_tips(checkout, tips, limit)?;
-    if &fresh != shown
-        || (is_primary
-            && (row.head != fresh.head
-                || row.oid.as_deref() != fresh.oid.as_ref().map(Oid::as_str)))
+    if (is_primary
+        && (row.head != shown.head || row.oid.as_deref() != shown.oid.as_ref().map(Oid::as_str)))
+        || !reader.verify_unchanged(shown, tips, limit)?
     {
         return Err(invalid("仓库状态或引用已变化，请先刷新再预览"));
     }
-    let mut reasons = blockers(&fresh, &intent);
+    let fresh = shown;
+    let mut reasons = blockers(fresh, &intent);
     let permissions = row
         .proposed
         .fields

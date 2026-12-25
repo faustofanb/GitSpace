@@ -10,7 +10,7 @@ use gitspace_application::{
     policy::Fingerprint,
     trees::{
         ApprovedClaim, ApprovedObservedCleanup, ApprovedTree, ClaimPort, Journal,
-        ObservedCheckoutState, Receipt, ResultState, Step, TreeData, TreePort,
+        ObservedCheckoutState, Receipt, ResultState, SeedCheck, Step, TreeData, TreePort,
     },
     work::{
         WorkStore,
@@ -38,7 +38,9 @@ pub fn validation_policy_for_workspace(db: &LocalRegistry, key: WorkspaceKey) ->
         return "both".into();
     };
     let global = db.load_global_policy_layer().ok();
-    let Ok(effective) = policy.resolve_with_global(global.as_ref(), "", None, &Evidence::default(), &[]) else {
+    let Ok(effective) =
+        policy.resolve_with_global(global.as_ref(), "", None, &Evidence::default(), &[])
+    else {
         return "both".into();
     };
     effective
@@ -422,7 +424,7 @@ impl TreePort for LocalWorkspace {
         }
         Ok(())
     }
-    /// 只返回内容摘要。
+    /// 返回白名单文件核对结果（未落盘摘要或已存在且通过核验）。
     fn seed_input(
         &self,
         task: &Task,
@@ -430,7 +432,7 @@ impl TreePort for LocalWorkspace {
         path: &Path,
         link: bool,
         done: bool,
-    ) -> io::Result<Fingerprint> {
+    ) -> io::Result<SeedCheck> {
         self.check_seed(task, tree, path, link, done).map(|v| v.0)
     }
     /// 端点只在当前步骤内可见。
