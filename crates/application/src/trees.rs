@@ -248,6 +248,15 @@ impl TreePlan {
     }
 }
 
+/// 白名单初始化文件的核对结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedCheck {
+    /// 目标工作树中尚未落盘该文件，需由 `Step::Seed` 从主仓复制或链接。
+    Pending(Fingerprint),
+    /// 目标工作树中已存在经安全核验的忽略文件或预期软链，无需覆盖。
+    Satisfied(Fingerprint),
+}
+
 /// 实际位置、文件及 Git 写入都经本地端口，不经 UI。
 pub trait TreePort: HistoryReader {
     /// 仅读取活动区。
@@ -260,7 +269,7 @@ pub trait TreePort: HistoryReader {
     fn journal(&self, primary: &CheckoutIdentity) -> io::Result<Journal>;
     /// 核对路径归属、软链、嵌套和占用。
     fn vacant(&self, task: &Task, path: &Path) -> io::Result<()>;
-    /// 读取白名单文件摘要和目标跟踪情况，已完成的目标只核对，不重新复制。
+    /// 读取白名单文件摘要和目标跟踪情况，已完成或已存在经核验的忽略目标时只核对，不重新复制。
     fn seed_input(
         &self,
         task: &Task,
@@ -268,7 +277,7 @@ pub trait TreePort: HistoryReader {
         path: &Path,
         link: bool,
         done: bool,
-    ) -> io::Result<Fingerprint>;
+    ) -> io::Result<SeedCheck>;
     /// 允许获取的远端地址只返回摘要，绝不复制 URL 或凭据。
     fn endpoint(&self, primary: &CheckoutIdentity, remote: &str) -> io::Result<Fingerprint>;
     /// 进程启动前核实受管树的索引、变更、工具清单与锁文件。
@@ -463,7 +472,12 @@ fn preview_scope(
             .layout
             .files
             .iter()
-            .map(|(path, link)| port.seed_input(&data.task, None, path, *link, false))
+            .map(|(path, link)| {
+                port.seed_input(&data.task, None, path, *link, false)
+                    .map(|check| match check {
+                        SeedCheck::Pending(fp) | SeedCheck::Satisfied(fp) => fp,
+                    })
+            })
             .collect::<io::Result<Vec<_>>>()?;
         let mut base = if let Some(origin) = &data.origin
             && reopen == Some(false)
@@ -521,10 +535,19 @@ fn next_init(
             .previous
             .iter()
             .any(|r| r.step == key && r.state == ResultState::Verified);
-        let digest = port.seed_input(&data.task, data.tree.as_ref(), path, *link, done)?;
-        let step = Step::Seed(path.clone(), *link, digest);
-        if !journal.completed(scope, &key, &Fingerprint::of(&step)?)? {
-            return Ok(step);
+        match port.seed_input(&data.task, data.tree.as_ref(), path, *link, done)? {
+            SeedCheck::Satisfied(digest) => {
+                if done {
+                    let step = Step::Seed(path.clone(), *link, digest);
+                    let _ = journal.completed(scope, &key, &Fingerprint::of(&step)?)?;
+                }
+            }
+            SeedCheck::Pending(digest) => {
+                let step = Step::Seed(path.clone(), *link, digest);
+                if !journal.completed(scope, &key, &Fingerprint::of(&step)?)? {
+                    return Ok(step);
+                }
+            }
         }
     }
     for cmd in [

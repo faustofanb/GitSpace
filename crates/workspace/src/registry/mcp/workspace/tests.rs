@@ -334,8 +334,7 @@ fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()
     let created = call_payload(&replies[2]).map_err(io::Error::other)?;
     assert_eq!(created["slug"], "工作树简述强校验");
     assert_eq!(
-        replies[3]["result"]["isError"],
-        true,
+        replies[3]["result"]["isError"], true,
         "replies[3]={}",
         replies[3]
     );
@@ -2501,7 +2500,10 @@ fn req_20261225_005_auto_approval_lifecycle_and_triage_parity() -> io::Result<()
     )?;
     let manual_req = call_payload(&r_manual[1]).map_err(io::Error::other)?;
     let manual_id = manual_req["id"].as_str().unwrap_or("").to_owned();
-    assert_eq!(manual_req["plan"]["status"], "draft_pending_human_confirmation");
+    assert_eq!(
+        manual_req["plan"]["status"],
+        "draft_pending_human_confirmation"
+    );
     let triage_manual = call_payload(&r_manual[2]).map_err(io::Error::other)?;
     assert_eq!(triage_manual["total"], 2);
 
@@ -2638,13 +2640,9 @@ fn req_20261225_005_auto_approval_lifecycle_and_triage_parity() -> io::Result<()
         ],
     )?;
     assert_eq!(r_bad_state[1]["result"]["isError"], true);
-    assert!(
-        call_payload(&r_bad_state[1]).is_err_and(|e| e.contains("初始状态必须为 new"))
-    );
+    assert!(call_payload(&r_bad_state[1]).is_err_and(|e| e.contains("初始状态必须为 new")));
     assert_eq!(r_bad_state[2]["result"]["isError"], true);
-    assert!(
-        call_payload(&r_bad_state[2]).is_err_and(|e| e.contains("初始状态必须为 new"))
-    );
+    assert!(call_payload(&r_bad_state[2]).is_err_and(|e| e.contains("初始状态必须为 new")));
 
     // 复核回归 2：全局策略拒绝受限句柄写入并强制 CAS 指纹校验。
     let mut g_layer = gitspace_domain::discovery::Layer::new();
@@ -2652,7 +2650,11 @@ fn req_20261225_005_auto_approval_lifecycle_and_triage_parity() -> io::Result<()
         "workflow.require_manual_project_approval".into(),
         Override::Set(vec!["true".into()]),
     );
-    assert!(scoped.save_global_policy_layer_checked(&g_layer, None).is_err());
+    assert!(
+        scoped
+            .save_global_policy_layer_checked(&g_layer, None)
+            .is_err()
+    );
     let (_, cur_fp) = db.load_global_policy_layer_with_fingerprint()?;
     let next_fp = db.save_global_policy_layer_checked(&g_layer, Some(&cur_fp))?;
     assert_ne!(cur_fp, next_fp);
@@ -2709,6 +2711,112 @@ fn req_20261225_005_auto_approval_lifecycle_and_triage_parity() -> io::Result<()
     )?;
     let ov2 = call_payload(&r_ov2[1]).map_err(io::Error::other)?;
     assert_eq!(ov2["requirement_counts"]["triage"], 1); // 仅缺仓待补，Conclude 不算 triage
-    assert!(ov2["requirement_counts"]["in_progress"].as_u64().unwrap_or(0) >= 2);
+    assert!(
+        ov2["requirement_counts"]["in_progress"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+    Ok(())
+}
+
+/// 回归：策略包含 `init.copy` 时，经 MCP `worktree_create` 建树并预置自定义忽略文件，
+/// `preview_tree` 应返回 `Step::Ready`，`review::open` 与 `delivery::inspect` 均应成功且不覆盖原文件。
+#[test]
+fn managed_worktree_with_existing_init_copy_opens_review_and_delivery() -> io::Result<()> {
+    use crate::LocalWorkspace;
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("SeedWS");
+    let web_dir = ws_dir.join("web");
+    fs::create_dir_all(&web_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let web_canon = ws_canon.join("web");
+    run_git(&web_canon, &["init", "-b", "main"])?;
+    fs::write(web_canon.join(".gitignore"), ".env.local\n")?;
+    fs::write(web_canon.join("README.md"), "ok\n")?;
+    run_git(&web_canon, &["add", "."])?;
+    run_git(&web_canon, &["commit", "-m", "init"])?;
+    fs::write(web_canon.join(".env.local"), "API=primary\n")?;
+
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let catalog = db.load()?;
+    let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut snap = gitspace_application::preview_workspace(&reader, &ws_canon)?;
+    gitspace_application::reconcile_candidates(&db, &catalog, &mut snap)?;
+    let reg_plan = gitspace_application::prepare_registration(
+        &db,
+        &catalog,
+        &snap,
+        &[PathBuf::from("web")].into(),
+    )?;
+    let session = gitspace_application::confirm_registration(&db, &reader, reg_plan)?;
+    let profile = session
+        .profile
+        .ok_or_else(|| io::Error::other("missing profile"))?;
+    let ws_key = profile.workspace.key;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&profile.workspace)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let vault = db.enable_vault(vplan)?;
+
+    // 配置工作区策略启用 `init.copy: [".env.local"]` 并关闭强制人工立项审核。
+    let draft_path = db.folder(ws_key).join("policy.json");
+    fs::write(
+        &draft_path,
+        r#"{"schema_version":1,"workspace":{"init.copy":{"set":[".env.local"]},"workflow.require_manual_project_approval":{"set":["false"]}}}"#,
+    )?;
+    let lw_pol = LocalWorkspace::new(db.clone(), db.load()?);
+    let pol_plan = gitspace_application::policy::preview_policy(
+        &db,
+        &lw_pol,
+        &db.load()?,
+        gitspace_application::policy::Source::Draft,
+    )?;
+    gitspace_application::policy::confirm_policy(&db, &lw_pol, pol_plan)?;
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}});
+    let replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{
+                "title":"白名单初始化复用测试",
+                "body":"验证 MCP 建树后已存在忽略文件不阻断交付面板。",
+                "workflow":"development",
+                "repos":["web: 调整前端配置"]
+            }}}),
+        ],
+    )?;
+    let created = call_payload(&replies[1]).map_err(io::Error::other)?;
+    let req_id = created["id"].as_str().unwrap_or("").to_owned();
+    let wt_replies = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_id,"repo":"web"}}}),
+        ],
+    )?;
+    let wt_payload = call_payload(&wt_replies[1]).map_err(io::Error::other)?;
+    let wt_path = PathBuf::from(wt_payload["path"].as_str().unwrap_or(""));
+    assert!(wt_path.is_dir());
+
+    // 在工作树内预置自定义 `.env.local`（无 `"seed-..."` Verified 收据）。
+    fs::write(wt_path.join(".env.local"), "API=worktree-custom\n")?;
+
+    let page = vault.refresh(None, false)?.library.pages[&req_id].clone();
+    let port = LocalWorkspace::new(db.clone(), db.load()?);
+    let tree_plan = gitspace_application::trees::preview_tree(&port, page.clone(), "web", false)?;
+    assert_eq!(
+        tree_plan.data().step,
+        gitspace_application::trees::Step::Ready
+    );
+    let _review = gitspace_application::review::open(&port, page.clone(), "web", None, None)?;
+    let _board = gitspace_application::delivery::inspect(&port, page)?;
+    assert_eq!(
+        fs::read_to_string(wt_path.join(".env.local"))?,
+        "API=worktree-custom\n"
+    );
     Ok(())
 }

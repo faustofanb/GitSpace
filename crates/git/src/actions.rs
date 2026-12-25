@@ -22,10 +22,27 @@ fn action_err(msg: impl Into<String>) -> io::Error {
 
 /// 校验单仓远端地址安全（支持 `https://`、`http://`、`ssh://` 与 SCP 风格 `user@host:path`，拒绝危险选项/外部协议）。
 pub fn endpoint(root: &Path, remote: &str, push: bool) -> io::Result<String> {
-    if !branch_name(remote)
-        || remote.contains('/')
-        || !super::inspect(root)?.remotes.iter().any(|r| r == remote)
-    {
+    if !branch_name(remote) || remote.contains('/') {
+        return Err(io::Error::other("远端名未登记或有歧义"));
+    }
+    let names = query(
+        root,
+        &[
+            "config",
+            "--local",
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^remote\..+\.url$",
+        ],
+    )?;
+    let registered = match names.status.code() {
+        Some(0) => super::remote_names(&names.stdout)?,
+        Some(1) => vec![],
+        _ => return Err(io::Error::other("无法读取仓库的本地远端名称")),
+    };
+    if !registered.iter().any(|r| r == remote) {
         return Err(io::Error::other("远端名未登记或有歧义"));
     }
     let result = query(root, &["remote", "get-url", "--all", remote])?;

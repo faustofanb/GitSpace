@@ -389,7 +389,9 @@ pub fn generate_workspace_preset(
                     "apps/web-antd/.env.development",
                     ".env.development.local",
                 ] {
-                    if root.join(candidate).is_file() {
+                    if root.join(candidate).is_file()
+                        && gitspace_git::trees::ignored(root, Path::new(candidate)).is_ok()
+                    {
                         copies.push(candidate.to_owned());
                     }
                 }

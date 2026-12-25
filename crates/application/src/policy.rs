@@ -264,7 +264,26 @@ pub fn preview_policy(
     before: &Catalog,
     source: Source,
 ) -> io::Result<PolicyPlan> {
-    resolve_plan(db, reader, before, None, source, None)
+    resolve_plan(db, reader, before, None, source, None, false)
+}
+
+/// 专供单仓 Git 操作预览与复核：仅探测目标单仓并跳过跨仓模板树占用检查。
+pub fn preview_git_policy(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    before: &Catalog,
+    repo: &str,
+) -> io::Result<PolicyPlan> {
+    let layers = [(repo.to_owned(), Layer::default())].into();
+    resolve_plan(
+        db,
+        reader,
+        before,
+        None,
+        Source::Active,
+        Some(&layers),
+        true,
+    )
 }
 
 /// 已选仓才参与需求层预览。配置和真实仓证据沿用工作区求值入口，不允许在这里激活策略。
@@ -274,7 +293,15 @@ pub fn preview_scoped_policy(
     before: &Catalog,
     layers: &BTreeMap<String, Layer>,
 ) -> io::Result<PolicyPlan> {
-    resolve_plan(db, reader, before, None, Source::Active, Some(layers))
+    resolve_plan(
+        db,
+        reader,
+        before,
+        None,
+        Source::Active,
+        Some(layers),
+        false,
+    )
 }
 
 /// 指定目标工作区预览需求层策略（允许针对非当前激活标签页的已登记工作区运行 MCP 用例）。
@@ -292,6 +319,7 @@ pub fn preview_scoped_policy_for_workspace(
         Some(target),
         Source::Active,
         Some(layers),
+        false,
     )
 }
 
@@ -303,6 +331,7 @@ fn resolve_plan(
     target: Option<WorkspaceKey>,
     source: Source,
     layers: Option<&BTreeMap<String, Layer>>,
+    skip_cross_repo_templates: bool,
 ) -> io::Result<PolicyPlan> {
     before.validate()?;
     let key = target
@@ -336,65 +365,113 @@ fn resolve_plan(
         return Err(invalid("所选仓尚未在本区登记"));
     }
     // 纯说明和无仓调查只核对登记及策略版本，不因无关仓离线阻断。
-    let snapshot = (!layers.is_some_and(BTreeMap::is_empty))
-        .then(|| preview_workspace(reader, &entry.root.path))
-        .transpose()?;
+    // 局部选仓优先仅探测选中仓库；仅当实际启用 `FixedTree` 且未请求跳过跨仓检查时才回退全量扫描。
+    let selected_paths = layers
+        .filter(|m| !m.is_empty())
+        .map(|m| m.keys().map(PathBuf::from).collect::<Vec<_>>());
+    let mut is_partial_snapshot = false;
+    let mut snapshot = if layers.is_some_and(BTreeMap::is_empty) {
+        None
+    } else if let Some(selected) = &selected_paths {
+        is_partial_snapshot = true;
+        Some(crate::preview_workspace_selected(
+            reader,
+            &entry.root.path,
+            selected,
+        )?)
+    } else {
+        Some(preview_workspace(reader, &entry.root.path)?)
+    };
     if snapshot.as_ref().is_some_and(|s| s.root != entry.root) {
         return Err(invalid("工作区根身份已改变，请核对登记"));
     }
-    let mut plans = Vec::new();
-    for checkout in &profile.repositories {
-        let name = checkout
-            .relative_path
-            .to_str()
-            .ok_or_else(|| invalid("仓库相对路径不能无损表示"))?;
-        let patch = layers.and_then(|selected| selected.get(name));
-        if layers.is_some() && patch.is_none() {
-            continue;
-        }
-        let snapshot = snapshot.as_ref().ok_or_else(|| invalid("仓库快照缺失"))?;
-        let repo = snapshot
-            .entries
-            .iter()
-            .find(|e| e.relative_path == checkout.relative_path)
-            .and_then(|e| e.repository())
-            .filter(|r| r.common == checkout.repo.common && r.git_dir == checkout.git_dir)
-            .ok_or_else(|| invalid(format!("{name} 已离线、被排除或仓身份变化，请核对登记")))?;
-        let resolve = |policy: &Policy, layer: Option<&Layer>| -> io::Result<Effective> {
-            let mut result = policy
-                .resolve_with_global(Some(&inputs.global), name, layer, &repo.evidence, LIMIT)
-                .map_err(invalid)?;
-            let owned = match result.template.as_ref() {
-                Some(t) if matches!(t.placement, Placement::FixedTree(_)) && t.branch.is_some() => {
-                    if let (Placement::FixedTree(path), Some(branch)) = (&t.placement, &t.branch) {
-                        reader.owns_template(checkout, path, branch.name())?
-                    } else {
-                        false
-                    }
+    let build_plans = |snap: Option<&Preview>,
+                       check_cross: bool|
+     -> io::Result<Vec<PlanSnapshot>> {
+        let mut plans = Vec::new();
+        for checkout in &profile.repositories {
+            let name = checkout
+                .relative_path
+                .to_str()
+                .ok_or_else(|| invalid("仓库相对路径不能无损表示"))?;
+            let patch = layers.and_then(|selected| selected.get(name));
+            if layers.is_some() && patch.is_none() {
+                continue;
+            }
+            let snapshot = snap.ok_or_else(|| invalid("仓库快照缺失"))?;
+            let repo = snapshot
+                .entries
+                .iter()
+                .find(|e| e.relative_path == checkout.relative_path)
+                .and_then(|e| e.repository())
+                .filter(|r| r.common == checkout.repo.common && r.git_dir == checkout.git_dir)
+                .ok_or_else(|| invalid(format!("{name} 已离线、被排除或仓身份变化，请核对登记")))?;
+            let resolve = |policy: &Policy, layer: Option<&Layer>| -> io::Result<Effective> {
+                let mut result = policy
+                    .resolve_with_global(Some(&inputs.global), name, layer, &repo.evidence, LIMIT)
+                    .map_err(invalid)?;
+                if check_cross {
+                    let owned = match result.template.as_ref() {
+                        Some(t)
+                            if matches!(t.placement, Placement::FixedTree(_))
+                                && t.branch.is_some() =>
+                        {
+                            if let (Placement::FixedTree(path), Some(branch)) =
+                                (&t.placement, &t.branch)
+                            {
+                                reader.owns_template(checkout, path, branch.name())?
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    check_occupancy(snapshot, repo, &mut result, owned);
                 }
-                _ => false,
+                Ok(result)
             };
-            check_occupancy(snapshot, repo, &mut result, owned);
-            Ok(result)
-        };
-        let active = resolve(&inputs.active, None)?;
-        let proposed = if inputs.active == inputs.candidate && patch.is_none() {
-            active.clone()
-        } else {
-            resolve(&inputs.candidate, patch)?
-        };
-        plans.push(PlanSnapshot {
-            checkout: checkout.clone(),
-            head: repo.head.clone(),
-            oid: repo.oid.clone(),
-            inputs: Fingerprint::of(&(checkout, repo))?,
-            config: Fingerprint::of(&proposed)?,
-            active,
-            proposed,
+            let active = resolve(&inputs.active, None)?;
+            let proposed = if inputs.active == inputs.candidate && patch.is_none() {
+                active.clone()
+            } else {
+                resolve(&inputs.candidate, patch)?
+            };
+            plans.push(PlanSnapshot {
+                checkout: checkout.clone(),
+                head: repo.head.clone(),
+                oid: repo.oid.clone(),
+                inputs: Fingerprint::of(&(checkout, repo))?,
+                config: Fingerprint::of(&proposed)?,
+                active,
+                proposed,
+            });
+        }
+        Ok(plans)
+    };
+    let mut plans = build_plans(
+        snapshot.as_ref(),
+        !skip_cross_repo_templates && !is_partial_snapshot,
+    )?;
+    if !skip_cross_repo_templates && is_partial_snapshot {
+        let uses_fixed_tree = plans.iter().any(|p| {
+            [&p.active, &p.proposed].iter().any(|eff| {
+                eff.template.as_ref().is_some_and(|t| {
+                    matches!(t.placement, Placement::FixedTree(_))
+                        && !(t.branch.is_some() && t.branch == t.upstream)
+                })
+            })
         });
+        if uses_fixed_tree {
+            let full = preview_workspace(reader, &entry.root.path)?;
+            if full.root != entry.root {
+                return Err(invalid("工作区根身份已改变，请核对登记"));
+            }
+            snapshot = Some(full);
+            plans = build_plans(snapshot.as_ref(), true)?;
+        }
     }
     // 同一路径不能分配给两个仓。跨仓冲突只标记涉及的仓，保留其他预览。
-    if let Some(snapshot) = &snapshot {
+    if !skip_cross_repo_templates && let Some(snapshot) = &snapshot {
         check_destinations(snapshot, &mut plans)?;
     }
     let hashes = plans

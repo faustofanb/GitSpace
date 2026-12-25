@@ -1,7 +1,7 @@
 //! 只操作已核对的本地分支、索引和检出。交付不包含推送、部署和分支删除。
 use super::{
     history::{ancestor, range, read_status, run},
-    inspect, inspect_checkout, output_line, query,
+    inspect, output_line, query,
     review::{blob, content},
     trees::{resolve, safe_command},
 };
@@ -345,6 +345,32 @@ pub fn destination(root: &Path, branch: &str, items: &[Candidate]) -> io::Result
     Ok(dest)
 }
 
+/// 读取实际仓钩子位置（已持有 `common_dir` 时避免额外探查）。未指定路径时返回 `common_dir/hooks`。
+pub fn hooks_with_common(root: &Path, common_dir: &Path) -> io::Result<PathBuf> {
+    let output = query(
+        root,
+        &[
+            "config",
+            "--local",
+            "--includes",
+            "--path",
+            "--get",
+            "core.hooksPath",
+        ],
+    )?;
+    if output.status.code() == Some(1) {
+        return Ok(common_dir.join("hooks"));
+    }
+    if !output.status.success() {
+        return Err(io::Error::other("无法核对提交钩子"));
+    }
+    let path = PathBuf::from(output_line(&output.stdout)?);
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::other("仓库钩子目录为空"));
+    }
+    Ok(root.join(path))
+}
+
 /// 读取实际仓钩子位置。未指定路径时恢复仓默认目录，仅在用户批准执行提交阶段启用。
 pub fn hooks(root: &Path) -> io::Result<PathBuf> {
     let output = query(
@@ -359,7 +385,17 @@ pub fn hooks(root: &Path) -> io::Result<PathBuf> {
         ],
     )?;
     if output.status.code() == Some(1) {
-        return Ok(inspect_checkout(root, false)?.common_dir.join("hooks"));
+        let common = query(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        if !common.status.success() {
+            return Err(io::Error::other("无法核对 Git 公共目录，请检查仓库权限"));
+        }
+        return Ok(
+            super::parse_path(common.stdout.strip_suffix(b"\n").unwrap_or(&common.stdout))?
+                .join("hooks"),
+        );
     }
     if !output.status.success() {
         return Err(io::Error::other("无法核对提交钩子"));

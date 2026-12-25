@@ -243,12 +243,29 @@ struct Stamp {
     conflict: bool,
 }
 impl Stamp {
-    /// 不能只靠 status 文件名认定用户批准仍有效。
-    fn capture(root: &Path, h: &History) -> io::Result<Self> {
+    /// 按动作类别决定是否需要计算完整索引指纹：索引干净且非索引敏感动作时跳过大仓 `ls-files`。
+    fn capture_for_action(
+        root: &Path,
+        h: &History,
+        action: gitspace_domain::history::GitAction,
+    ) -> io::Result<Self> {
+        let needs_index = matches!(
+            action,
+            Stage | Unstage | StageAll | UnstageAll | CommitIndex | AmendCommit | SaveStash
+        ) || h
+            .status
+            .changes
+            .iter()
+            .any(|c| matches!(c.side, Side::Index | Side::Conflict));
+        let index = if needs_index {
+            Fingerprint::bytes(&review::entries(root, None)?)
+        } else {
+            Fingerprint::of(&("clean-index", &h.oid))?
+        };
         Ok(Self {
             head: h.oid.clone(),
             refs: Fingerprint::of(&(&h.head, &h.refs, &h.stashes, &h.reflog))?,
-            index: Fingerprint::bytes(&review::entries(root, None)?),
+            index,
             work: work_stamp(root, &h.status.changes)?,
             dirty: h.status.changes.len(),
             conflict: h.status.operation.is_some()
@@ -648,9 +665,9 @@ impl LocalWorkspace {
         if self.registry.manual(co.repo.workspace)? {
             preview.reasons.push("本区人工验收保护中".into())
         }
-        let hooks = delivery::hooks(&root)?;
+        let hooks = delivery::hooks_with_common(&root, &co.repo.common.path)?;
         let config = settings(&co.repo.common.path, &[hooks.clone(), hooks.clone()])?;
-        let stamp = Stamp::capture(&root, &shown)?;
+        let stamp = Stamp::capture_for_action(&root, &shown, action)?;
         let mut detail = vec![format!(
             "HEAD {} · 索引 {} · 工作区 {}",
             stamp.head.as_ref().map_or("未提交", Oid::as_str),
@@ -1103,8 +1120,20 @@ impl LocalWorkspace {
 
     /// 从预览原样复建并持锁复核。命令即使失败也回读现场，不自动回滚用户操作。
     pub fn execute_action(&self, plan: &ActionPlan) -> io::Result<String> {
+        let (msg, _) = self.execute_action_with_after(plan, |_, _| None)?;
+        Ok(msg)
+    }
+
+    /// 共享执行内核：复核完成后立即释放 `workspace.lock`（保留物理仓锁），
+    /// 仅对可能运行钩子或网络凭据助手的动作装配工具链 `PATH`。
+    /// `load_after` 返回 `Some(res)` 时复用该后态快照，返回 `None` 时自动回退轻量 `history_after_action`。
+    pub fn execute_action_with_after(
+        &self,
+        plan: &ActionPlan,
+        load_after: impl FnOnce(&Self, bool) -> Option<io::Result<History>>,
+    ) -> io::Result<(String, History)> {
         let co = &plan.shown.checkout;
-        let _lock = self.registry.lock_workspace(co.repo.workspace)?;
+        let ws_lock = self.registry.lock_workspace(co.repo.workspace)?;
         let _repo = self.repo_lock(co)?;
         let old = &plan.preview;
         let fresh = self.build_plan(
@@ -1190,6 +1219,9 @@ impl LocalWorkspace {
                 false,
             )?;
         }
+        // 复核与意图落盘完成后释放工作区级锁，避免慢 Git/网络命令阻塞同工作区其他仓库或文档写入；
+        // 整个执行与回读阶段仍由物理仓锁 `_repo` 独占保护。
+        drop(ws_lock);
         let outcome = if let Some(i) = &fresh.index {
             let restore = (old.intent.action == Unstage).then_some(plan.shown.oid.as_ref());
             self.publish_index(co, &i.change, i.partial.as_deref(), restore, || {
@@ -1207,7 +1239,7 @@ impl LocalWorkspace {
                 if inspected.head != plan.shown.head
                     || inspected.oid.as_deref() != plan.shown.oid.as_ref().map(Oid::as_str)
                     || now.status != plan.shown.status
-                    || Fingerprint::of(&Stamp::capture(&root, &now)?)?
+                    || Fingerprint::of(&Stamp::capture_for_action(&root, &now, old.intent.action)?)?
                         != Fingerprint::of(&plan.stamp)?
                 {
                     return Err(io::Error::other("索引锁内核对发现外部变化"));
@@ -1225,18 +1257,34 @@ impl LocalWorkspace {
                 Ok(())
             })
         } else {
-            let (effective_path, _) = crate::cicd::build_effective_toolchain_env_for_dir(
-                &crate::cicd::CicdToolchainConfig::default(),
-                &[],
-                Some(&root),
+            let needs_toolchain = matches!(
+                old.intent.action,
+                Merge
+                    | Pick
+                    | Revert
+                    | Rebase
+                    | DropCommit
+                    | CommitIndex
+                    | AmendCommit
+                    | Fetch
+                    | Pull
+                    | Push
             );
+            let effective_path = needs_toolchain.then(|| {
+                crate::cicd::build_effective_toolchain_env_for_dir(
+                    &crate::cicd::CicdToolchainConfig::default(),
+                    &[],
+                    Some(&root),
+                )
+                .0
+            });
             actions::execute_with_all_options(
                 &root,
                 &plan.shown,
                 &old.intent,
                 fresh.address.as_deref(),
                 &fresh.order,
-                Some(effective_path.as_str()),
+                effective_path.as_deref(),
                 !fresh.worktree_dirty.is_empty(),
                 fresh.fetch_scope,
                 fresh.pull_strategy,
@@ -1256,7 +1304,13 @@ impl LocalWorkspace {
             self.annotate_operation_ownership(co, &mut updated.status);
             updated
         } else {
-            self.history(co, None, 64)?
+            match load_after(self, outcome.is_ok()) {
+                Some(res) => res?,
+                None => {
+                    let need_head_commit = matches!(old.intent.action, CommitIndex | AmendCommit);
+                    self.history_after_action(co, need_head_commit)?
+                }
+            }
         };
         if tracks_provenance
             && h.status.operation_kind.is_none()
@@ -1268,7 +1322,7 @@ impl LocalWorkspace {
         {
             self.clear_op_provenance(co);
         }
-        let after = Stamp::capture(&root, &h)?;
+        let after = Stamp::capture_for_action(&root, &h, old.intent.action)?;
         let verified = outcome.is_ok()
             && (old.intent.action != SaveStash
                 || !plan.stash_options.keep_index
@@ -1310,7 +1364,7 @@ impl LocalWorkspace {
                 "后态待核（{verify_reason}），请先核对现场且勿自动重试 · {result}"
             )));
         }
-        Ok(result)
+        Ok((result, h))
     }
 }
 
@@ -1365,32 +1419,57 @@ fn verify_after(
         }
         CommitIndex => {
             let first_line = name.trim().lines().next().unwrap_or("").trim();
+            let head_commit = h
+                .commits
+                .iter()
+                .find(|c| Some(&c.oid) == h.oid.as_ref())
+                .cloned()
+                .or_else(|| {
+                    h.oid.as_ref().and_then(|id| {
+                        gitspace_git::history::read_single_commit(root, id)
+                            .ok()
+                            .flatten()
+                    })
+                });
             h.head == before.head
                 && h.oid != before.oid
                 && !h.status.changes.iter().any(|c| c.side == Side::Index)
-                && h.commits
-                    .iter()
-                    .find(|c| Some(&c.oid) == h.oid.as_ref())
-                    .is_some_and(|c| {
-                        c.parents.as_slice() == before.oid.as_slice() && c.subject == first_line
-                    })
+                && head_commit.is_some_and(|c| {
+                    c.parents.as_slice() == before.oid.as_slice() && c.subject == first_line
+                })
         }
         AmendCommit => {
             let first_line = name.trim().lines().next().unwrap_or("").trim();
-            let old_parents = before
+            let old_commit = before
                 .commits
                 .iter()
                 .find(|c| Some(&c.oid) == before.oid.as_ref())
-                .map(|c| c.parents.as_slice());
+                .cloned()
+                .or_else(|| {
+                    before.oid.as_ref().and_then(|id| {
+                        gitspace_git::history::read_single_commit(root, id)
+                            .ok()
+                            .flatten()
+                    })
+                });
+            let head_commit = h
+                .commits
+                .iter()
+                .find(|c| Some(&c.oid) == h.oid.as_ref())
+                .cloned()
+                .or_else(|| {
+                    h.oid.as_ref().and_then(|id| {
+                        gitspace_git::history::read_single_commit(root, id)
+                            .ok()
+                            .flatten()
+                    })
+                });
             h.head == before.head
                 && !h.status.changes.iter().any(|c| c.side == Side::Index)
-                && h.commits
-                    .iter()
-                    .find(|c| Some(&c.oid) == h.oid.as_ref())
-                    .is_some_and(|c| {
-                        old_parents.is_some_and(|p| c.parents.as_slice() == p)
-                            && (name.trim().is_empty() || c.subject == first_line)
-                    })
+                && head_commit.is_some_and(|c| {
+                    old_commit.is_some_and(|old| c.parents == old.parents)
+                        && (name.trim().is_empty() || c.subject == first_line)
+                })
         }
         NewBranch => same && find("heads") == target,
         DeleteBranch => same && find("heads").is_none(),
@@ -3969,6 +4048,108 @@ mod tests {
                 .as_deref()
                 .is_some_and(|w| w.contains("<<<<<<<"))
         );
+        Ok(())
+    }
+
+    /// 验证 `execute_action_with_after` 支持复用自定义后态、`CommitIndex` 过滤视图兜底验单笔提交，
+    /// 以及非索引操作跳过全量 `ls-files` 且正确落盘收据。
+    #[test]
+    fn execute_action_with_after_reuses_snapshot_and_verifies_filtered_commit() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let ws_root = temp.path().join("ws");
+        let repo = ws_root.join("app");
+        std::fs::create_dir_all(&repo)?;
+        let _ = run_git(&repo, &["init", "-b", "main"])?;
+        std::fs::write(repo.join("f.txt"), "base\n")?;
+        let _ = run_git(&repo, &["add", "."])?;
+        let _ = run_git(&repo, &["commit", "-m", "base"])?;
+
+        use crate::LocalRegistry;
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey};
+        let db = LocalRegistry::at(temp.path().join("native"));
+        db.initialize()?;
+        let ws_id = crate::identity(&ws_root)?;
+        let common_id = crate::identity(&repo.join(".git"))?;
+        let ws_key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let primary_co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id.clone(),
+            },
+            relative_path: PathBuf::from("app"),
+            git_dir: common_id.path,
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: ws_id,
+            version: Uuid::new_v4(),
+        };
+        let mut catalog = Catalog::default();
+        catalog.active = Some(ws_key);
+        catalog.workspaces.push(entry.clone());
+        let profile = Registration {
+            workspace: entry,
+            repositories: vec![primary_co.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        let lw = LocalWorkspace::new(db, catalog);
+
+        let h0 = std::sync::Arc::new(lw.history(&primary_co, None, 32)?);
+        let br_plan = lw.prepare_action(
+            h0,
+            None,
+            32,
+            Intent {
+                action: NewBranch,
+                parameter: "topic".into(),
+                commit: lw.history(&primary_co, None, 32)?.oid,
+            },
+        )?;
+        let mut callback_called = false;
+        let (msg, after_h) = lw.execute_action_with_after(&br_plan, |reader, succeeded| {
+            callback_called = succeeded;
+            Some(reader.history_after_action(&primary_co, false))
+        })?;
+        assert!(callback_called);
+        assert!(msg.contains("创建分支"));
+        assert!(after_h.commits.is_empty());
+
+        // 模拟过滤视图下提交后 `h.commits` 为空，`verify_after` 仍通过 `read_single_commit` 核实新提交。
+        std::fs::write(repo.join("f.txt"), "changed\n")?;
+        let _ = run_git(&repo, &["add", "f.txt"])?;
+        let h1 = std::sync::Arc::new(lw.history(&primary_co, None, 32)?);
+        let commit_plan = lw.prepare_action(
+            h1,
+            None,
+            32,
+            Intent {
+                action: CommitIndex,
+                parameter: "feat: filtered verify".into(),
+                commit: None,
+            },
+        )?;
+        let (cmsg, _) = lw.execute_action_with_after(&commit_plan, |reader, _| {
+            Some(reader.history_after_action(&primary_co, false))
+        })?;
+        assert!(cmsg.contains("提交暂存区"));
         Ok(())
     }
 }

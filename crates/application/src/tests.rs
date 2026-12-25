@@ -555,3 +555,57 @@ fn count_requirements_matches_gui_and_mcp_semantics() -> Result<(), String> {
     assert_eq!(counts.worktree_only, 1);
     Ok(())
 }
+
+/// 验证单仓 Git 策略求值只探测目标仓库（不扫描兄弟仓），且 `verify_unchanged` 可放行一致状态并拦截漂移。
+#[test]
+fn git_policy_uses_selected_inspect_only() -> io::Result<()> {
+    use std::cell::RefCell;
+    struct CountingReader {
+        preview: Preview,
+        full_calls: RefCell<usize>,
+        selected_calls: RefCell<Vec<Vec<PathBuf>>>,
+    }
+    impl WorkspaceReader for CountingReader {
+        fn inspect(&self, _: &Path) -> io::Result<Preview> {
+            *self.full_calls.borrow_mut() += 1;
+            Ok(self.preview.clone())
+        }
+        fn inspect_selected(&self, _: &Path, selected: &[PathBuf]) -> io::Result<Preview> {
+            self.selected_calls.borrow_mut().push(selected.to_vec());
+            let mut p = self.preview.clone();
+            p.entries
+                .retain(|e| selected.iter().any(|s| s == &e.relative_path));
+            Ok(p)
+        }
+    }
+    let db = Memory::default();
+    let base = customer("/甲", false).0;
+    let reader = CountingReader {
+        preview: base.clone(),
+        full_calls: RefCell::new(0),
+        selected_calls: RefCell::new(vec![]),
+    };
+    let catalog = db.load()?;
+    let reg_plan = prepare_registration(
+        &db,
+        &catalog,
+        &base,
+        &["backend", "web"].map(PathBuf::from).into(),
+    )?;
+    let session = confirm_registration(&db, &reader, reg_plan)?;
+    *reader.full_calls.borrow_mut() = 0;
+    reader.selected_calls.borrow_mut().clear();
+
+    let plan = policy::preview_git_policy(&db, &reader, &session.catalog, "backend")?;
+    assert_eq!(*reader.full_calls.borrow(), 0);
+    assert_eq!(
+        *reader.selected_calls.borrow(),
+        vec![vec![PathBuf::from("backend")]]
+    );
+    assert_eq!(plan.repositories().len(), 1);
+    assert_eq!(
+        plan.repositories()[0].checkout.relative_path,
+        PathBuf::from("backend")
+    );
+    Ok(())
+}

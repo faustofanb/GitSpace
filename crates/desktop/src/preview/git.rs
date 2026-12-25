@@ -1922,6 +1922,12 @@ pub(super) enum Response {
         checkout: CheckoutIdentity,
         result: Result<String, String>,
     },
+    /// 执行成功且已复用单次后态快照组装 `Response::Loaded`，原地刷新视图避免二次 `open_git`。
+    ExecutedLoaded {
+        checkout: CheckoutIdentity,
+        message: String,
+        loaded: Box<Response>,
+    },
     /// 受管需求工作树新建批注同步写入 `review-notes.md` 后回填关联 ID。
     AnnotationSynced {
         checkout: CheckoutIdentity,
@@ -2006,6 +2012,51 @@ pub(super) fn checkout_matches_hint(co: &CheckoutIdentity, hint: &str) -> bool {
         }
     }
     false
+}
+
+/// 统一组装 `Response::Loaded` 快照数据，供 `open_git` 与 `run_action` 后态原地复用。
+#[allow(clippy::too_many_arguments)]
+fn assemble_loaded_response(
+    db: &LocalRegistry,
+    reader: &LocalWorkspace,
+    query: Query,
+    snapshot: Arc<History>,
+    location: Option<Location>,
+    ws_key: Option<WorkspaceKey>,
+    ref_prefs: &WorkspaceUiState,
+    silent: bool,
+    locate: Option<LocateHint>,
+) -> io::Result<Response> {
+    let mut graph_state = GraphState::new();
+    let graph = graph_state.push_commits(&snapshot.commits);
+    let max_lane = graph_state.max_lane();
+    let authors = compute_authors(&snapshot.commits);
+    let (records, annotations) = gitspace_workspace::facade::load_checkout_records_and_annotations(
+        db,
+        reader,
+        &snapshot.checkout,
+        ws_key,
+    )?;
+    let managed_review = reader
+        .list_checkout_review_notes(&snapshot.checkout)
+        .ok()
+        .flatten();
+    let refs = tree_with_prefs(&snapshot, records.clone(), ref_prefs);
+    Ok(Response::Loaded {
+        query: Box::new(query),
+        snapshot,
+        graph,
+        graph_state,
+        tree: refs,
+        action_records: records,
+        authors,
+        max_lane,
+        location,
+        annotations,
+        managed_review,
+        silent,
+        locate,
+    })
 }
 
 impl WorkspacePreview {
@@ -3495,37 +3546,17 @@ impl WorkspacePreview {
                 query.resolve(&reader)?;
                 let h = reader.history_tips(&query.checkout, &query.tips(), query.limit)?;
                 query.validate(&h)?;
-                let mut graph_state = GraphState::new();
-                let graph = graph_state.push_commits(&h.commits);
-                let max_lane = graph_state.max_lane();
-                let authors = compute_authors(&h.commits);
-                let (records, annotations) =
-                    gitspace_workspace::facade::load_checkout_records_and_annotations(
-                        &db,
-                        &reader,
-                        &h.checkout,
-                        ws_key,
-                    )?;
-                let managed_review = reader
-                    .list_checkout_review_notes(&h.checkout)
-                    .ok()
-                    .flatten();
-                let refs = tree_with_prefs(&h, records.clone(), &ref_prefs);
-                Ok(Response::Loaded {
-                    query: Box::new(query),
-                    snapshot: Arc::new(h),
-                    graph,
-                    graph_state,
-                    tree: refs,
-                    action_records: records,
-                    authors,
-                    max_lane,
-                    location: prev,
-                    annotations,
-                    managed_review,
+                Ok(assemble_loaded_response(
+                    &db,
+                    &reader,
+                    query,
+                    Arc::new(h),
+                    prev,
+                    ws_key,
+                    &ref_prefs,
                     silent,
-                    locate: None,
-                }
+                    None,
+                )?
                 .outcome())
             },
         );
@@ -4645,6 +4676,27 @@ impl WorkspacePreview {
                     }
                     Err(err) => self.error = Some(err),
                 }
+            }
+            Response::ExecutedLoaded {
+                checkout,
+                message,
+                loaded,
+            } => {
+                let same_active = self
+                    .git
+                    .as_ref()
+                    .is_some_and(|page| Self::same_checkout(&page.query.checkout, &checkout));
+                if same_active {
+                    self.show_git(*loaded, w, cx);
+                } else if let Some(page) = &mut self.git {
+                    for slot in &mut page.inactive {
+                        if Self::same_checkout(&slot.query.checkout, &checkout) {
+                            slot.cached = None;
+                        }
+                    }
+                }
+                self.receipt = Some(message);
+                self.invalidate_ops_cache(w, cx);
             }
             Response::AnnotationSynced {
                 checkout,
@@ -5978,7 +6030,7 @@ impl WorkspacePreview {
         });
     }
 
-    /// 原计划消费一次，成功、失败均刷新真实引用，不再沿用旧 Reflog 选择。
+    /// 原计划消费一次；成功时复用同次后态快照原地刷新，失败仍触发完整重读以核对现场。
     fn run_action(&mut self, plan: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
         let catalog = self.session.catalog.clone();
         let action = plan.preview().intent.action;
@@ -5986,9 +6038,14 @@ impl WorkspacePreview {
             action,
             GitAction::Stage | GitAction::Unstage | GitAction::StageAll | GitAction::UnstageAll
         );
-        let Some(checkout) = self.git.as_ref().map(|p| p.query.checkout.clone()) else {
+        let Some(page) = self.git.as_ref() else {
             return;
         };
+        let checkout = page.query.checkout.clone();
+        let refresh_query = (!index_only).then(|| page.query.for_refresh());
+        let prev_location = (!index_only).then(|| page.location());
+        let ref_prefs = self.ui_state.clone();
+        let ws_key = self.workspace_key();
         let affected_path = matches!(action, GitAction::Stage | GitAction::Unstage)
             .then(|| PathBuf::from(plan.preview().intent.parameter.clone()));
         let was_staged = match action {
@@ -5998,16 +6055,55 @@ impl WorkspacePreview {
         };
         let co_write = checkout.clone();
         self.run_repo_write(&co_write, "持锁复核并执行 Git", w, cx, move |db| {
-            let reader = LocalWorkspace::new(db, catalog);
-            match reader.execute_action(&plan) {
-                Ok(msg) => {
-                    if index_only && let Ok(status) = reader.read_checkout_status(&checkout) {
+            let reader = LocalWorkspace::new(db.clone(), catalog);
+            let mut resolved_query: Option<Query> = None;
+            let exec_res = reader.execute_action_with_after(&plan, |r, succeeded| {
+                if !succeeded || index_only {
+                    return None;
+                }
+                let mut q = refresh_query.clone()?;
+                if q.resolve(r).is_err() {
+                    return None;
+                }
+                let h = match r.history_tips(&q.checkout, &q.tips(), q.limit) {
+                    Ok(h) => h,
+                    Err(_) => return None,
+                };
+                if q.validate(&h).is_err() {
+                    return None;
+                }
+                resolved_query = Some(q);
+                Some(Ok(h))
+            });
+            match exec_res {
+                Ok((msg, after_history)) => {
+                    if index_only {
                         return Ok(Response::StatusRefreshed {
                             checkout,
-                            status,
+                            status: after_history.status,
                             message: msg,
                             affected_path,
                             was_staged,
+                        }
+                        .outcome());
+                    }
+                    if let Some(q) = resolved_query
+                        && let Ok(loaded) = assemble_loaded_response(
+                            &db,
+                            &reader,
+                            q,
+                            Arc::new(after_history),
+                            prev_location,
+                            ws_key,
+                            &ref_prefs,
+                            false,
+                            None,
+                        )
+                    {
+                        return Ok(Response::ExecutedLoaded {
+                            checkout,
+                            message: msg,
+                            loaded: Box::new(loaded),
                         }
                         .outcome());
                     }

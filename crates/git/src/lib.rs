@@ -12,7 +12,7 @@ pub use cancel::CancelToken;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gitspace_domain::{Head, Occupancy};
@@ -118,17 +118,61 @@ pub fn inspect_checkout_cancellable(
     primary_only: bool,
     cancel: Option<&CancelToken>,
 ) -> io::Result<GitSnapshot> {
-    let common = query_cancellable(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cancel,
-    )?;
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let (common_res, head_res, trees_res, names_res) = std::thread::scope(|scope| {
+        let common_t = scope.spawn(|| {
+            query_cancellable(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                cancel,
+            )
+        });
+        let head_t = scope.spawn(|| read_head_cancellable(root, cancel));
+        let trees_t = scope
+            .spawn(|| query_cancellable(root, &["worktree", "list", "--porcelain", "-z"], cancel));
+        let names_t = scope.spawn(|| {
+            query_cancellable(
+                root,
+                &[
+                    "config",
+                    "--local",
+                    "--no-includes",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^remote\..+\.url$",
+                ],
+                cancel,
+            )
+        });
+        (
+            common_t
+                .join()
+                .map_err(|_| io::Error::other("读取 Git 公共目录线程异常终止"))
+                .and_then(|r| r),
+            head_t
+                .join()
+                .map_err(|_| io::Error::other("读取 HEAD 线程异常终止"))
+                .and_then(|r| r),
+            trees_t
+                .join()
+                .map_err(|_| io::Error::other("读取工作树列表线程异常终止"))
+                .and_then(|r| r),
+            names_t
+                .join()
+                .map_err(|_| io::Error::other("读取远端名称线程异常终止"))
+                .and_then(|r| r),
+        )
+    });
+    let common = common_res?;
     if !common.status.success() {
         return Err(io::Error::other("无法核对 Git 公共目录，请检查仓库权限"));
     }
     let common_dir = parse_path(common.stdout.strip_suffix(b"\n").unwrap_or(&common.stdout))?;
-    let head = read_head_cancellable(root, cancel)?;
-    let trees = query_cancellable(root, &["worktree", "list", "--porcelain", "-z"], cancel)?;
+    let head = head_res?;
+    let trees = trees_res?;
     if !trees.status.success() {
         return Err(io::Error::other(
             "无法列出 Git 工作树，请核对本机 Git 版本和访问权限",
@@ -146,19 +190,7 @@ pub fn inspect_checkout_cancellable(
     if primary.head.as_ref() != Some(&head) {
         return Err(io::Error::other("HEAD 与主检出注册不一致，请重新扫描"));
     }
-    let names = query_cancellable(
-        root,
-        &[
-            "config",
-            "--local",
-            "--no-includes",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^remote\..+\.url$",
-        ],
-        cancel,
-    )?;
+    let names = names_res?;
     let remotes = match names.status.code() {
         Some(0) => remote_names(&names.stdout)?,
         Some(1) => vec![],
@@ -180,49 +212,82 @@ pub(crate) fn verify_checkout_unchanged(
     before: &GitSnapshot,
     cancel: Option<&CancelToken>,
 ) -> io::Result<bool> {
-    let out = query_cancellable(
+    let check_head_sym = |sym: &str| -> bool {
+        let is_detached = sym == "HEAD";
+        match &before.head {
+            Head::Branch(name) => {
+                !is_detached && sym.strip_prefix("refs/heads/") == Some(name.as_str())
+            }
+            Head::Detached(_) => is_detached,
+        }
+    };
+    if before.oid.is_some() {
+        // 必须将 `HEAD^{commit}` 置于 `--symbolic-full-name` 之前，避免后者吞掉对象解析。
+        let out = query_cancellable(
+            root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "HEAD^{commit}",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            cancel,
+        )?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let mut lines = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+        let (Some(common_raw), Some(oid_raw), Some(sym_raw), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return Ok(false);
+        };
+        let Ok(common_dir) = parse_path(common_raw) else {
+            return Ok(false);
+        };
+        let Ok(sym) = std::str::from_utf8(sym_raw) else {
+            return Ok(false);
+        };
+        if common_dir != before.common_dir || !check_head_sym(sym) {
+            return Ok(false);
+        }
+        let current_oid = parse_detached(oid_raw).ok().map(|h| match h {
+            Head::Detached(v) => v,
+            Head::Branch(v) => v,
+        });
+        return Ok(current_oid == before.oid);
+    }
+    // 未提交空仓下 `rev-parse --symbolic-full-name HEAD` 会退出 128，改用 `common_dir` + `read_head` + `HEAD^{commit}` 核验。
+    let common_out = query_cancellable(
         root,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            "--symbolic-full-name",
-            "HEAD",
-        ],
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         cancel,
     )?;
-    if !out.status.success() {
+    if !common_out.status.success() {
         return Ok(false);
     }
-    let mut lines = out
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-    let (Some(common_raw), Some(sym_raw), None) = (lines.next(), lines.next(), lines.next()) else {
-        return Ok(false);
-    };
-    let Ok(common_dir) = parse_path(common_raw) else {
+    let Ok(common_dir) = parse_path(
+        common_out
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&common_out.stdout),
+    ) else {
         return Ok(false);
     };
     if common_dir != before.common_dir {
         return Ok(false);
     }
-    let Ok(sym) = std::str::from_utf8(sym_raw) else {
+    let Ok(head) = read_head_cancellable(root, cancel) else {
         return Ok(false);
     };
-    let is_detached = sym == "HEAD";
-    match &before.head {
-        Head::Branch(name) => {
-            if is_detached || sym.strip_prefix("refs/heads/") != Some(name.as_str()) {
-                return Ok(false);
-            }
-        }
-        Head::Detached(_) => {
-            if !is_detached {
-                return Ok(false);
-            }
-        }
+    if head != before.head {
+        return Ok(false);
     }
     let oid_out = query_cancellable(
         root,
@@ -241,7 +306,7 @@ pub(crate) fn verify_checkout_unchanged(
 }
 
 /// 从配置键提取名称。只接受 NUL 分隔的键，拒绝控制字符。
-fn remote_names(bytes: &[u8]) -> io::Result<Vec<String>> {
+pub(crate) fn remote_names(bytes: &[u8]) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for raw in bytes.split(|b| *b == 0).filter(|v| !v.is_empty()) {
         let name = std::str::from_utf8(raw)
@@ -619,7 +684,10 @@ pub(crate) fn strip_literal_pathspecs(cmd: &Command) -> Command {
             let bytes = arg.as_encoded_bytes();
             if bytes == b"--" {
                 past_subcommand = true;
-            } else if matches!(bytes, b"-c" | b"-C" | b"--git-dir" | b"--work-tree" | b"--namespace") {
+            } else if matches!(
+                bytes,
+                b"-c" | b"-C" | b"--git-dir" | b"--work-tree" | b"--namespace"
+            ) {
                 expect_opt_value = true;
             } else if !bytes.starts_with(b"-") {
                 past_subcommand = true;
@@ -689,11 +757,17 @@ pub(crate) fn run_child_captured(
         }
         _ => None,
     };
+    let eof = Arc::new((Mutex::new(false), Condvar::new()));
+    let eof_writer = Arc::clone(&eof);
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stdout
             .take(max_stdout.saturating_add(1))
             .read_to_end(&mut buf);
+        if let Ok(mut done) = eof_writer.0.lock() {
+            *done = true;
+            eof_writer.1.notify_all();
+        }
         res.map(|_| buf)
     });
     let stderr_handle = std::thread::spawn(move || {
@@ -724,7 +798,8 @@ pub(crate) fn run_child_captured(
             let _ = stderr_handle.join();
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
         }
-        if started.elapsed() >= timeout {
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
             kill_and_join(&holder);
             if let Some(h) = stdin_handle {
                 let _ = h.join();
@@ -751,9 +826,23 @@ pub(crate) fn run_child_captured(
         match polled {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                let sleep_ms = if polls < 10 { 5 } else { 20 };
+                let remaining = timeout.saturating_sub(elapsed);
+                let step_ms = if polls < 5 {
+                    1
+                } else if polls < 10 {
+                    3
+                } else {
+                    10
+                };
+                let wait_dur = Duration::from_millis(step_ms).min(remaining);
                 polls = polls.saturating_add(1);
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+                let guard = eof.0.lock().unwrap_or_else(|p| p.into_inner());
+                if *guard {
+                    drop(guard);
+                    std::thread::sleep(Duration::from_millis(1).min(remaining));
+                } else {
+                    let _ = eof.1.wait_timeout(guard, wait_dur);
+                }
             }
             Err(e) => {
                 kill_and_join(&holder);
@@ -1339,5 +1428,56 @@ worktree /tmp/demo-unborn\0HEAD 0000000000000000000000000000000000000000\0detach
                 .get_envs()
                 .any(|(k, _)| k == std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS"))
         );
+    }
+
+    #[test]
+    fn verify_checkout_unchanged_handles_unborn_and_committed_repos() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-verify-unchanged-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let root = base.canonicalize()?;
+            let run = |args: &[&str]| -> io::Result<()> {
+                let ok = Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .status()?
+                    .success();
+                if !ok {
+                    return Err(io::Error::other(format!("git {args:?} failed")));
+                }
+                Ok(())
+            };
+            run(&["init", "-b", "main"])?;
+            let unborn = inspect_checkout_cancellable(&root, true, None)?;
+            assert!(unborn.oid.is_none());
+            assert!(verify_checkout_unchanged(&root, &unborn, None)?);
+            assert_eq!(
+                delivery::hooks_with_common(&root, &unborn.common_dir)?,
+                unborn.common_dir.join("hooks")
+            );
+            assert_eq!(delivery::hooks(&root)?, unborn.common_dir.join("hooks"));
+
+            std::fs::write(root.join("a.txt"), "hello\n")?;
+            run(&["add", "."])?;
+            run(&["commit", "-m", "init"])?;
+            assert!(!verify_checkout_unchanged(&root, &unborn, None)?);
+            let committed = inspect_checkout_cancellable(&root, true, None)?;
+            assert!(committed.oid.is_some());
+            assert!(verify_checkout_unchanged(&root, &committed, None)?);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
     }
 }

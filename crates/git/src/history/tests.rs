@@ -457,3 +457,76 @@ fn first_parent_commits_excludes_merged_side_branch_and_stash_show_works() -> io
     let _ = std::fs::remove_dir_all(&root);
     res
 }
+
+/// 验证轻量引用映射、无提交图元数据读取、仅 HEAD 单笔提交读取与 `read_single_commit`。
+#[test]
+fn metadata_head_only_single_commit_and_ref_oids_work() -> io::Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!(
+        "gitspace-meta-head-single-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base)?;
+    let res = (|| -> io::Result<()> {
+        let root = base.canonicalize()?;
+        let git = |args: &[&str]| -> io::Result<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let _ = git(&["init", "-b", "main"])?;
+        std::fs::write(root.join("a.txt"), "1\n")?;
+        let _ = git(&["add", "."])?;
+        let _ = git(&["commit", "-m", "first"])?;
+        std::fs::write(root.join("a.txt"), "2\n")?;
+        let _ = git(&["add", "."])?;
+        let _ = git(&["commit", "-m", "second"])?;
+        let head =
+            Oid::parse(&git(&["rev-parse", "HEAD"])?).ok_or_else(|| io::Error::other("bad oid"))?;
+        let git_dir = root.join(".git");
+        let co = CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: gitspace_domain::WorkspaceKey::fresh(),
+                common: gitspace_domain::DirectoryIdentity {
+                    path: git_dir.clone(),
+                    inode: 1,
+                    created: None,
+                },
+            },
+            git_dir: git_dir.clone(),
+            relative_path: PathBuf::from("."),
+        };
+        let refs = current_ref_oids_cancellable(&root, &git_dir, None)?;
+        assert_eq!(refs.get("refs/heads/main"), Some(&head));
+
+        let meta = read_metadata_cancellable(&root, &co, &[head.clone()], None)?;
+        assert!(meta.commits.is_empty());
+        assert!(!meta.has_more);
+        assert_eq!(meta.oid.as_ref(), Some(&head));
+
+        let head_only = read_head_commit_only(&root, &co, None)?;
+        assert_eq!(head_only.commits.len(), 1);
+        assert_eq!(head_only.commits[0].subject, "second");
+
+        let single = read_single_commit(&root, &head)?;
+        assert_eq!(single.as_ref().map(|c| c.subject.as_str()), Some("second"));
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&base);
+    res
+}
