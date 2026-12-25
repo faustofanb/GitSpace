@@ -1,9 +1,11 @@
 //! 本机新版登记。独立快照先落盘，只有成功替换索引才改变活动工作区。
 
 pub(crate) mod actions;
+pub(crate) mod checkpoints;
 mod delivery;
 pub(crate) mod documents;
 mod editor;
+pub(crate) mod handoff;
 mod jobs;
 pub mod mcp;
 mod policy;
@@ -11,6 +13,7 @@ pub(crate) mod remote;
 pub(crate) mod review;
 mod rounds;
 mod services;
+pub(crate) mod spec_versions;
 pub(crate) mod trees;
 mod validation;
 

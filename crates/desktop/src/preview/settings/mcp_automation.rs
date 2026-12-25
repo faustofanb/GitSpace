@@ -77,6 +77,7 @@ impl WorkspacePreview {
                                 Some(Override::Clear | Override::Disable) => BTreeSet::new(),
                                 _ => MCP_TOOLS.iter().map(|(x, _)| (*x).to_owned()).collect(),
                             };
+                            set.remove("codegraph");
                             if want {
                                 set.insert(k.clone());
                             } else {

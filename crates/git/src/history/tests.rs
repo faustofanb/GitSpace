@@ -396,10 +396,8 @@ fn first_parent_commits_excludes_merged_side_branch_and_stash_show_works() -> io
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let root = std::env::temp_dir().join(format!(
-        "gitspace-fp-stash-{}-{nanos}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("gitspace-fp-stash-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&root)?;
     let res = (|| -> io::Result<()> {
         let git = |args: &[&str]| -> io::Result<String> {

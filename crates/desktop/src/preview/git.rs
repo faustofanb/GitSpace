@@ -1,5 +1,6 @@
 //! 单仓 Git。原生页面持有不可变快照，后台查询只使用已登记身份和完整对象。
 
+pub(in crate::preview) mod checkpoints;
 pub(in crate::preview) mod commands;
 pub(super) mod diff;
 mod diff_selection;
@@ -1426,6 +1427,8 @@ pub(super) struct GitPage {
     pub(in crate::preview) term: TermDrawerState,
     /// 行级审阅批注侧栏子状态。
     pub(super) annotations: AnnotationPaneState,
+    /// AI 编码检查点面板与对比上下文。
+    checkpoints: checkpoints::CheckpointDrawerState,
     /// 当前仓库生效的 `git.generated_files` 规则（用于变更分组折叠、警示降噪与防误暂存）。
     pub(super) generated_files: Vec<String>,
 }
@@ -1949,6 +1952,21 @@ pub(super) enum Response {
         path: PathBuf,
         op_external: bool,
         three_way: Box<gitspace_workspace::ConflictThreeWay>,
+    },
+    /// 异步读取当前检出编码检查点列表。
+    CheckpointsLoaded {
+        checkout: CheckoutIdentity,
+        items: Vec<gitspace_domain::checkpoints::CheckpointEntry>,
+    },
+    /// 手动保存编码检查点完成。
+    CheckpointCreated {
+        checkout: CheckoutIdentity,
+        outcome: gitspace_application::checkpoints::CaptureCheckpointOutcome,
+    },
+    /// 检查点差异清单加载完成。
+    CheckpointDiffLoaded {
+        checkout: CheckoutIdentity,
+        result: gitspace_application::checkpoints::CheckpointDiffResult,
     },
 }
 
@@ -2780,6 +2798,7 @@ impl WorkspacePreview {
             diff_find,
             term: init.term,
             annotations: init.annotations,
+            checkpoints: checkpoints::CheckpointDrawerState::new(w, cx),
             generated_files,
         }
     }
@@ -4679,6 +4698,11 @@ impl WorkspacePreview {
             } => {
                 self.show_conflict_editor_dialog(checkout, path, op_external, *three_way, w, cx);
             }
+            resp @ (Response::CheckpointsLoaded { .. }
+            | Response::CheckpointCreated { .. }
+            | Response::CheckpointDiffLoaded { .. }) => {
+                self.handle_checkpoint_response(resp, w, cx);
+            }
         }
     }
 
@@ -4916,6 +4940,7 @@ impl WorkspacePreview {
         p.detail.commit = commit;
         p.detail.parent = parent;
         p.detail.compare = None;
+        p.checkpoints.active_diff = None;
         p.detail.row = None;
         p.detail.patch = Patch::default();
         self.tasks.cancel_lane(Lane::GitDiff);
@@ -5024,7 +5049,8 @@ impl WorkspacePreview {
         p.detail.row = Some(row);
         p.files_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         self.tasks.cancel_lane(Lane::GitBlame);
-        if matches!(change.side, Side::Commit { .. })
+        if p.checkpoints.active_diff.is_none()
+            && matches!(change.side, Side::Commit { .. })
             && let Some(cached) = self.git_cache.get_patch(&checkout, &change, ignore_ws)
         {
             self.tasks.cancel_lane(Lane::GitDiff);
@@ -5053,13 +5079,16 @@ impl WorkspacePreview {
         }
         let snapshot = p.snapshot.clone();
         let catalog = self.session.catalog.clone();
-        let cacheable = matches!(change.side, Side::Commit { .. });
+        let active_cp = p.checkpoints.active_diff.clone();
+        let entry_opt = self.session.profile.as_ref().map(|pr| pr.workspace.clone());
+        let cacheable = active_cp.is_none() && matches!(change.side, Side::Commit { .. });
         let dedup = Some(format!(
-            "patch:{}:{}:{:?}:{:?}:{ignore_ws}",
+            "patch:{}:{}:{:?}:{:?}:{ignore_ws}:{}",
             checkout.git_dir.display(),
             change.path.display(),
             change.side,
-            conflict
+            conflict,
+            active_cp.is_some()
         ));
         cx.notify();
         self.run_read(
@@ -5069,9 +5098,18 @@ impl WorkspacePreview {
             w,
             cx,
             move |db, cancel| {
-                let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
-                let patch =
-                    Patch::read_pair(&reader, &snapshot, &change, conflict, ignore_ws, tab_width);
+                let patch = if let (Some(cp_diff), Some(entry)) = (active_cp, entry_opt) {
+                    let sides = db.read_checkpoint_sides(
+                        &entry,
+                        &cp_diff.repo,
+                        &cp_diff.worktree_path,
+                        &change,
+                    );
+                    Patch::from_sides(sides, &change, ignore_ws, tab_width)
+                } else {
+                    let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
+                    Patch::read_pair(&reader, &snapshot, &change, conflict, ignore_ws, tab_width)
+                };
                 Ok(Response::Patch {
                     checkout,
                     change,

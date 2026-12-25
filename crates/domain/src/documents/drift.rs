@@ -184,6 +184,12 @@ pub enum DriftKind {
     ReceiptMismatch,
     /// 代码、索引或配置变化导致已有验收证据过期。
     EvidenceStale,
+    /// `原始需求.md` 在当前需求业务版本记录后有新增追加。
+    OriginalAppendedAfterSpec,
+    /// `handoff.md` 记录之后工作树、检查点或需求版本已发生变化。
+    HandoffStale,
+    /// 需求业务版本在最近一次编码检查点之后发生变更。
+    SpecChangedAfterCheckpoint,
 }
 
 /// 单条可操作的漂移/闲置预警。

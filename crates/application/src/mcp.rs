@@ -1,6 +1,5 @@
 //! 仅处理本地 MCP 的协议和上下文。连接身份、策略上限由服务端交给本会话。
 pub mod approval;
-pub mod index;
 pub mod workspace;
 use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::WorkspaceKey;
@@ -74,13 +73,6 @@ const TOOLS: &[Tool] = &[
         true,
     ),
     tool("cancel", "撤销本连接尚未批准的返工", &["key"], true, true),
-    tool(
-        "codegraph",
-        "按实树检索符号、调用方与下游。索引有缺口时仅回查源码",
-        &["symbol"],
-        true,
-        false,
-    ),
     tool(
         "scope",
         "查看桌面授权的单个目标和绑定摘要",
@@ -410,12 +402,20 @@ mod tests {
     #[test]
     fn no_self_grants() {
         let mut a = connection();
-        for name in ["shell", "commit", "resolve", "reply", "approve"] {
+        for name in [
+            "shell",
+            "commit",
+            "resolve",
+            "reply",
+            "approve",
+            "codegraph",
+        ] {
             assert_eq!(
                 a.call(&json!({"name":name}), &Check(true)),
                 Err("POLICY_DENIED")
             );
         }
+        assert!(TOOLS.iter().all(|t| t.name != "codegraph"));
         assert_eq!(
             a.call(
                 &json!({"name":"scope","arguments":{"role":"owner","path":"../"}}),

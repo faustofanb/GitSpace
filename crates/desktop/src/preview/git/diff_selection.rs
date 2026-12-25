@@ -265,9 +265,7 @@ impl PlainSelectionState {
                 continue;
             }
             let display_len = if raw.contains('\t') {
-                raw.bytes()
-                    .map(|b| if b == b'\t' { tw } else { 1 })
-                    .sum()
+                raw.bytes().map(|b| if b == b'\t' { tw } else { 1 }).sum()
             } else {
                 raw.len()
             };
@@ -306,9 +304,7 @@ impl PlainSelectionState {
             return false;
         };
         let end_len = if last.contains('\t') {
-            last.bytes()
-                .map(|b| if b == b'\t' { tw } else { 1 })
-                .sum()
+            last.bytes().map(|b| if b == b'\t' { tw } else { 1 }).sum()
         } else {
             last.len()
         };
@@ -354,13 +350,19 @@ mod tests {
     fn display_slice_to_raw_preserves_tabs_and_unicode() {
         let raw = "\t你好\tval";
         // 显示文本为 "    你好    val"（4 空格）
-        assert_eq!(display_slice_to_raw(raw, 0, 4 + "你好".len() + 4 + 3, 4), raw);
+        assert_eq!(
+            display_slice_to_raw(raw, 0, 4 + "你好".len() + 4 + 3, 4),
+            raw
+        );
         assert_eq!(display_slice_to_raw(raw, 0, 4, 4), "\t");
         assert_eq!(display_slice_to_raw(raw, 2, 4, 4), "  ");
         assert_eq!(display_slice_to_raw(raw, 2, 4 + "你好".len(), 4), "  你好");
         assert_eq!(display_slice_to_raw(raw, 4, 4 + "你好".len(), 4), "你好");
         // 动态制表宽度 2 与 8 均保持无损还原。
-        assert_eq!(display_slice_to_raw(raw, 0, 2 + "你好".len() + 2 + 3, 2), raw);
+        assert_eq!(
+            display_slice_to_raw(raw, 0, 2 + "你好".len() + 2 + 3, 2),
+            raw
+        );
         assert_eq!(display_slice_to_raw(raw, 0, 2, 2), "\t");
         assert_eq!(display_slice_to_raw(raw, 0, 8, 8), "\t");
         assert_eq!(display_slice_to_raw(raw, 4, 8, 8), "    ");
@@ -390,7 +392,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(st.selected_line_count(lines.len()), 2);
-        assert_eq!(st.selected_text(&lines, TAB_SPACES).as_deref(), Some("\tline1\nline2"));
+        assert_eq!(
+            st.selected_text(&lines, TAB_SPACES).as_deref(),
+            Some("\tline1\nline2")
+        );
         assert!(st.select_all(&lines, TAB_SPACES));
         assert_eq!(
             st.selected_text(&lines, TAB_SPACES).as_deref(),

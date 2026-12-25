@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 30 项工具。
+//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/业务版本追踪/会话目录子文档与三层滚动 Handoff/附件管理、AI 编码检查点、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -649,10 +649,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_handoff_get",
-        description: "读取指定需求目录下的滚动 handoff.md 摘要及三层产物状态（原始需求/图片附件/子文档清单）。",
+        description: "按层级读取指定需求交接上下文（summary=L1 摘要+过期预警 / detail=L2 结构化状态+有效规则 / full=L3 含原始需求摘录与版本检查点明细）。",
         write: false,
         params: &[
             p_str("req_id", "需求 ID", true),
+            p_str("level", "读取层级：summary（默认）/ detail / full", false),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -662,16 +663,163 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_handoff_compact",
-        description: "将本轮会话结论按固定五段结构覆盖压缩写入 <req_dir>/handoff.md（硬上限 120 行，避免文档膨胀）。",
+        description: "将本轮会话结论按固定五段结构覆盖压缩写入 <req_dir>/handoff.md（硬上限 120 行且保底保留下一步），并同步记录带工作树/检查点锚点的 L2 handoff-state。",
         write: true,
         params: &[
             p_str("req_id", "需求 ID", true),
             p_str("goal", "当前目标与范围", true),
+            p_opt_str_array("effective_rules", "当前有效的业务规则清单（可选）"),
             p_opt_str_array("completed", "已完成要点清单（可选）"),
+            p_opt_str_array(
+                "modified_scope",
+                "当前实际修改范围（可选，留空自动采集工作树变更）",
+            ),
             p_opt_str_array("decisions", "已敲定关键决策清单（可选）"),
+            p_opt_str_array("confirmed_conclusions", "已确认的业务结论（可选）"),
+            p_opt_str_array("rejected_options", "已否决的实现方案及原因（可选）"),
+            p_opt_str_array("verified_results", "已执行的编译与测试结果（可选）"),
+            p_opt_str_array("unverified_items", "尚未验证的内容（可选）"),
             p_opt_str_array("blockers_or_risks", "阻塞项或未决风险清单（可选）"),
             p_opt_str_array("next_actions", "下一步可执行动作清单（可选）"),
+            p_opt_str_array("human_decisions_needed", "需要人工决定的事项（可选）"),
             p_opt_str_array("evidence_refs", "相关文件/提交/测试证据引用（可选）"),
+            p_str(
+                "expected_version",
+                "可选 CAS 预期版本（传入 handoff_version SHA-256 防止覆盖他人新交接）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_version_history",
+        description: "读取需求当前有效业务规则（active / pending_confirm / obsolete / rejected_options）、业务版本历史与任意两版差异（严格区别于交付轮次 round 与编码轮次 coding_round）。",
+        write: false,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_bool(
+                "include_snapshots",
+                "是否在历史记录中包含每版正文快照（默认 false）",
+            ),
+            p_int_range("diff_from", "可选差异对比起点业务版本号（如 1）", 1, 100000),
+            p_int_range("diff_to", "可选差异对比终点业务版本号（如 2）", 1, 100000),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_version_record",
+        description: "记录一条新的需求业务版本（新增/修改/取消/替代/否决方案），绝不覆写原始需求存档 原始需求.md。",
+        write: true,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_str("summary", "本版变更概要", true),
+            p_str("reason", "变更原因（可选）", false),
+            p_int_range(
+                "coding_round",
+                "可选关联的 AI 编码检查点轮次（0..=100000）",
+                0,
+                100000,
+            ),
+            p_body(
+                "changes_json",
+                "可选 JSON 数组字符串，元素含 item_id?/kind(initial|added|modified|cancelled|superseded|rejected_option)/status(active|pending_confirm|cancelled|superseded|rejected)/summary/previous_summary?/reason?/impact_repos?/impact_acceptance?/replaced_item_id?",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "checkpoint_create",
+        description: "为需求关联工作树创建隔离影子库 AI 编码检查点（不污染业务分支历史、不改变暂存区与工作文件、支持幂等与多仓部分失败隔离）。",
+        write: true,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_str("summary", "本轮修改说明", true),
+            p_str(
+                "repo",
+                "可选仓库相对路径键（留空覆盖该需求关联的全部工作树）",
+                false,
+            ),
+            p_bool(
+                "is_initial",
+                "是否为首轮编码前的初始基线（coding_round=0，默认 false）",
+            ),
+            p_int_range(
+                "coding_round",
+                "可选显式编码轮次（0..=100000；留空自动递增）",
+                0,
+                100000,
+            ),
+            p_str(
+                "idempotency_key",
+                "可选幂等键（同轮重复调用返回 reused）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "checkpoint_list",
+        description: "查询需求的跨仓库 AI 编码检查点历史（最新在前）。",
+        write: false,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_str("repo", "可选仓库相对路径键", false),
+            p_int_range("limit", "返回条数上限（1..=100，默认 30）", 1, 100),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "checkpoint_diff",
+        description: "比较编码检查点差异：支持任意两轮（between）、初始到指定轮（from_initial）或指定轮到当前工作树（to_worktree）。",
+        write: false,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_str("repo", "仓库相对路径键", true),
+            p_str(
+                "mode",
+                "比较模式：between / from_initial / to_worktree",
+                true,
+            ),
+            p_str(
+                "from_id",
+                "起点检查点 UUID（between 与 to_worktree 必填）",
+                false,
+            ),
+            p_str(
+                "to_id",
+                "终点检查点 UUID（between 与 from_initial 必填）",
+                false,
+            ),
+            p_bool(
+                "include_patch",
+                "是否附带统一文本差异补丁（默认 false，上限 64 KiB）",
+            ),
+            p_str(
+                "file_path",
+                "当 include_patch=true 时可选限定单文件相对路径",
+                false,
+            ),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",

@@ -51,8 +51,7 @@ fn overview_card(cx: &App) -> Div {
     let style = crate::themes::active_style(cx);
     let ornaments = crate::themes::ornaments_enabled(cx);
     let show_corners = ornaments && style.surface == crate::themes::ThemeSurfaceStyle::Engraved;
-    let show_lacquer_bar =
-        ornaments && style.surface == crate::themes::ThemeSurfaceStyle::Lacquer;
+    let show_lacquer_bar = ornaments && style.surface == crate::themes::ThemeSurfaceStyle::Lacquer;
     v_flex()
         .relative()
         .overflow_hidden()
@@ -63,15 +62,18 @@ fn overview_card(cx: &App) -> Div {
         .shadow(shell::card_shadow(cx))
         .when(show_lacquer_bar, |c| {
             c.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .pt(px(1.))
-                    .flex_shrink_0()
-                    .child(div().w_full().h(px(2.)).rounded_full().bg(t.primary.opacity(0.85))),
+                div().w_full().px_3().pt(px(1.)).flex_shrink_0().child(
+                    div()
+                        .w_full()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(t.primary.opacity(0.85)),
+                ),
             )
         })
-        .when(show_corners, |c| c.child(shell::corner_ornaments(t.primary)))
+        .when(show_corners, |c| {
+            c.child(shell::corner_ornaments(t.primary))
+        })
 }
 
 /// 柔和渐变微底与细描边的图标徽章，用于卡片头部、工作区主标与仓库标识。

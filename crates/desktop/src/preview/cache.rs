@@ -240,7 +240,8 @@ impl GitCache {
         path: PathBuf,
         items: Arc<Vec<LineOrigin>>,
     ) {
-        self.origins.insert((checkout.repo.clone(), oid, path), items);
+        self.origins
+            .insert((checkout.repo.clone(), oid, path), items);
     }
 
     /// 清空本工作区全部缓存。
@@ -322,10 +323,7 @@ mod tests {
         }
 
         let commit_change = Change {
-            side: Side::Commit {
-                parent: None,
-                oid,
-            },
+            side: Side::Commit { parent: None, oid },
             code: 'M',
             path: "src/lib.rs".into(),
             previous: None,
@@ -370,7 +368,11 @@ mod tests {
         assert!(cache.get_patch(&wt, &commit_change, false).is_some());
 
         cache.insert_origins(&primary, oid.clone(), "src/lib.rs".into(), Arc::new(vec![]));
-        assert!(cache.get_origins(&wt, &oid, Path::new("src/lib.rs")).is_some());
+        assert!(
+            cache
+                .get_origins(&wt, &oid, Path::new("src/lib.rs"))
+                .is_some()
+        );
     }
 
     /// 验证总字节预算超限及动态下调 `set_budget_mb` 时均按 LRU 顺序淘汰旧条目。

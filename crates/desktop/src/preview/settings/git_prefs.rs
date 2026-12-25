@@ -88,14 +88,19 @@ impl WorkspacePreview {
                     let labels = [opts[0].label(), opts[1].label(), opts[2].label()];
                     let cur_idx = opts.iter().position(|&o| o == marker).unwrap_or(0);
                     let owner = cx.weak_entity();
-                    shell::segmented_bar("set-diff-marker-seg", &labels, cur_idx, move |ix, _, cx| {
-                        let opt = opts[ix];
-                        let _ = owner.update(cx, |v, cx| {
-                            v.ui_state.git_diff_marker_style = opt.as_key().into();
-                            v.persist_ui_state(cx);
-                            cx.notify();
-                        });
-                    })
+                    shell::segmented_bar(
+                        "set-diff-marker-seg",
+                        &labels,
+                        cur_idx,
+                        move |ix, _, cx| {
+                            let opt = opts[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_diff_marker_style = opt.as_key().into();
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            });
+                        },
+                    )
                 },
                 false,
                 cx,

@@ -749,6 +749,7 @@ impl WorkspaceMcpHandler<'_> {
                     Side::New => "untracked",
                     Side::Conflict => "conflict",
                     Side::Commit { .. } => "commit",
+                    Side::TreeToWorking { .. } => "checkpoint_to_worktree",
                 };
                 json!({
                     "side": side,

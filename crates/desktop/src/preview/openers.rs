@@ -296,7 +296,10 @@ impl WorkspacePreview {
             match reveal_in_file_manager(&dir) {
                 Ok(()) => {
                     self.error = None;
-                    self.receipt = Some(format!("原文件已不存在，已在访达中打开所在目录 · {}", dir.display()));
+                    self.receipt = Some(format!(
+                        "原文件已不存在，已在访达中打开所在目录 · {}",
+                        dir.display()
+                    ));
                 }
                 Err(e) => {
                     self.error = Some(format!("无法打开访达 · {e}"));
@@ -320,10 +323,7 @@ impl WorkspacePreview {
         let initial = if is_dir {
             target
         } else {
-            target
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(target)
+            target.parent().map(Path::to_path_buf).unwrap_or(target)
         };
         let root = self.git_checkout_root();
         let dir = if initial.is_dir() {
@@ -470,11 +470,7 @@ impl WorkspacePreview {
                     .icon(shell::icon("settings"))
                     .on_click(move |_, w, cx| {
                         let _ = owner_cfg.update(cx, |v, cx| {
-                            v.open_settings_section(
-                                settings::SettingsSection::ExternalApps,
-                                w,
-                                cx,
-                            );
+                            v.open_settings_section(settings::SettingsSection::ExternalApps, w, cx);
                         });
                     }),
             )

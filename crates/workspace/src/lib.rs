@@ -83,6 +83,7 @@ pub use registry::documents::{
     DocumentWatch, FileStamp, HandoffDigest, IndexStats, LocalVault, RequirementArtifacts, Shelf,
     VaultPlan, VaultStatus, format_handoff_markdown, inspect_requirement_dir_artifacts,
 };
+pub use registry::handoff::HandoffCompactV2Request;
 pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;

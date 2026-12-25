@@ -2245,7 +2245,7 @@ pub fn inspect_requirement_dir_artifacts(req_id: &str, req_dir: &Path) -> Requir
     info
 }
 
-/// 将 `HandoffDigest` 渲染为固定五段结构的 Markdown，硬性裁剪至 `<= 120` 行防止膨胀。
+/// 将 `HandoffDigest` 渲染为固定五段结构的 Markdown，按段分配行预算以保证 `<= 120` 行且不截断「下一步」。
 pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
     let ts = if digest.updated_at.trim().is_empty() {
         jiff::Zoned::now()
@@ -2255,34 +2255,109 @@ pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
         digest.updated_at.trim().to_owned()
     };
     let clean_inline = |s: &str| s.replace('\r', "").replace('\n', " ").trim().to_owned();
-    let push_section =
-        |lines: &mut Vec<String>, title: &str, items: &[String], max_items: usize| {
-            lines.push(format!("## {title}"));
-            let kept: Vec<String> = items
-                .iter()
-                .map(|s| clean_inline(s))
-                .filter(|s| !s.is_empty())
-                .take(max_items)
-                .collect();
-            if kept.is_empty() {
-                lines.push("- （暂无）".into());
-            } else {
-                for item in kept {
-                    lines.push(format!("- {item}"));
-                }
-                let omitted = items
-                    .iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .count()
-                    .saturating_sub(max_items);
-                if omitted > 0 {
-                    lines.push(format!("- …（已压缩省略 {omitted} 条旧条目）"));
-                }
-            }
-            lines.push(String::new());
-        };
+    let has_evidence = digest.evidence_refs.iter().any(|s| !s.trim().is_empty());
 
-    let mut lines: Vec<String> = Vec::with_capacity(64);
+    // 固定框架行：标题(2)+说明(2)+目标(3)+四/五段标题与空行(15或18)。
+    let section_count = if has_evidence { 5 } else { 4 };
+    let header_lines = 4 + 3 + section_count * 2;
+    let total_item_budget = MAX_HANDOFF_LINES
+        .saturating_sub(header_lines)
+        .max(section_count);
+
+    let raw_sections: Vec<(&str, Vec<String>, usize)> = {
+        let mut secs = vec![
+            (
+                "2. 已完成",
+                digest
+                    .completed
+                    .iter()
+                    .map(|s| clean_inline(s))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+                18usize,
+            ),
+            (
+                "3. 关键决策",
+                digest
+                    .decisions
+                    .iter()
+                    .map(|s| clean_inline(s))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+                16usize,
+            ),
+            (
+                "4. 阻塞与风险",
+                digest
+                    .blockers_or_risks
+                    .iter()
+                    .map(|s| clean_inline(s))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+                14usize,
+            ),
+            (
+                "5. 下一步",
+                digest
+                    .next_actions
+                    .iter()
+                    .map(|s| clean_inline(s))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+                14usize,
+            ),
+        ];
+        if has_evidence {
+            secs.push((
+                "证据引用",
+                digest
+                    .evidence_refs
+                    .iter()
+                    .map(|s| clean_inline(s))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+                14usize,
+            ));
+        }
+        secs
+    };
+
+    // 先为每段分配保底行（至少 1 行，且「下一步」优先保留至少 4 行或实际条数），再按需分配剩余预算。
+    let mut allocs: Vec<usize> = raw_sections
+        .iter()
+        .map(|(title, items, cap)| {
+            let need = items.len().clamp(1, *cap);
+            if *title == "5. 下一步" {
+                need.min(4)
+            } else {
+                need.min(2)
+            }
+        })
+        .collect();
+    let mut used: usize = allocs.iter().sum();
+    if used < total_item_budget {
+        let mut spare = total_item_budget - used;
+        for (i, (_, items, cap)) in raw_sections.iter().enumerate() {
+            let want = items.len().clamp(1, *cap);
+            if want > allocs[i] && spare > 0 {
+                let extra = (want - allocs[i]).min(spare);
+                allocs[i] += extra;
+                spare -= extra;
+            }
+        }
+    } else if used > total_item_budget {
+        for a in &mut allocs {
+            if used <= total_item_budget {
+                break;
+            }
+            if *a > 1 {
+                *a -= 1;
+                used -= 1;
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::with_capacity(MAX_HANDOFF_LINES);
     lines.push(format!(
         "# {} · Handoff 交接摘要",
         clean_inline(&digest.req_id)
@@ -2300,16 +2375,24 @@ pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
         goal
     });
     lines.push(String::new());
-    push_section(&mut lines, "2. 已完成", &digest.completed, 18);
-    push_section(&mut lines, "3. 关键决策", &digest.decisions, 16);
-    push_section(&mut lines, "4. 阻塞与风险", &digest.blockers_or_risks, 14);
-    push_section(&mut lines, "5. 下一步", &digest.next_actions, 14);
-    if digest.evidence_refs.iter().any(|s| !s.trim().is_empty()) {
-        push_section(&mut lines, "证据引用", &digest.evidence_refs, 14);
-    }
-    if lines.len() > MAX_HANDOFF_LINES {
-        lines.truncate(MAX_HANDOFF_LINES - 1);
-        lines.push("- …（已按 120 行上限自动压缩）".into());
+    for (idx, (title, items, _)) in raw_sections.iter().enumerate() {
+        lines.push(format!("## {title}"));
+        let max_items = allocs[idx].max(1);
+        if items.is_empty() {
+            lines.push("- （暂无）".into());
+        } else if items.len() <= max_items {
+            for item in items {
+                lines.push(format!("- {item}"));
+            }
+        } else {
+            let show = max_items.saturating_sub(1);
+            for item in items.iter().take(show) {
+                lines.push(format!("- {item}"));
+            }
+            let omitted = items.len() - show;
+            lines.push(format!("- …（已压缩省略 {omitted} 条旧条目）"));
+        }
+        lines.push(String::new());
     }
     let mut out = lines.join("\n");
     out.push('\n');

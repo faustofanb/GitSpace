@@ -885,7 +885,34 @@ impl WorkspacePreview {
         }
         let mut panel = pane(cx);
         let mut header = shell::toolbar(cx).flex_shrink_0().gap_1().px_2();
-        if let Some((left, right)) = &p.detail.compare {
+        if let Some(cp_diff) = &p.checkpoints.active_diff {
+            header = header
+                .child(shell::icon("history").size(px(15.)))
+                .child(shell::badge(
+                    format!("检查点 · {}", cp_diff.req_id),
+                    shell::Tone::Primary,
+                    cx,
+                ))
+                .child(shell::text(
+                    "cp-compare",
+                    format!("{}  →  {}", cp_diff.left_label, cp_diff.right_label),
+                ))
+                .child(
+                    Button::new("exit-cp-diff")
+                        .xsmall()
+                        .ghost()
+                        .label("退出检查点对比")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if let Some(p) = &mut v.git {
+                                p.checkpoints.active_diff = None;
+                                p.detail.files.clear();
+                                p.detail.row = None;
+                                p.detail.patch = Patch::default();
+                            }
+                            v.switch_git_mode(GitMode::History, w, cx);
+                        })),
+                );
+        } else if let Some((left, right)) = &p.detail.compare {
             let (a, b) = (left.clone(), right.clone());
             header = header
                 .child(shell::icon("git-compare").size(px(15.)))
@@ -1350,6 +1377,16 @@ impl WorkspacePreview {
             );
         }
         bar = bar.child(div().flex_1());
+        bar = bar.child(
+            Button::new("toggle-git-checkpoints")
+                .xsmall()
+                .when(p.checkpoints.open, |b| b.primary())
+                .when(!p.checkpoints.open, |b| b.outline())
+                .icon(shell::icon("history").size(px(12.)))
+                .label("检查点")
+                .tooltip("展开/收起 AI 编码检查点面板")
+                .on_click(cx.listener(|v, _, w, cx| v.toggle_git_checkpoints_drawer(w, cx))),
+        );
         if p.mode == GitMode::History && p.primary() {
             bar = bar.child(
                 shell::tool("new-branch", "git-branch-plus", "从选中提交创建分支")
@@ -1360,6 +1397,9 @@ impl WorkspacePreview {
             );
         }
         let mut center = pane(cx).child(bar);
+        if p.checkpoints.open {
+            center = center.child(self.render_checkpoints_panel(p, cx));
+        }
         if p.mode == GitMode::Files {
             return center.child(self.repo_files_list(p, list_focused, cx));
         }

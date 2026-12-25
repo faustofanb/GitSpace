@@ -380,6 +380,7 @@ pub(super) fn side_key(side: &Side) -> String {
         Side::New => "new".into(),
         Side::Conflict => "conflict".into(),
         Side::Commit { oid, .. } => format!("commit:{}", oid.short()),
+        Side::TreeToWorking { base } => format!("cp-wt:{}", base.short()),
     }
 }
 
@@ -748,16 +749,87 @@ impl Patch {
         tab_width: u8,
     ) -> Self {
         let tw = tab_width.clamp(2, 8);
+        let sides = if change.side == Side::Conflict {
+            reader.conflict_sides(h, change, conflict)
+        } else {
+            reader.checkout_sides(&h.checkout, h.oid.as_ref(), change)
+        };
+        Self::build_from_sides_result(reader, h, change, conflict, ignore_ws, tw, sides)
+    }
+
+    /// 直接基于已读取的两侧字节（如影子库检查点）构造差异视图，复用全部折叠/制表展开与行内高亮逻辑。
+    pub(super) fn from_sides(
+        sides: io::Result<gitspace_application::review::Sides>,
+        _change: &Change,
+        ignore_ws: bool,
+        tab_width: u8,
+    ) -> Self {
+        let tw = tab_width.clamp(2, 8);
+        let mut result = Self {
+            conflict: ConflictView::default(),
+            ignore_ws,
+            tab_width: tw,
+            ..Default::default()
+        };
+        let mut built_diff = None;
+        match sides {
+            Ok(sides) => {
+                if sides.left != sides.right {
+                    built_diff = if ignore_ws {
+                        Comparison::text_ignore_whitespace(&sides.left, &sides.right)
+                    } else {
+                        Comparison::text(&sides.left, &sides.right)
+                    };
+                }
+                if built_diff.is_none() {
+                    result.note = sides.fallback;
+                }
+            }
+            Err(e) => result.note = e.to_string(),
+        }
+        if let Some(mut diff) = built_diff {
+            let mut no_eof = BTreeSet::new();
+            let mut tab_lines = BTreeMap::new();
+            for (idx, line) in diff.0.iter_mut().enumerate() {
+                match line.sign() {
+                    '+' => result.added += 1,
+                    '-' => result.removed += 1,
+                    _ => {}
+                }
+                let has_lf = line.text.ends_with('\n');
+                let raw_no_eol = line.text.trim_end_matches('\n').trim_end_matches('\r');
+                if raw_no_eol.contains('\t') {
+                    tab_lines.insert(idx, raw_no_eol.to_owned());
+                    line.text = expand_tabs(raw_no_eol, tw as usize);
+                } else {
+                    line.text = raw_no_eol.to_owned();
+                }
+                if !has_lf {
+                    no_eof.insert(idx);
+                }
+                result.widest = result.widest.max(line.text.len());
+            }
+            result.no_eof_newline = Arc::new(no_eof);
+            result.tab_lines = Arc::new(tab_lines);
+            result.diff = Some(Arc::new(diff));
+        }
+        result
+    }
+
+    fn build_from_sides_result(
+        reader: &LocalWorkspace,
+        h: &History,
+        change: &Change,
+        conflict: ConflictView,
+        ignore_ws: bool,
+        tw: u8,
+        sides: io::Result<gitspace_application::review::Sides>,
+    ) -> Self {
         let mut result = Self {
             conflict,
             ignore_ws,
             tab_width: tw,
             ..Default::default()
-        };
-        let sides = if change.side == Side::Conflict {
-            reader.conflict_sides(h, change, conflict)
-        } else {
-            reader.checkout_sides(&h.checkout, h.oid.as_ref(), change)
         };
         let mut built_diff = None;
         let mut side_sizes: Option<(usize, usize)> = None;
@@ -2480,6 +2552,7 @@ fn captions(side: &Side) -> (String, String) {
         Side::Working => ("暂存区".into(), "工作区".into()),
         Side::New => ("未跟踪".into(), "工作区".into()),
         Side::Conflict => ("未合并索引".into(), "工作区".into()),
+        Side::TreeToWorking { base } => (format!("检查点 {}", base.short()), "工作树".into()),
     }
 }
 

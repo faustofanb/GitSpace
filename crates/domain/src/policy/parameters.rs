@@ -391,20 +391,25 @@ impl Effective {
                     "mcp.timeout_minutes" => {
                         value.parse::<u16>().is_ok_and(|n| (5..=480).contains(&n))
                     }
-                    "mcp.tools" => r.values.iter().all(|t| {
-                        matches!(
-                            t.as_str(),
-                            "request"
-                                | "policy"
-                                | "review"
-                                | "diff"
-                                | "codegraph"
-                                | "reply"
-                                | "propose"
-                                | "proposal_status"
-                                | "cancel"
-                        )
-                    }),
+                    "mcp.tools" => {
+                        if r.values.iter().any(|t| t == "codegraph") {
+                            r.values.retain(|t| t != "codegraph");
+                            r.trace.push("已忽略停用工具 · codegraph".into());
+                        }
+                        r.values.iter().all(|t| {
+                            matches!(
+                                t.as_str(),
+                                "request"
+                                    | "policy"
+                                    | "review"
+                                    | "diff"
+                                    | "reply"
+                                    | "propose"
+                                    | "proposal_status"
+                                    | "cancel"
+                            )
+                        })
+                    }
                     "mcp.prompt" => value.len() <= 2048,
                     "workflow.mode" => matches!(value.as_str(), "standard" | "lite" | "strict"),
                     "workflow.skip" => r.values.iter().all(|s| valid_id(s)),

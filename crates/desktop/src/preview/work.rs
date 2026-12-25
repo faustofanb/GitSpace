@@ -119,6 +119,15 @@ impl SpecDocTab {
     }
 }
 
+/// 需求业务版本内联记录表单（新增/修改/取消/否决方案，不覆写 `原始需求.md`）。
+pub(super) struct SpecVersionInlineForm {
+    pub(super) req_id: String,
+    pub(super) summary: Entity<InputState>,
+    pub(super) reason: Entity<InputState>,
+    pub(super) item_summary: Entity<InputState>,
+    pub(super) item_kind: gitspace_domain::spec_versions::ChangeKind,
+}
+
 /// 需求页内轻量编辑态（完整 YAML 编辑/图谱/多标签仍保留在「文档」视图）。
 pub(super) enum InlineBodyEditor {
     /// 编辑 `需求.md` 正文（经 `save_document` 条件保存）。
@@ -307,6 +316,10 @@ pub(super) struct Snapshot {
     handoff_cache: BTreeMap<String, Option<String>>,
     original_cache: BTreeMap<String, Option<String>>,
     artifacts_cache: BTreeMap<String, RequirementArtifacts>,
+    spec_versions_cache: BTreeMap<String, gitspace_domain::spec_versions::SpecVersionLedger>,
+    handoff_state_cache: BTreeMap<String, gitspace_application::handoff::HandoffState>,
+    handoff_staleness_cache: BTreeMap<String, gitspace_application::handoff::HandoffStaleness>,
+    checkpoints_cache: BTreeMap<String, Vec<gitspace_domain::checkpoints::CheckpointEntry>>,
 }
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
@@ -368,6 +381,10 @@ fn snapshot_cancellable(
         handoff_cache: BTreeMap::new(),
         original_cache: BTreeMap::new(),
         artifacts_cache: BTreeMap::new(),
+        spec_versions_cache: BTreeMap::new(),
+        handoff_state_cache: BTreeMap::new(),
+        handoff_staleness_cache: BTreeMap::new(),
+        checkpoints_cache: BTreeMap::new(),
     })
 }
 
@@ -399,7 +416,30 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
     let mut handoff_cache = BTreeMap::new();
     let mut original_cache = BTreeMap::new();
     let mut artifacts_cache = BTreeMap::new();
+    let mut spec_versions_cache = BTreeMap::new();
+    let mut handoff_state_cache = BTreeMap::new();
+    let mut handoff_staleness_cache = BTreeMap::new();
+    let mut checkpoints_cache: BTreeMap<
+        String,
+        Vec<gitspace_domain::checkpoints::CheckpointEntry>,
+    > = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
+
+    if let Some(reg) = db
+        && let Ok(cp_ledger) = reg.load_checkpoint_ledger(ws_key)
+    {
+        for entry in cp_ledger.entries {
+            checkpoints_cache
+                .entry(entry.req_id.clone())
+                .or_default()
+                .push(entry);
+        }
+    }
+    let ws_ref_opt = db.and_then(|reg| {
+        gitspace_application::Registry::load(reg)
+            .ok()
+            .and_then(|cat| cat.find(ws_key).cloned().ok())
+    });
 
     let validation_policy = db
         .map(|reg| gitspace_workspace::validation_policy_for_workspace(reg, ws_key))
@@ -477,6 +517,25 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
                 handoff_cache.insert(id.clone(), text);
             }
             artifacts_cache.insert(id.clone(), a);
+        }
+        if let Some(reg) = db {
+            if let Ok(Some(sv)) = reg.load_spec_version_ledger(ws_key, id) {
+                spec_versions_cache.insert(id.clone(), sv);
+            }
+            let has_state = reg
+                .load_handoff_state(ws_key, id)
+                .ok()
+                .flatten()
+                .inspect(|st| {
+                    handoff_state_cache.insert(id.clone(), st.clone());
+                })
+                .is_some();
+            if (has_state || artifacts_cache.get(id).is_some_and(|a| a.has_handoff))
+                && let Some(ws_ref) = ws_ref_opt.as_ref()
+            {
+                handoff_staleness_cache
+                    .insert(id.clone(), reg.evaluate_handoff_staleness(ws_ref, id));
+            }
         }
 
         let plan_draft = drafts_by_id.get(id).map(|d| PlanDraftSummary {
@@ -589,6 +648,10 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
     data.handoff_cache = handoff_cache;
     data.original_cache = original_cache;
     data.artifacts_cache = artifacts_cache;
+    data.spec_versions_cache = spec_versions_cache;
+    data.handoff_state_cache = handoff_state_cache;
+    data.handoff_staleness_cache = handoff_staleness_cache;
+    data.checkpoints_cache = checkpoints_cache;
 }
 
 /// 应用结果须先通过窗口序号核对。已写入后的刷新失败不能当作可重复提交的失败。
@@ -1091,6 +1154,10 @@ pub(super) struct Board {
     pub(super) inline_saving: bool,
     pub(super) show_workspace_meta: bool,
     pub(super) show_dod_details: bool,
+    pub(super) show_spec_versions: bool,
+    pub(super) spec_diff_pair: Option<(u64, u64)>,
+    pub(super) show_handoff_l2: bool,
+    pub(super) spec_ver_editor: Option<SpecVersionInlineForm>,
     pub(super) expanded_rounds: BTreeSet<u64>,
     pub(super) review: Option<Review>,
     pub(super) changes: Option<changes::Panel>,
@@ -1217,6 +1284,44 @@ impl Board {
     /// 读取当前预取的三层产物信息。
     pub(super) fn cached_artifacts(&self, id: &str) -> Option<&RequirementArtifacts> {
         self.data.artifacts_cache.get(id)
+    }
+
+    /// 读取已缓存的需求业务版本台账。
+    pub(super) fn cached_spec_versions(
+        &self,
+        id: &str,
+    ) -> Option<&gitspace_domain::spec_versions::SpecVersionLedger> {
+        self.data.spec_versions_cache.get(id)
+    }
+
+    /// 读取已缓存的第二层结构化交接状态。
+    pub(super) fn cached_handoff_state(
+        &self,
+        id: &str,
+    ) -> Option<&gitspace_application::handoff::HandoffState> {
+        self.data.handoff_state_cache.get(id)
+    }
+
+    /// 读取已缓存的交接过期评估结果。
+    pub(super) fn cached_handoff_staleness(
+        &self,
+        id: &str,
+    ) -> Option<&gitspace_application::handoff::HandoffStaleness> {
+        self.data.handoff_staleness_cache.get(id)
+    }
+
+    /// 读取某需求指定仓库的最新检查点（最新在前匹配）。
+    pub(super) fn latest_checkpoint_for(
+        &self,
+        req_id: &str,
+        repo: &str,
+    ) -> Option<&gitspace_domain::checkpoints::CheckpointEntry> {
+        self.data
+            .checkpoints_cache
+            .get(req_id)?
+            .iter()
+            .rev()
+            .find(|c| c.repo == repo)
     }
 
     /// 读取需求对应的待审立项草案（`Action::Adopt`）。
@@ -2233,6 +2338,10 @@ impl WorkspacePreview {
                         inline_saving: false,
                         show_workspace_meta: false,
                         show_dod_details: false,
+                        show_spec_versions: false,
+                        spec_diff_pair: None,
+                        show_handoff_l2: false,
+                        spec_ver_editor: None,
                         expanded_rounds: BTreeSet::new(),
                         review: None,
                         changes: None,
@@ -2628,12 +2737,30 @@ impl WorkspacePreview {
             return;
         }
         let Some(b) = &mut self.board else { return };
+        let Some(ws_ref) = self.session.profile.as_ref().map(|p| p.workspace.clone()) else {
+            return;
+        };
+        let registry = match self.registry.clone() {
+            Ok(r) => r,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
         b.inline_saving = true;
-        let vault = b.data.vault.clone();
         let ticket = self.ticket;
+        let expected_version = expected_before
+            .as_deref()
+            .map(|s| gitspace_application::sha256_hex(s.as_bytes()));
+        let req_v2 = gitspace_workspace::HandoffCompactV2Request {
+            digest,
+            expected_version,
+            ..Default::default()
+        };
         cx.notify();
         let task = cx.background_spawn(async move {
-            vault.compact_requirement_handoff_checked(&req_id, &digest, expected_before.as_deref())
+            registry.compact_requirement_handoff_v2(&ws_ref, &req_id, &req_v2)
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -2651,12 +2778,231 @@ impl WorkspacePreview {
                                 b.inline_editor = None;
                             }
                             v.error = None;
-                            v.receipt = Some("已更新滚动 Handoff 摘要".into());
+                            v.receipt = Some("已更新滚动 Handoff 摘要与状态锚点".into());
                             v.desk = None;
                             v.read_work(false, w, cx);
                         }
                         Err(e) => {
                             v.error = Some(format!("写入 handoff.md 失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 从当前工作树变更、有效规则与已否决方案自动预填五段 `handoff.md` 编辑表单。
+    pub(super) fn prefill_inline_handoff(
+        &mut self,
+        req_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_ref) = self.session.profile.as_ref().map(|p| p.workspace.clone()) else {
+            return;
+        };
+        let registry = match self.registry.clone() {
+            Ok(r) => r,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let ticket = self.ticket;
+        let task =
+            cx.background_spawn(async move { registry.prefill_handoff_state(&ws_ref, &req_id) });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(st) => {
+                            let existing_opt = v
+                                .board
+                                .as_ref()
+                                .and_then(|b| b.cached_handoff(&st.req_id).map(str::to_owned));
+                            let goal_val = if st.goal.is_empty() {
+                                existing_opt
+                                    .as_deref()
+                                    .map(|raw| parse_handoff_section(raw, "目标"))
+                                    .unwrap_or_default()
+                            } else {
+                                st.goal.clone()
+                            };
+                            let mk = |items: &[String],
+                                      hint: &'static str,
+                                      rows: usize,
+                                      w: &mut Window,
+                                      cx: &mut Context<Self>| {
+                                let joined = items.join("\n");
+                                cx.new(|cx| {
+                                    TextareaState::new(w, cx)
+                                        .rows(rows)
+                                        .placeholder(hint)
+                                        .default_value(joined)
+                                })
+                            };
+                            let goal = cx.new(|cx| {
+                                InputState::new(w, cx)
+                                    .placeholder("当前目标与范围（必填）")
+                                    .default_value(goal_val)
+                            });
+                            let completed = mk(&st.completed, "每行一条已完成要点", 3, w, cx);
+                            let decisions = mk(&st.decisions, "每行一条已敲定决策", 2, w, cx);
+                            let blockers =
+                                mk(&st.blockers_or_risks, "每行一条阻塞或风险", 2, w, cx);
+                            let next_actions = mk(&st.next_actions, "每行一条可执行动作", 2, w, cx);
+                            let mut refs = st.evidence_refs.clone();
+                            for a in &st.repos {
+                                if let Some(cr) = a.coding_round {
+                                    refs.push(format!("{} 检查点 CP #{cr}", a.repo));
+                                }
+                            }
+                            let evidence_refs = mk(&refs, "每行一条文件/提交/检查点引用", 2, w, cx);
+                            if let Some(b) = &mut v.board {
+                                b.inline_editor = Some(InlineBodyEditor::HandoffForm {
+                                    req_id: st.req_id,
+                                    expected_before: existing_opt,
+                                    goal,
+                                    completed,
+                                    decisions,
+                                    blockers,
+                                    next_actions,
+                                    evidence_refs,
+                                });
+                                b.spec_doc_tab = SpecDocTab::Handoff;
+                            }
+                            v.receipt = Some("已从当前工作树与有效规则自动预填交接草稿".into());
+                        }
+                        Err(e) => {
+                            v.error = Some(format!("自动预填交接失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 打开内联「记录需求业务变更」表单（严禁覆写 `原始需求.md`）。
+    pub(super) fn start_record_spec_version(
+        &mut self,
+        req_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = cx.new(|cx| InputState::new(w, cx).placeholder("本版变更概要（必填）"));
+        let reason = cx.new(|cx| InputState::new(w, cx).placeholder("变更原因（可选）"));
+        let item_summary =
+            cx.new(|cx| InputState::new(w, cx).placeholder("具体规则条目内容（可选）"));
+        summary.read(cx).focus_handle(cx).focus(w, cx);
+        if let Some(b) = &mut self.board {
+            b.show_spec_versions = true;
+            b.spec_ver_editor = Some(SpecVersionInlineForm {
+                req_id,
+                summary,
+                reason,
+                item_summary,
+                item_kind: gitspace_domain::spec_versions::ChangeKind::Modified,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 保存一条新的需求业务版本记录（不改写 `原始需求.md`）。
+    pub(super) fn save_record_spec_version(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws_ref) = self.session.profile.as_ref().map(|p| p.workspace.clone()) else {
+            return;
+        };
+        let Some((req_id, summary, reason, item_summary, item_kind)) =
+            self.board.as_ref().and_then(|b| {
+                let f = b.spec_ver_editor.as_ref()?;
+                Some((
+                    f.req_id.clone(),
+                    f.summary.read(cx).value().trim().to_owned(),
+                    f.reason.read(cx).value().trim().to_owned(),
+                    f.item_summary.read(cx).value().trim().to_owned(),
+                    f.item_kind,
+                ))
+            })
+        else {
+            return;
+        };
+        if summary.is_empty() {
+            self.error = Some("请填写需求变更概要".into());
+            cx.notify();
+            return;
+        }
+        let status = match item_kind {
+            gitspace_domain::spec_versions::ChangeKind::Cancelled => {
+                gitspace_domain::spec_versions::RequirementItemStatus::Cancelled
+            }
+            gitspace_domain::spec_versions::ChangeKind::Superseded => {
+                gitspace_domain::spec_versions::RequirementItemStatus::Superseded
+            }
+            gitspace_domain::spec_versions::ChangeKind::RejectedOption => {
+                gitspace_domain::spec_versions::RequirementItemStatus::Rejected
+            }
+            _ => gitspace_domain::spec_versions::RequirementItemStatus::Active,
+        };
+        let changes = if item_summary.is_empty() {
+            Vec::new()
+        } else {
+            vec![gitspace_domain::spec_versions::SpecChangeItem {
+                item_id: String::new(),
+                kind: item_kind,
+                status,
+                summary: item_summary,
+                previous_summary: None,
+                reason: reason.clone(),
+                impact_repos: Vec::new(),
+                impact_acceptance: Vec::new(),
+                replaced_item_id: None,
+            }]
+        };
+        let req = gitspace_application::spec_versions::RecordSpecVersionRequest {
+            req_id,
+            source: gitspace_domain::spec_versions::ChangeSource::Human,
+            summary,
+            reason,
+            coding_round: None,
+            changes,
+        };
+        let registry = match self.registry.clone() {
+            Ok(r) => r,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let ticket = self.ticket;
+        let task = cx.background_spawn(async move { registry.record_spec_version(&ws_ref, &req) });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(rec) => {
+                            if let Some(b) = &mut v.board {
+                                b.spec_ver_editor = None;
+                            }
+                            v.error = None;
+                            v.receipt = Some(format!("已记录需求业务版本 v{}", rec.spec_version));
+                            v.read_work(false, w, cx);
+                        }
+                        Err(e) => {
+                            v.error = Some(format!("记录需求业务版本失败 · {e}"));
                         }
                     }
                     cx.notify();

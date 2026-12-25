@@ -1051,7 +1051,14 @@ fn redact_secret_line(line: &str) -> String {
     if lower.contains("-----begin ") && lower.contains("private key-----") {
         return "[REDACTED_PRIVATE_KEY_HEADER]".to_owned();
     }
-    for prefix_key in ["authorization:", "password=", "password:", "secret=", "api_key=", "apikey="] {
+    for prefix_key in [
+        "authorization:",
+        "password=",
+        "password:",
+        "secret=",
+        "api_key=",
+        "apikey=",
+    ] {
         if let Some(pos) = lower.find(prefix_key) {
             let cut = pos + prefix_key.len();
             if cut <= line.len() && line.is_char_boundary(cut) {
@@ -1102,9 +1109,7 @@ fn redact_secret_line(line: &str) -> String {
 
 /// 从 `+++ b/...` 或 `--- a/...` 差异头解析真实路径（保留空格并剥离可选引号，忽略 `/dev/null`）。
 fn parse_header_path(line: &str, prefix: &str, strip_dir: &str) -> Option<String> {
-    let raw = line
-        .strip_prefix(prefix)?
-        .trim_end_matches(['\r', '\n']);
+    let raw = line.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
     let unquoted = raw
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
@@ -1112,7 +1117,12 @@ fn parse_header_path(line: &str, prefix: &str, strip_dir: &str) -> Option<String
     if unquoted == "/dev/null" {
         return None;
     }
-    Some(unquoted.strip_prefix(strip_dir).unwrap_or(unquoted).to_owned())
+    Some(
+        unquoted
+            .strip_prefix(strip_dir)
+            .unwrap_or(unquoted)
+            .to_owned(),
+    )
 }
 
 /// 从 `diff --git a/... b/...` 回退解析路径（优先处理带引号或含空格的 `a/X b/X`）。
@@ -1235,7 +1245,11 @@ pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (Strin
     let mut primary = Vec::new();
     let mut deferred = Vec::new();
     for (old_path, path, body) in sections {
-        let check_path = if path.is_empty() { "diff.patch" } else { path.as_str() };
+        let check_path = if path.is_empty() {
+            "diff.patch"
+        } else {
+            path.as_str()
+        };
         if is_deferred_diff_path(check_path) {
             deferred.push(format!("[锁文件/生成产物略去详细补丁：{check_path}]\n"));
             continue;
@@ -1249,12 +1263,14 @@ pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (Strin
             .as_deref()
             .filter(|o| !o.is_empty() && *o != check_path)
             .is_some_and(|o| {
-                !gitspace_domain::review::snapshot_allowed(Path::new(o), body.as_bytes(), usize::MAX)
+                !gitspace_domain::review::snapshot_allowed(
+                    Path::new(o),
+                    body.as_bytes(),
+                    usize::MAX,
+                )
             });
         if blocked_new || blocked_old {
-            primary.push(format!(
-                "--- 敏感文件 {check_path}（已脱敏跳过正文）---\n"
-            ));
+            primary.push(format!("--- 敏感文件 {check_path}（已脱敏跳过正文）---\n"));
             continue;
         }
         let mut cleaned = String::with_capacity(body.len());
@@ -1849,10 +1865,7 @@ fn invoke_cli_once(
             drop(stdin_thread);
             drop(stdout_thread);
             drop(stderr_thread);
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "已取消 AI 生成",
-            ));
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消 AI 生成"));
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -2142,10 +2155,7 @@ fn invoke_http_api(
                 let _ = t.join();
             }
             drop(header_guard);
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "已取消 AI 请求",
-            ));
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消 AI 请求"));
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -2198,10 +2208,7 @@ fn invoke_http_api(
             }
         };
         return Err(io::Error::other(if msg.is_empty() {
-            format!(
-                "接口调用失败（退出码 {}）",
-                status.code().unwrap_or(-1)
-            )
+            format!("接口调用失败（退出码 {}）", status.code().unwrap_or(-1))
         } else if msg.contains('\n') {
             format!("接口调用失败：\n{msg}")
         } else {
@@ -2517,9 +2524,10 @@ diff --git a/src/main.rs b/src/main.rs
             std::thread::sleep(Duration::from_millis(120));
             cancel_bg.cancel();
         });
-        let err = invoke_ai_agent_streaming(&slow_profile, "", tmp.path(), Some(&cancel), &mut |_| {})
-            .err()
-            .ok_or_else(|| io::Error::other("expected cancel error"))?;
+        let err =
+            invoke_ai_agent_streaming(&slow_profile, "", tmp.path(), Some(&cancel), &mut |_| {})
+                .err()
+                .ok_or_else(|| io::Error::other("expected cancel error"))?;
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         Ok(())
     }
@@ -2543,7 +2551,8 @@ diff --git a/src/main.rs b/src/main.rs
 
     #[test]
     fn redact_secret_line_handles_multiple_secrets_and_benign_prefixes() {
-        let line = "task-id=123 disk-size=10 token=sk-first123456 backup=sk-second789012 ghp_abc123";
+        let line =
+            "task-id=123 disk-size=10 token=sk-first123456 backup=sk-second789012 ghp_abc123";
         let redacted = redact_secret_line(line);
         assert!(redacted.contains("task-id=123"));
         assert!(redacted.contains("disk-size=10"));

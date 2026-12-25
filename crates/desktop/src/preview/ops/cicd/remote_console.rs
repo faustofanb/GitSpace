@@ -28,7 +28,11 @@ impl RemoteOpsConsoleView {
     }
 
     /// 标记命令开始，清空旧输出并写入可选标题行。
-    pub(in crate::preview::ops) fn start(&mut self, header: Option<String>, cx: &mut Context<Self>) {
+    pub(in crate::preview::ops) fn start(
+        &mut self,
+        header: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
         self.exit = None;
         self.output.clear();

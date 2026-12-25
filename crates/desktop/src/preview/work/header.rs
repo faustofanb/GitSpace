@@ -55,6 +55,18 @@ impl WorkspacePreview {
                     })),
             )
             .child(shell::badge(round_text, shell::Tone::Neutral, cx))
+            .when_some(
+                req_id_opt
+                    .as_deref()
+                    .and_then(|id| b.cached_spec_versions(id)),
+                |row, sv| {
+                    row.child(shell::badge(
+                        format!("v{}", sv.current_version),
+                        shell::Tone::Primary,
+                        cx,
+                    ))
+                },
+            )
             .child(
                 div()
                     .flex_1()
@@ -400,6 +412,47 @@ impl WorkspacePreview {
                         ))),
                 );
             }
+        }
+
+        if let Some(stale) = req_id_opt
+            .as_deref()
+            .and_then(|id| b.cached_handoff_staleness(id))
+            .filter(|st| st.stale)
+        {
+            let first = stale
+                .reasons
+                .first()
+                .map(String::as_str)
+                .unwrap_or("工作树或需求在交接后发生变动");
+            wrap = wrap.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .bg(cx.theme().warning.opacity(0.10))
+                    .border_b_1()
+                    .border_color(cx.theme().warning.opacity(0.35))
+                    .child(shell::icon("triangle-alert").size(px(13.)))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().child(format!(
+                        "交接上下文可能已过期：{first}（共 {} 项变化）",
+                        stale.reasons.len()
+                    )))
+                    .child(
+                        Button::new("banner-refresh-handoff")
+                            .xsmall()
+                            .outline()
+                            .label("查看 Handoff")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(b) = &mut v.board {
+                                    b.active_tab = WorkTab::Spec;
+                                    b.spec_doc_tab = SpecDocTab::Handoff;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
         }
 
         // 五页签切换栏

@@ -395,3 +395,18 @@ fn checkout_default_and_generated_files_validation_and_matching() -> Result<(), 
     assert!(resolved_generated_files(&policy, "demo-app").is_empty());
     Ok(())
 }
+
+/// 历史策略遗留停用工具 `codegraph` 时应静默忽略，不产生冲突也不阻断工作区。
+#[test]
+fn deprecated_codegraph_in_mcp_tools_is_ignored_without_conflict() -> Result<(), String> {
+    let mut cfg = Policy::default();
+    cfg.workspace
+        .insert("mcp.tools".into(), set(&["request", "codegraph", "review"]));
+    let result = cfg.resolve("api", &Evidence::default(), None, LIMIT)?;
+    let field = &result.fields["mcp.tools"];
+    assert!(field.conflict.is_none());
+    assert_eq!(field.values, vec!["request", "review"]);
+    assert!(field.trace.iter().any(|t| t.contains("codegraph")));
+    assert!(!result.conflicted());
+    Ok(())
+}

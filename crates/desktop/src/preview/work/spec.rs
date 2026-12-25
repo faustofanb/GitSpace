@@ -445,6 +445,31 @@ impl WorkspacePreview {
                             }),
                     );
             }
+            if let Some(cp) = b.latest_checkpoint_for(req_id, &repo) {
+                let cp_tip = format!(
+                    "CP #{} ({}) · {}\n{}",
+                    cp.coding_round,
+                    cp.source.label(),
+                    cp.summary,
+                    cp.created_at
+                );
+                top = top.child(
+                    div()
+                        .id(("mx-cp-badge", idx))
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(cp_tip.clone()).build(w, cx)
+                        })
+                        .child(shell::badge(
+                            format!("CP #{}", cp.coding_round),
+                            if cp.is_initial {
+                                shell::Tone::Primary
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        )),
+                );
+            }
             if let Some(cicd) =
                 summary.and_then(|s| s.latest_cicd.iter().find(|c| c.repo_rel == repo))
             {
@@ -750,44 +775,284 @@ impl WorkspacePreview {
                         .child(Textarea::new(editor).h(px(320.)));
                 } else {
                     let doc_id_open = id.clone();
-                    content = content
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .justify_end()
-                                .when(!is_frozen, |r| {
-                                    r.child(
-                                        Button::new("inline-body-edit")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(busy)
-                                            .icon(shell::icon("file-text").size(px(11.)))
-                                            .label("编辑正文")
-                                            .on_click(cx.listener(|v, _, w, cx| {
-                                                v.start_edit_primary_body(w, cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("open-req-in-docs")
+                    let rid_sv = id.clone();
+                    let sv_ledger_opt = b.cached_spec_versions(id);
+                    let sv_label = sv_ledger_opt
+                        .map(|l| format!("变更与版本 (v{})", l.current_version))
+                        .unwrap_or_else(|| "变更与版本".into());
+                    let show_sv = b.show_spec_versions;
+                    content = content.child(
+                        h_flex()
+                            .gap_1p5()
+                            .justify_end()
+                            .child(
+                                Button::new("toggle-spec-versions")
+                                    .xsmall()
+                                    .when(show_sv, |btn| btn.primary())
+                                    .when(!show_sv, |btn| btn.outline())
+                                    .icon(shell::icon("git-compare").size(px(11.)))
+                                    .label(sv_label)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(b) = &mut v.board {
+                                            b.show_spec_versions = !b.show_spec_versions;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("record-spec-version")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .label("记录变更")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.start_record_spec_version(rid_sv.clone(), w, cx);
+                                    })),
+                            )
+                            .when(!is_frozen, |r| {
+                                r.child(
+                                    Button::new("inline-body-edit")
                                         .xsmall()
-                                        .ghost()
+                                        .outline()
                                         .disabled(busy)
-                                        .icon(shell::icon("book-open").size(px(11.)))
-                                        .label("在文档视图打开")
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.open_document_by_id(doc_id_open.clone(), w, cx);
+                                        .icon(shell::icon("file-text").size(px(11.)))
+                                        .label("编辑正文")
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            v.start_edit_primary_body(w, cx);
                                         })),
-                                ),
-                        )
-                        .child(div().w_full().max_w(px(780.)).child(
-                            crate::preview::documents::render_markdown_interactive(
-                                &format!("work-md-{id}"),
-                                page.body(),
-                                link_handler,
-                                cx,
+                                )
+                            })
+                            .child(
+                                Button::new("open-req-in-docs")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .icon(shell::icon("book-open").size(px(11.)))
+                                    .label("在文档视图打开")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_document_by_id(doc_id_open.clone(), w, cx);
+                                    })),
                             ),
-                        ));
+                    );
+                    if show_sv {
+                        let mut sv_box = v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted.opacity(0.18));
+                        if let Some(form) = &b.spec_ver_editor {
+                            let cur_kind = form.item_kind;
+                            let mut kind_bar = h_flex().gap_1().flex_wrap();
+                            for (ki, (k, kl)) in [
+                                (gitspace_domain::spec_versions::ChangeKind::Added, "新增"),
+                                (gitspace_domain::spec_versions::ChangeKind::Modified, "修改"),
+                                (
+                                    gitspace_domain::spec_versions::ChangeKind::Cancelled,
+                                    "取消",
+                                ),
+                                (
+                                    gitspace_domain::spec_versions::ChangeKind::RejectedOption,
+                                    "否决方案",
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                kind_bar = kind_bar.child(
+                                    Button::new(("sv-kind", ki))
+                                        .xsmall()
+                                        .when(cur_kind == k, |btn| btn.primary())
+                                        .when(cur_kind != k, |btn| btn.ghost())
+                                        .label(kl)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if let Some(b) = &mut v.board
+                                                && let Some(f) = &mut b.spec_ver_editor
+                                            {
+                                                f.item_kind = k;
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                            }
+                            sv_box = sv_box.child(
+                                v_flex()
+                                    .p_2()
+                                    .gap_1p5()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(cx.theme().primary.opacity(0.4))
+                                    .bg(shell::elevated_bg(cx))
+                                    .child(shell::title("记录需求业务变更（不影响原始需求存档）"))
+                                    .child(Input::new(&form.summary).small())
+                                    .child(Input::new(&form.reason).small())
+                                    .child(kind_bar)
+                                    .child(Input::new(&form.item_summary).small())
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .justify_end()
+                                            .child(
+                                                Button::new("sv-cancel")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        if let Some(b) = &mut v.board {
+                                                            b.spec_ver_editor = None;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("sv-save")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .disabled(busy)
+                                                    .label("保存新版本")
+                                                    .on_click(cx.listener(|v, _, w, cx| {
+                                                        v.save_record_spec_version(w, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            );
+                        }
+                        if let Some(ledger) = sv_ledger_opt {
+                            let eff = ledger.effective_view();
+                            sv_box = sv_box.child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(shell::badge(
+                                        format!("有效 {}", eff.active_items.len()),
+                                        shell::Tone::Success,
+                                        cx,
+                                    ))
+                                    .child(shell::badge(
+                                        format!("待确认 {}", eff.pending_confirm_items.len()),
+                                        shell::Tone::Warning,
+                                        cx,
+                                    ))
+                                    .child(shell::badge(
+                                        format!("已失效 {}", eff.obsolete_items.len()),
+                                        shell::Tone::Neutral,
+                                        cx,
+                                    ))
+                                    .child(shell::badge(
+                                        format!("已否决 {}", eff.rejected_options.len()),
+                                        shell::Tone::Danger,
+                                        cx,
+                                    )),
+                            );
+                            for item in eff
+                                .active_items
+                                .iter()
+                                .chain(eff.pending_confirm_items.iter())
+                                .chain(eff.rejected_options.iter())
+                                .take(12)
+                            {
+                                let tone = match item.status {
+                                    gitspace_domain::spec_versions::RequirementItemStatus::Active => shell::Tone::Success,
+                                    gitspace_domain::spec_versions::RequirementItemStatus::PendingConfirm => shell::Tone::Warning,
+                                    gitspace_domain::spec_versions::RequirementItemStatus::Rejected => shell::Tone::Danger,
+                                    _ => shell::Tone::Neutral,
+                                };
+                                sv_box = sv_box.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(shell::badge(
+                                            item.item_id.clone(),
+                                            shell::Tone::Neutral,
+                                            cx,
+                                        ))
+                                        .child(shell::badge(item.status.label(), tone, cx))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .child(item.summary.clone()),
+                                        ),
+                                );
+                            }
+                            if ledger.versions.len() >= 2 {
+                                let pair = b.spec_diff_pair.unwrap_or((
+                                    ledger.versions[ledger.versions.len() - 2].spec_version,
+                                    ledger.current_version,
+                                ));
+                                let first_v = ledger.versions[0].spec_version;
+                                let last_v = ledger.current_version;
+                                sv_box = sv_box.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "版本差异 v{} → v{}",
+                                                    pair.0, pair.1
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("sv-diff-init")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("对比首版与最新")
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    if let Some(b) = &mut v.board {
+                                                        b.spec_diff_pair = Some((first_v, last_v));
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                );
+                                if let Some(diff) = ledger.diff_versions(pair.0, pair.1) {
+                                    let preview: String = diff
+                                        .body_diff_lines
+                                        .iter()
+                                        .take(40)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if !preview.is_empty() {
+                                        sv_box = sv_box.child(
+                                            div()
+                                                .p_2()
+                                                .rounded(px(4.))
+                                                .bg(shell::elevated_bg(cx))
+                                                .border_1()
+                                                .border_color(cx.theme().border.opacity(0.5))
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .whitespace_normal()
+                                                .child(preview),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            sv_box = sv_box.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("尚未记录业务版本变更；点击「记录变更」即可在不改动原始需求的前提下建立版本历史。"),
+                            );
+                        }
+                        content = content.child(sv_box);
+                    }
+                    content = content.child(div().w_full().max_w(px(780.)).child(
+                        crate::preview::documents::render_markdown_interactive(
+                            &format!("work-md-{id}"),
+                            page.body(),
+                            link_handler,
+                            cx,
+                        ),
+                    ));
                 }
             }
             SpecDocTab::Handoff => {
@@ -850,6 +1115,11 @@ impl WorkspacePreview {
                         .child(Textarea::new(evidence_refs).h(px(58.)));
                 } else {
                     let rid = id.clone();
+                    let rid_prefill = id.clone();
+                    let stale_opt = b.cached_handoff_staleness(id);
+                    let is_stale = stale_opt.is_some_and(|st| st.stale);
+                    let state_opt = b.cached_handoff_state(id);
+                    let show_l2 = b.show_handoff_l2;
                     let lines_badge = artifacts
                         .filter(|a| a.has_handoff)
                         .map(|a| format!("{}/120 行", a.handoff_lines))
@@ -859,7 +1129,41 @@ impl WorkspacePreview {
                             .gap_2()
                             .items_center()
                             .child(shell::badge(lines_badge, shell::Tone::Neutral, cx))
+                            .when(is_stale, |r| {
+                                r.child(shell::badge("已过期", shell::Tone::Warning, cx))
+                            })
+                            .when(state_opt.is_some() && !is_stale, |r| {
+                                r.child(shell::badge("已同步锚点", shell::Tone::Success, cx))
+                            })
                             .child(div().flex_1())
+                            .when(state_opt.is_some(), |r| {
+                                r.child(
+                                    Button::new("handoff-l2-toggle")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if show_l2 {
+                                            "收起 L2 详情"
+                                        } else {
+                                            "展开 L2 详情"
+                                        })
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            if let Some(b) = &mut v.board {
+                                                b.show_handoff_l2 = !b.show_handoff_l2;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("handoff-prefill-btn")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .label("从工作树自动填充")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.prefill_inline_handoff(rid_prefill.clone(), w, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("handoff-edit-btn")
                                     .xsmall()
@@ -872,6 +1176,90 @@ impl WorkspacePreview {
                                     })),
                             ),
                     );
+                    if let Some(st) = stale_opt.filter(|s| s.stale) {
+                        content = content.child(shell::dialog_notice(
+                            "triangle-alert",
+                            format!(
+                                "交接上下文可能已过期：{}。{}",
+                                st.reasons.join("；"),
+                                st.guidance.as_deref().unwrap_or("")
+                            ),
+                            shell::Tone::Warning,
+                            cx,
+                        ));
+                    }
+                    if show_l2 && let Some(hs) = state_opt {
+                        let mut l2 = v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted.opacity(0.16));
+                        l2 = l2.child(shell::title("第二层结构化交接锚点"));
+                        if !hs.effective_rules.is_empty() {
+                            l2 = l2.child(shell::field(
+                                0,
+                                "有效规则",
+                                hs.effective_rules.join("；"),
+                                cx,
+                            ));
+                        }
+                        if !hs.rejected_options.is_empty() {
+                            l2 = l2.child(shell::field(
+                                1,
+                                "已否决方案",
+                                hs.rejected_options.join("；"),
+                                cx,
+                            ));
+                        }
+                        if !hs.verified_results.is_empty() {
+                            l2 = l2.child(shell::field(
+                                2,
+                                "已验证",
+                                hs.verified_results.join("；"),
+                                cx,
+                            ));
+                        }
+                        if !hs.unverified_items.is_empty() {
+                            l2 = l2.child(shell::field(
+                                3,
+                                "未验证",
+                                hs.unverified_items.join("；"),
+                                cx,
+                            ));
+                        }
+                        if !hs.human_decisions_needed.is_empty() {
+                            l2 = l2.child(shell::field(
+                                4,
+                                "待人工决定",
+                                hs.human_decisions_needed.join("；"),
+                                cx,
+                            ));
+                        }
+                        for anchor in &hs.repos {
+                            let cp_txt = anchor
+                                .coding_round
+                                .map(|r| format!("CP #{r}"))
+                                .unwrap_or_else(|| "无检查点".into());
+                            let head_txt = anchor
+                                .head_oid
+                                .as_ref()
+                                .map(|o| o.short().to_owned())
+                                .unwrap_or_else(|| "无提交".into());
+                            l2 = l2.child(shell::field(
+                                5,
+                                &format!("仓 {}", anchor.repo),
+                                format!(
+                                    "{} · HEAD {head_txt} · {cp_txt}",
+                                    anchor.branch.as_deref().unwrap_or("游离HEAD")
+                                ),
+                                cx,
+                            ));
+                        }
+                        content = content.child(l2);
+                    }
                     if let Some(raw) = b.cached_handoff(id) {
                         content = content.child(div().w_full().max_w(px(780.)).child(
                             crate::preview::documents::render_markdown_interactive(

@@ -382,6 +382,7 @@ impl LocalWorkspace {
                 history::origins_index_cancellable(root, &file.path, Some(&self.cancel))
             }),
             Side::New => Err(io::Error::other("未跟踪文件尚无 Git 历史来源")),
+            Side::TreeToWorking { .. } => Err(io::Error::other("检查点差异暂不支持逐行历史来源")),
         }
     }
 

@@ -167,11 +167,23 @@ pub(super) fn record_workspace_event(
         r => r?,
     };
     events.retain(Event::retain);
+    let days = db
+        .load_effective_policy(key)
+        .workspace
+        .get("mcp.audit_days")
+        .and_then(|ov| match ov {
+            gitspace_domain::discovery::Override::Set(list) => {
+                list.first().and_then(|s| s.parse::<u64>().ok())
+            }
+            _ => None,
+        })
+        .filter(|n| (1..=365).contains(n))
+        .unwrap_or(30);
     events.insert(
         0,
         Event {
             at: SystemTime::now(),
-            days: 30,
+            days,
             scope: Fingerprint::of(&key)?,
             operation: Uuid::new_v4(),
             client,

@@ -1,7 +1,6 @@
 //! 每个桌面授权只关联一仓一轮。原文、策略、审阅和写锁全部使用本机既有入口。
 mod approval;
 mod audit;
-mod index;
 pub use approval::Operator;
 pub use audit::Event;
 use gitspace_application::mcp::approval::revision;
@@ -25,8 +24,8 @@ use gitspace_domain::{
 use serde_json::{Value, json};
 use std::{io, path::Path, sync::Arc};
 pub use transport::{Server, relay, stdio, sync_workspace_client_configs, workspace_mcp_config};
-pub use workspace::{serve_workspace, workspace_stdio};
 use uuid::Uuid;
+pub use workspace::{serve_workspace, workspace_stdio};
 
 /// 必须来自本区已批准立项。用户单独选择一条分工，不从客户端读取任意路径。
 #[derive(Clone, PartialEq, Eq)]
@@ -147,11 +146,6 @@ impl Current {
     fn run(&self, name: &str, args: &Value, replies: bool) -> Response {
         let page = &self.page;
         let arg = |k| argument(args, k).map_err(|_| "INVALID_PARAMS");
-        if name == "codegraph" {
-            return self
-                .lookup(Some(arg("symbol")?))
-                .map_err(|_| "INDEX_OR_TREE_UNAVAILABLE");
-        }
         match name {
             "request" => {
                 return Ok(

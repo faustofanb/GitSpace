@@ -455,7 +455,7 @@ impl WorkspacePreview {
                         sel_batch.stage.push(ch.path.clone());
                         sel_batch.del_untracked.push(ch.path.clone());
                     }
-                    Side::Conflict | Side::Commit { .. } => {}
+                    Side::Conflict | Side::Commit { .. } | Side::TreeToWorking { .. } => {}
                 }
             }
         }
