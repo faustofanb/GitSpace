@@ -13,3 +13,7 @@ description: Use when recording a new user requirement or appending original req
 4. 检查返回的 `archive` 和 `plan`。缺分工或草案失败时用 `requirement_plan_draft` 补齐，旧轻量需求也可走此路径。草案须由人从需求页「审核立项草案」确认。用 `requirement_get` 核对治理模式与门禁。待审时不得代签、宣称已立项或通过轻量状态跳过验收。
 5. 追补原话或缺失截图只用 `requirement_asset_attach` 追加，勿重复归档。用 `requirement_handoff_get` 核对。原始需求.md 和 assets/ 只追加。不要存入凭据、未脱敏的秘密或无关文件。图片须为普通非符号链接文件，支持 png、jpg、jpeg、webp、gif。
 6. 先查 `requirement_doc_list` 再用 `requirement_doc_upsert` 按号保存有价值的方案和测试材料。滚动摘要用 `requirement_handoff_compact`，不超过 120 行。提交、推送、真实发布仍须独立授权。
+
+## 仓库运维命令
+
+新增前读取内置 `workflow_guide_get(topic="gitspace-ops-commands")`，先查重并显式声明 `temporary`。需求专用验证默认临时，长期团队命令明确保留。核对新建回执的 AI 来源和关联需求。

@@ -127,6 +127,11 @@ const INTAKE_NAME: &str = "gitspace-requirement-intake";
 const GUIDES: &[(&str, &str, &str)] = &[
     (INTAKE_NAME, "需求原文、立项与交付", INTAKE_GUIDE),
     (
+        "gitspace-ops-commands",
+        "仓库命令复用、临时标记与清理",
+        include_str!("../../../../skills/gitspace-ops-commands/SKILL.md"),
+    ),
+    (
         "gitspace-handoff",
         "滚动交接",
         include_str!("../../../../skills/gitspace-handoff/SKILL.md"),
@@ -146,11 +151,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
 const WORKSPACE_TOOLS: &[WsTool] = &[
     WsTool {
         name: "workflow_guide_get",
-        description: "获取 GitSpace 内置指引，包括需求归档与立项、交接、多仓核对和 CI/CD 诊断，无需本地 Skill。",
+        description: "获取 GitSpace 内置指引，包括需求归档与立项、交接、仓库命令、多仓核对和 CI/CD 诊断，无需本地 Skill。",
         write: false,
         params: &[p_str(
             "topic",
-            "可选 gitspace-requirement-intake（默认）、gitspace-handoff、gitspace-multi-repo-sync 或 gitspace-cicd-triage",
+            "可选 gitspace-requirement-intake（默认）、gitspace-handoff、gitspace-multi-repo-sync、gitspace-ops-commands 或 gitspace-cicd-triage",
             false,
         )],
     },
@@ -549,7 +554,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "ops_command_upsert",
-        description: "在工作区 policy.json 草稿中新增或编辑一条仓库运维命令（受可执行程序白名单校验，禁止 shell 包装器、sudo、git、ssh）。",
+        description: "先读 gitspace-ops-commands 并查重。按用途显式传 temporary。MCP 新建自动记为 AI 新增，编辑保留来源。仅保存草稿，禁止 shell 包装器、sudo、git、ssh。",
         write: true,
         params: &[
             p_str(
@@ -567,6 +572,16 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可执行程序及参数数组（1..=96 项，不含控制字符，首项为程序名）",
                 true,
             ),
+            p_bool(
+                "temporary",
+                "单需求、单测试或排障传 true，长期复用传 false。省略时新建独立命令默认临时，编辑保留原值。",
+            ),
+            p_str(
+                "requirement_id",
+                "已核实的关联需求编号，无关联可省略",
+                false,
+            ),
+            p_str("purpose", "用途及临时或长期的判断依据，禁止包含凭据", false),
             p_str(
                 "repo",
                 "仓库相对路径键（scope=repo 时使用；单仓工作区可省略）",
@@ -1151,7 +1166,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 和 plan，缺项用 requirement_asset_attach 或 requirement_plan_draft 补齐。桌面人工确认后才是受管需求。",
+                    "instructions": "先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。创建仓库命令前读 gitspace-ops-commands 并先查重，明确传 temporary，单次验证用 true，长期复用用 false。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 和 plan，缺项用 requirement_asset_attach 或 requirement_plan_draft 补齐。桌面人工确认后才是受管需求。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),

@@ -884,15 +884,28 @@ pub fn apply_command_metas(commands: &mut [RepoCommand], repo_rel: &str, metas: 
     commands.sort_by_key(|c| u8::from(c.temporary || c.origin == CommandOrigin::Ai));
 }
 
-/// 统一读取工作区运维命令策略（草稿 `policy.json` 优先；草稿缺失时回退已启用策略，消除桌面端与 MCP 状态分裂）。
-pub fn load_ops_policy(db: &LocalRegistry, ws_key: WorkspaceKey) -> Policy {
-    if db.policy_path(ws_key).is_file()
-        && let Ok(raw) = db.read_policy_draft_text(ws_key)
-        && let Ok(pol) = LocalRegistry::parse_policy(&raw)
-    {
-        return pol;
+/// 命令编辑、列表和运行共用草稿。仅在草稿不存在时继承生效版本，损坏的配置须显式报错。
+pub fn read_ops_policy(db: &LocalRegistry, ws_key: WorkspaceKey) -> io::Result<Policy> {
+    match db.policy_path(ws_key).symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            LocalRegistry::parse_policy(&db.read_policy_draft_text(ws_key)?)
+        }
+        Ok(_) => Err(io::Error::other("仓库命令策略草稿必须是普通文件")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(gitspace_application::policy::PolicyStore::inputs(
+                db,
+                ws_key,
+                gitspace_application::policy::Source::Active,
+            )?
+            .active)
+        }
+        Err(e) => Err(e),
     }
-    db.load_effective_policy(ws_key)
+}
+
+/// 兼容无需返回错误的只读调用。写入及命令执行均使用 read_ops_policy。
+pub fn load_ops_policy(db: &LocalRegistry, ws_key: WorkspaceKey) -> Policy {
+    read_ops_policy(db, ws_key).unwrap_or_default()
 }
 
 /// 统一装配某仓库完整命令清单（自动识别 + 策略层 + 来源标记 + 扩展元数据 + 用户排序）。
@@ -1184,7 +1197,8 @@ pub fn upsert_repo_command_policy(
     policy_key: &str,
     value: Option<Override>,
 ) -> io::Result<bool> {
-    let mut pol = load_ops_policy(db, ws_key);
+    let _guard = db.lock_registry()?;
+    let mut pol = read_ops_policy(db, ws_key)?;
     let existed = if repo_scope {
         pol.repositories
             .get(repo_rel)
@@ -1219,113 +1233,143 @@ pub fn find_command_references(
     policy_key: &str,
     repo_scope: bool,
 ) -> io::Result<Vec<CommandReference>> {
-    let short_name = policy_key
-        .split_once('.')
-        .map_or(policy_key, |(_, tail)| tail);
-    let is_service = policy_key.starts_with("service.") || policy_key.starts_with("terminal.");
-    let mut refs = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut push_ref = |location: &str, name: &str, detail: String| {
-        let key = (location.to_owned(), name.to_owned(), detail.clone());
-        if seen.insert(key) {
-            refs.push(CommandReference {
-                location: location.to_owned(),
-                name: name.to_owned(),
-                detail,
-            });
-        }
-    };
+    let draft = read_ops_policy(db, ws_key)?;
+    Ok(CommandReferences::load(db, ws_key)?.find(&draft, repo_rel, policy_key, repo_scope))
+}
 
-    let policies = [
-        ("策略草稿", load_ops_policy(db, ws_key)),
-        ("生效策略", db.load_effective_policy(ws_key)),
-    ];
-    let inspect_layer = |loc: &str,
-                         layer_owner: &str,
-                         layer: &gitspace_domain::discovery::Layer,
-                         push: &mut dyn FnMut(&str, &str, String)| {
-        let same_repo = layer_owner == repo_rel;
-        for (k, v) in layer {
-            let vals: Vec<&str> = match v {
-                Override::Set(list) => list.iter().map(String::as_str).collect(),
-                Override::Use(s) => vec![s.as_str()],
-                _ => continue,
-            };
-            if k.starts_with("needs.") {
-                for dep in &vals {
-                    let hit = if let Some((dep_repo, dep_name)) = dep.split_once("::") {
-                        dep_name == short_name && (!repo_scope || dep_repo == repo_rel)
-                    } else {
-                        dep == &short_name && (!repo_scope || same_repo || layer_owner.is_empty())
-                    };
-                    if hit {
-                        let owner_lbl = if layer_owner.is_empty() {
-                            "workspace".to_owned()
-                        } else {
-                            layer_owner.to_owned()
-                        };
-                        push(
-                            loc,
-                            &format!("{owner_lbl} · {k}"),
-                            format!("任务依赖引用了 {dep}"),
-                        );
-                    }
-                }
-            } else if k == "delivery.requires" && vals.contains(&policy_key) {
-                let owner_lbl = if layer_owner.is_empty() {
-                    "workspace".to_owned()
-                } else {
-                    layer_owner.to_owned()
-                };
-                push(
-                    loc,
-                    &format!("{owner_lbl} · delivery.requires"),
-                    format!("交付门禁必选检查引用了 {policy_key}"),
-                );
-            } else if is_service
-                && (!repo_scope || same_repo || layer_owner.is_empty())
-                && (k == &format!("port.{short_name}")
-                    || k == &format!("probe.{short_name}")
-                    || k == &format!("endpoint.{short_name}"))
-            {
-                let owner_lbl = if layer_owner.is_empty() {
-                    "workspace".to_owned()
-                } else {
-                    layer_owner.to_owned()
-                };
-                push(
-                    loc,
-                    &format!("{owner_lbl} · {k}"),
-                    format!("服务附属配置引用了 {policy_key}"),
-                );
+/// 批量操作复用同一份依赖快照，避免每个勾选项都重新读取并序列化所有流水线。
+struct CommandReferences {
+    active: Policy,
+    jobs: Vec<(String, String)>,
+}
+
+impl CommandReferences {
+    /// 任何配置无法解析时均中止移除，以免将缺少证据当成无引用。
+    fn load(db: &LocalRegistry, key: WorkspaceKey) -> io::Result<Self> {
+        use gitspace_application::policy::{PolicyStore, Source};
+        let active = db.inputs(key, Source::Active)?.active;
+        let mut jobs = Vec::new();
+        for pipe in db.load_cicd_config_v2(key)?.pipelines {
+            for job in pipe.jobs {
+                jobs.push((
+                    format!("{} / {}", pipe.name, job.name),
+                    serde_json::to_string(&job)?,
+                ));
             }
         }
-    };
-
-    for (loc, pol) in &policies {
-        inspect_layer(loc, "", &pol.workspace, &mut push_ref);
-        for (owner, layer) in &pol.repositories {
-            inspect_layer(loc, owner, layer, &mut push_ref);
-        }
+        Ok(Self { active, jobs })
     }
 
-    if let Ok(cicd) = db.load_cicd_config_v2(ws_key) {
-        let needles = [policy_key, &format!("${{{policy_key}}}")];
-        for pipe in &cicd.pipelines {
-            for job in &pipe.jobs {
-                if let Ok(raw_job) = serde_json::to_string(job)
-                    && needles.iter().any(|n| raw_job.contains(n))
+    /// 逐一核对精确策略键，不把其他同前缀命令算作引用。
+    fn find(
+        &self,
+        draft: &Policy,
+        repo_rel: &str,
+        policy_key: &str,
+        repo_scope: bool,
+    ) -> Vec<CommandReference> {
+        let short_name = policy_key
+            .split_once('.')
+            .map_or(policy_key, |(_, tail)| tail);
+        let is_service = policy_key.starts_with("service.") || policy_key.starts_with("terminal.");
+        let mut refs = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push_ref = |location: &str, name: &str, detail: String| {
+            let key = (location.to_owned(), name.to_owned(), detail.clone());
+            if seen.insert(key) {
+                refs.push(CommandReference {
+                    location: location.to_owned(),
+                    name: name.to_owned(),
+                    detail,
+                });
+            }
+        };
+
+        let policies = [("策略草稿", draft), ("生效策略", &self.active)];
+        let inspect_layer = |loc: &str,
+                             layer_owner: &str,
+                             layer: &gitspace_domain::discovery::Layer,
+                             push: &mut dyn FnMut(&str, &str, String)| {
+            let same_repo = layer_owner == repo_rel;
+            for (k, v) in layer {
+                let vals: Vec<&str> = match v {
+                    Override::Set(list) => list.iter().map(String::as_str).collect(),
+                    Override::Use(s) => vec![s.as_str()],
+                    _ => continue,
+                };
+                if k.starts_with("needs.") {
+                    for dep in &vals {
+                        let hit = if let Some((dep_repo, dep_name)) = dep.split_once("::") {
+                            dep_name == short_name && (!repo_scope || dep_repo == repo_rel)
+                        } else {
+                            dep == &short_name
+                                && (!repo_scope || same_repo || layer_owner.is_empty())
+                        };
+                        if hit {
+                            let owner_lbl = if layer_owner.is_empty() {
+                                "workspace".to_owned()
+                            } else {
+                                layer_owner.to_owned()
+                            };
+                            push(
+                                loc,
+                                &format!("{owner_lbl} · {k}"),
+                                format!("任务依赖引用了 {dep}"),
+                            );
+                        }
+                    }
+                } else if k == "delivery.requires" && vals.contains(&policy_key) {
+                    let owner_lbl = if layer_owner.is_empty() {
+                        "workspace".to_owned()
+                    } else {
+                        layer_owner.to_owned()
+                    };
+                    push(
+                        loc,
+                        &format!("{owner_lbl} · delivery.requires"),
+                        format!("交付门禁必选检查引用了 {policy_key}"),
+                    );
+                } else if is_service
+                    && (!repo_scope || same_repo || layer_owner.is_empty())
+                    && (k == &format!("port.{short_name}")
+                        || k == &format!("probe.{short_name}")
+                        || k == &format!("endpoint.{short_name}"))
                 {
-                    push_ref(
-                        "CI/CD 流水线",
-                        &format!("{} / {}", pipe.name, job.name),
-                        format!("节点配置中引用了 {policy_key}"),
+                    let owner_lbl = if layer_owner.is_empty() {
+                        "workspace".to_owned()
+                    } else {
+                        layer_owner.to_owned()
+                    };
+                    push(
+                        loc,
+                        &format!("{owner_lbl} · {k}"),
+                        format!("服务附属配置引用了 {policy_key}"),
                     );
                 }
             }
+        };
+
+        for (loc, pol) in &policies {
+            inspect_layer(loc, "", &pol.workspace, &mut push_ref);
+            for (owner, layer) in &pol.repositories {
+                inspect_layer(loc, owner, layer, &mut push_ref);
+            }
         }
+
+        for (name, raw) in &self.jobs {
+            if raw
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'))
+                .any(|word| word == policy_key)
+            {
+                push_ref(
+                    "CI/CD 流水线",
+                    name,
+                    format!("节点配置中引用了 {policy_key}"),
+                );
+            }
+        }
+        refs
     }
-    Ok(refs)
 }
 
 /// 统一新增、编辑、复制、重命名或迁移作用域的仓库命令持久化入口（桌面端与 MCP 共用）。
@@ -1335,7 +1379,7 @@ pub fn save_repo_command(
     req: SaveRepoCommandRequest,
 ) -> Result<SaveRepoCommandOutcome, String> {
     let (new_key, values) = normalize_repo_command_spec(&req.name, &req.kind, &req.args)?;
-    let pol = load_ops_policy(db, ws_key);
+    let pol = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
     let target_layer_has = |repo_scope: bool, key: &str| {
         if repo_scope {
             pol.repositories
@@ -1380,7 +1424,7 @@ pub fn save_repo_command(
     }
 
     let existing_meta = {
-        let metas = db.load_command_metas(ws_key).unwrap_or_default();
+        let metas = db.load_command_metas(ws_key).map_err(|e| e.to_string())?;
         let read_from = |scope: bool, key: &str| {
             let sk = if scope { req.repo_rel.as_str() } else { "" };
             metas.get(sk).and_then(|m| m.get(key)).cloned()
@@ -1419,7 +1463,8 @@ pub fn save_repo_command(
         ""
     };
     if let Some(origin) = req.origin.or(existing_origin) {
-        let _ = db.set_command_origin(ws_key, new_scope_key, &new_key, Some(origin));
+        db.set_command_origin(ws_key, new_scope_key, &new_key, Some(origin))
+            .map_err(|e| format!("已写入命令，但来源标记保存失败 · {e}"))?;
     }
     db.set_command_meta(
         ws_key,
@@ -1462,72 +1507,133 @@ pub fn delete_repo_command(
     policy_key: &str,
     checkout_root: Option<&Path>,
 ) -> Result<DeleteRepoCommandOutcome, String> {
-    let refs = find_command_references(db, ws_key, repo_rel, policy_key, repo_scope)
-        .map_err(|e| format!("检查命令引用失败 · {e}"))?;
-    if !refs.is_empty() {
-        let sample: Vec<String> = refs
-            .iter()
-            .take(5)
-            .map(|r| format!("{} · {}", r.location, r.name))
-            .collect();
-        return Err(format!(
-            "命令「{policy_key}」被 {} 处配置引用，禁止静默删除：{}",
-            refs.len(),
-            sample.join("；")
-        ));
+    let keys = [(policy_key, None)];
+    remove_command_overrides(db, ws_key, repo_rel, repo_scope, &keys, checkout_root)?
+        .pop()
+        .ok_or_else(|| "未找到命令".to_owned())
+}
+
+/// 桌面传入打开确认框时的命令快照，拒绝跨仓批量删除和确认期间被替换的命令。
+pub fn delete_selected_commands(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    repo_rel: &str,
+    root: &Path,
+    selected: &[RepoCommand],
+) -> Result<Vec<DeleteRepoCommandOutcome>, String> {
+    let first = selected.first().ok_or("请先选择命令")?;
+    if selected
+        .iter()
+        .any(|c| !c.repo_override && (!c.ws_override || selected.len() != 1))
+    {
+        return Err("批量删除仅限本仓配置。共享命令须单独确认，自动识别命令可在本仓禁用".into());
     }
+    let keys: Vec<_> = selected.iter().map(|c| (c.key.as_str(), Some(c))).collect();
+    remove_command_overrides(db, ws_key, repo_rel, first.repo_override, &keys, Some(root))
+}
 
-    let pol = load_ops_policy(db, ws_key);
-    let has_policy_entry = if repo_scope {
-        pol.repositories
-            .get(repo_rel)
-            .is_some_and(|l| l.contains_key(policy_key))
-    } else {
-        pol.workspace.contains_key(policy_key)
-    };
-    let scope_key = if repo_scope { repo_rel } else { "" };
-    let has_meta_entry = db
-        .load_command_metas(ws_key)
-        .ok()
-        .and_then(|m| m.get(scope_key).map(|sm| sm.contains_key(policy_key)))
-        .unwrap_or(false);
-    let has_auto = checkout_root.is_some_and(|root| {
-        let (auto_cmds, _) = assemble_repo_commands(root, repo_rel, &Policy::default());
-        auto_cmds.iter().any(|c| c.key == policy_key)
-    });
-
-    if !has_policy_entry && !has_meta_entry {
-        if has_auto {
+/// 先核对整个选择集的版本、来源与引用，再一次替换策略草稿，禁止逐条写入半个选择集。
+fn remove_command_overrides(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    repo_rel: &str,
+    repo_scope: bool,
+    keys: &[(&str, Option<&RepoCommand>)],
+    root: Option<&Path>,
+) -> Result<Vec<DeleteRepoCommandOutcome>, String> {
+    let guard = db.lock_registry().map_err(|e| e.to_string())?;
+    let mut policy = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
+    let before = LocalRegistry::format_policy(&policy);
+    let scope = if repo_scope { repo_rel } else { "" };
+    let origins = db.load_command_origins(ws_key).map_err(|e| e.to_string())?;
+    let metas = db.load_command_metas(ws_key).map_err(|e| e.to_string())?;
+    let mut current = root
+        .map(|p| assemble_repo_commands(p, repo_rel, &policy).0)
+        .unwrap_or_default();
+    apply_command_origins(&mut current, repo_rel, &origins);
+    apply_command_metas(&mut current, repo_rel, &metas);
+    let dependencies = CommandReferences::load(db, ws_key).map_err(|e| e.to_string())?;
+    let mut unique = BTreeSet::new();
+    for &(key, expected) in keys {
+        if !unique.insert(key)
+            || !["job.", "service.", "terminal."]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        {
+            return Err(format!("重复或无效的命令键 {key}"));
+        }
+        if let Some(cmd) = expected
+            && !current.contains(cmd)
+        {
+            return Err(format!("命令 {key} 已变化，请刷新后重新选择"));
+        }
+        let layer = if repo_scope {
+            policy.repositories.get(repo_rel)
+        } else {
+            Some(&policy.workspace)
+        };
+        if !layer.is_some_and(|l| l.contains_key(key)) {
             return Err(format!(
-                "「{policy_key}」为仓库清单自动识别命令，不能直接删除；如需移出列表与快捷栏，请使用「隐藏」"
+                "当前作用域未找到命令覆写 {key}，自动识别命令只能禁用"
             ));
         }
-        return Err(format!("当前作用域未找到可删除的命令覆写：{policy_key}"));
+        let refs = dependencies.find(&policy, repo_rel, key, repo_scope);
+        if !refs.is_empty() {
+            let sample = refs
+                .iter()
+                .take(4)
+                .map(|r| format!("{} · {}", r.location, r.name))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(format!(
+                "命令 {key} 被引用，未删除任何命令。请先检查 {sample}"
+            ));
+        }
     }
-
-    let deleted_override =
-        upsert_repo_command_policy(db, ws_key, repo_rel, repo_scope, policy_key, None)
-            .map_err(|e| format!("移除命令策略失败 · {e}"))?;
-    let _ = db.set_command_origin(ws_key, scope_key, policy_key, None);
-    let _ = db.set_command_meta(ws_key, scope_key, policy_key, None);
-
-    let still_exists = checkout_root.is_some_and(|root| {
-        let next_pol = load_ops_policy(db, ws_key);
-        let (next_cmds, _) = assemble_repo_commands(root, repo_rel, &next_pol);
-        next_cmds.iter().any(|c| c.key == policy_key)
-    });
-    if !still_exists {
-        let _ = db.update_repo_command_order(ws_key, repo_rel, |order| {
-            order.retain(|k| k != policy_key);
+    let layer = if repo_scope {
+        policy.repositories.entry(repo_rel.to_owned()).or_default()
+    } else {
+        &mut policy.workspace
+    };
+    for &(key, _) in keys {
+        layer.remove(key);
+    }
+    policy.repositories.retain(|_, l| !l.is_empty());
+    let remaining = root
+        .map(|p| assemble_repo_commands(p, repo_rel, &policy).0)
+        .unwrap_or_default();
+    if before
+        != LocalRegistry::format_policy(&read_ops_policy(db, ws_key).map_err(|e| e.to_string())?)
+    {
+        return Err("命令配置已变化，请刷新后重试".into());
+    }
+    db.save_policy_draft_text(ws_key, &LocalRegistry::format_policy(&policy))
+        .map_err(|e| e.to_string())?;
+    let cleanup_error = |e: io::Error| format!("策略已移除，附属信息清理失败，请刷新核对 · {e}");
+    db.prune_command_metadata(ws_key, scope, &unique)
+        .map_err(cleanup_error)?;
+    drop(guard);
+    let mut outcomes = Vec::new();
+    for &(key, _) in keys {
+        let next = remaining.iter().find(|cmd| cmd.key == key);
+        outcomes.push(DeleteRepoCommandOutcome {
+            policy_key: key.into(),
+            deleted_override: true,
+            restored_auto: next.is_some_and(|c| c.origin == CommandOrigin::Auto),
+            removed_completely: next.is_none(),
         });
     }
-
-    Ok(DeleteRepoCommandOutcome {
-        policy_key: policy_key.to_owned(),
-        deleted_override: deleted_override || has_meta_entry,
-        restored_auto: has_auto && still_exists,
-        removed_completely: !still_exists,
-    })
+    if !repo_rel.is_empty() {
+        db.update_repo_command_order(ws_key, repo_rel, |order| {
+            order.retain(|k| {
+                !outcomes
+                    .iter()
+                    .any(|r| r.removed_completely && r.policy_key == *k)
+            })
+        })
+        .map_err(cleanup_error)?;
+    }
+    Ok(outcomes)
 }
 
 /// 统一更新仓库命令状态（禁用/启用/隐藏/显示/恢复默认/转为长期命令/快捷栏开关）。
@@ -1548,7 +1654,7 @@ pub fn set_repo_command_state(
         .and_then(|m| m.get(policy_key))
         .cloned()
         .unwrap_or_default();
-    let pol = load_ops_policy(db, ws_key);
+    let pol = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
     let entry = if repo_scope {
         pol.repositories
             .get(repo_rel)

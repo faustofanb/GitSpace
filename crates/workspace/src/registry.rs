@@ -1110,6 +1110,89 @@ impl LocalRegistry {
         write_json(&path, &file, true)
     }
 
+    /// 调用方持有登记锁，移除本批指定作用域的来源与元数据，每个文件至多保存一次。
+    pub(crate) fn prune_command_metadata(
+        &self,
+        key: WorkspaceKey,
+        scope: &str,
+        keys: &std::collections::BTreeSet<&str>,
+    ) -> io::Result<()> {
+        let mut origins = self.load_command_origins(key)?;
+        let mut metas = self.load_command_metas(key)?;
+        let dir = self.folder(key);
+        if let Some(layer) = origins.get_mut(scope) {
+            layer.retain(|k, _| !keys.contains(k.as_str()));
+            origins.retain(|_, m| !m.is_empty());
+            write_json(
+                &dir.join("command-origins.json"),
+                &CommandOriginsFile {
+                    schema_version: 1,
+                    scopes: origins,
+                },
+                true,
+            )?;
+        }
+        if let Some(layer) = metas.get_mut(scope) {
+            layer.retain(|k, _| !keys.contains(k.as_str()));
+            metas.retain(|_, m| !m.is_empty());
+            write_json(
+                &dir.join("command-meta.json"),
+                &CommandMetasFile {
+                    schema_version: 1,
+                    scopes: metas,
+                },
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 锁内核对勾选时的命令快照，整批更新本仓临时标记。来源与其它仓库保持不变。
+    pub fn set_commands_temporary(
+        &self,
+        key: WorkspaceKey,
+        repo: &str,
+        root: &Path,
+        commands: &[crate::RepoCommand],
+        temporary: bool,
+    ) -> io::Result<()> {
+        use crate::repo_ops::{assemble_repo_commands_full, read_ops_policy};
+        if repo.is_empty() || commands.is_empty() || commands.iter().any(|c| !c.repo_override) {
+            return Err(io::Error::other("请选择本仓配置的命令"));
+        }
+        let _guard = self.lock_registry()?;
+        let mut scopes = self.load_command_metas(key)?;
+        let policy = read_ops_policy(self, key)?;
+        let (actual, _) = assemble_repo_commands_full(self, key, root, repo, &policy);
+        let layer = scopes.entry(repo.to_owned()).or_default();
+        for cmd in commands {
+            if !actual.contains(cmd) {
+                return Err(io::Error::other(format!(
+                    "命令 {} 已变化，请刷新后重选",
+                    cmd.key
+                )));
+            }
+            let meta = layer.entry(cmd.key.clone()).or_default();
+            meta.temporary = temporary;
+            if temporary {
+                meta.show_in_shortcuts = None;
+            } else {
+                meta.requirement_id = None;
+                meta.worktree_path = None;
+            }
+        }
+        layer.retain(|_, m| !m.is_empty());
+        scopes.retain(|_, l| !l.is_empty());
+        write_json(
+            &self.folder(key).join("command-meta.json"),
+            &CommandMetasFile {
+                schema_version: 1,
+                scopes,
+            },
+            true,
+        )
+    }
+
     /// 更新 `ui-state.json` 中某仓库的命令自定义排序列表（供重命名、删除时同步维护）。
     pub fn update_repo_command_order(
         &self,
@@ -1446,7 +1529,7 @@ impl LocalRegistry {
     }
 
     /// 切换、登记和策略启用共用同一锁。返回文件的生命周期覆盖比较与发布。
-    fn lock_registry(&self) -> io::Result<File> {
+    pub(crate) fn lock_registry(&self) -> io::Result<File> {
         require_directory(&self.directory)?;
         let lock_path = self.directory.join("registry.lock");
         Self::exclusive(&lock_path)
@@ -1843,6 +1926,152 @@ mod tests {
                 }],
             })
         }
+    }
+
+    /// 复现已启用快照包含旧命令、草稿已删除，但运维刷新又显示旧命令的情况。
+    #[test]
+    fn repository_command_removed_from_draft_stays_gone_on_reopen() -> io::Result<()> {
+        use crate::repo_ops::{CommandOrigin, delete_repo_command};
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("native"));
+        let registration = synthetic(&temp.path().join("workspace"));
+        let key = registration.workspace.key;
+        let root = registration.workspace.root.path.join("backend");
+        fs::create_dir_all(&root)?;
+        let catalog = Catalog {
+            active: Some(key),
+            workspaces: vec![registration.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&registration))?;
+        let reader = EvidenceReader(registration);
+        let raw = r#"{"schema_version":1,"pack":"fixed","repositories":{"backend":{"role.template":{"set":["示例分支"]},"job.probe":{"set":["test","cargo","test"]}}}}"#;
+        db.save_policy_draft_text(key, raw)?;
+        let plan = preview_policy(&db, &reader, &catalog, Source::Draft)?;
+        confirm_policy(&db, &reader, plan)?;
+        db.set_command_origin(key, "backend", "job.probe", Some(CommandOrigin::Ai))?;
+        let scan = |db: &LocalRegistry| -> io::Result<_> {
+            let (repos, _) = crate::facade::scan_repo_ops_workspace(db, &catalog, key, None, None)?;
+            Ok(repos.into_iter().next().unwrap().commands)
+        };
+        assert!(
+            scan(&db)?
+                .iter()
+                .any(|c| c.key == "job.probe" && c.origin == CommandOrigin::Ai)
+        );
+        let outcome = delete_repo_command(&db, key, "backend", true, "job.probe", Some(&root))
+            .map_err(io::Error::other)?;
+        assert!(outcome.removed_completely);
+        let reopened = LocalRegistry::at(temp.path().join("native"));
+        assert!(
+            reopened.load_effective_policy(key).repositories["backend"].contains_key("job.probe")
+        );
+        assert!(!scan(&reopened)?.iter().any(|c| c.key == "job.probe"));
+        Ok(())
+    }
+
+    /// 真实文件装配与批量选择共用命令快照，覆盖标记、冲突、引用、继承和重开。
+    #[test]
+    fn repository_command_batch_is_scoped_and_validated_before_removal() -> io::Result<()> {
+        use crate::repo_ops::{
+            CommandOrigin, assemble_repo_commands_full, delete_selected_commands, read_ops_policy,
+        };
+        let tmp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(tmp.path().join("registry"));
+        let registration = synthetic(&tmp.path().join("ws"));
+        let key = registration.workspace.key;
+        let root = registration.workspace.root.path.join("backend");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("pom.xml"), "<project/>")?;
+        let catalog = Catalog {
+            active: Some(key),
+            workspaces: vec![registration.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&registration))?;
+        let draft = r#"{"schema_version":1,"workspace":{"job.common":{"set":["test","mvn","test"]}},
+          "repositories":{"backend":{
+          "job.unit1":{"set":["test","mvn","test"]},
+          "job.unit2":{"set":["test","mvn","test"]},
+          "job.compile":{"set":["compile","mvn","verify"]},
+          "needs.compile":{"set":["unit2"]}},
+          "other":{"job.unit2":{"set":["test","mvn","test"]}}}}"#;
+        db.save_policy_draft_text(key, draft)?;
+        db.set_command_origin(key, "backend", "job.unit1", Some(CommandOrigin::Ai))?;
+        let list = || -> io::Result<_> {
+            let policy = read_ops_policy(&db, key)?;
+            Ok(assemble_repo_commands_full(&db, key, &root, "backend", &policy).0)
+        };
+        let units = || -> io::Result<Vec<_>> {
+            Ok(list()?
+                .into_iter()
+                .filter(|c| c.key.starts_with("job.unit"))
+                .collect())
+        };
+        let remove =
+            |commands: &[_]| delete_selected_commands(&db, key, "backend", &root, commands);
+        let original = units()?;
+        assert_eq!(original.len(), 2);
+        db.set_commands_temporary(key, "backend", &root, &original, true)?;
+        assert!(units()?.iter().all(|c| c.temporary && !c.show_in_shortcuts));
+        assert!(remove(&original).unwrap_err().contains("已变化"));
+        let before = db.read_policy_draft_text(key)?;
+        assert!(remove(&units()?).unwrap_err().contains("引用"));
+        assert_eq!(db.read_policy_draft_text(key)?, before);
+        let mut policy = read_ops_policy(&db, key)?;
+        policy
+            .repositories
+            .get_mut("backend")
+            .unwrap()
+            .remove("needs.compile");
+        db.save_policy_draft_text(key, &LocalRegistry::format_policy(&policy))?;
+        db.set_commands_temporary(key, "backend", &root, &units()?, false)?;
+        assert!(units()?.iter().all(|c| !c.temporary && c.show_in_shortcuts));
+        assert!(units()?.iter().any(|c| c.origin == CommandOrigin::Ai));
+        let shared = list()?.into_iter().find(|c| c.key == "job.common").unwrap();
+        assert!(remove(&[units()?[0].clone(), shared]).is_err());
+        let auto = list()?.into_iter().find(|c| c.key == "job.test").unwrap();
+        assert!(remove(&[auto]).is_err());
+        let mut selected = units()?;
+        selected.push(
+            list()?
+                .into_iter()
+                .find(|c| c.key == "job.compile")
+                .unwrap(),
+        );
+        let result = remove(&selected).map_err(io::Error::other)?;
+        assert_eq!(result.iter().filter(|o| o.removed_completely).count(), 2);
+        assert!(result.iter().any(|o| o.restored_auto));
+        assert!(units()?.is_empty());
+        assert!(db.load_command_origins(key)?.is_empty());
+        let reopened = LocalRegistry::at(tmp.path().join("registry"));
+        let saved = read_ops_policy(&reopened, key)?;
+        assert!(saved.workspace.contains_key("job.common"));
+        assert!(saved.repositories["other"].contains_key("job.unit2"));
+        assert!(!saved.repositories.contains_key("backend"));
+        Ok(())
+    }
+
+    /// 损坏草稿不允许通过历史快照静默复活命令，也不被快捷写入覆盖。
+    #[test]
+    fn repository_command_bad_draft_blocks_mutation() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(tmp.path().join("registry"));
+        let profile = synthetic(&tmp.path().join("demo"));
+        let key = profile.workspace.key;
+        let catalog = Catalog {
+            active: Some(key),
+            workspaces: vec![profile.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        fs::write(db.policy_path(key), "{")?;
+        assert!(crate::repo_ops::read_ops_policy(&db, key).is_err());
+        assert!(
+            crate::repo_ops::upsert_repo_command_policy(
+                &db, key, "backend", true, "job.test", None
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(db.policy_path(key))?, "{");
+        Ok(())
     }
 
     /// 两个同名仓分别注册，检查版本、审计、重开和回退都不改动另一区。

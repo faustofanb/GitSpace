@@ -229,13 +229,7 @@ impl Ops {
             .collect();
         let mut light_groups = vec![];
         if let Ok(profile) = db.read(entry) {
-            let policy = db
-                .read_policy_draft_text(key)
-                .ok()
-                .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-                .unwrap_or_default();
-            let origins = db.load_command_origins(key).unwrap_or_default();
-            let ui_state = db.load_ui_state(key).unwrap_or_default();
+            let policy = gitspace_workspace::repo_ops::read_ops_policy(&db, key)?;
             let wt_map = super::work::scan_worktree_reqs(&db, &catalog, &profile);
             for (req_id, disc) in wt_map {
                 if managed_ids.contains(&req_id) {
@@ -249,12 +243,9 @@ impl Ops {
                     .worktrees
                     .into_iter()
                     .map(|wt| {
-                        let (mut cmds, _) =
-                            repo_ops::assemble_repo_commands(&wt.path, &wt.repo, &policy);
-                        gitspace_workspace::apply_command_origins(&mut cmds, &wt.repo, &origins);
-                        if let Some(order) = ui_state.repo_command_order.get(&wt.repo) {
-                            gitspace_workspace::apply_repo_command_order(&mut cmds, order);
-                        }
+                        let (cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
+                            &db, key, &wt.path, &wt.repo, &policy,
+                        );
                         let enabled = cmds
                             .into_iter()
                             .filter(|c| !c.disabled && !c.args.is_empty())
@@ -353,6 +344,7 @@ impl WorkspacePreview {
         if let Some(ops) = &mut self.ops {
             ops.mode = Mode::Repos;
             if let Some(idx) = ops.repo_ops.repos.iter().position(|r| r.rel == repo_rel) {
+                ops.repo_ops.checked.clear();
                 ops.repo_ops.active_repo = idx;
                 let canon_want = checkout_path.canonicalize().ok();
                 if let Some(co_idx) = ops.repo_ops.repos[idx].checkouts.iter().position(|(_, p)| {
@@ -664,6 +656,7 @@ impl WorkspacePreview {
                         repos,
                         active_repo,
                         selected_key,
+                        checked: Default::default(),
                         origin_filter,
                         group_by_origin,
                         collapsed_origins,
