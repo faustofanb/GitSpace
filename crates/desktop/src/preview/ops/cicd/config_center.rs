@@ -31,6 +31,9 @@ fn cfg_field_any(label: impl Into<SharedString>, input: &CfgFieldInput) -> Div {
     };
     v_flex()
         .w_full()
+        .flex_1()
+        .min_w_0()
+        .flex_shrink_0()
         .gap_1()
         .child(
             div()
@@ -45,6 +48,9 @@ fn cfg_field_any(label: impl Into<SharedString>, input: &CfgFieldInput) -> Div {
 fn cfg_field(label: impl Into<SharedString>, input: &Entity<InputState>) -> Div {
     v_flex()
         .w_full()
+        .flex_1()
+        .min_w_0()
+        .flex_shrink_0()
         .gap_1()
         .child(
             div()
@@ -66,6 +72,8 @@ fn section_card(
     let ts = crate::themes::type_scale(cx);
     v_flex()
         .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .rounded(px(10.))
         .border_1()
         .border_color(t.border)
@@ -290,14 +298,22 @@ impl WorkspacePreview {
             .overflow_hidden()
             .child(sidebar)
             .child(
-                v_flex()
+                div()
                     .id("cfg-content-scroll")
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .p_4()
-                    .child(v_flex().w_full().max_w(px(920.)).gap_4().child(content)),
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .max_w(px(920.))
+                            .gap_4()
+                            .child(content),
+                    ),
             )
             .into_any_element()
     }
@@ -351,25 +367,99 @@ impl WorkspacePreview {
                     .on_click(cx.listener(|v, _, w, cx| v.open_add_env_dialog(w, cx))),
             )
             .when(envs.len() > 1, |row| {
+                let del_env_name = envs.get(env_idx).map(|e| e.name.clone()).unwrap_or_default();
+                let del_env_id = envs.get(env_idx).map(|e| e.id.clone()).unwrap_or_default();
+                let del_conn_count = envs
+                    .get(env_idx)
+                    .map(|e| e.connections.len())
+                    .unwrap_or(0);
+                let del_is_prod = envs.get(env_idx).is_some_and(|e| e.production);
+                let del_ws_key = self.workspace_key();
                 row.child(
                     Button::new("cfg-env-del")
                         .xsmall()
                         .danger()
                         .label("删除当前环境")
                         .disabled(busy)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(o) = &mut v.ops
-                                && o.cicd.config_v2.environments.len() > 1
-                            {
-                                o.cicd.config_v2.environments.remove(env_idx);
-                                if o.cicd.config_env_idx >= o.cicd.config_v2.environments.len() {
-                                    o.cicd.config_env_idx = 0;
-                                }
-                                if o.cicd.active_env >= o.cicd.config_v2.environments.len() {
-                                    o.cicd.active_env = 0;
-                                }
-                            }
-                            v.persist_cicd_config_v2("已删除部署环境", cx);
+                        .on_click(cx.listener(move |_v, _, w, cx| {
+                            let owner = cx.weak_entity();
+                            let name = del_env_name.clone();
+                            let eid = del_env_id.clone();
+                            let tone = if del_is_prod {
+                                shell::Tone::Danger
+                            } else {
+                                shell::Tone::Warning
+                            };
+                            let warn_text = if del_is_prod {
+                                format!(
+                                    "「{name}」为正式环境，包含 {del_conn_count} 条连接配置；删除后将立即写入磁盘且不可撤销。"
+                                )
+                            } else {
+                                format!(
+                                    "将删除环境「{name}」及其 {del_conn_count} 条连接配置并立即写入磁盘。"
+                                )
+                            };
+                            w.open_alert_dialog(cx, move |dialog, _, cx| {
+                                let o = owner.clone();
+                                let target_id = eid.clone();
+                                dialog
+                                    .title(format!("确认删除环境 · {name}"))
+                                    .width(px(480.))
+                                    .child(shell::dialog_notice(
+                                        "triangle-alert",
+                                        warn_text.clone(),
+                                        tone,
+                                        cx,
+                                    ))
+                                    .footer(
+                                        DialogFooter::new()
+                                            .child(
+                                                Button::new("cfg-env-del-cancel")
+                                                    .small()
+                                                    .label("取消")
+                                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                                            )
+                                            .child(
+                                                Button::new("cfg-env-del-confirm")
+                                                    .small()
+                                                    .danger()
+                                                    .label("确认删除")
+                                                    .on_click(move |_, w, cx| {
+                                                        w.close_dialog(cx);
+                                                        let _ = o.update(cx, |v, cx| {
+                                                            if v.workspace_key() != del_ws_key {
+                                                                return;
+                                                            }
+                                                            if let Some(o) = &mut v.ops
+                                                                && o.cicd.config_v2.environments.len() > 1
+                                                                && let Some(pos) = o
+                                                                    .cicd
+                                                                    .config_v2
+                                                                    .environments
+                                                                    .iter()
+                                                                    .position(|e| e.id == target_id)
+                                                            {
+                                                                o.cicd.config_v2.environments.remove(pos);
+                                                                if o.cicd.config_env_idx
+                                                                    >= o.cicd.config_v2.environments.len()
+                                                                {
+                                                                    o.cicd.config_env_idx = 0;
+                                                                }
+                                                                if o.cicd.active_env
+                                                                    >= o.cicd.config_v2.environments.len()
+                                                                {
+                                                                    o.cicd.active_env = 0;
+                                                                }
+                                                                v.persist_cicd_config_v2(
+                                                                    "已删除部署环境",
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                            });
                         })),
                 )
             });
@@ -2232,20 +2322,21 @@ impl WorkspacePreview {
         let err_cell: std::rc::Rc<std::cell::RefCell<Option<String>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let mut form = v_flex()
-                .id("edit-conn-scroll")
-                .max_h(px(500.))
-                .overflow_y_scroll()
+            let mut inner = v_flex()
+                .w_full()
+                .min_w_0()
                 .gap_2()
-                .pr_1()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(cfg_field("连接 ID", &id_in))
                         .child(cfg_field("显示名称", &name_in)),
                 );
             if let Some(err_text) = err_cell.borrow().as_ref() {
-                form = form.child(shell::dialog_notice(
+                inner = inner.child(shell::dialog_notice(
                     "circle-alert",
                     err_text.clone(),
                     shell::Tone::Danger,
@@ -2253,22 +2344,32 @@ impl WorkspacePreview {
                 ));
             }
             for (lbl, inp) in &fields {
-                form = form.child(cfg_field_any(*lbl, inp));
+                inner = inner.child(cfg_field_any(*lbl, inp));
             }
             for (bi, (lbl, cell)) in bools.iter().enumerate() {
                 let cc = cell.clone();
                 let o_chk = owner.clone();
-                form = form.child(
-                    Checkbox::new(SharedString::from(format!("conn-bool-{tag}-{bi}")))
-                        .label(*lbl)
-                        .checked(cell.get())
-                        .on_click(move |on: &bool, w, cx| {
-                            cc.set(*on);
-                            let _ = o_chk.update(cx, |_, cx| cx.notify());
-                            w.refresh();
-                        }),
+                inner = inner.child(
+                    div().w_full().min_w_0().flex_shrink_0().child(
+                        Checkbox::new(SharedString::from(format!("conn-bool-{tag}-{bi}")))
+                            .label(*lbl)
+                            .checked(cell.get())
+                            .on_click(move |on: &bool, w, cx| {
+                                cc.set(*on);
+                                let _ = o_chk.update(cx, |_, cx| cx.notify());
+                                w.refresh();
+                            }),
+                    ),
                 );
             }
+            let form = div()
+                .id("edit-conn-scroll")
+                .w_full()
+                .max_h(px(500.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .pr_1()
+                .child(inner);
             let (o, ii, ni) = (owner.clone(), id_in.clone(), name_in.clone());
             let (fs, bs) = (fields.clone(), bools.clone());
             let old_cid = conn_id.clone();

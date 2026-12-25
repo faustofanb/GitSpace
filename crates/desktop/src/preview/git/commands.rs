@@ -522,6 +522,12 @@ impl WorkspacePreview {
                         .when(!preview_text.is_empty(), |col| {
                             col.child(
                                 div()
+                                    .id("discard-sel-preview")
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .overflow_x_hidden()
                                     .p_2()
                                     .rounded(px(6.))
                                     .bg(cx.theme().muted.opacity(0.6))
@@ -1311,13 +1317,12 @@ impl WorkspacePreview {
                 .child("工作树")
         };
         let mut bar = h_flex()
-            .h(px(38.))
-            .px_2p5()
+            .id("git-toolbar-left")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .gap_1p5()
-            .flex_shrink_0()
             .items_center()
-            .border_b_1()
-            .border_color(t.border.opacity(0.65))
             .when(p.mode != GitMode::Changes, |b| {
                 b.child(
                     shell::tool("toggle-refs", "panel-left", "显示或收起引用树")
@@ -1480,7 +1485,9 @@ impl WorkspacePreview {
                                             v.open_worktree(p_open.clone(), w, cx);
                                         });
                                     }),
-                            );
+                            )
+                            .scrollable(true)
+                            .max_h(px(380.));
                         }
                         if !templates.is_empty() {
                             menu = menu.separator().label("模板工作树（本地开发）");
@@ -1604,6 +1611,8 @@ impl WorkspacePreview {
                                         });
                                     }),
                             )
+                            .scrollable(true)
+                            .max_h(px(380.))
                             .item(
                                 PopupMenuItem::new("新建工作树…")
                                     .icon(shell::menu_icon("folder-plus"))
@@ -1619,6 +1628,8 @@ impl WorkspacePreview {
                                         });
                                     }),
                             )
+                            .scrollable(true)
+                            .max_h(px(380.))
                     }),
             );
         }
@@ -1691,7 +1702,7 @@ impl WorkspacePreview {
                     })),
             );
         }
-        bar = bar.child(div().flex_1().min_w_0());
+        bar = bar.child(div().w(px(1.)));
 
         let mut git_group = h_flex()
             .flex_shrink_0()
@@ -1906,74 +1917,97 @@ impl WorkspacePreview {
                 }
             }));
 
-        bar.when(self.is_loading(Lane::GitRepo), |b| {
-            b.child(Spinner::new().xsmall())
-        })
-        .child(git_group)
-        .child(shell::divider_v(cx))
-        .when_some(self.session.profile.as_ref(), |b, prof| {
-            let cwd = prof
-                .workspace
-                .root
-                .path
-                .join(&p.snapshot.checkout.relative_path);
-            let rel = p.snapshot.checkout.relative_path.display().to_string();
-            let primary_rel = prof
-                .repositories
-                .iter()
-                .find(|co| co.repo == p.snapshot.checkout.repo)
-                .map(|co| co.relative_path.display().to_string())
-                .unwrap_or_else(|| rel.clone());
-            let cwd_ops = cwd.clone();
-            let br = match &p.snapshot.head {
-                gitspace_domain::Head::Branch(name) => Some(name.clone()),
-                gitspace_domain::Head::Detached(_) => None,
-            };
-            b.child(
-                Button::new("git-open-ops")
-                    .xsmall()
-                    .ghost()
-                    .icon(shell::icon("cpu").size(px(12.)))
-                    .label("运维")
-                    .tooltip("在运维中针对当前仓库与工作树执行命令与构建")
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.open_ops_for_checkout(primary_rel.clone(), cwd_ops.clone(), w, cx);
-                    })),
-            )
-            .child(self.open_menu_button("git-open-external", cwd, rel, br, true, cx))
-        })
-        .when(p.mode != GitMode::Changes, |b| {
-            b.child(
-                shell::tool(
-                    "toggle-dock-bottom",
-                    if p.layout.bottom {
-                        "panel-right"
-                    } else {
-                        "panel-bottom"
-                    },
-                    if p.layout.bottom {
-                        "详情停靠右侧"
-                    } else {
-                        "详情停靠下方"
-                    },
+        let right = h_flex()
+            .flex_shrink_0()
+            .gap_1p5()
+            .items_center()
+            .when(self.is_loading(Lane::GitRepo), |b| {
+                b.child(Spinner::new().xsmall())
+            })
+            .child(git_group)
+            .child(shell::divider_v(cx))
+            .when_some(self.session.profile.as_ref(), |b, prof| {
+                let cwd = prof
+                    .workspace
+                    .root
+                    .path
+                    .join(&p.snapshot.checkout.relative_path);
+                let rel = p.snapshot.checkout.relative_path.display().to_string();
+                let primary_rel = prof
+                    .repositories
+                    .iter()
+                    .find(|co| co.repo == p.snapshot.checkout.repo)
+                    .map(|co| co.relative_path.display().to_string())
+                    .unwrap_or_else(|| rel.clone());
+                let cwd_ops = cwd.clone();
+                let br = match &p.snapshot.head {
+                    gitspace_domain::Head::Branch(name) => Some(name.clone()),
+                    gitspace_domain::Head::Detached(_) => None,
+                };
+                b.child(
+                    Button::new("git-open-ops")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("cpu").size(px(12.)))
+                        .label("运维")
+                        .tooltip("在运维中针对当前仓库与工作树执行命令与构建")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.open_ops_for_checkout(primary_rel.clone(), cwd_ops.clone(), w, cx);
+                        })),
                 )
-                .xsmall()
-                .on_click(cx.listener(|v, _, _, cx| v.toggle_detail_bottom(cx))),
+                .child(self.open_menu_button(
+                    "git-open-external",
+                    cwd,
+                    rel,
+                    br,
+                    true,
+                    cx,
+                ))
+            })
+            .when(p.mode != GitMode::Changes, |b| {
+                b.child(
+                    shell::tool(
+                        "toggle-dock-bottom",
+                        if p.layout.bottom {
+                            "panel-right"
+                        } else {
+                            "panel-bottom"
+                        },
+                        if p.layout.bottom {
+                            "详情停靠右侧"
+                        } else {
+                            "详情停靠下方"
+                        },
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_detail_bottom(cx))),
+                )
+            })
+            .child(term_btn)
+            .child(
+                shell::tool("git-palette", "command", "查找 Git 命令   ⌘⇧K")
+                    .xsmall()
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.git_palette(false, w, cx))),
             )
-        })
-        .child(term_btn)
-        .child(
-            shell::tool("git-palette", "command", "查找 Git 命令   ⌘K")
-                .xsmall()
-                .disabled(busy)
-                .on_click(cx.listener(|v, _, w, cx| v.git_palette(false, w, cx))),
-        )
-        .child(
-            shell::tool("git-refresh", "refresh-cw", "重新核对 Git   ⌘R")
-                .xsmall()
-                .disabled(busy)
-                .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
-        )
+            .child(
+                shell::tool("git-refresh", "refresh-cw", "重新核对 Git   ⌘R")
+                    .xsmall()
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
+            );
+        h_flex()
+            .h(px(38.))
+            .w_full()
+            .min_w_0()
+            .px_2p5()
+            .gap_2()
+            .flex_shrink_0()
+            .items_center()
+            .border_b_1()
+            .border_color(t.border.opacity(0.65))
+            .child(bar)
+            .child(right)
     }
 
     /// 仅在需要参数时展开，不让常驻表单挤占提交列表。
@@ -2210,11 +2244,7 @@ impl WorkspacePreview {
                     .text_color(cx.theme().danger)
                     .child(msg)
             });
-            let mut body = v_flex()
-                .id("rebase-body")
-                .gap_1()
-                .max_h(px(380.))
-                .overflow_y_scroll();
+            let mut body_inner = v_flex().w_full().min_w_0().gap_1();
             for (idx, row) in rows.into_iter().enumerate() {
                 let st_up = state.clone();
                 let st_dn = state.clone();
@@ -2227,8 +2257,11 @@ impl WorkspacePreview {
                     _ => "保留",
                 };
                 let show_msg_input = matches!(row.op.as_str(), "reword" | "squash");
-                body = body.child(
+                body_inner = body_inner.child(
                     v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .min_w_0()
                         .px_2()
                         .py_1()
                         .gap_1()
@@ -2358,7 +2391,15 @@ impl WorkspacePreview {
                             .child("请至少调整一笔提交的顺序或操作类型后再生成变基计划。"),
                     )
                 })
-                .child(body)
+                .child(
+                    div()
+                        .id("rebase-body")
+                        .w_full()
+                        .max_h(px(380.))
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .child(body_inner),
+                )
                 .footer(
                     DialogFooter::new()
                         .child(

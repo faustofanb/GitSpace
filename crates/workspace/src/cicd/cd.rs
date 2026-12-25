@@ -443,8 +443,23 @@ fn run_remote_transport_cmd(
         }));
     }
 
-    let mut drained = 0usize;
     let mut tail: VecDeque<String> = VecDeque::with_capacity(500);
+    let consume_batch =
+        |batch: Vec<String>, tail: &mut VecDeque<String>, log_file: &mut Option<File>| {
+            for raw in batch {
+                let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&raw));
+                if let Some(f) = log_file.as_mut() {
+                    let _ = writeln!(f, "{safe}");
+                }
+                if !safe.trim().is_empty() {
+                    if tail.len() >= 500 {
+                        tail.pop_front();
+                    }
+                    tail.push_back(safe.clone());
+                }
+                on_line(safe);
+            }
+        };
     let status = loop {
         if super::is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
             super::terminate_child_process_group(&mut child);
@@ -458,22 +473,12 @@ fn run_remote_transport_cmd(
             };
             return Err(io::Error::new(io::ErrorKind::Interrupted, msg));
         }
-        if let Ok(guard) = buf.lock() {
-            while drained < guard.len() {
-                let safe =
-                    gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&guard[drained]));
-                if let Some(ref mut f) = log_file {
-                    let _ = writeln!(f, "{safe}");
-                }
-                if !safe.trim().is_empty() {
-                    if tail.len() >= 500 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(safe.clone());
-                }
-                on_line(safe);
-                drained += 1;
-            }
+        let batch = buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        if !batch.is_empty() {
+            consume_batch(batch, &mut tail, &mut log_file);
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -483,21 +488,12 @@ fn run_remote_transport_cmd(
     for h in handles {
         let _ = h.join();
     }
-    if let Ok(guard) = buf.lock() {
-        while drained < guard.len() {
-            let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&guard[drained]));
-            if let Some(ref mut f) = log_file {
-                let _ = writeln!(f, "{safe}");
-            }
-            if !safe.trim().is_empty() {
-                if tail.len() >= 500 {
-                    tail.pop_front();
-                }
-                tail.push_back(safe.clone());
-            }
-            on_line(safe);
-            drained += 1;
-        }
+    let batch = buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if !batch.is_empty() {
+        consume_batch(batch, &mut tail, &mut log_file);
     }
     if let Some(ref mut f) = log_file {
         let _ = f.flush();

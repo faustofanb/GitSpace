@@ -239,6 +239,8 @@ pub(super) enum WorkspaceEvent {
     ChromeChanged,
     /// 打开或切换壳层原生右侧抽屉（活动中心、CI/CD 历史、服务器详情、远端运维工作台）。
     OpenRightDrawer(spatial::DrawerKind),
+    /// 关闭当前壳层悬浮浮层或右侧抽屉（如历史记录点击后跳入战情视图）。
+    CloseOverlay,
     /// 向壳层右上角统一信息胶囊推送一条非阻塞通知（替代所有应用内消息弹窗）。
     Notify {
         /// 通知级别。
@@ -382,6 +384,12 @@ struct WorkspaceWatchState {
     pending_doc_watch: bool,
     /// 最近一次自动后台刷新 Git 快照的时刻（用于窗口激活节流）。
     last_git_auto_refresh: Option<std::time::Instant>,
+    /// 后台 `WorkspaceAnchorWatcher::start` 是否正在异步初始化中。
+    starting: bool,
+    /// 监听器启动代次，用于丢弃切页/重绑前已失效的异步初始化结果。
+    start_gen: u64,
+    /// 已消费的 `DocumentWatch::event_seq` 水位（合并单轮询循环，避免双套递归扫描）。
+    last_doc_watch_seq: u64,
     /// 窗口重新激活时触发轻量刷新核对的订阅句柄。
     window_activation: Option<Subscription>,
 }
@@ -414,6 +422,9 @@ impl WorkspaceWatchState {
             pending_config: false,
             pending_doc_watch: false,
             last_git_auto_refresh: None,
+            starting: false,
+            start_gen: 0,
+            last_doc_watch_seq: 0,
             window_activation: None,
         }
     }
@@ -551,6 +562,7 @@ pub(super) struct WorkspacePreview {
     onboarding: bool,
     pending_close_window: bool,
     limiter: Arc<ReadLimiter>,
+    ws_limiter: Arc<ReadLimiter>,
     tasks: TaskHub,
     scan_handle: Option<LocalWorkspace>,
     git_cache: GitCache,
@@ -582,8 +594,13 @@ pub(super) struct WorkspacePreview {
     servers: Vec<gitspace_workspace::mcp::Server>,
     console: ops::services::Console,
     bg_runs: Vec<bg_jobs::BackgroundRun>,
+    bg_ticker: Option<Task<()>>,
     next_bg_run_id: u64,
     pending_bg_run: Option<u64>,
+    board_summary_seq: u64,
+    git_quick_cmds_seq: u64,
+    annotations_save_lock: Arc<std::sync::Mutex<()>>,
+    annotations_save_seq: u64,
     verification: Option<LocalWorkspace>,
     desk: Option<documents::Desk>,
     git: Option<git::GitPage>,
@@ -721,7 +738,7 @@ impl WorkspacePreview {
         let ops_panes = cx.new(|_| ResizableState::default());
         let mcp_panes = cx.new(|_| ResizableState::default());
         let git_term_split = cx.new(|_| ResizableState::default());
-        limiter.set_max_concurrent(ui_state.read_concurrency);
+        let ws_limiter = Arc::new(ReadLimiter::new(ui_state.read_concurrency));
         let mut git_cache = GitCache::default();
         git_cache.set_budget_mb(ui_state.cache_budget_mb);
         let mut view = Self {
@@ -736,6 +753,7 @@ impl WorkspacePreview {
             onboarding: false,
             pending_close_window: false,
             limiter,
+            ws_limiter,
             tasks: TaskHub::default(),
             scan_handle: None,
             git_cache,
@@ -762,8 +780,13 @@ impl WorkspacePreview {
             servers: vec![],
             console: Default::default(),
             bg_runs: vec![],
+            bg_ticker: None,
             next_bg_run_id: 1,
             pending_bg_run: None,
+            board_summary_seq: 0,
+            git_quick_cmds_seq: 0,
+            annotations_save_lock: Arc::new(std::sync::Mutex::new(())),
+            annotations_save_seq: 0,
             verification: None,
             desk: None,
             git: None,
@@ -829,6 +852,7 @@ impl WorkspacePreview {
             onboarding: true,
             pending_close_window: false,
             limiter,
+            ws_limiter: Arc::new(ReadLimiter::new(3)),
             tasks: TaskHub::default(),
             scan_handle: None,
             git_cache: GitCache::default(),
@@ -854,8 +878,13 @@ impl WorkspacePreview {
             servers: vec![],
             console: Default::default(),
             bg_runs: vec![],
+            bg_ticker: None,
             next_bg_run_id: 1,
             pending_bg_run: None,
+            board_summary_seq: 0,
+            git_quick_cmds_seq: 0,
+            annotations_save_lock: Arc::new(std::sync::Mutex::new(())),
+            annotations_save_seq: 0,
             verification: None,
             desk: None,
             git: None,
@@ -949,12 +978,21 @@ impl WorkspacePreview {
             // 休眠标签页释放文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
             self.watch.watcher = None;
             self.watch.task = None;
+            self.watch.starting = false;
+            self.watch.start_gen = self.watch.start_gen.wrapping_add(1);
         }
         cx.notify();
     }
 
-    /// 计算当前应当监听的文档根路径（优先已打开的 `Desk`，其次 `Board`，再回退 `knowledge/`）。
+    /// 计算当前应当监听的文档根路径（当 `DocumentWatch` 已启用递归监听时返回 `None` 避免重复挂载）。
     fn desired_docs_root(&self) -> Option<PathBuf> {
+        if self
+            .desk
+            .as_ref()
+            .is_some_and(|d| d.opened.watcher.is_some())
+        {
+            return None;
+        }
         let ws_root = &self.session.profile.as_ref()?.workspace.root.path;
         self.desk
             .as_ref()
@@ -983,6 +1021,8 @@ impl WorkspacePreview {
         if want != self.watch.watched_docs_root {
             self.watch.watcher = None;
             self.watch.task = None;
+            self.watch.starting = false;
+            self.watch.start_gen = self.watch.start_gen.wrapping_add(1);
             self.ensure_anchor_watcher(window, cx);
         }
     }
@@ -1023,7 +1063,7 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 为当前可见工作区启动高信号非递归锚点监听与 500ms 防抖轮询。
+    /// 为当前可见工作区在后台异步启动高信号非递归锚点监听与 500ms 防抖轮询。
     fn ensure_anchor_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tab_active || self.onboarding {
             return;
@@ -1031,9 +1071,10 @@ impl WorkspacePreview {
         let Some(profile) = &self.session.profile else {
             return;
         };
-        if self.watch.watcher.is_some() && self.watch.task.is_some() {
+        if (self.watch.watcher.is_some() && self.watch.task.is_some()) || self.watch.starting {
             return;
         }
+        let expected_ws = profile.workspace.key;
         let ws_root = &profile.workspace.root.path;
         let repos: Vec<(String, PathBuf)> = profile
             .repositories
@@ -1047,22 +1088,53 @@ impl WorkspacePreview {
             .collect();
         let docs_root = self.desired_docs_root();
         let cfg_dir = ws_root.join(".gitspace");
-        let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
-        let signal_dir = self.workspace_db().ok().and_then(|db| {
-            self.workspace_key()
-                .and_then(|k| db.workspace_data_dir(k).ok())
-        });
-        let Ok(w) = gitspace_workspace::WorkspaceAnchorWatcher::start(
-            &repos,
-            docs_root.as_deref(),
-            cfg_opt,
-            signal_dir.as_deref(),
-        ) else {
-            return;
-        };
-        self.watch.watched_docs_root = docs_root;
-        self.watch.watcher = Some(w);
+        let db_opt = self.workspace_db().ok();
+        let ws_key = self.workspace_key();
+        self.watch.starting = true;
+        self.watch.start_gen = self.watch.start_gen.wrapping_add(1);
+        let start_gen = self.watch.start_gen;
         let task = cx.spawn_in(window, async move |this, cx| {
+            let docs_bg = docs_root.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
+                    let signal_dir = db_opt
+                        .zip(ws_key)
+                        .and_then(|(db, k)| db.workspace_data_dir(k).ok());
+                    gitspace_workspace::WorkspaceAnchorWatcher::start(
+                        &repos,
+                        docs_bg.as_deref(),
+                        cfg_opt,
+                        signal_dir.as_deref(),
+                    )
+                })
+                .await;
+            let bound = cx
+                .update(|_, cx| {
+                    this.update(cx, |v, _| {
+                        if v.watch.start_gen != start_gen {
+                            return false;
+                        }
+                        v.watch.starting = false;
+                        if !v.tab_active || v.onboarding || v.workspace_key() != Some(expected_ws) {
+                            return false;
+                        }
+                        match started {
+                            Ok(w) => {
+                                v.watch.watched_docs_root = docs_root;
+                                v.watch.watcher = Some(w);
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !bound {
+                return;
+            }
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(500))
@@ -1070,8 +1142,10 @@ impl WorkspacePreview {
                 let cont = cx
                     .update(|window, cx| {
                         this.update(cx, |v, cx| {
-                            if !v.tab_active {
-                                v.watch.watcher = None;
+                            if !v.tab_active || v.watch.start_gen != start_gen {
+                                if v.watch.start_gen == start_gen {
+                                    v.watch.watcher = None;
+                                }
                                 return false;
                             }
                             // 始终先摄入防抖信号再判断是否繁忙/弹窗/编辑，绝不丢弃事件。
@@ -1097,6 +1171,17 @@ impl WorkspacePreview {
                                 if signals.config_changed {
                                     v.watch.pending_config = true;
                                 }
+                            }
+                            // 统一消费 DocumentWatch 增量事件水位，避免与独立轮询循环重复扫描。
+                            if let Some(seq) = v
+                                .desk
+                                .as_ref()
+                                .and_then(|d| d.opened.watcher.as_ref())
+                                .map(|w| w.event_seq())
+                                && seq > v.watch.last_doc_watch_seq
+                            {
+                                v.watch.last_doc_watch_seq = seq;
+                                v.watch.pending_doc_watch = true;
                             }
                             v.flush_pending_refreshes(window, cx);
                             true
@@ -1207,7 +1292,12 @@ impl WorkspacePreview {
             } else if self.desk.is_some() {
                 let doc_gen = self.gen_guard.next("docs");
                 if self.gen_guard.is_current("docs", doc_gen) {
-                    self.refresh_documents(true, false, window, cx);
+                    let full = self.watch.pending("documents")
+                        || self
+                            .desk
+                            .as_ref()
+                            .is_none_or(|d| d.opened.watcher.is_none());
+                    self.refresh_documents(full, false, window, cx);
                 }
             }
         }
@@ -1248,7 +1338,7 @@ impl WorkspacePreview {
                 self.open_ops(window, cx);
             }
             if git_changes {
-                self.reload_git_quick_commands();
+                self.reload_git_quick_commands(cx);
             }
             if ops_active || self.ops.is_none() {
                 self.watch.mark_applied_up_to("ops", ops_target_seq);
@@ -1319,7 +1409,7 @@ impl WorkspacePreview {
             self.open_ops(window, cx);
         }
         if reactions.refresh_ops && self.git.as_ref().is_some_and(git::GitPage::is_changes_mode) {
-            self.reload_git_quick_commands();
+            self.reload_git_quick_commands(cx);
         }
         if reactions.notify_view {
             cx.notify();
@@ -1566,10 +1656,12 @@ impl WorkspacePreview {
             return;
         };
         let limiter = self.limiter.clone();
+        let ws_limiter = self.ws_limiter.clone();
         let high_priority = self.tab_active;
         let bg_cancel = cancel.clone();
         let task = cx.background_spawn(async move {
-            let _permit = limiter.acquire(high_priority, &bg_cancel)?;
+            let _ws_permit = ws_limiter.acquire_async(high_priority, &bg_cancel).await?;
+            let _permit = limiter.acquire_async(high_priority, &bg_cancel).await?;
             work(db, bg_cancel)
         });
         cx.emit(WorkspaceEvent::ChromeChanged);
@@ -1848,7 +1940,14 @@ impl WorkspacePreview {
                 if let Some(key) = self.workspace_key()
                     && let Ok(db) = self.workspace_db()
                 {
-                    let pol = db.load_effective_policy(key);
+                    let pol = match db.load_effective_policy_checked(key) {
+                        Ok(pol) => pol,
+                        Err(e) => {
+                            self.error = Some(format!("读取生效策略失败：{e}"));
+                            cx.notify();
+                            return;
+                        }
+                    };
                     if let Some(g) = &mut self.git {
                         let rel = g.query.checkout.relative_path.display().to_string();
                         g.generated_files =
@@ -1898,8 +1997,12 @@ impl WorkspacePreview {
                             .child(
                                 div()
                                     .id("rule-text")
+                                    .w_full()
+                                    .min_w_0()
                                     .max_h(px(290.))
                                     .overflow_y_scroll()
+                                    .overflow_x_hidden()
+                                    .whitespace_normal()
                                     .text_sm()
                                     .child(text.clone()),
                             )
@@ -2048,15 +2151,11 @@ impl WorkspacePreview {
                         }
                     });
                 });
-            let mut list = v_flex()
-                .id("confirmed-paths")
-                .max_h(px(260.))
-                .overflow_y_scroll()
-                .p_1()
-                .gap(px(2.));
+            let mut list_inner = v_flex().w_full().min_w_0().p_1().gap(px(2.));
             for (i, path) in added.iter().enumerate() {
-                list = list.child(
+                list_inner = list_inner.child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_2()
                         .h(px(28.))
                         .gap_2()
@@ -2081,8 +2180,9 @@ impl WorkspacePreview {
                 );
             }
             for (i, path) in removed.iter().enumerate() {
-                list = list.child(
+                list_inner = list_inner.child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_2()
                         .h(px(28.))
                         .gap_2()
@@ -2106,6 +2206,13 @@ impl WorkspacePreview {
                         .id(("reg-del", i)),
                 );
             }
+            let list = div()
+                .id("confirmed-paths")
+                .w_full()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(list_inner);
             let content = v_flex()
                 .gap_2()
                 .child(

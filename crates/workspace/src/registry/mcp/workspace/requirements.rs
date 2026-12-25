@@ -466,11 +466,12 @@ impl WorkspaceMcpHandler<'_> {
         let spec_ledger = scoped_db.read_spec_versions(&entry, &id).ok();
         let effective_spec = spec_ledger.as_ref().map(|l| l.effective_view());
         let spec_version = spec_ledger.as_ref().map(|l| l.current_version);
-        let latest_checkpoints: Vec<Value> = self
+        let latest_cp_entries = self
             .db
             .latest_checkpoints_by_repo(entry.key, &id)
-            .unwrap_or_default()
-            .into_iter()
+            .unwrap_or_default();
+        let latest_checkpoints: Vec<Value> = latest_cp_entries
+            .iter()
             .map(|c| {
                 json!({
                     "id": c.id.to_string(),
@@ -484,7 +485,37 @@ impl WorkspaceMcpHandler<'_> {
                 })
             })
             .collect();
-        let handoff_staleness = scoped_db.evaluate_handoff_staleness(&entry, &id);
+        let stored_handoff = scoped_db.load_handoff_state(entry.key, &id).ok().flatten();
+        let doc_digest = gitspace_application::sha256_hex(page.body().as_bytes());
+        let orig_digest = vault
+            .resolve_requirement_dir(&id)
+            .ok()
+            .and_then(|dir| {
+                crate::registry::read_regular(&dir.join("原始需求.md"), 4 * 1024 * 1024).ok()
+            })
+            .map(|bytes| gitspace_application::sha256_hex(&bytes));
+        let linked_wt_tuples: Vec<(String, String, std::path::PathBuf)> = summary
+            .worktrees
+            .iter()
+            .map(|w| {
+                (
+                    w.repo.clone(),
+                    w.branch.clone(),
+                    std::path::PathBuf::from(&w.path),
+                )
+            })
+            .collect();
+        let mut wt_probe_cache = std::collections::HashMap::new();
+        let handoff_staleness = crate::LocalRegistry::evaluate_handoff_staleness_from_live(
+            stored_handoff.as_ref(),
+            summary.artifacts.has_handoff,
+            &doc_digest,
+            orig_digest.as_deref(),
+            spec_version,
+            &linked_wt_tuples,
+            &latest_cp_entries,
+            &mut wt_probe_cache,
+        );
         let bucket = classify_requirement_bucket(
             page.document.project.is_some(),
             st,

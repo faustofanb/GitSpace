@@ -194,7 +194,7 @@ impl WorkspacePreview {
                                     ));
                             }
                         }
-                        menu
+                        menu.scrollable(true).max_h(px(360.))
                     }),
             )
             .when(!b.available_tags.is_empty(), |row| {
@@ -284,7 +284,7 @@ impl WorkspacePreview {
                                 ),
                             );
                         }
-                        menu
+                        menu.scrollable(true).max_h(px(360.))
                     }),
             );
 

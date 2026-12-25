@@ -180,6 +180,11 @@ impl LocalRegistry {
         }
     }
 
+    /// 读取指定工作区当前生效策略（仅用于非安全只读回显，异常时返回默认空策略）。
+    pub fn load_effective_policy(&self, key: WorkspaceKey) -> Policy {
+        self.load_effective_policy_checked(key).unwrap_or_default()
+    }
+
     /// 原始文件在确认前后保持同一版本。错误只报告行列，不回显字段内容。
     fn draft(&self, key: WorkspaceKey) -> io::Result<(Policy, Fingerprint)> {
         let bytes = read_regular(&self.policy_path(key), 256 * 1024).map_err(|e| {

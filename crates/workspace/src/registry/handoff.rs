@@ -140,6 +140,82 @@ impl LocalRegistry {
         (anchors, modified_scope)
     }
 
+    /// 基于已预加载的文档摘要、版本、检查点与活跃工作树列表评估交接过期状态（零全库扫描与重复工作树列举）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_handoff_staleness_from_live(
+        stored: Option<&HandoffState>,
+        has_handoff_md: bool,
+        doc_digest: &str,
+        orig_digest: Option<&str>,
+        spec_ver: Option<u64>,
+        linked_worktrees: &[(String, String, PathBuf)],
+        checkpoints: &[gitspace_domain::checkpoints::CheckpointEntry],
+        wt_probe_cache: &mut std::collections::HashMap<
+            PathBuf,
+            (Option<gitspace_domain::history::Oid>, String),
+        >,
+    ) -> HandoffStaleness {
+        if stored.is_none() {
+            return evaluate_staleness(
+                None,
+                has_handoff_md,
+                doc_digest,
+                orig_digest,
+                spec_ver,
+                &[],
+            );
+        }
+        let mut anchors = Vec::with_capacity(linked_worktrees.len());
+        for (repo_rel, branch, wt_path) in linked_worktrees {
+            let (head_oid, dirty_fp) = wt_probe_cache
+                .entry(wt_path.clone())
+                .or_insert_with(|| {
+                    let status_res =
+                        gitspace_git::inspect_linked(wt_path).and_then(|(_, git_dir)| {
+                            gitspace_git::history::read_status(wt_path, &git_dir)
+                        });
+                    match status_res {
+                        Ok(st) => {
+                            let oid = gitspace_git::inspect_checkout_brief(wt_path)
+                                .ok()
+                                .and_then(|(o, _)| o);
+                            let mut summary_lines: Vec<String> = st
+                                .changes
+                                .iter()
+                                .map(|c| {
+                                    let p = c.path.display().to_string();
+                                    format!("{:?}:{}:{p}", c.side, c.code)
+                                })
+                                .collect();
+                            summary_lines.sort();
+                            let fp = sha256_hex(summary_lines.join("\n").as_bytes());
+                            (oid, fp)
+                        }
+                        Err(_) => (None, "unknown".to_owned()),
+                    }
+                })
+                .clone();
+            let cp = checkpoints.iter().rev().find(|c| c.repo == *repo_rel);
+            anchors.push(HandoffRepoAnchor {
+                repo: repo_rel.clone(),
+                branch: (!branch.is_empty()).then(|| branch.clone()),
+                worktree_path: wt_path.clone(),
+                head_oid,
+                dirty_fingerprint: dirty_fp,
+                latest_checkpoint_id: cp.map(|c| c.id),
+                coding_round: cp.map(|c| c.coding_round),
+            });
+        }
+        evaluate_staleness(
+            stored,
+            has_handoff_md,
+            doc_digest,
+            orig_digest,
+            spec_ver,
+            &anchors,
+        )
+    }
+
     /// 评估指定需求 `handoff.md` 是否已因工作树变动、新检查点或需求版本变更而过期。
     pub fn evaluate_handoff_staleness(
         &self,

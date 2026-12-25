@@ -1051,10 +1051,50 @@ impl Render for CicdLogView {
             );
         }
 
-        let mut log_el = v_flex()
+        let mut log_inner = v_flex()
+            .w_full()
+            .min_w_0()
+            .p_3()
+            .pr(px(16.))
+            .gap(px(2.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .line_height(px(18.));
+        if shown_logs.is_empty() {
+            log_inner = log_inner.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.log_tab == LogViewTab::Summary {
+                        "选择仓库目标及源码来源（主检出 / 工作树 / 发布分支 / 挑提交），点击「预演」「仅构建」「仅发布」或「构建并发布」查看实时输出。"
+                    } else {
+                        "当前标签暂无日志输出。"
+                    }),
+            );
+        } else {
+            for line in shown_logs {
+                log_inner = log_inner.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .text_color(match severity(line) {
+                            1 => cx.theme().danger,
+                            2 => cx.theme().warning,
+                            _ => cx.theme().foreground,
+                        })
+                        .whitespace_normal()
+                        .child(line.to_owned()),
+                );
+            }
+        }
+        let log_el = div()
             .id("cicd-log-scroll")
             .size_full()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .track_scroll(&self.log_scroll)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let dy = ev.delta.pixel_delta(px(18.)).y;
@@ -1069,37 +1109,8 @@ impl Render for CicdLogView {
                     cx.notify();
                 }
             }))
-            .p_3()
-            .pr(px(16.))
-            .gap(px(2.))
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_xs()
-            .line_height(px(18.))
-            .bg(cx.theme().muted.opacity(0.2));
-        if shown_logs.is_empty() {
-            log_el = log_el.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.log_tab == LogViewTab::Summary {
-                        "选择仓库目标及源码来源（主检出 / 工作树 / 发布分支 / 挑提交），点击「预演」「仅构建」「仅发布」或「构建并发布」查看实时输出。"
-                    } else {
-                        "当前标签暂无日志输出。"
-                    }),
-            );
-        } else {
-            for line in shown_logs {
-                log_el = log_el.child(
-                    div()
-                        .text_color(match severity(line) {
-                            1 => cx.theme().danger,
-                            2 => cx.theme().warning,
-                            _ => cx.theme().foreground,
-                        })
-                        .whitespace_normal()
-                        .child(line.to_owned()),
-                );
-            }
-        }
+            .bg(cx.theme().muted.opacity(0.2))
+            .child(log_inner);
         v_flex()
             .flex_1()
             .w_full()

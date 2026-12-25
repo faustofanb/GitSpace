@@ -648,16 +648,23 @@ impl WorkspacePreview {
                     .as_ref()
                     .map(|p| p.workspace.root.path.clone());
                 let owner = cx.weak_entity();
+                let cur_co_tip = cur_val.clone();
                 h_flex()
                     .gap_1()
                     .child(
                         Button::new("wt-default-co-menu")
                             .xsmall()
                             .outline()
+                            .tooltip(cur_co_tip)
                             .label(if cur_val.starts_with('（') || cur_val.is_empty() {
                                 "自动（默认主检出） ▾".to_owned()
                             } else {
-                                format!("{cur_val} ▾")
+                                let short: String = cur_val.chars().take(30).collect();
+                                if cur_val.chars().count() > 30 {
+                                    format!("{short}… ▾")
+                                } else {
+                                    format!("{cur_val} ▾")
+                                }
                             })
                             .dropdown_menu(move |mut menu, _, _| {
                                 let o_auto = owner.clone();
@@ -720,7 +727,7 @@ impl WorkspacePreview {
                                         }
                                     }
                                 }
-                                menu
+                                menu.scrollable(true).max_h(px(360.))
                             }),
                     )
                     .when(cur_ov.is_some(), |b| {

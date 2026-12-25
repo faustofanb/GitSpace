@@ -281,12 +281,7 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         w.open_dialog(cx, move |dialog, _, cx| {
             let t = cx.theme();
-            let mut list = v_flex()
-                .id("conflict-hunks-scroll")
-                .w_full()
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .gap_3();
+            let mut list_inner = v_flex().w_full().min_w_0().gap_3();
             for (idx, hunk) in hunks.iter().enumerate() {
                 let cur = choices
                     .borrow()
@@ -357,6 +352,8 @@ impl WorkspacePreview {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .overflow_x_hidden()
                                             .text_xs()
                                             .font_family(t.mono_font_family.clone())
                                             .whitespace_normal()
@@ -384,6 +381,8 @@ impl WorkspacePreview {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .overflow_x_hidden()
                                             .text_xs()
                                             .font_family(t.mono_font_family.clone())
                                             .whitespace_normal()
@@ -395,8 +394,15 @@ impl WorkspacePreview {
                                     ),
                             ),
                     );
-                list = list.child(card);
+                list_inner = list_inner.child(card.flex_shrink_0());
             }
+            let list = div()
+                .id("conflict-hunks-scroll")
+                .w_full()
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(list_inner);
 
             let raw_copy = conflict_for_raw.clone();
             let o_apply = owner.clone();

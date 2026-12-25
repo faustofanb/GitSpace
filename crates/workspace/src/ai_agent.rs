@@ -1036,6 +1036,55 @@ pub struct DiffRiskReport {
     pub findings: Vec<DiffRiskFinding>,
     /// 本次纳入检查的已暂存文件数。
     pub checked_files: usize,
+    /// 模型输出未通过 JSON 结构化解析（降级仅展示原文摘要，不代表无风险）。
+    #[serde(default)]
+    pub parse_failed: bool,
+}
+
+/// 仅匹配高置信度的敏感凭据文件名/扩展名（与审阅快照门禁解耦，避免跳过含 `password`/`token` 的正常源码）。
+fn is_sensitive_diff_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if (name == ".env" || name.starts_with(".env."))
+        && !matches!(
+            name,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        )
+    {
+        return true;
+    }
+    if matches!(
+        name,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "htpasswd"
+            | ".htpasswd"
+            | "credentials.json"
+            | "master.key"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secrets.toml"
+    ) {
+        return true;
+    }
+    if (name.starts_with("service-account") || name.starts_with("service_account"))
+        && name.ends_with(".json")
+    {
+        return true;
+    }
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(""),
+        "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx" | "ovpn"
+    )
 }
 
 /// 判断差异路径是否属于锁文件或生成产物（降权仅保留单行摘要）。
@@ -1063,23 +1112,112 @@ fn redact_secret_line(line: &str) -> String {
     if lower.contains("-----begin ") && lower.contains("private key-----") {
         return "[REDACTED_PRIVATE_KEY_HEADER]".to_owned();
     }
-    for prefix_key in [
-        "authorization:",
-        "password=",
-        "password:",
-        "secret=",
-        "api_key=",
-        "apikey=",
-    ] {
-        if let Some(pos) = lower.find(prefix_key) {
-            let cut = pos + prefix_key.len();
+    for header_key in ["authorization:", "cookie:", "set-cookie:", "x-api-key:"] {
+        if let Some(pos) = lower.find(header_key) {
+            let cut = pos + header_key.len();
             if cut <= line.len() && line.is_char_boundary(cut) {
                 return format!("{} [REDACTED]", line[..cut].trim_end());
             }
         }
     }
     let mut out = line.to_owned();
-    for marker in ["Bearer ", "sk-", "ghp_", "AKIA"] {
+    // 脱敏 URL 内嵌口令：`scheme://user:pass@host`
+    let mut url_cursor = 0usize;
+    while let Some(rel) = out[url_cursor..].find("://") {
+        let auth_start = url_cursor + rel + 3;
+        let rest = &out[auth_start..];
+        let end_rel = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(rest.len());
+        let auth = &rest[..end_rel];
+        if let Some(at_rel) = auth.rfind('@')
+            && let Some(colon_rel) = auth[..at_rel].find(':')
+        {
+            let pw_start = auth_start + colon_rel + 1;
+            let pw_end = auth_start + at_rel;
+            if pw_end > pw_start && &out[pw_start..pw_end] != "[REDACTED]" {
+                out.replace_range(pw_start..pw_end, "[REDACTED]");
+                url_cursor = pw_start + "[REDACTED]".len() + 1;
+                continue;
+            }
+        }
+        url_cursor = auth_start + end_rel;
+    }
+    // 脱敏 `key=value` / `key = value` / `key: value` 单值凭据（仅替换值片段，保留同行其余良性内容）。
+    for kv_name in [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+    ] {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let low_slice = out[cursor..].to_ascii_lowercase();
+            let Some(rel_pos) = low_slice.find(kv_name) else {
+                break;
+            };
+            let pos = cursor + rel_pos;
+            let preceded_by_ident = out[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after_name = pos + kv_name.len();
+            if preceded_by_ident || after_name >= out.len() || !out.is_char_boundary(after_name) {
+                cursor = after_name.min(out.len());
+                continue;
+            }
+            let pre_ws = out[after_name..]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let sep_pos = after_name + pre_ws;
+            let Some(sep) = out[sep_pos..]
+                .chars()
+                .next()
+                .filter(|c| *c == '=' || *c == ':')
+            else {
+                cursor = after_name;
+                continue;
+            };
+            let key_end = sep_pos + sep.len_utf8();
+            let ws_len = out[key_end..]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let val_start = key_end + ws_len;
+            let rest = &out[val_start..];
+            if rest.is_empty() {
+                break;
+            }
+            let val_end = if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let after_q = &rest[1..];
+                after_q
+                    .find(q)
+                    .map(|idx| val_start + 1 + idx + 1)
+                    .unwrap_or(out.len())
+            } else {
+                let len = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+                    .unwrap_or(rest.len());
+                val_start + len
+            };
+            if val_end <= val_start || &out[val_start..val_end] == "[REDACTED]" {
+                cursor = val_end.max(val_start + 1).min(out.len());
+                continue;
+            }
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            cursor = val_start + "[REDACTED]".len();
+        }
+    }
+    for marker in [
+        "Bearer ", "sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghu_", "ghs_", "glpat-",
+        "xoxb-", "xoxp-", "xoxa-", "AIza", "AKIA",
+    ] {
         let mut cursor = 0usize;
         while cursor < out.len() {
             let Some(rel_pos) = out[cursor..].find(marker) else {
@@ -1091,11 +1229,7 @@ fn redact_secret_line(line: &str) -> String {
                 .next_back()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
             let start = pos + marker.len();
-            if preceded_by_ident && marker != "Bearer " {
-                cursor = start;
-                continue;
-            }
-            if marker == "Bearer " && preceded_by_ident {
+            if preceded_by_ident {
                 cursor = start;
                 continue;
             }
@@ -1266,21 +1400,11 @@ pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (Strin
             deferred.push(format!("[锁文件/生成产物略去详细补丁：{check_path}]\n"));
             continue;
         }
-        let blocked_new = !gitspace_domain::review::snapshot_allowed(
-            Path::new(check_path),
-            body.as_bytes(),
-            usize::MAX,
-        );
+        let blocked_new = is_sensitive_diff_path(check_path) || body.as_bytes().contains(&0);
         let blocked_old = old_path
             .as_deref()
             .filter(|o| !o.is_empty() && *o != check_path)
-            .is_some_and(|o| {
-                !gitspace_domain::review::snapshot_allowed(
-                    Path::new(o),
-                    body.as_bytes(),
-                    usize::MAX,
-                )
-            });
+            .is_some_and(is_sensitive_diff_path);
         if blocked_new || blocked_old {
             primary.push(format!("--- 敏感文件 {check_path}（已脱敏跳过正文）---\n"));
             continue;
@@ -1308,12 +1432,22 @@ pub(crate) fn redact_and_prioritize_diff(diff: &str, max_bytes: usize) -> (Strin
         primary.push(cleaned);
     }
     let mut out = String::new();
+    let per_file_cap = if primary.len() > 1 {
+        (max_bytes / 2).max(4096).min(max_bytes)
+    } else {
+        max_bytes
+    };
     for block in primary.into_iter().chain(deferred) {
         if out.len() >= max_bytes {
             out.push_str("\n…（已达提示词字节预算，后续补丁已截断）\n");
             break;
         }
         let remain = max_bytes - out.len();
+        if block.len() > per_file_cap && remain >= per_file_cap {
+            out.push_str(truncate_utf8(&block, per_file_cap));
+            out.push_str("\n…（单文件达配额上限，已截断）\n");
+            continue;
+        }
         if block.len() <= remain {
             out.push_str(&block);
         } else {
@@ -1349,11 +1483,29 @@ pub fn build_commit_prompt_with_options(
     cancel: Option<&gitspace_git::CancelToken>,
 ) -> io::Result<String> {
     let ctx = gitspace_git::history::read_commit_context(repo_root, 8, cancel)?;
-    let (scope_label, stat, raw_diff) = if !ctx.staged_diff.trim().is_empty() {
-        ("已暂存变更", ctx.staged_stat, ctx.staged_diff)
+    let (scope_label, stat, raw_diff) = if ctx.has_staged || ctx.staged_error.is_some() {
+        if ctx.staged_diff.trim().is_empty()
+            && let Some(err) = &ctx.staged_error
+        {
+            if ctx.staged_stat.trim().is_empty() {
+                return Err(io::Error::other(format!("读取已暂存差异失败：{err}")));
+            }
+            let note = if ctx.staged_diff_truncated {
+                format!("[已暂存补丁超出读取上限，仅附文件清单：{err}]\n")
+            } else {
+                format!("[读取已暂存补丁失败，仅附文件清单：{err}]\n")
+            };
+            (
+                "已暂存变更（补丁超限，仅附文件清单）",
+                ctx.staged_stat,
+                note,
+            )
+        } else {
+            ("已暂存变更", ctx.staged_stat, ctx.staged_diff)
+        }
     } else {
         let mut wt_diff = ctx.working_diff;
-        // 若无已跟踪文件差异但存在未跟踪文件，仅读取通过敏感规则校验的非符号链接普通文件片段（最多 4 个 × 3 KiB）。
+        // 若无已跟踪文件差异但存在未跟踪文件，仅读取非敏感普通文件脱敏片段（最多 4 个 × 3 KiB）。
         if wt_diff.trim().is_empty() && !ctx.untracked_paths.is_empty() {
             let root_canon = repo_root.canonicalize().ok();
             let mut extra = String::new();
@@ -1382,9 +1534,9 @@ pub fn build_commit_prompt_with_options(
                     continue;
                 };
                 let rel_str = rel.display().to_string();
-                if !gitspace_domain::review::snapshot_allowed(rel, &buf[..n], 3072) {
+                if is_sensitive_diff_path(&rel_str) || buf[..n].contains(&0) {
                     extra.push_str(&format!(
-                        "diff --git a/{rel_str} b/{rel_str}\n--- 新增文件: {rel_str}（含敏感特征，已脱敏跳过正文）---\n"
+                        "diff --git a/{rel_str} b/{rel_str}\n--- 新增文件: {rel_str}（敏感或二进制，已跳过正文）---\n"
                     ));
                     taken += 1;
                     continue;
@@ -1392,7 +1544,13 @@ pub fn build_commit_prompt_with_options(
                 extra.push_str(&format!(
                     "diff --git a/{rel_str} b/{rel_str}\n--- 新增文件: {rel_str} ---\n"
                 ));
-                extra.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let text = String::from_utf8_lossy(&buf[..n]);
+                for line in text.split_inclusive('\n') {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let eol = &line[trimmed.len()..];
+                    extra.push_str(&redact_secret_line(trimmed));
+                    extra.push_str(eol);
+                }
                 extra.push('\n');
                 taken += 1;
             }
@@ -1416,13 +1574,20 @@ pub fn build_commit_prompt_with_options(
         prompt.push_str("\n\n近期提交风格参考（最多 8 条）：\n");
         for subj in &ctx.recent_subjects {
             prompt.push_str("- ");
-            prompt.push_str(subj);
+            prompt.push_str(&redact_secret_line(subj));
             prompt.push('\n');
         }
     }
     if opts.amend && !ctx.head_message.trim().is_empty() {
         prompt.push_str("\n当前正在修补（Amend）末次提交，原提交说明为：\n");
-        prompt.push_str(truncate_utf8(ctx.head_message.trim(), 2048));
+        let redacted_head = ctx
+            .head_message
+            .trim()
+            .lines()
+            .map(redact_secret_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        prompt.push_str(truncate_utf8(&redacted_head, 2048));
         prompt.push('\n');
     }
     if let Some(instr) = opts
@@ -1441,9 +1606,14 @@ pub fn build_commit_prompt_with_options(
             truncate_utf8(prev, 4096)
         ));
     }
+    let redacted_stat = stat
+        .trim()
+        .lines()
+        .map(redact_secret_line)
+        .collect::<Vec<_>>()
+        .join("\n");
     prompt.push_str(&format!(
-        "\n分支：{branch}\n范围：{scope_label}\n\n文件清单：\n{}\n\n变更内容（已脱敏）：\n{clipped_diff}",
-        stat.trim()
+        "\n分支：{branch}\n范围：{scope_label}\n\n文件清单：\n{redacted_stat}\n\n变更内容（已脱敏）：\n{clipped_diff}",
     ));
     Ok(prompt)
 }
@@ -1455,20 +1625,33 @@ pub fn build_risk_check_prompt(
     cancel: Option<&gitspace_git::CancelToken>,
 ) -> io::Result<(String, usize)> {
     let ctx = gitspace_git::history::read_commit_context(repo_root, 4, cancel)?;
-    if ctx.staged_diff.trim().is_empty() {
+    if !ctx.has_staged && ctx.staged_error.is_none() && ctx.staged_diff.trim().is_empty() {
         return Err(io::Error::other(
             "暂存区为空：请先暂存待提交的变更后再执行提交前 AI 自检",
         ));
     }
+    if ctx.staged_diff.trim().is_empty()
+        && let Some(err) = &ctx.staged_error
+    {
+        return Err(io::Error::other(format!(
+            "已暂存差异读取失败或超限，无法执行自检：{err}"
+        )));
+    }
     let (redacted_diff, file_count) = redact_and_prioritize_diff(&ctx.staged_diff, 28 * 1024);
+    let redacted_stat = ctx
+        .staged_stat
+        .trim()
+        .lines()
+        .map(redact_secret_line)
+        .collect::<Vec<_>>()
+        .join("\n");
     let prompt = format!(
         "请作为资深代码审阅专家，对下方 Git 已暂存变更（已脱敏）进行提交前风险自检。\n\
          重点排查：逻辑缺陷、边界与空值/panic 风险、安全漏洞与凭据泄露、并发竞态、遗留调试代码。\n\
          严格只输出一个 JSON 对象，不要附加任何解释或 Markdown 围栏，格式如下：\n\
          {{\"summary\":\"一句话总评\",\"findings\":[{{\"severity\":\"high|medium|low\",\"file\":\"相对路径\",\"line\":42,\"title\":\"风险标题\",\"detail\":\"说明\",\"suggestion\":\"建议\"}}]}}\n\
          若未发现明显风险，请返回空数组 findings: []。\n\n\
-         分支：{branch}\n已暂存文件清单：\n{}\n\n已暂存差异：\n{redacted_diff}",
-        ctx.staged_stat.trim()
+         分支：{branch}\n已暂存文件清单：\n{redacted_stat}\n\n已暂存差异：\n{redacted_diff}",
     );
     Ok((prompt, file_count))
 }
@@ -1557,6 +1740,7 @@ pub fn parse_risk_report(agent_name: String, raw: &str, checked_files: usize) ->
             summary,
             findings,
             checked_files,
+            parse_failed: false,
         };
     }
     DiffRiskReport {
@@ -1564,6 +1748,7 @@ pub fn parse_risk_report(agent_name: String, raw: &str, checked_files: usize) ->
         summary: truncate_utf8(clean.trim(), 1200).to_owned(),
         findings: Vec::new(),
         checked_files,
+        parse_failed: true,
     }
 }
 
@@ -2487,7 +2672,8 @@ diff --git a/src/main.rs b/src/main.rs
         assert_eq!(count, 4);
         assert!(!out.contains("DATABASE_URL=secret"));
         assert!(out.contains("敏感文件 .env.local"));
-        assert!(out.contains("敏感文件 src/auth.rs"));
+        assert!(out.contains("src/auth.rs"));
+        assert!(!out.contains("placeholder"));
         assert!(!out.contains("sk-abc123456789"));
         assert!(out.contains("[REDACTED]"));
         assert!(out.contains("let ok = 42;"));
@@ -2565,6 +2751,47 @@ diff --git a/src/main.rs b/src/main.rs
         let fallback = parse_risk_report("TestAgent".into(), "未返回 JSON 的普通建议", 1);
         assert_eq!(fallback.summary, "未返回 JSON 的普通建议");
         assert!(fallback.findings.is_empty());
+        assert!(fallback.parse_failed);
+        assert!(!report.parse_failed);
+    }
+
+    #[test]
+    fn redact_secret_line_covers_urls_tokens_and_cookies() {
+        let url_line = "url = https://alice:s3cr3tPass@git.example.com/org/repo.git";
+        let red_url = redact_secret_line(url_line);
+        assert!(!red_url.contains("s3cr3tPass"));
+        assert!(red_url.contains("alice:[REDACTED]@git.example.com"));
+
+        let multi = "token: glpat-abc12345 xoxb-999-aaa AIzaSyDummyKey123 sk_live_xyz789";
+        let red_multi = redact_secret_line(multi);
+        assert!(!red_multi.contains("glpat-abc12345"));
+        assert!(!red_multi.contains("999-aaa"));
+        assert!(!red_multi.contains("SyDummyKey123"));
+        assert!(!red_multi.contains("xyz789"));
+
+        let cookie = "Cookie: session=topsecret123; theme=dark";
+        let red_cookie = redact_secret_line(cookie);
+        assert!(!red_cookie.contains("topsecret123"));
+        assert!(red_cookie.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_and_prioritize_diff_keeps_auth_source_and_caps_per_file() {
+        let auth_diff = "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,2 @@\n-let password = \"old_pw\";\n+let password = \"new_pw\";\n+let token_ok = check_token(user);\n";
+        let (out, count) = redact_and_prioritize_diff(auth_diff, 4096);
+        assert_eq!(count, 1);
+        assert!(out.contains("check_token(user)"));
+        assert!(!out.contains("old_pw"));
+        assert!(!out.contains("new_pw"));
+
+        let big_body = "x".repeat(12_000);
+        let two_files = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+{big_body}\ndiff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n+fn keep_me() {{}}\n"
+        );
+        let (capped, count2) = redact_and_prioritize_diff(&two_files, 12_000);
+        assert_eq!(count2, 2);
+        assert!(capped.contains("单文件达配额上限"));
+        assert!(capped.contains("fn keep_me()"));
     }
 
     #[test]

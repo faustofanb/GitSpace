@@ -45,8 +45,16 @@ pub struct CheckpointSides {
     pub left: Vec<u8>,
     /// 右侧原始字节。
     pub right: Vec<u8>,
+    /// 任一侧是否超出对比体积上限（避免被误显示为空文件）。
+    pub oversize: bool,
     /// 任一侧超限或为二进制时的降级摘要。
     pub fallback: String,
+}
+
+enum BlobRead {
+    Missing,
+    Bytes(Vec<u8>),
+    Oversize,
 }
 
 /// 构建指向独立影子裸库与业务工作树的隔离 Git 命令。
@@ -675,11 +683,17 @@ pub fn diff_checkpoint_to_worktree(
         None,
     )?;
     let mut in_base = BTreeSet::new();
-    if ls_out.status.success() {
-        for raw in ls_out.stdout.split(|b| *b == 0) {
-            if !raw.is_empty() {
-                in_base.insert(decode_path(raw)?);
-            }
+    if !ls_out.status.success() {
+        return Err(io::Error::other(format_git_failure(
+            "读取检查点文件清单",
+            ls_out.status,
+            &ls_out.stderr,
+            &ls_out.stdout,
+        )));
+    }
+    for raw in ls_out.stdout.split(|b| *b == 0) {
+        if !raw.is_empty() {
+            in_base.insert(decode_path(raw)?);
         }
     }
     let already_reported: BTreeSet<PathBuf> = changes.iter().map(|c| c.path.clone()).collect();
@@ -700,14 +714,14 @@ pub fn diff_checkpoint_to_worktree(
     Ok(changes)
 }
 
-/// 从影子裸库读取指定提交中的单个普通文件内容（超出 `max_blob_bytes` 返回 `Ok(None)`）。
+/// 从影子裸库读取指定提交中的单个普通文件内容（区分缺失与超出 `max_blob_bytes`）。
 fn read_shadow_blob(
     shadow_git_dir: &Path,
     commit: &Oid,
     path: &Path,
     max_blob_bytes: u64,
     cancel: Option<&CancelToken>,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<BlobRead> {
     let mut ls_cmd = shadow_command(
         None,
         shadow_git_dir,
@@ -723,10 +737,10 @@ fn read_shadow_blob(
         None,
     )?;
     if !ls_out.status.success() || ls_out.stdout.is_empty() {
-        return Ok(None);
+        return Ok(BlobRead::Missing);
     }
     let Some(record) = ls_out.stdout.strip_suffix(&[0]) else {
-        return Ok(None);
+        return Ok(BlobRead::Missing);
     };
     let mut parts = record.splitn(2, |b| *b == b'\t');
     let meta = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();
@@ -734,13 +748,13 @@ fn read_shadow_blob(
     let _mode = cols.next();
     let kind = cols.next();
     let Some(oid_str) = cols.next() else {
-        return Ok(None);
+        return Ok(BlobRead::Missing);
     };
     if kind != Some("blob") {
-        return Ok(None);
+        return Ok(BlobRead::Missing);
     }
     let Some(oid) = Oid::parse(oid_str) else {
-        return Ok(None);
+        return Ok(BlobRead::Missing);
     };
     let sz_cmd = shadow_command(None, shadow_git_dir, &["cat-file", "-s", oid.as_str()]);
     let sz_out = run_child_captured(
@@ -757,7 +771,7 @@ fn read_shadow_blob(
             .parse::<u64>()
         && sz > max_blob_bytes
     {
-        return Ok(None);
+        return Ok(BlobRead::Oversize);
     }
     let blob_cmd = shadow_command(None, shadow_git_dir, &["cat-file", "blob", oid.as_str()]);
     let blob_out = run_child_captured(
@@ -769,9 +783,9 @@ fn read_shadow_blob(
         None,
     )?;
     if !blob_out.status.success() {
-        return Ok(None);
+        return Ok(BlobRead::Missing);
     }
-    Ok(Some(blob_out.stdout))
+    Ok(BlobRead::Bytes(blob_out.stdout))
 }
 
 /// 读取检查点差异单文件的左右两侧原始字节。
@@ -783,20 +797,17 @@ pub fn read_checkpoint_sides(
     cancel: Option<&CancelToken>,
 ) -> io::Result<CheckpointSides> {
     let old_path = change.previous.as_deref().unwrap_or(&change.path);
-    let (left, right) = match &change.side {
+    let (left_read, right_read) = match &change.side {
         Side::Commit { parent, oid } => {
             let l = match parent {
-                Some(p) => read_shadow_blob(shadow_git_dir, p, old_path, max_blob_bytes, cancel)?
-                    .unwrap_or_default(),
-                None => Vec::new(),
+                Some(p) => read_shadow_blob(shadow_git_dir, p, old_path, max_blob_bytes, cancel)?,
+                None => BlobRead::Missing,
             };
-            let r = read_shadow_blob(shadow_git_dir, oid, &change.path, max_blob_bytes, cancel)?
-                .unwrap_or_default();
+            let r = read_shadow_blob(shadow_git_dir, oid, &change.path, max_blob_bytes, cancel)?;
             (l, r)
         }
         Side::TreeToWorking { base } => {
-            let l = read_shadow_blob(shadow_git_dir, base, old_path, max_blob_bytes, cancel)?
-                .unwrap_or_default();
+            let l = read_shadow_blob(shadow_git_dir, base, old_path, max_blob_bytes, cancel)?;
             let r = read_worktree_regular(work_tree, &change.path, max_blob_bytes)?;
             (l, r)
         }
@@ -804,7 +815,22 @@ pub fn read_checkpoint_sides(
             return Err(io::Error::other("不支持的检查点差异端点类型"));
         }
     };
-    let fallback = if left.contains(&0) || right.contains(&0) {
+    let mut oversize = false;
+    let mut unpack = |r: BlobRead| -> Vec<u8> {
+        match r {
+            BlobRead::Bytes(b) => b,
+            BlobRead::Oversize => {
+                oversize = true;
+                Vec::new()
+            }
+            BlobRead::Missing => Vec::new(),
+        }
+    };
+    let left = unpack(left_read);
+    let right = unpack(right_read);
+    let fallback = if oversize {
+        "文件超过对比体积上限（2 MiB），已跳过逐行差异".to_owned()
+    } else if left.contains(&0) || right.contains(&0) {
         format!("二进制或含空字节 · {} → {} 字节", left.len(), right.len())
     } else {
         format!("文本长度 {} → {} 字节", left.len(), right.len())
@@ -812,26 +838,30 @@ pub fn read_checkpoint_sides(
     Ok(CheckpointSides {
         left,
         right,
+        oversize,
         fallback,
     })
 }
 
-/// 安全读取工作树内单个普通文件（拒绝越界、软链与超限文件）。
-fn read_worktree_regular(work_tree: &Path, rel: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+/// 安全读取工作树内单个普通文件（拒绝越界、软链，区分超限与缺失）。
+fn read_worktree_regular(work_tree: &Path, rel: &Path, max_bytes: u64) -> io::Result<BlobRead> {
     if !work_path(rel) {
         return Err(io::Error::other("工作树文件路径越界"));
     }
     let full = work_tree.join(rel);
     let Ok(meta) = fs::symlink_metadata(&full) else {
-        return Ok(Vec::new());
+        return Ok(BlobRead::Missing);
     };
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes {
-        return Ok(Vec::new());
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Ok(BlobRead::Missing);
+    }
+    if meta.len() > max_bytes {
+        return Ok(BlobRead::Oversize);
     }
     let mut file = fs::File::open(&full)?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.by_ref().take(max_bytes).read_to_end(&mut buf)?;
-    Ok(buf)
+    Ok(BlobRead::Bytes(buf))
 }
 
 /// 生成单文件统一补丁（UTF-8 文本，超过上限时安全截断）。
@@ -844,8 +874,8 @@ pub fn diff_checkpoint_unified_patch(
     cancel: Option<&CancelToken>,
 ) -> io::Result<(String, bool)> {
     let sides = read_checkpoint_sides(work_tree, shadow_git_dir, change, max_blob_bytes, cancel)?;
-    if sides.left.contains(&0) || sides.right.contains(&0) {
-        return Ok((sides.fallback, false));
+    if sides.oversize || sides.left.contains(&0) || sides.right.contains(&0) {
+        return Ok((sides.fallback, sides.oversize));
     }
     let left_text = String::from_utf8_lossy(&sides.left);
     let right_text = String::from_utf8_lossy(&sides.right);

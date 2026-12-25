@@ -441,6 +441,9 @@ fn dialog_field_any(label: impl Into<SharedString>, input: &FieldInput) -> Div {
     };
     v_flex()
         .w_full()
+        .flex_1()
+        .min_w_0()
+        .flex_shrink_0()
         .gap_1()
         .child(
             div()
@@ -455,6 +458,9 @@ fn dialog_field_any(label: impl Into<SharedString>, input: &FieldInput) -> Div {
 fn dialog_field(label: impl Into<SharedString>, input: &Entity<InputState>) -> Div {
     v_flex()
         .w_full()
+        .flex_1()
+        .min_w_0()
+        .flex_shrink_0()
         .gap_1()
         .child(
             div()
@@ -491,41 +497,141 @@ impl WorkspacePreview {
         let msg = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
         let inventory = cfg.library.inventory().to_string();
         let owner = cx.weak_entity();
-        w.open_alert_dialog(cx,move|dialog,_,_|{
-            let o=owner.clone();
-            let editor=editor.clone();
-            let input=editor.clone();
-            let id=job.clone();
-            let pipeline=pid.clone();
-            let note=msg.clone();
-            let base=cfg.clone();
-            dialog.title("可复用步骤组与发布协议").width(px(720.))
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            let editor = editor.clone();
+            let input = editor.clone();
+            let id = job.clone();
+            let pipeline = pid.clone();
+            let note = msg.clone();
+            let base = cfg.clone();
+            let msg_text = msg.borrow().clone();
+            let mut body = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(shell::dialog_scroll_card(
+                    "group-inventory",
+                    px(140.),
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_hidden()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .whitespace_normal()
+                        .child(inventory.clone()),
+                    cx,
+                ))
+                .child(Editor::new(&editor).h(px(120.)));
+            if !msg_text.is_empty() {
+                body = body.child(shell::dialog_notice(
+                    "circle-alert",
+                    msg_text,
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            }
+            dialog
+                .title("可复用步骤组与发布协议")
+                .width(px(720.))
                 .description("capture 保存新版本，steps 留空选全部。attach 追加、upgrade 升级、detach 解除关联需提供 scope。可指定 version、connection 和 target。")
-                .child(div().text_xs().whitespace_normal().child(inventory.clone()))
-                .child(Editor::new(&editor).h(px(115.)))
-                .child(div().text_sm().whitespace_normal().child(msg.borrow().clone()))
-                .footer(DialogFooter::new().child(Button::new("group-preview").small().primary().label("预览变更")
-                    .on_click(move|_,w,cx|{
-                        let raw=input.read(cx).value().to_string();
-                        let proposal=cicd_v2::composition::preview(&base,&pipeline,&id,&raw)
-                            .and_then(|(draft,summary)|{gitspace_workspace::cicd::v2::settings::validate(&draft).map_err(|e|e.to_string())?;Ok((draft,summary))});
-                        let (draft,summary)=match proposal{Ok(p)=>p,Err(e)=>{*note.borrow_mut()=e;w.refresh();return;}};
-                        let before=base.clone();
-                        let owner=o.clone();
-                        w.open_alert_dialog(cx,move|d,_,_|{
-                            let o=owner.clone();let old=before.clone();let next=draft.clone();
-                            d.title("确认步骤组变更").description(summary.clone())
-                            .footer(DialogFooter::new().child(Button::new("group-confirm").primary().label("保存，不执行").on_click(move|_,w,cx|{
-                                let _=o.update(cx,|v,cx|{
-                                    if let Some(ops)=&mut v.ops && ops.key==key && !ops.cicd.running && ops.cicd.config_v2==old{
-                                        ops.cicd.config_v2=next.clone();
-                                        v.persist_cicd_config_v2("已保存步骤组变更",cx);
-                                    }else{v.error=Some("工作区或草稿已变化，请重新预览".into());cx.notify();}
-                                });
-                                w.close_dialog(cx);w.close_dialog(cx);
-                            })))
-                        });
-                    })))
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("group-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("group-preview")
+                                .small()
+                                .primary()
+                                .label("预览变更")
+                                .on_click(move |_, w, cx| {
+                                    let raw = input.read(cx).value().to_string();
+                                    let proposal = cicd_v2::composition::preview(
+                                        &base, &pipeline, &id, &raw,
+                                    )
+                                    .and_then(|(draft, summary)| {
+                                        gitspace_workspace::cicd::v2::settings::validate(&draft)
+                                            .map_err(|e| e.to_string())?;
+                                        Ok((draft, summary))
+                                    });
+                                    let (draft, summary) = match proposal {
+                                        Ok(p) => p,
+                                        Err(e) => {
+                                            *note.borrow_mut() = e;
+                                            w.refresh();
+                                            return;
+                                        }
+                                    };
+                                    let before = base.clone();
+                                    let owner = o.clone();
+                                    w.open_alert_dialog(cx, move |d, _, cx| {
+                                        let o = owner.clone();
+                                        let old = before.clone();
+                                        let next = draft.clone();
+                                        d.title("确认步骤组变更")
+                                            .width(px(620.))
+                                            .description("请核对即将写入配置的步骤组变更，保存后不会自动执行发布。")
+                                            .child(shell::dialog_scroll_card(
+                                                "group-summary",
+                                                px(260.),
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_x_hidden()
+                                                    .text_xs()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .whitespace_normal()
+                                                    .child(summary.clone()),
+                                                cx,
+                                            ))
+                                            .footer(
+                                                DialogFooter::new()
+                                                    .child(
+                                                        Button::new("group-confirm-cancel")
+                                                            .small()
+                                                            .label("取消")
+                                                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                                                    )
+                                                    .child(
+                                                        Button::new("group-confirm")
+                                                            .small()
+                                                            .primary()
+                                                            .label("保存，不执行")
+                                                            .on_click(move |_, w, cx| {
+                                                                let _ = o.update(cx, |v, cx| {
+                                                                    if let Some(ops) = &mut v.ops
+                                                                        && ops.key == key
+                                                                        && !ops.cicd.running
+                                                                        && ops.cicd.config_v2 == old
+                                                                    {
+                                                                        ops.cicd.config_v2 = next.clone();
+                                                                        v.persist_cicd_config_v2(
+                                                                            "已保存步骤组变更",
+                                                                            cx,
+                                                                        );
+                                                                    } else {
+                                                                        v.error = Some(
+                                                                            "工作区或草稿已变化，请重新预览"
+                                                                                .into(),
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                                w.close_dialog(cx);
+                                                                w.close_dialog(cx);
+                                                            }),
+                                                    ),
+                                            )
+                                    });
+                                }),
+                        ),
+                )
         });
     }
 
@@ -792,27 +898,36 @@ impl WorkspacePreview {
                     .child(shell::badge(format!("{} 节点", pipe.jobs.len()), shell::Tone::Neutral, cx)),
             )
             .child(
-                v_flex()
+                div()
                     .id("insp-pipe-scroll")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
-                    .p_3()
-                    .gap_3()
+                    .overflow_x_hidden()
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .p_3()
-                            .gap_1p5()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.muted.opacity(0.16))
+                            .gap_3()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(pipe.name.clone()),
-                            )
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .p_3()
+                                    .gap_1p5()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .bg(t.muted.opacity(0.16))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(pipe.name.clone()),
+                                    )
                             .child(
                                 div()
                                     .text_size(ts.caption)
@@ -1206,6 +1321,7 @@ impl WorkspacePreview {
                         shell::Tone::Neutral,
                         cx,
                     )),
+                ),
             )
     }
 
@@ -1358,14 +1474,14 @@ impl WorkspacePreview {
             .overflow_hidden()
             .child(header)
             .child(
-                v_flex()
+                div()
                     .id("insp-job-scroll")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
-                    .p_3()
-                    .gap_3()
-                    .child(body),
+                    .overflow_x_hidden()
+                    .child(v_flex().w_full().min_w_0().p_3().gap_3().child(body)),
             )
     }
 
@@ -1391,8 +1507,11 @@ impl WorkspacePreview {
         let jid_repo = jid.clone();
 
         let mut col = v_flex().w_full().gap_3();
+        let bound_tip = bound_label.clone();
         col = col.child(
             v_flex()
+                .w_full()
+                .min_w_0()
                 .gap_1p5()
                 .p_2p5()
                 .rounded(px(8.))
@@ -1409,7 +1528,8 @@ impl WorkspacePreview {
                         .small()
                         .outline()
                         .icon(shell::icon("folder-git-2").size(px(12.)))
-                        .label(bound_label)
+                        .label(truncate_chars(&bound_label, 34))
+                        .tooltip(bound_tip)
                         .disabled(busy)
                         .dropdown_menu(move |mut menu, _, _| {
                             let o_none = owner_repo.clone();
@@ -1458,7 +1578,7 @@ impl WorkspacePreview {
                                         }),
                                 );
                             }
-                            menu
+                            menu.scrollable(true).max_h(px(360.))
                         }),
                 ),
         );
@@ -1496,6 +1616,7 @@ impl WorkspacePreview {
                             .outline()
                             .icon(shell::icon("git-branch").size(px(12.)))
                             .label(truncate_chars(&src_label, 34))
+                            .tooltip(src_label.clone())
                             .disabled(busy)
                             .dropdown_menu(move |mut menu, _, _| {
                                 let o_pick = owner_src.clone();
@@ -2222,6 +2343,7 @@ impl WorkspacePreview {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_size(ts.caption)
                                             .text_color(t.warning)
                                             .whitespace_normal()
@@ -3735,6 +3857,7 @@ impl WorkspacePreview {
             std::rc::Rc::new(std::cell::RefCell::new(None));
         let owner = cx.weak_entity();
         let kind_label = step.kind.label();
+        let show_ssh_hint = cx.new(|_| false);
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let phases = [
                 StepPhase::Auto,
@@ -3750,29 +3873,55 @@ impl WorkspacePreview {
             let p_cell = phase_cell.clone();
             let o_ph = owner.clone();
             let o_coe = owner.clone();
-            let mut form = v_flex()
-                .id("edit-step-form-scroll")
-                .max_h(px(520.))
-                .overflow_y_scroll()
+            let mut inner = v_flex()
+                .w_full()
+                .min_w_0()
                 .gap_2()
-                .pr_1()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(dialog_field("步骤 ID", &id_in))
                         .child(dialog_field("步骤名称", &name_in)),
                 );
+            if kind_tag == "ssh_exec" {
+                let impact_lines: Vec<String> = impact
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                inner = inner.child(shell::dialog_fingerprint_toggle(
+                    "ssh-exec-impact-toggle",
+                    "查看受影响共享环境与可用变量说明",
+                    show_ssh_hint.clone(),
+                    vec![],
+                    {
+                        let mut lines = impact_lines;
+                        lines.push("remote_staged = 实际暂存路径".into());
+                        lines.push("remote_artifact / artifact = 落盘或直传路径".into());
+                        lines.push("remote_app_dir = 应用目录 · target = 目标键 · artifact_name = 文件名".into());
+                        lines
+                    },
+                    cx,
+                ));
+            }
             if let Some(err_text) = err_cell.borrow().as_ref() {
-                form = form.child(shell::dialog_notice(
+                inner = inner.child(shell::dialog_notice(
                     "circle-alert",
                     err_text.clone(),
                     shell::Tone::Danger,
                     cx,
                 ));
             }
-            let mut form = form
+            let mut inner = inner
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .gap_2()
                         .items_center()
                         .child(shell::segmented_bar(
@@ -3803,28 +3952,41 @@ impl WorkspacePreview {
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(dialog_field("执行条件（可选）", &cond_in))
                         .child(dialog_field("超时秒数（可选）", &timeout_in)),
                 );
 
             for (lbl, inp) in &f_vec {
-                form = form.child(dialog_field_any(*lbl, inp));
+                inner = inner.child(dialog_field_any(*lbl, inp));
             }
             for (ci, (lbl, cell)) in c_vec.iter().enumerate() {
                 let cc = cell.clone();
                 let o_opt = owner.clone();
-                form = form.child(
-                    Checkbox::new(SharedString::from(format!("st-bool-opt-{kind_tag}-{ci}")))
-                        .label(*lbl)
-                        .checked(cell.get())
-                        .on_click(move |on: &bool, w, cx| {
-                            cc.set(*on);
-                            let _ = o_opt.update(cx, |_, cx| cx.notify());
-                            w.refresh();
-                        }),
+                inner = inner.child(
+                    div().w_full().min_w_0().flex_shrink_0().child(
+                        Checkbox::new(SharedString::from(format!("st-bool-opt-{kind_tag}-{ci}")))
+                            .label(*lbl)
+                            .checked(cell.get())
+                            .on_click(move |on: &bool, w, cx| {
+                                cc.set(*on);
+                                let _ = o_opt.update(cx, |_, cx| cx.notify());
+                                w.refresh();
+                            }),
+                    ),
                 );
             }
+            let form = div()
+                .id("edit-step-form-scroll")
+                .w_full()
+                .max_h(px(500.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .pr_1()
+                .child(inner);
 
             let o = owner.clone();
             let jid = job_id.clone();
@@ -3841,7 +4003,11 @@ impl WorkspacePreview {
 
             dialog
                 .title(format!("编辑步骤 · {kind_label}"))
-                .description(if kind_tag=="ssh_exec" {format!("更改影响下列共享环境，保存不执行发布。当前配置\n{impact}\nremote_staged 为实际暂存，remote_artifact 和 artifact 为落盘或直传路径，remote_app_dir 为应用目录，target 为目标键，artifact_name 为文件名。")}else{"支持环境变量、凭据引用、步骤输出与版本表达式。".to_owned()})
+                .description(if kind_tag == "ssh_exec" {
+                    "更改将影响引用该步骤的共享环境，保存不执行发布；可展开上方提示查看环境与变量。"
+                } else {
+                    "支持环境变量、凭据引用、步骤输出与版本表达式。"
+                })
                 .width(px(800.))
                 .child(form)
                 .footer(

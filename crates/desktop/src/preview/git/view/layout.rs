@@ -445,11 +445,18 @@ impl WorkspacePreview {
                 }
             }
         }
-        row.child(
-            shell::tool("add-repo-tab", "plus", "打开其他仓库或受管工作树")
-                .xsmall()
-                .on_click(cx.listener(|v, _, w, cx| v.pick_checkout(w, cx))),
-        )
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(row.flex_1().min_w_0())
+            .child(
+                shell::tool("add-repo-tab", "plus", "打开其他已登记仓库")
+                    .xsmall()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|v, _, w, cx| v.pick_checkout(w, cx))),
+            )
     }
 
     /// 渲染单仓 Git 主体视图（页签条、工具栏、引用栏与主工作区）。

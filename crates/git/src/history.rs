@@ -8,8 +8,6 @@ use gitspace_domain::{CheckoutIdentity, history::*};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{Arc, Mutex},
 };
 
 /// 机器输出设置硬上限，超过时不解析半条记录。
@@ -1374,59 +1372,6 @@ pub fn origins_cancellable(
     parse_origins(&data)
 }
 
-/// 可取消且带有限标准输入传递的只读 Git 子进程采集（用于暂存区 `blame --contents -`）。
-fn capture_with_stdin_cancellable(
-    mut cmd: std::process::Command,
-    name: &str,
-    stdin_bytes: Vec<u8>,
-    cancel: Option<&CancelToken>,
-) -> io::Result<Vec<u8>> {
-    if let Some(token) = cancel {
-        token.check()?;
-    }
-    cmd.stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let mut stdin = child.stdin.take().ok_or_else(malformed)?;
-    let stdout = child.stdout.take().ok_or_else(malformed)?;
-    let holder = Arc::new(Mutex::new(Some(child)));
-    if let Some(token) = cancel {
-        token.register(&holder);
-    }
-    let writer = std::thread::spawn(move || {
-        use std::io::Write;
-        let _ = stdin.write_all(&stdin_bytes);
-    });
-    let mut out = vec![];
-    let result = stdout.take(MAX_OUTPUT + 1).read_to_end(&mut out);
-    let _ = writer.join();
-    let mut child = holder
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-        .ok_or_else(malformed)?;
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
-    }
-    if result.is_err() || out.len() as u64 > MAX_OUTPUT {
-        let _ = child.kill();
-        let _ = child.wait();
-        result?;
-        return Err(io::Error::other("单次 Git 输出超过 16 MiB，请缩小查询范围"));
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "Git {} 查询失败，请核对本地对象和权限",
-            name
-        )));
-    }
-    Ok(out)
-}
-
 /// 解析 `author-tz` 偏移（如 `+0800` / `-0500`）为秒数。
 fn parse_tz_offset(raw: &str) -> i64 {
     let s = raw.trim();
@@ -1541,8 +1486,23 @@ pub fn origins_index_cancellable(
         ],
     );
     cmd.arg(path);
-    let data = capture_with_stdin_cancellable(cmd, "blame", staged, cancel)?;
-    parse_origins(&data)
+    let output = super::run_child_captured(
+        cmd,
+        "blame",
+        MAX_OUTPUT,
+        super::READ_TIMEOUT,
+        cancel,
+        Some(&staged),
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other(super::format_git_failure(
+            "Git blame 查询",
+            output.status,
+            &output.stderr,
+            &[],
+        )));
+    }
+    parse_origins(&output.stdout)
 }
 
 /// 读取指定相对路径的完整文件提交历史（启用 `--follow` 追踪重命名）。
@@ -2029,6 +1989,12 @@ pub fn diff_numstat(
 /// 供 AI 提交说明生成的受控只读仓库上下文原始快照（全部经 `gitspace-git` 采集）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitContextRaw {
+    /// 暂存区是否实际存在变更条目（独立于补丁读取结果，避免超限/报错被误判为空）。
+    pub has_staged: bool,
+    /// 读取已暂存列表或补丁时的非取消错误摘要。
+    pub staged_error: Option<String>,
+    /// 已暂存补丁是否因体积上限等原因未能完整读取。
+    pub staged_diff_truncated: bool,
     /// 已暂存变更 `--stat` 摘要。
     pub staged_stat: String,
     /// 已暂存变更补丁文本。
@@ -2059,9 +2025,59 @@ pub fn read_commit_context(
             Err(_) => Ok(String::new()),
         }
     };
-    let staged_stat = read_text(&["diff", "--cached", "--stat", "--"])?;
-    let staged_diff = read_text(&["diff", "--cached", "--no-color", "--"])?;
-    let (working_stat, working_diff, untracked_paths) = if staged_diff.trim().is_empty() {
+    let mut staged_error: Option<String> = None;
+    let mut staged_diff_truncated = false;
+    let mut has_staged = match run_cancellable(
+        root,
+        &["diff", "--cached", "--name-only", "-z", "--"],
+        &[],
+        false,
+        cancel,
+    ) {
+        Ok(raw) => raw.iter().any(|&b| b != 0),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        Err(e) => {
+            staged_error = Some(e.to_string());
+            false
+        }
+    };
+    let staged_stat = match run_cancellable(
+        root,
+        &["diff", "--cached", "--stat", "--"],
+        &[],
+        false,
+        cancel,
+    ) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        Err(e) => {
+            if staged_error.is_none() {
+                staged_error = Some(e.to_string());
+            }
+            String::new()
+        }
+    };
+    let staged_diff = match run_cancellable(
+        root,
+        &["diff", "--cached", "--no-color", "--"],
+        &[],
+        false,
+        cancel,
+    ) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        Err(e) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if msg.contains("上限") || msg.contains("超过") || lower.contains("truncated") {
+                staged_diff_truncated = true;
+            }
+            staged_error = Some(msg);
+            String::new()
+        }
+    };
+    has_staged = has_staged || !staged_stat.trim().is_empty() || !staged_diff.trim().is_empty();
+    let (working_stat, working_diff, untracked_paths) = if !has_staged && staged_error.is_none() {
         let st = read_text(&["status", "--short"])?;
         let wt_diff = read_text(&["diff", "--no-color", "--"])?;
         let untracked = match run_cancellable(
@@ -2096,6 +2112,9 @@ pub fn read_commit_context(
         .trim()
         .to_owned();
     Ok(CommitContextRaw {
+        has_staged,
+        staged_error,
+        staged_diff_truncated,
         staged_stat,
         staged_diff,
         working_stat,

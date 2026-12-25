@@ -69,11 +69,16 @@ impl WorkspacePreview {
             )
             .child(
                 div()
+                    .id("work-hdr-title")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip({
+                        let full = title_text.clone();
+                        move |w, cx| Tooltip::new(full.clone()).build(w, cx)
+                    })
                     .child(title_text),
             );
 

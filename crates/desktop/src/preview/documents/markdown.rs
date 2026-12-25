@@ -541,6 +541,7 @@ fn render_code_block(
     let copy_id = rctx.next_elem_id("md-code-copy");
     let mut lines_el = v_flex()
         .w_full()
+        .min_w_0()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(cx.theme().mono_font_size)
         .text_xs()
@@ -548,22 +549,38 @@ fn render_code_block(
     if let Some(cached) = rctx.compiled.code_highlights.get(&line) {
         for (text, hl) in cached {
             if hl.is_empty() {
-                lines_el = lines_el.child(div().whitespace_normal().child(text.clone()));
+                lines_el = lines_el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(text.clone()),
+                );
             } else {
                 lines_el = lines_el.child(
                     div()
-                        .whitespace_normal()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
                         .child(StyledText::new(text.clone()).with_highlights(hl.clone())),
                 );
             }
         }
     } else {
         for text in code.lines() {
-            lines_el = lines_el.child(div().whitespace_normal().child(text.to_owned()));
+            lines_el = lines_el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .child(text.to_owned()),
+            );
         }
     }
     v_flex()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .my_1()
         .p_2p5()
         .gap_1()
@@ -592,7 +609,14 @@ fn render_code_block(
                         .tooltip("复制代码"),
                 ),
         )
-        .child(lines_el)
+        .child(
+            div()
+                .id(rctx.next_elem_id("md-code-scroll"))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(lines_el),
+        )
         .into_any_element()
 }
 
@@ -860,14 +884,12 @@ pub(in crate::preview) fn render_compiled_blocks(
         .collect()
 }
 
-/// 支持正文双链、相对链接与外部 URL 点击跳转的 Markdown 块级渲染（兼容需求详情页调用）。
-pub(in crate::preview) fn render_markdown_interactive(
+pub(in crate::preview) fn render_compiled_markdown_interactive(
     id_prefix: &str,
-    text: &str,
+    compiled: &CompiledMarkdown,
     on_link: LinkHandler,
     cx: &App,
 ) -> Div {
-    let compiled = CompiledMarkdown::compile(text, 0, cx.theme().is_dark());
     let hooks = MarkdownRenderHooks {
         on_link: Some(&on_link),
         ..MarkdownRenderHooks::default()
@@ -875,7 +897,7 @@ pub(in crate::preview) fn render_markdown_interactive(
     v_flex()
         .w_full()
         .gap_1p5()
-        .children(render_compiled_blocks(id_prefix, &compiled, &hooks, cx))
+        .children(render_compiled_blocks(id_prefix, compiled, &hooks, cx))
 }
 
 #[cfg(test)]

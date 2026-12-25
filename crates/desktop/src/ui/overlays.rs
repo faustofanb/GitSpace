@@ -101,16 +101,22 @@ pub fn right_drawer(
                         ),
                 )
                 .child(
-                    v_flex()
+                    div()
                         .id("right-drawer-scroll")
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .overflow_y_scroll()
-                        .px_4()
-                        .py_3()
-                        .gap_3()
-                        .child(body),
+                        .overflow_x_hidden()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .px_4()
+                                .py_3()
+                                .gap_3()
+                                .child(body),
+                        ),
                 ),
         )
         .into_any_element()
@@ -235,11 +241,12 @@ pub fn dialog_scroll_card(
         .flex_shrink_0()
         .max_h(max_h)
         .overflow_y_scroll()
+        .overflow_x_hidden()
         .rounded_md()
         .border_1()
         .border_color(t.border)
         .bg(t.background)
-        .child(content.w_full().p_2p5())
+        .child(content.w_full().min_w_0().p_2p5())
 }
 
 /// 统一确认弹窗内默认折叠的技术核对与审计指纹卡片（采用 `gpui-component` 原生 `Collapsible` 与稳定 `motion_id`）。

@@ -100,15 +100,18 @@ impl WorkspacePreview {
                     );
                 }
                 let o_new = owner_pipe.clone();
-                menu.separator().item(
-                    PopupMenuItem::new("+ 新建流水线…")
-                        .icon(shell::menu_icon("plus"))
-                        .on_click(move |_, w, cx| {
-                            let _ = o_new.update(cx, |v, cx| {
-                                v.open_create_pipeline_dialog(w, cx);
-                            });
-                        }),
-                )
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("+ 新建流水线…")
+                            .icon(shell::menu_icon("plus"))
+                            .on_click(move |_, w, cx| {
+                                let _ = o_new.update(cx, |v, cx| {
+                                    v.open_create_pipeline_dialog(w, cx);
+                                });
+                            }),
+                    )
+                    .scrollable(true)
+                    .max_h(px(360.))
             });
 
         // 环境切换胶囊

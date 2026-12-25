@@ -183,6 +183,8 @@ pub(crate) struct AppShell {
     pending_window_saves: BTreeSet<WorkspaceKey>,
     tabs_seq: Arc<AtomicU64>,
     tabs_lock: Arc<Mutex<()>>,
+    ui_state_seq: Arc<Mutex<BTreeMap<WorkspaceKey, u64>>>,
+    ui_state_lock: Arc<Mutex<()>>,
     active_overlay: ActiveOverlay,
     /// 仅用于右侧抽屉退场动画期间继续绘制原抽屉内容，动画结束即清空。
     last_drawer: Option<spatial::DrawerKind>,
@@ -246,6 +248,8 @@ impl AppShell {
             pending_window_saves: BTreeSet::new(),
             tabs_seq: Arc::new(AtomicU64::new(0)),
             tabs_lock: Arc::new(Mutex::new(())),
+            ui_state_seq: Arc::new(Mutex::new(BTreeMap::new())),
+            ui_state_lock: Arc::new(Mutex::new(())),
             active_overlay: ActiveOverlay::None,
             last_drawer: None,
             notifications: spatial::NotificationHub::default(),
@@ -455,6 +459,9 @@ impl AppShell {
                 WorkspaceEvent::OpenRightDrawer(kind) => {
                     this.open_right_drawer(*kind, true, window, cx);
                 }
+                WorkspaceEvent::CloseOverlay => {
+                    this.close_overlay(window, cx);
+                }
                 WorkspaceEvent::Notify {
                     level,
                     title,
@@ -540,12 +547,29 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 后台持久化单个工作区的非敏感 UI 布局状态。
+    /// 后台按工作区序号与互斥锁顺序持久化非敏感 UI 布局状态，防止连续操作乱序覆写。
     fn save_workspace_ui_state(&self, key: WorkspaceKey, state: WorkspaceUiState, cx: &App) {
         let Ok(db) = &self.registry else { return };
+        let seq = {
+            let mut map = self.ui_state_seq.lock().unwrap_or_else(|p| p.into_inner());
+            let next = map.entry(key).or_insert(0);
+            *next = next.wrapping_add(1);
+            *next
+        };
+        let ui_state_seq = self.ui_state_seq.clone();
+        let ui_state_lock = self.ui_state_lock.clone();
         let db = db.clone();
         cx.background_spawn(async move {
-            let _ = db.save_ui_state(key, &state);
+            let _guard = ui_state_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let is_latest = ui_state_seq
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .copied()
+                == Some(seq);
+            if is_latest {
+                let _ = db.save_ui_state(key, &state);
+            }
         })
         .detach();
     }
@@ -703,7 +727,7 @@ impl AppShell {
         let high_priority = self.active == Some(ActiveTab::Workspace(key));
         let bg_cancel = cancel.clone();
         let task = cx.background_spawn(async move {
-            let _permit = limiter.acquire(high_priority, &bg_cancel)?;
+            let _permit = limiter.acquire_async(high_priority, &bg_cancel).await?;
             let profile = scoped_db.verify_workspace(&entry)?;
             let ui_state = scoped_db.load_ui_state(entry.key)?;
             Ok::<_, io::Error>((profile, ui_state))
@@ -1329,11 +1353,12 @@ impl AppShell {
         }
     }
 
-    /// 键盘上下键移动命令中心高亮行。
+    /// 键盘上下键移动命令中心高亮行并滚动到目标项。
     pub(super) fn step_command_center(
         &mut self,
         delta: isize,
         total: usize,
+        scroll_child_idx: usize,
         cx: &mut Context<Self>,
     ) {
         if total == 0 {
@@ -1342,6 +1367,7 @@ impl AppShell {
         if let ActiveOverlay::CommandCenter(c) = &mut self.active_overlay {
             let next = (c.selected as isize + delta).rem_euclid(total as isize) as usize;
             c.selected = next;
+            c.scroll.scroll_to_item(scroll_child_idx);
             cx.notify();
         }
     }

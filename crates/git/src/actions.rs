@@ -614,6 +614,75 @@ fn decode_commit_msgs(raw: &str) -> io::Result<Vec<(Oid, String)>> {
     Ok(out)
 }
 
+/// 交互式变基跨冲突自定义提交说明侧车文件名（存放于 `git_dir` 下，结束/放弃/退出时清理）。
+const REBASE_MSGS_FILE: &str = "gitspace-rebase-msgs";
+
+/// 将变基自定义提交说明编码与发起前 `HEAD` 绑定，原子写入 `<git_dir>/gitspace-rebase-msgs`。
+fn save_rebase_msgs_sidecar(git_dir: &Path, orig_head: &str, encoded: &str) -> io::Result<()> {
+    let target = git_dir.join(REBASE_MSGS_FILE);
+    let tmp = git_dir.join(format!("{REBASE_MSGS_FILE}.tmp-{}", std::process::id()));
+    let content = format!("orig_head={}\n{encoded}", orig_head.trim());
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+/// 读取并校验 `<git_dir>/gitspace-rebase-msgs`（仅在普通文件、无硬链接、≤128 KiB 且 `orig-head` 匹配时生效）。
+fn load_rebase_msgs_sidecar(git_dir: &Path) -> io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let path = git_dir.join(REBASE_MSGS_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.len() > 128 * 1024 + 256
+        || path.canonicalize()? != git_dir.canonicalize()?.join(REBASE_MSGS_FILE)
+    {
+        return Err(action_err("变基说明侧车文件存在硬链接、重定向或超过上限"));
+    }
+    let expected_head = match std::fs::read_to_string(git_dir.join("rebase-merge/orig-head")) {
+        Ok(s) => s.trim().to_ascii_lowercase(),
+        Err(_) => return Ok(None),
+    };
+    if expected_head.is_empty() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let Some((header, rest)) = raw.split_once('\n') else {
+        return Ok(None);
+    };
+    let Some(saved_head) = header.strip_prefix("orig_head=") else {
+        return Ok(None);
+    };
+    if saved_head.trim().to_ascii_lowercase() != expected_head {
+        return Ok(None);
+    }
+    if rest.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rest.to_owned()))
+    }
+}
+
+/// 清理 `<git_dir>/gitspace-rebase-msgs`（忽略不存在错误）。
+fn clear_rebase_msgs_sidecar(git_dir: &Path) {
+    let _ = std::fs::remove_file(git_dir.join(REBASE_MSGS_FILE));
+}
+
 /// 仅 Git 交互式变基调起。校验 `COMMIT_EDITMSG` 路径与硬链接，按 `rebase-merge/done` 末条提交写入已批准说明。
 pub fn commit_msg_editor(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -639,7 +708,10 @@ pub fn commit_msg_editor(path: &Path) -> io::Result<()> {
     }
     let raw_map = match std::env::var("GITSPACE_COMMIT_MSGS") {
         Ok(s) if !s.trim().is_empty() => s,
-        _ => return Ok(()),
+        _ => match load_rebase_msgs_sidecar(&git_dir)? {
+            Some(s) => s,
+            None => return Ok(()),
+        },
     };
     if raw_map.len() > 128 * 1024 {
         return Err(action_err("变基提交说明映射超出 128 KiB 上限"));
@@ -713,11 +785,11 @@ fn select_rebase_commit_msg(
     };
     if is_squash_or_fixup(last_cmd) {
         for cmd_line in done_cmds.iter().rev() {
-            if !is_squash_or_fixup(cmd_line) {
-                break;
-            }
             if let Some(msg) = lookup_msg(cmd_line)? {
                 return Ok(Some(msg));
+            }
+            if !is_squash_or_fixup(cmd_line) {
+                break;
             }
         }
         Ok(None)
@@ -1144,15 +1216,25 @@ pub fn execute_with_all_options(
             )
             .env("GITSPACE_EXECUTABLE", &exe)
             .env("GITSPACE_SEQUENCE", &sequence);
+            let rebase_git_dir = resolve_git_dir(root)?;
             if needs_msg_editor {
                 let encoded = encode_commit_msgs(rebase_messages);
+                if !encoded.is_empty() {
+                    if let Ok((_, Some(orig_head), _)) = super::head_status(root) {
+                        save_rebase_msgs_sidecar(&rebase_git_dir, &orig_head, &encoded)?;
+                    }
+                } else {
+                    clear_rebase_msgs_sidecar(&rebase_git_dir);
+                }
                 cmd.env(
                     "GIT_EDITOR",
                     r#""$GITSPACE_EXECUTABLE" --gitspace-commit-msg"#,
                 )
                 .env("GITSPACE_COMMIT_MSGS", encoded);
+            } else {
+                clear_rebase_msgs_sidecar(&rebase_git_dir);
             }
-            vec![
+            let res = perform(cmd.args([
                 "-c",
                 "rebase.abbreviateCommands=false",
                 "-c",
@@ -1165,7 +1247,15 @@ pub fn execute_with_all_options(
                 "--no-rebase-merges",
                 "--reapply-cherry-picks",
                 selected()?,
-            ]
+            ]));
+            if super::history::active_operation_kind(&rebase_git_dir)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                clear_rebase_msgs_sidecar(&rebase_git_dir);
+            }
+            return res;
         }
     };
     perform(cmd.args(args))
@@ -1394,7 +1484,19 @@ pub fn control_operation(
     let is_forward = matches!(action, OperationAction::Continue | OperationAction::Skip);
     let mut cmd = if is_forward {
         let mut c = checked_command_with_path(root, true, true, extra_path)?;
-        c.env("GIT_EDITOR", "true").args(["-c", "core.editor=true"]);
+        if kind == gitspace_domain::history::GitOperationKind::Rebase
+            && action == OperationAction::Continue
+            && git_dir.join(REBASE_MSGS_FILE).is_file()
+        {
+            let exe = std::env::current_exe()?;
+            c.env(
+                "GIT_EDITOR",
+                r#""$GITSPACE_EXECUTABLE" --gitspace-commit-msg"#,
+            )
+            .env("GITSPACE_EXECUTABLE", exe);
+        } else {
+            c.env("GIT_EDITOR", "true").args(["-c", "core.editor=true"]);
+        }
         c
     } else {
         checked_command_with_path(root, false, false, None)?
@@ -1416,6 +1518,9 @@ pub fn control_operation(
     }
 
     let remaining = super::history::active_operation_kind(git_dir)?;
+    if remaining.is_none() || matches!(action, OperationAction::Abort | OperationAction::Quit) {
+        clear_rebase_msgs_sidecar(git_dir);
+    }
     let msg = match (action, remaining) {
         (OperationAction::Continue | OperationAction::ContinueAllowEmpty, None) => {
             format!("已完成{op}")
@@ -1487,7 +1592,7 @@ pub fn stash_push_with_oid(
     if after != before { Ok(after) } else { Ok(None) }
 }
 
-/// 在指定工作树按储藏对象名查找对应 `stash@{N}` 选择器并弹出（保留储藏以防冲突时丢失）。
+/// 在指定工作树按储藏对象名查找对应 `stash@{N}` 选择器并恢复（优先 `--index` 保留暂存分离，冲突时安全保留储藏）。
 pub fn stash_pop_by_oid(root: &Path, target: &Oid) -> io::Result<()> {
     let out = query(root, &["stash", "list", "--format=%gd%x00%H"])?;
     if !out.status.success() {
@@ -1501,7 +1606,40 @@ pub fn stash_pop_by_oid(root: &Path, target: &Oid) -> io::Result<()> {
             (Oid::parse(oid.trim()).as_ref() == Some(target)).then(|| sel.trim().to_owned())
         })
         .ok_or_else(|| action_err("未找到本次自动创建的储藏对象"))?;
-    perform(checked_command_with_path(root, false, false, None)?.args(["stash", "pop", &selector]))
+    match perform(
+        checked_command_with_path(root, false, false, None)?
+            .args(["stash", "apply", "--index", &selector]),
+    ) {
+        Ok(()) => {
+            perform(
+                checked_command_with_path(root, false, false, None)?
+                    .args(["stash", "drop", &selector]),
+            )?;
+            Ok(())
+        }
+        Err(index_err) => {
+            let git_dir = resolve_git_dir(root)?;
+            let has_conflict = super::history::read_status(root, &git_dir)
+                .map(|s| {
+                    s.changes
+                        .iter()
+                        .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+                })
+                .unwrap_or(false);
+            if has_conflict {
+                return Err(index_err);
+            }
+            perform(
+                checked_command_with_path(root, false, false, None)?
+                    .args(["stash", "apply", &selector]),
+            )?;
+            perform(
+                checked_command_with_path(root, false, false, None)?
+                    .args(["stash", "drop", &selector]),
+            )?;
+            Ok(())
+        }
+    }
 }
 
 /// 按绝对目标目录创建新工作树与分支（供主检出未提交变更迁移使用）。
@@ -1914,6 +2052,47 @@ pub fn discard_all_uncommitted(
         return Err(io::Error::other(
             "仓库存在未解决的代码冲突，拒绝自动丢弃变更，请前往「工作区变更」逐个解决",
         ));
+    }
+    // 在执行破坏性 `reset --hard` 前先预检全部未跟踪条目，防止嵌套子仓/越界路径导致半丢弃态。
+    let pre_untracked: Vec<PathBuf> = current
+        .changes
+        .iter()
+        .filter(|c| c.side == gitspace_domain::history::Side::New)
+        .map(|c| c.path.clone())
+        .collect();
+    if !pre_untracked.is_empty() {
+        let root_canon = root.canonicalize()?;
+        for rel in &pre_untracked {
+            if !gitspace_domain::history::work_path(rel) {
+                return Err(io::Error::other(format!(
+                    "未跟踪路径越界或非法，已取消丢弃：{}",
+                    rel.display()
+                )));
+            }
+            let target = root.join(rel);
+            if let Some(parent) = target.parent() {
+                let parent_canon = parent.canonicalize()?;
+                if !parent_canon.starts_with(&root_canon) {
+                    return Err(io::Error::other(format!(
+                        "未跟踪父目录超出仓库根目录，已取消丢弃：{}",
+                        rel.display()
+                    )));
+                }
+            }
+            let meta = std::fs::symlink_metadata(&target)?;
+            if meta.file_type().is_dir() && target.join(".git").symlink_metadata().is_ok() {
+                return Err(io::Error::other(format!(
+                    "未跟踪目录包含嵌套 Git 仓库，已取消丢弃：{}",
+                    rel.display()
+                )));
+            }
+            if !(meta.file_type().is_file() || meta.file_type().is_symlink()) {
+                return Err(io::Error::other(format!(
+                    "未跟踪条目不是普通文件或符号链接，已取消丢弃：{}",
+                    rel.display()
+                )));
+            }
+        }
     }
     let mut reset_cmd = checked_command_with_path(root, false, false, None)?;
     if has_head {
@@ -3304,15 +3483,48 @@ mod tests {
             select_rebase_commit_msg(&done, &msgs)?,
             Some("feat: combined B message".to_owned())
         );
-        // 若 squash/fixup 组内均无自定义说明，必须停止在 pick/reword，不覆盖 Git 合并说明。
-        let only_head = vec![(a, "head custom".to_owned())];
-        assert_eq!(select_rebase_commit_msg(&done, &only_head)?, None);
+        // 若 squash/fixup 组内无自定义说明，继续检查组首基提交的自定义说明（防止覆盖丢失 reword 说明）。
+        let only_head = vec![(a.clone(), "head custom".to_owned())];
+        assert_eq!(
+            select_rebase_commit_msg(&done, &only_head)?,
+            Some("head custom".to_owned())
+        );
+        // 若组首及全部 squash/fixup 均无自定义说明，返回 None 保留 Git 合并说明。
+        let unrelated = Oid::parse(&"9".repeat(40)).ok_or_else(|| action_err("oid 9"))?;
+        assert_eq!(
+            select_rebase_commit_msg(&done, &[(unrelated, "other".to_owned())])?,
+            None
+        );
         // 单独 reword 仍能正常命中。
         let reword_done = format!("reword {} head\n", "1".repeat(10));
         assert_eq!(
             select_rebase_commit_msg(&reword_done, &only_head)?,
             Some("head custom".to_owned())
         );
+        // 校验变基侧车文件在 orig-head 匹配与不匹配时的行为。
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gitspace-sidecar-{}-{nanos}", std::process::id()));
+        let git_dir = tmp_dir.join("git");
+        let rm_dir = git_dir.join("rebase-merge");
+        std::fs::create_dir_all(&rm_dir)?;
+        let sidecar_check = (|| -> io::Result<()> {
+            let encoded =
+                encode_commit_msgs(&BTreeMap::from([(a.clone(), "sidecar msg".to_owned())]));
+            save_rebase_msgs_sidecar(&git_dir, a.as_str(), &encoded)?;
+            std::fs::write(rm_dir.join("orig-head"), format!("{}\n", a.as_str()))?;
+            assert_eq!(load_rebase_msgs_sidecar(&git_dir)?, Some(encoded));
+            std::fs::write(rm_dir.join("orig-head"), format!("{}\n", "9".repeat(40)))?;
+            assert_eq!(load_rebase_msgs_sidecar(&git_dir)?, None);
+            clear_rebase_msgs_sidecar(&git_dir);
+            assert!(!git_dir.join(REBASE_MSGS_FILE).exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        sidecar_check?;
         Ok(())
     }
 

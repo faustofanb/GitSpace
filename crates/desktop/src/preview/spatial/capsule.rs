@@ -902,33 +902,41 @@ pub(in crate::preview) fn render_notification_popover(
                     if expanded {
                         let use_diag_box = is_err || item.message.contains('\n');
                         let message_el: AnyElement = if use_diag_box {
-                            let mut box_el = v_flex()
-                                .id(("notify-detail-scroll", item.id))
+                            let mut box_inner = v_flex()
                                 .w_full()
                                 .min_w_0()
-                                .max_h(px(340.))
-                                .overflow_y_scroll()
                                 .p_2()
                                 .gap(px(2.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(accent.opacity(0.24))
-                                .bg(t.muted.opacity(if dark { 0.35 } else { 0.45 }))
                                 .font_family(t.mono_font_family.clone())
                                 .text_xs()
                                 .line_height(px(17.))
                                 .text_color(t.foreground);
                             for line in item.message.split('\n') {
-                                box_el = box_el.child(
-                                    div().w_full().min_w_0().whitespace_normal().child(
-                                        if line.is_empty() {
+                                box_inner = box_inner.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_shrink_0()
+                                        .whitespace_normal()
+                                        .child(if line.is_empty() {
                                             " ".to_owned()
                                         } else {
                                             line.to_owned()
-                                        },
-                                    ),
+                                        }),
                                 );
                             }
+                            let box_el = div()
+                                .id(("notify-detail-scroll", item.id))
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(340.))
+                                .overflow_y_scroll()
+                                .overflow_x_hidden()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(accent.opacity(0.24))
+                                .bg(t.muted.opacity(if dark { 0.35 } else { 0.45 }))
+                                .child(box_inner);
                             box_el.into_any_element()
                         } else {
                             div()

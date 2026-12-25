@@ -87,6 +87,8 @@ impl WorkspacePreview {
         let focus_after = input.clone();
         let sel_render = selected_idx.clone();
         let rows_render = last_rows.clone();
+        let list_scroll = ScrollHandle::new();
+        let scroll_render = list_scroll.clone();
         w.open_dialog(cx, move |dialog, _, cx| {
             let _keep = &sub_holder;
             let raw_q = input.read(cx).value().to_string();
@@ -209,6 +211,8 @@ impl WorkspacePreview {
                 .w_full()
                 .max_h(px(340.))
                 .overflow_y_scroll()
+                .overflow_x_hidden()
+                .track_scroll(&scroll_render)
                 .gap_0p5();
             if rows.is_empty() {
                 list = list.child(
@@ -228,6 +232,8 @@ impl WorkspacePreview {
                         h_flex()
                             .id(("doc-sw-row", idx))
                             .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .px_2p5()
                             .py_1p5()
                             .gap_2()
@@ -280,6 +286,7 @@ impl WorkspacePreview {
             }
             let sel_key = sel_render.clone();
             let rows_key = rows_render.clone();
+            let scroll_key = scroll_render.clone();
             dialog.w(px(580.)).title("快速切换文档").child(
                 v_flex()
                     .gap_2()
@@ -290,12 +297,16 @@ impl WorkspacePreview {
                         }
                         match ev.keystroke.key.as_str() {
                             "down" => {
-                                sel_key.set((sel_key.get() + 1) % len);
+                                let next = (sel_key.get() + 1) % len;
+                                sel_key.set(next);
+                                scroll_key.scroll_to_item(next);
                                 cx.stop_propagation();
                                 cx.refresh_windows();
                             }
                             "up" => {
-                                sel_key.set((sel_key.get() + len - 1) % len);
+                                let next = (sel_key.get() + len - 1) % len;
+                                sel_key.set(next);
+                                scroll_key.scroll_to_item(next);
                                 cx.stop_propagation();
                                 cx.refresh_windows();
                             }

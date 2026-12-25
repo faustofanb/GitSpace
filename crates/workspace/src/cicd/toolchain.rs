@@ -106,10 +106,58 @@ pub struct ToolchainStatus {
     pub tools: Vec<DetectedTool>,
 }
 
-/// 缓存一次用户登录 Shell 的白名单工具变量，避免每次构建反复拉起 Shell。
-fn probe_login_shell_env() -> &'static BTreeMap<String, String> {
-    static CACHE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    CACHE.get_or_init(capture_login_shell_env)
+struct ShellEnvCacheEntry {
+    env: BTreeMap<String, String>,
+    expires_at: Instant,
+}
+
+fn shell_env_cache() -> &'static Mutex<Option<ShellEnvCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<ShellEnvCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+struct SingleVarCacheEntry {
+    value: Option<String>,
+    expires_at: Instant,
+}
+
+fn single_var_cache() -> &'static Mutex<HashMap<String, SingleVarCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SingleVarCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 主动清空登录 Shell 与单变量探测缓存（供设置页手动刷新工具链使用）。
+pub fn clear_shell_env_cache() {
+    if let Ok(mut g) = shell_env_cache().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = single_var_cache().lock() {
+        g.clear();
+    }
+}
+
+/// 按 TTL 缓存用户登录 Shell 白名单工具变量（非空 5 分钟，空/超时 30 秒退避，避免永久锁死）。
+fn probe_login_shell_env() -> BTreeMap<String, String> {
+    let now = Instant::now();
+    if let Ok(g) = shell_env_cache().lock()
+        && let Some(entry) = g.as_ref()
+        && entry.expires_at > now
+    {
+        return entry.env.clone();
+    }
+    let env = capture_login_shell_env();
+    let ttl = if env.is_empty() {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(300)
+    };
+    if let Ok(mut g) = shell_env_cache().lock() {
+        *g = Some(ShellEnvCacheEntry {
+            env: env.clone(),
+            expires_at: now + ttl,
+        });
+    }
+    env
 }
 
 /// 解析登录 Shell 输出中最后一个 `__GITSPACE_ENV__\0` 标记后的白名单环境变量。
@@ -134,20 +182,19 @@ pub(super) fn parse_shell_env_output(raw: &[u8]) -> BTreeMap<String, String> {
     result
 }
 
-/// 按给定参数探测 Shell 环境变量（有界 512 KiB、3 秒超时）。
+/// 按给定参数探测 Shell 环境变量（有界 512 KiB、3 秒超时，超时终止进程组并脱离慢管道）。
 fn probe_shell_args(shell: &str, args: &[&str]) -> BTreeMap<String, String> {
-    let Ok(mut child) = Command::new(shell)
-        .args(args)
+    let mut cmd = Command::new(shell);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    super::configure_child_process_group(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return BTreeMap::new();
     };
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        super::terminate_child_process_group(&mut child);
         return BTreeMap::new();
     };
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -162,6 +209,7 @@ fn probe_shell_args(shell: &str, args: &[&str]) -> BTreeMap<String, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut polls = 0u32;
     let mut ok = false;
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -180,16 +228,19 @@ fn probe_shell_args(shell: &str, args: &[&str]) -> BTreeMap<String, String> {
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                timed_out = true;
+                super::terminate_child_process_group(&mut child);
                 break;
             }
         }
     }
-    let _ = reader.join();
-    if !ok {
+    if timed_out || !ok {
+        if !timed_out {
+            let _ = reader.join();
+        }
         return BTreeMap::new();
     }
+    let _ = reader.join();
     let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
     parse_shell_env_output(&raw)
 }
@@ -248,18 +299,17 @@ fn parse_shell_single_var_output(raw: &[u8]) -> Option<String> {
     }
 }
 
-/// 按给定参数执行 Shell 并有界读取标准输出（用于单变量探测）。
+/// 按给定参数执行 Shell 并有界读取标准输出（用于单变量探测，超时杀进程组并脱离慢管道）。
 fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(shell)
-        .args(args)
+    let mut cmd = Command::new(shell);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    super::configure_child_process_group(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take().or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
+        super::terminate_child_process_group(&mut child);
         None
     })?;
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -273,6 +323,7 @@ fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> Option<String> {
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut ok = false;
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -283,21 +334,24 @@ fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> Option<String> {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                timed_out = true;
+                super::terminate_child_process_group(&mut child);
                 break;
             }
         }
     }
-    let _ = reader.join();
-    if !ok {
+    if timed_out || !ok {
+        if !timed_out {
+            let _ = reader.join();
+        }
         return None;
     }
+    let _ = reader.join();
     let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
     parse_shell_single_var_output(&raw)
 }
 
-/// 解析指定环境变量值：优先读取当前进程环境，未命中时从交互式登录 Shell 按名读取（绝不打印或写入日志）。
+/// 解析指定环境变量值：优先读取当前进程环境，未命中时从交互式登录 Shell 按名读取（带正/负 TTL 缓存，绝不打印或写入日志）。
 pub fn resolve_shell_env_var(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if !is_valid_env_var_name(trimmed) {
@@ -307,6 +361,13 @@ pub fn resolve_shell_env_var(name: &str) -> Option<String> {
         && !val.trim().is_empty()
     {
         return Some(val);
+    }
+    let now = Instant::now();
+    if let Ok(cache) = single_var_cache().lock()
+        && let Some(entry) = cache.get(trimmed)
+        && entry.expires_at > now
+    {
+        return entry.value.clone();
     }
     let mut candidates = Vec::new();
     if let Ok(sh) = std::env::var("SHELL")
@@ -320,17 +381,39 @@ pub fn resolve_shell_env_var(name: &str) -> Option<String> {
         }
     }
     let script = format!("printf '__GITSPACE_VAL__\\0%s' \"${{{trimmed}:-}}\"");
-    for shell in candidates {
+    let mut found = None;
+    'outer: for shell in candidates {
         for args in [
             &["-l", "-i", "-c", script.as_str()][..],
             &["-l", "-c", script.as_str()][..],
         ] {
             if let Some(val) = probe_shell_single_var_args(&shell, args) {
-                return Some(val);
+                found = Some(val);
+                break 'outer;
             }
         }
     }
-    None
+    let ttl = if found.is_some() {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(30)
+    };
+    if let Ok(mut cache) = single_var_cache().lock() {
+        if cache.len() >= 64 {
+            cache.retain(|_, e| e.expires_at > now);
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            trimmed.to_owned(),
+            SingleVarCacheEntry {
+                value: found.clone(),
+                expires_at: now + ttl,
+            },
+        );
+    }
+    found
 }
 
 /// 按顺序向去重目录列表追加非空路径。
@@ -444,19 +527,18 @@ fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String
 /// 实际拉起 `mise env --json` 子进程并解析白名单变量。
 fn probe_mise_env_uncached(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let Ok(mut child) = Command::new(mise_bin)
-        .args(["env", "--json"])
+    let mut cmd = Command::new(mise_bin);
+    cmd.args(["env", "--json"])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    super::configure_child_process_group(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return out;
     };
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        super::terminate_child_process_group(&mut child);
         return out;
     };
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -471,6 +553,7 @@ fn probe_mise_env_uncached(mise_bin: &str, cwd: &Path) -> BTreeMap<String, Strin
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut polls = 0u32;
     let mut ok = false;
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -489,16 +572,19 @@ fn probe_mise_env_uncached(mise_bin: &str, cwd: &Path) -> BTreeMap<String, Strin
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                timed_out = true;
+                super::terminate_child_process_group(&mut child);
                 break;
             }
         }
     }
-    let _ = reader.join();
-    if !ok {
+    if timed_out || !ok {
+        if !timed_out {
+            let _ = reader.join();
+        }
         return out;
     }
+    let _ = reader.join();
     let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
     if let Ok(parsed) = serde_json::from_slice::<BTreeMap<String, String>>(&raw) {
         for (k, v) in parsed {
@@ -751,7 +837,8 @@ fn classify_source(resolved: &str, cfg: &CicdToolchainConfig) -> String {
 
 /// 探测本机与工作区的构建工具链就绪状态。
 pub fn detect_toolchains(cfg: &CicdToolchainConfig, workspace_root: &Path) -> ToolchainStatus {
-    let (effective_path, _) = build_effective_toolchain_env(cfg, &[]);
+    let cwd = workspace_root.is_dir().then_some(workspace_root);
+    let (effective_path, _) = build_effective_toolchain_env_for_dir(cfg, &[], cwd);
     let mise_resolved = resolve_executable_in_path("mise", &effective_path);
     let mise_path = PathBuf::from(&mise_resolved)
         .is_file()
@@ -868,21 +955,20 @@ pub fn install_tool_with_mise(
             }
         }));
     }
-    let mut drained = 0usize;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            super::terminate_child_process_group(&mut child);
             for h in handles {
                 let _ = h.join();
             }
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
         }
-        if let Ok(g) = buf.lock() {
-            while drained < g.len() {
-                on_line(g[drained].clone());
-                drained += 1;
-            }
+        let batch = buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for line in batch {
+            on_line(line);
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -892,11 +978,12 @@ pub fn install_tool_with_mise(
     for h in handles {
         let _ = h.join();
     }
-    if let Ok(g) = buf.lock() {
-        while drained < g.len() {
-            on_line(g[drained].clone());
-            drained += 1;
-        }
+    let batch = buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    for line in batch {
+        on_line(line);
     }
     Ok(status.code().unwrap_or(-1))
 }
@@ -1304,7 +1391,6 @@ pub fn execute_mise_task(
     }
 
     let mut log_tail: Vec<String> = Vec::new();
-    let mut drained = 0usize;
     let mut cancelled = false;
     let emit = |raw: &str, tail: &mut Vec<String>| {
         let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(raw));
@@ -1325,11 +1411,12 @@ pub fn execute_mise_task(
             let st = child.wait()?;
             break st;
         }
-        if let Ok(g) = buf.lock() {
-            while drained < g.len() {
-                emit(&g[drained], &mut log_tail);
-                drained += 1;
-            }
+        let batch = buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for line in batch {
+            emit(&line, &mut log_tail);
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -1339,11 +1426,12 @@ pub fn execute_mise_task(
     for h in handles {
         let _ = h.join();
     }
-    if let Ok(g) = buf.lock() {
-        while drained < g.len() {
-            emit(&g[drained], &mut log_tail);
-            drained += 1;
-        }
+    let batch = buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    for line in batch {
+        emit(&line, &mut log_tail);
     }
     let exit_code = status.code().unwrap_or(-1);
     let passed = !cancelled && exit_code == 0;

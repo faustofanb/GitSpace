@@ -2226,20 +2226,23 @@ impl WorkspacePreview {
                             let o_ops = owner_more.clone();
                             let r_ops = rel_more.clone();
                             let p_ops = path_more.clone();
-                            menu.separator().item(
-                                PopupMenuItem::new("管理仓库命令")
-                                    .icon(shell::icon("terminal"))
-                                    .on_click(move |_, w, cx| {
-                                        let _ = o_ops.update(cx, |v, cx| {
-                                            v.open_ops_for_checkout(
-                                                r_ops.clone(),
-                                                p_ops.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            )
+                            menu.separator()
+                                .item(
+                                    PopupMenuItem::new("管理仓库命令")
+                                        .icon(shell::icon("terminal"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_ops.update(cx, |v, cx| {
+                                                v.open_ops_for_checkout(
+                                                    r_ops.clone(),
+                                                    p_ops.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .scrollable(true)
+                                .max_h(px(360.))
                         }),
                 );
             }

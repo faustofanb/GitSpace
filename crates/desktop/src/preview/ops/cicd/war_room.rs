@@ -646,7 +646,9 @@ impl WorkspacePreview {
                         .id("war-steps-scroll")
                         .flex_1()
                         .min_h_0()
+                        .w_full()
                         .overflow_y_scroll()
+                        .overflow_x_hidden()
                         .p_2()
                         .gap_1p5()
                         .when(job.steps.is_empty(), |c| {
@@ -668,6 +670,8 @@ impl WorkspacePreview {
                             v_flex()
                                 .id(SharedString::from(format!("war-step-{}-{}", job.id, st.id)))
                                 .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
                                 .p_2()
                                 .gap_1()
                                 .rounded(px(7.))

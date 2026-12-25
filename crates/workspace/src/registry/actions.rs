@@ -2845,19 +2845,37 @@ impl LocalWorkspace {
             }
             created
         };
-        let fresh_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
-        let plan = self.prepare_action_tips_with_options(
-            fresh_history,
-            tips.to_vec(),
-            limit,
-            Intent {
-                action: Pull,
-                parameter: remote.to_owned(),
-                commit: None,
-            },
-            fetch_scope,
-            pull_strategy,
-        )?;
+        let restore_hint = |err: io::Error| -> io::Error {
+            if let Some(oid) = &stash_oid {
+                let popped = self
+                    .repo_lock(co)
+                    .and_then(|_r| actions::stash_pop_by_oid(&root, oid));
+                if popped.is_ok() {
+                    return io::Error::other(format!("{err}（已自动恢复暂存的本地改动）"));
+                }
+                return io::Error::other(format!(
+                    "{err}（原改动已安全保留在储藏 {} 中）",
+                    oid.short()
+                ));
+            }
+            err
+        };
+        let fresh_history =
+            std::sync::Arc::new(self.history_tips(co, tips, limit).map_err(restore_hint)?);
+        let plan = self
+            .prepare_action_tips_with_options(
+                fresh_history,
+                tips.to_vec(),
+                limit,
+                Intent {
+                    action: Pull,
+                    parameter: remote.to_owned(),
+                    commit: None,
+                },
+                fetch_scope,
+                pull_strategy,
+            )
+            .map_err(restore_hint)?;
         let pull_msg = match self.execute_action(&plan) {
             Ok(msg) => msg,
             Err(err) => {
@@ -3058,6 +3076,7 @@ impl LocalWorkspace {
                 target_rel.display()
             )));
         }
+        self.ensure_path_vacant(co.repo.workspace, &target_clean)?;
         let ws_canon = ws_root.canonicalize()?;
         let mut cur = Some(parent);
         while let Some(dir) = cur {

@@ -435,7 +435,9 @@ impl WorkspacePreview {
             .id("git-checkpoints-list")
             .flex_1()
             .min_h_0()
+            .w_full()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .p_1p5()
             .gap_1();
 
@@ -483,6 +485,8 @@ impl WorkspacePreview {
                     .replace('T', " ");
                 let mut row = h_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .px_2()
                     .py_1()
                     .gap_1p5()
@@ -525,7 +529,11 @@ impl WorkspacePreview {
                             .child(format!("{} · {}", cp.summary, short_time)),
                     )
                     .child(shell::badge(
-                        format!("{} 文件", cp.changed_files.len()),
+                        if cp.is_initial || cp.coding_round == 0 {
+                            "基线".to_owned()
+                        } else {
+                            format!("{} 文件", cp.changed_files.len())
+                        },
                         shell::Tone::Neutral,
                         cx,
                     ));

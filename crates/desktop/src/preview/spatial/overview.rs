@@ -629,33 +629,41 @@ impl WorkspacePreview {
                             .child("最近错误"),
                     )
                     .child({
-                        let mut err_box = v_flex()
-                            .id("drawer-err-scroll")
+                        let mut err_inner = v_flex()
                             .w_full()
                             .min_w_0()
-                            .max_h(px(300.))
-                            .overflow_y_scroll()
                             .p_2()
                             .gap(px(2.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(t.danger.opacity(0.22))
-                            .bg(t.muted.opacity(0.32))
                             .font_family(t.mono_font_family.clone())
                             .text_xs()
                             .line_height(px(17.))
                             .text_color(t.foreground);
                         for line in err.split('\n') {
-                            err_box =
-                                err_box.child(div().w_full().min_w_0().whitespace_normal().child(
-                                    if line.is_empty() {
+                            err_inner = err_inner.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .whitespace_normal()
+                                    .child(if line.is_empty() {
                                         " ".to_owned()
                                     } else {
                                         line.to_owned()
-                                    },
-                                ));
+                                    }),
+                            );
                         }
-                        err_box
+                        div()
+                            .id("drawer-err-scroll")
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(t.danger.opacity(0.22))
+                            .bg(t.muted.opacity(0.32))
+                            .child(err_inner)
                     })
                     .child(
                         h_flex()
@@ -2525,7 +2533,7 @@ impl WorkspacePreview {
                                                                     );
                                                                 }
                                                             }
-                                                            menu
+                                                            menu.scrollable(true).max_h(px(360.))
                                                         }),
                                                 ),
                                         )
@@ -2623,25 +2631,32 @@ impl WorkspacePreview {
                     .bg(canvas_bg)
                     .when_some(overview_backdrop, |wrap, art| wrap.child(art))
                     .child(
-                        v_flex()
+                        div()
                             .id("bento-scroll")
                             .relative()
                             .size_full()
                             .overflow_y_scroll()
-                            .px_5()
-                            .py_4()
-                            .gap_5()
+                            .overflow_x_hidden()
                             .child(
-                                h_flex()
+                                v_flex()
                                     .w_full()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .items_stretch()
-                                    .child(docs_summary)
-                                    .child(cicd_summary)
-                                    .child(activity_summary),
-                            )
-                            .child(repos_section),
+                                    .min_w_0()
+                                    .px_5()
+                                    .py_4()
+                                    .gap_5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .flex_wrap()
+                                            .gap_4()
+                                            .items_stretch()
+                                            .child(docs_summary)
+                                            .child(cicd_summary)
+                                            .child(activity_summary),
+                                    )
+                                    .child(repos_section.flex_shrink_0()),
+                            ),
                     ),
             )
             .into_any_element()

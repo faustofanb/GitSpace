@@ -66,6 +66,8 @@ pub(in crate::preview) struct CommandCenter {
     pub(in crate::preview) selected: usize,
     /// 是否以「工作区切换」优先排序（`⌘T` 模式）。
     pub(in crate::preview) workspace_first: bool,
+    /// 列表滚动句柄（用于键盘上下导航自动滚入视口）。
+    pub(in crate::preview) scroll: ScrollHandle,
     /// 监听输入变更以自动将高亮重置到首项。
     _sub: Subscription,
 }
@@ -92,6 +94,7 @@ impl CommandCenter {
             input,
             selected: 0,
             workspace_first,
+            scroll: ScrollHandle::new(),
             _sub,
         }
     }
@@ -143,8 +146,12 @@ pub(in crate::preview) fn render_command_center_overlay(
         .min_h_0()
         .max_h(px(360.))
         .overflow_y_scroll()
+        .overflow_x_hidden()
+        .track_scroll(&center.scroll)
         .p_1p5()
         .gap(px(2.));
+    let mut child_indices: Vec<usize> = Vec::with_capacity(total_rows);
+    let mut cur_child = 0usize;
 
     if filtered.is_empty() {
         list = list.child(
@@ -170,8 +177,10 @@ pub(in crate::preview) fn render_command_center_overlay(
         for (i, entry) in filtered.into_iter().enumerate() {
             if entry.group != last_group {
                 last_group = entry.group;
+                cur_child += 1;
                 list = list.child(
                     div()
+                        .flex_shrink_0()
                         .px_2p5()
                         .pt(if i == 0 { px(4.) } else { px(8.) })
                         .pb(px(2.))
@@ -181,6 +190,8 @@ pub(in crate::preview) fn render_command_center_overlay(
                         .child(entry.group),
                 );
             }
+            child_indices.push(cur_child);
+            cur_child += 1;
             let is_sel = i == selected;
             let entry_id = SharedString::from(format!(
                 "cmd-{}-{}-{}",
@@ -191,6 +202,8 @@ pub(in crate::preview) fn render_command_center_overlay(
                 h_flex()
                     .id(entry_id)
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .h(px(34.))
                     .px_2p5()
                     .gap_2()
@@ -230,6 +243,8 @@ pub(in crate::preview) fn render_command_center_overlay(
                             .child(
                                 div()
                                     .flex_shrink_0()
+                                    .max_w(px(320.))
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(if is_sel {
                                         FontWeight::MEDIUM
@@ -257,9 +272,11 @@ pub(in crate::preview) fn render_command_center_overlay(
         }
     }
 
+    let child_indices = Rc::new(child_indices);
     let card = v_flex()
         .id("cmd-center-card")
         .w(px(640.))
+        .max_w(relative(0.92))
         .max_h(px(476.))
         .mt(px(64.))
         .overflow_hidden()
@@ -280,13 +297,17 @@ pub(in crate::preview) fn render_command_center_overlay(
                 "up" => {
                     cx.stop_propagation();
                     if total_rows > 0 {
-                        shell.step_command_center(-1, total_rows, cx);
+                        let next = (selected as isize - 1).rem_euclid(total_rows as isize) as usize;
+                        let target_child = child_indices.get(next).copied().unwrap_or(next);
+                        shell.step_command_center(-1, total_rows, target_child, cx);
                     }
                 }
                 "down" => {
                     cx.stop_propagation();
                     if total_rows > 0 {
-                        shell.step_command_center(1, total_rows, cx);
+                        let next = (selected as isize + 1).rem_euclid(total_rows as isize) as usize;
+                        let target_child = child_indices.get(next).copied().unwrap_or(next);
+                        shell.step_command_center(1, total_rows, target_child, cx);
                     }
                 }
                 "enter" => {

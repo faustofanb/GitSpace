@@ -722,8 +722,10 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("req_id", "需求 ID", true),
             p_bool(
                 "include_snapshots",
-                "是否在历史记录中包含每版正文快照（默认 false）",
+                "是否在历史记录中包含每版正文快照（默认 false，单版上限 16 KiB）",
             ),
+            p_int_range("limit", "返回历史版本条数上限（默认 50，1..=200）", 1, 200),
+            p_int_range("offset", "分页偏移量（默认 0）", 0, 100000),
             p_int_range("diff_from", "可选差异对比起点业务版本号（如 1）", 1, 100000),
             p_int_range("diff_to", "可选差异对比终点业务版本号（如 2）", 1, 100000),
             p_str(

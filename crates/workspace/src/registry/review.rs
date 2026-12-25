@@ -290,6 +290,10 @@ impl LocalWorkspace {
         } else {
             git::read_blobs_batch(&root, &batch_oids, MAX_COMPARE_BLOB, cancel)?
         };
+        let left_oversize =
+            slot_a.is_some_and(|idx| batch_data.get(idx).and_then(|v| v.as_ref()).is_none());
+        let right_oversize =
+            slot_b.is_some_and(|idx| batch_data.get(idx).and_then(|v| v.as_ref()).is_none());
         let left = match slot_a {
             Some(idx) => batch_data
                 .get(idx)
@@ -319,13 +323,19 @@ impl LocalWorkspace {
                 .map(|e| format!("{}   {}", e.mode, e.oid.short()))
                 .unwrap_or_else(|| "无此版本".into())
         };
-        let fallback = format!(
+        let mut fallback = format!(
             "{} → {}   ·   {} → {} 字节",
             describe(a),
             b.map(describe).unwrap_or_else(|| "工作文件".into()),
             left.len(),
             right.len()
         );
+        let (left, right) = if left_oversize || right_oversize {
+            fallback.push_str("（含超过 2 MiB 的大文件版本，已跳过逐行对比）");
+            (vec![], vec![])
+        } else {
+            (left, right)
+        };
         Ok(Sides {
             left,
             right,
@@ -369,13 +379,36 @@ impl LocalWorkspace {
         let VaultStatus::Ready(vault) = self.registry.inspect_vault(entry)? else {
             return Ok(None);
         };
-        let shelf = vault.refresh(None, false)?;
-        let Some(page) = shelf.library.pages.get(&task.key.id).cloned() else {
-            return Ok(None);
+        let fast_page = vault
+            .resolve_requirement_dir(&task.key.id)
+            .ok()
+            .and_then(|dir| {
+                let root_canon = vault.root().canonicalize().ok()?;
+                let doc_path = dir.join(&vault.layout().primary);
+                let rel = doc_path.strip_prefix(&root_canon).ok()?.to_path_buf();
+                let raw = super::read_regular(&doc_path, 4 * 1024 * 1024).ok()?;
+                let text = String::from_utf8(raw).ok()?;
+                let parsed = gitspace_application::documents::Page::parse(
+                    entry.key,
+                    vault.layout(),
+                    rel,
+                    text.into(),
+                )
+                .ok()?;
+                (parsed.document.key == task.key).then(|| Arc::new(parsed))
+            });
+        let page = if let Some(p) = fast_page {
+            p
+        } else {
+            let shelf = vault.refresh(None, false)?;
+            let Some(page) = shelf.library.pages.get(&task.key.id).cloned() else {
+                return Ok(None);
+            };
+            if page.document.key != task.key {
+                return Ok(None);
+            }
+            page
         };
-        if page.document.key != task.key {
-            return Ok(None);
-        }
         Ok(Some(ManagedReviewContext {
             primary_name,
             binding,
@@ -471,6 +504,18 @@ impl LocalWorkspace {
             gitspace_application::review::Edit::Resolve(note_id),
         )?;
         Ok(true)
+    }
+
+    /// 备份并重置被外部修改导致校验失败的 `review-notes.md`，返回备份文件路径。
+    pub fn recover_external_review_notes(
+        &self,
+        checkout: &CheckoutIdentity,
+    ) -> io::Result<PathBuf> {
+        let ctx = self
+            .resolve_managed_review_context(checkout)?
+            .ok_or_else(|| io::Error::other("当前检出不是受管需求任务树，无需重置审阅文档"))?;
+        let vault = self.review_vault(&ctx.page)?;
+        vault.recover_external_review_notes(&ctx.page)
     }
 
     /// 只对已核实的检出订阅工作目录和独立管理目录。

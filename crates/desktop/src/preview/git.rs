@@ -524,6 +524,10 @@ struct SavedTab {
     diff_find_open: bool,
     diff_find_input: Entity<InputState>,
     annotations: AnnotationPaneState,
+    checkpoints_open: bool,
+    checkpoints_entries: Vec<gitspace_domain::checkpoints::CheckpointEntry>,
+    checkpoints_active_diff: Option<checkpoints::ActiveCheckpointDiff>,
+    checkpoints_compare_from: Option<gitspace_application::review::Uuid>,
     selected_req_id: Option<String>,
     cached: Option<CachedRepo>,
 }
@@ -1369,6 +1373,10 @@ struct GitPageInit {
     term: TermDrawerState,
     selected_req_id: Option<String>,
     annotations: AnnotationPaneState,
+    checkpoints_open: bool,
+    checkpoints_entries: Vec<gitspace_domain::checkpoints::CheckpointEntry>,
+    checkpoints_active_diff: Option<checkpoints::ActiveCheckpointDiff>,
+    checkpoints_compare_from: Option<gitspace_application::review::Uuid>,
     quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
 }
 
@@ -1596,6 +1604,10 @@ impl GitPage {
             diff_find_open: self.diff_find.open,
             diff_find_input: self.diff_find.input,
             annotations: self.annotations,
+            checkpoints_open: self.checkpoints.open,
+            checkpoints_entries: self.checkpoints.entries,
+            checkpoints_active_diff: self.checkpoints.active_diff,
+            checkpoints_compare_from: self.checkpoints.compare_from,
             selected_req_id: self.selected_req_id,
             cached,
         }
@@ -1934,6 +1946,13 @@ pub(super) enum Response {
         local_id: gitspace_application::review::Uuid,
         req_id: String,
         note_id: gitspace_application::review::Uuid,
+    },
+    /// 批注同步或核销失败（保留本地批注并记录失败/分歧状态以便重试）。
+    AnnotationSyncFailed {
+        checkout: CheckoutIdentity,
+        local_id: gitspace_application::review::Uuid,
+        message: String,
+        diverged: bool,
     },
     /// 批注同步或核销的受控提示（失败时保留本地批注，不丢失用户输入）。
     AnnotationSyncNotice {
@@ -2512,7 +2531,7 @@ impl WorkspacePreview {
                         active: chosen,
                     }
                     .outcome())
-                } else {
+                } else if primaries.len() == 1 {
                     let items = Self::ordered_checkout_items(
                         &db,
                         &reader,
@@ -2521,12 +2540,27 @@ impl WorkspacePreview {
                         &ws_root,
                     );
                     Ok(Response::Choices(items).outcome())
+                } else {
+                    let items = Self::registered_repo_choices(&primaries);
+                    Ok(Response::Choices(items).outcome())
                 }
             },
         );
     }
 
-    /// 按工作区 `checkout.default` 规则为各仓库排序检出项（默认检出置顶并按 `git_dir` 去重）。
+    /// 返回仅含已登记主仓库的去重列表（不混入 `.worktrees/` 关联工作树，工作树在单仓内切换）。
+    fn registered_repo_choices(primaries: &[CheckoutIdentity]) -> Vec<CheckoutIdentity> {
+        let mut items = vec![];
+        let mut seen_git_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for primary in primaries {
+            if seen_git_dirs.insert(primary.git_dir.clone()) {
+                items.push(primary.clone());
+            }
+        }
+        items
+    }
+
+    /// 按工作区 `checkout.default` 规则为单仓自动打开解析默认检出项（去重）。
     fn ordered_checkout_items(
         db: &LocalRegistry,
         reader: &LocalWorkspace,
@@ -2534,7 +2568,7 @@ impl WorkspacePreview {
         primaries: &[CheckoutIdentity],
         ws_root: &Path,
     ) -> Vec<CheckoutIdentity> {
-        let pol = db.load_effective_policy(ws_key);
+        let pol = db.load_effective_policy_checked(ws_key).unwrap_or_default();
         let mut items = vec![];
         let mut seen_git_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for primary in primaries {
@@ -2592,31 +2626,16 @@ impl WorkspacePreview {
         items
     }
 
-    /// 初次进入有多个仓时先选仓，离线仓不能妨碍打开其他已登记仓。
+    /// 初次进入有多个仓时先选已登记主仓（不混入关联工作树），离线仓不能妨碍打开其他仓。
     pub(super) fn pick_checkout(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = &self.session.profile else {
             return;
         };
-        let primaries = profile.repositories.clone();
-        let ws_root = profile.workspace.root.path.clone();
-        let ws_key = profile.workspace.key;
-        let catalog = self.session.catalog.clone();
-        self.run_read(
-            Lane::GitLocate,
-            "核对受管检出",
-            Some(format!("choices:{}", ws_key.0)),
-            w,
-            cx,
-            move |db, cancel| {
-                let reader = LocalWorkspace::with_cancel(db.clone(), catalog, cancel);
-                let items =
-                    Self::ordered_checkout_items(&db, &reader, ws_key, &primaries, &ws_root);
-                Ok(Response::Choices(items).outcome())
-            },
-        );
+        let items = Self::registered_repo_choices(&profile.repositories);
+        self.show_choices(items, w, cx);
     }
 
-    /// 选择范围限原窗口内可用的登记和受管挂载。
+    /// 选择范围限原窗口内已登记的主仓库；关联工作树可在打开仓库后经侧栏或工具栏「工作树」切换。
     fn show_choices(
         &mut self,
         checkouts: Vec<CheckoutIdentity>,
@@ -2630,22 +2649,92 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         let ticket = self.ticket;
         let ws_root = self.workspace_root_path().map(Path::to_path_buf);
+        let open_commons: BTreeSet<PathBuf> = self
+            .git
+            .as_ref()
+            .map(|p| p.tabs.iter().map(|t| t.repo.common.path.clone()).collect())
+            .unwrap_or_default();
+        let filter_input = (checkouts.len() > 6).then(|| {
+            cx.new(|cx| InputState::new(w, cx).placeholder("筛选已登记仓库名或相对路径…"))
+        });
+        let filter_sub = filter_input.as_ref().map(|inp| {
+            cx.subscribe(inp, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+        });
+        let filter_holder = std::rc::Rc::new(filter_sub);
         w.open_dialog(cx, move |dialog, _, cx| {
-            let mut list = v_flex()
-                .id("pick-checkout")
-                .max_h(px(410.))
-                .overflow_y_scroll();
+            let _keep_sub = filter_holder.clone();
+            let needle = filter_input
+                .as_ref()
+                .map(|inp| inp.read(cx).value().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut rows_col = v_flex().w_full().min_w_0().gap_0p5();
+            let mut shown = 0usize;
             for (i, item) in checkouts.iter().enumerate() {
-                let chosen = item.clone();
-                let owner = owner.clone();
+                let rel_raw = item.relative_path.display().to_string();
                 let display = match &ws_root {
                     Some(root) => super::format_repo_display(root, &item.relative_path),
-                    None => item.relative_path.display().to_string(),
+                    None => rel_raw.clone(),
                 };
-                list = list.child(
+                if !needle.is_empty()
+                    && !display.to_ascii_lowercase().contains(&needle)
+                    && !rel_raw.to_ascii_lowercase().contains(&needle)
+                {
+                    continue;
+                }
+                shown += 1;
+                let chosen = item.clone();
+                let owner = owner.clone();
+                let is_open = open_commons.contains(&item.repo.common.path);
+                let show_sub = rel_raw != display && !rel_raw.is_empty() && rel_raw != ".";
+                let tip = if show_sub {
+                    format!("{display}\n{rel_raw}")
+                } else {
+                    display.clone()
+                };
+                rows_col = rows_col.child(
                     shell::row(("pick", i), false, false, cx)
-                        .child(shell::icon("git-branch"))
-                        .child(shell::text(("path", i), display))
+                        .h(if show_sub { px(42.) } else { px(34.) })
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .child(
+                            shell::icon("folder-git-2")
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(display),
+                                )
+                                .when(show_sub, |c| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(crate::themes::type_scale(cx).caption)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(rel_raw),
+                                    )
+                                }),
+                        )
+                        .when(is_open, |r| {
+                            r.child(shell::badge("已打开", shell::Tone::Primary, cx))
+                        })
                         .on_click(move |_, w, cx| {
                             w.close_dialog(cx);
                             let _ = owner.update(cx, |view, cx| {
@@ -2657,7 +2746,41 @@ impl WorkspacePreview {
                         }),
                 );
             }
-            dialog.title("选择已登记的检出位置").child(list)
+            if shown == 0 {
+                rows_col = rows_col.child(
+                    div()
+                        .w_full()
+                        .py_6()
+                        .text_center()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("未找到匹配的已登记仓库"),
+                );
+            }
+            let list = div()
+                .id("pick-checkout")
+                .w_full()
+                .max_h(px(410.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(rows_col);
+            let mut body = v_flex().w_full().min_w_0().gap_2();
+            if let Some(inp) = &filter_input {
+                body = body.child(Input::new(inp).small());
+            }
+            body = body.child(list);
+            dialog
+                .title("选择已登记的仓库")
+                .width(px(540.))
+                .child(
+                    div()
+                        .w_full()
+                        .pb_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("仅列出已登记主仓；关联工作树可在打开仓库后经侧栏或工具栏「工作树」切换。"),
+                )
+                .child(body)
         });
     }
 
@@ -2753,7 +2876,7 @@ impl WorkspacePreview {
 
     /// 统一创建子状态订阅并组装 `GitPage`，避免页签切换与异步加载重复维护字段初始化。
     fn assemble_git_page(
-        &self,
+        &mut self,
         init: GitPageInit,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -2769,17 +2892,22 @@ impl WorkspacePreview {
         changes.unstaged_folded = init.unstaged_folded;
         changes.generated_folded = init.generated_folded;
         changes.scroll = init.changes_scroll;
-        let generated_files = self
-            .workspace_key()
-            .and_then(|key| {
-                let db = self.workspace_db().ok()?;
-                let pol = db.load_effective_policy(key);
-                let rel = init.query.checkout.relative_path.display().to_string();
-                Some(gitspace_domain::policy::resolved_generated_files(
-                    &pol, &rel,
-                ))
-            })
-            .unwrap_or_default();
+        let generated_files = match self.workspace_key().and_then(|key| {
+            let db = self.workspace_db().ok()?;
+            Some((key, db))
+        }) {
+            Some((key, db)) => match db.load_effective_policy_checked(key) {
+                Ok(pol) => {
+                    let rel = init.query.checkout.relative_path.display().to_string();
+                    gitspace_domain::policy::resolved_generated_files(&pol, &rel)
+                }
+                Err(e) => {
+                    self.error = Some(format!("读取生效策略失败：{e}"));
+                    vec![]
+                }
+            },
+            None => vec![],
+        };
         let repo_files_search = init.repo_files_search.unwrap_or_else(|| {
             cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"))
         });
@@ -2851,7 +2979,14 @@ impl WorkspacePreview {
             diff_find,
             term: init.term,
             annotations: init.annotations,
-            checkpoints: checkpoints::CheckpointDrawerState::new(w, cx),
+            checkpoints: {
+                let mut cp = checkpoints::CheckpointDrawerState::new(w, cx);
+                cp.open = init.checkpoints_open;
+                cp.entries = init.checkpoints_entries;
+                cp.active_diff = init.checkpoints_active_diff;
+                cp.compare_from = init.checkpoints_compare_from;
+                cp
+            },
             generated_files,
         }
     }
@@ -3135,6 +3270,10 @@ impl WorkspacePreview {
                         },
                         selected_req_id: target.selected_req_id,
                         annotations: target.annotations,
+                        checkpoints_open: target.checkpoints_open,
+                        checkpoints_entries: target.checkpoints_entries,
+                        checkpoints_active_diff: target.checkpoints_active_diff,
+                        checkpoints_compare_from: target.checkpoints_compare_from,
                         quick_cmds: cached.quick_cmds,
                     },
                     w,
@@ -3700,7 +3839,7 @@ impl WorkspacePreview {
                         .as_ref()
                         .is_some_and(|p| p.mode == GitMode::Changes)
                     {
-                        self.reload_git_quick_commands();
+                        self.reload_git_quick_commands(cx);
                         // 兜底保护：若当前选中行仍无 Diff 内容且没有在途读取任务，立即补载。
                         if let Some(row) = self.git.as_ref().and_then(|p| {
                             p.detail
@@ -3747,6 +3886,10 @@ impl WorkspacePreview {
                     selected_req_id: Option<String>,
                     annotations_open: bool,
                     annotations_scope_all: bool,
+                    checkpoints_open: bool,
+                    checkpoints_entries: Vec<gitspace_domain::checkpoints::CheckpointEntry>,
+                    checkpoints_active_diff: Option<checkpoints::ActiveCheckpointDiff>,
+                    checkpoints_compare_from: Option<gitspace_application::review::Uuid>,
                     quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
                 }
                 let (mut tabs, mut inactive, mut collapsed_tab_groups) =
@@ -3826,6 +3969,10 @@ impl WorkspacePreview {
                             selected_req_id: page.selected_req_id.clone(),
                             annotations_open: page.annotations.open,
                             annotations_scope_all: page.annotations.scope_all,
+                            checkpoints_open: page.checkpoints.open,
+                            checkpoints_entries: std::mem::take(&mut page.checkpoints.entries),
+                            checkpoints_active_diff: page.checkpoints.active_diff.take(),
+                            checkpoints_compare_from: page.checkpoints.compare_from,
                             quick_cmds: std::mem::take(&mut page.quick_cmds),
                         });
                     } else {
@@ -3947,6 +4094,10 @@ impl WorkspacePreview {
                     selected_req_id,
                     annotations_open,
                     annotations_scope_all,
+                    checkpoints_open,
+                    checkpoints_entries,
+                    checkpoints_active_diff,
+                    checkpoints_compare_from,
                     quick_cmds,
                 ) = if let Some(keep) = prev_live {
                     (
@@ -3980,6 +4131,10 @@ impl WorkspacePreview {
                         keep.selected_req_id,
                         keep.annotations_open,
                         keep.annotations_scope_all,
+                        keep.checkpoints_open,
+                        keep.checkpoints_entries,
+                        keep.checkpoints_active_diff,
+                        keep.checkpoints_compare_from,
                         keep.quick_cmds,
                     )
                 } else {
@@ -4018,6 +4173,10 @@ impl WorkspacePreview {
                         None,
                         false,
                         false,
+                        false,
+                        vec![],
+                        None,
+                        None,
                         old_quick_cmds,
                     )
                 };
@@ -4150,6 +4309,10 @@ impl WorkspacePreview {
                             }
                             st
                         },
+                        checkpoints_open,
+                        checkpoints_entries,
+                        checkpoints_active_diff,
+                        checkpoints_compare_from,
                         quick_cmds,
                     },
                     w,
@@ -4710,16 +4873,44 @@ impl WorkspacePreview {
                     if let Some(slot) = p.annotations.items.iter_mut().find(|n| n.id == local_id) {
                         slot.linked_req_id = Some(req_id.clone());
                         slot.linked_note_id = Some(note_id);
+                        slot.sync_state = gitspace_workspace::AnnotationSyncState::Synced;
+                        slot.sync_error = None;
                     }
                     Some(p.annotations.items.clone())
                 } else {
                     None
                 };
                 if let Some(items) = next_items
-                    && self.persist_git_annotations(&items)
+                    && self.persist_git_annotations(&items, cx)
                 {
                     self.receipt = Some(format!("批注已同步至需求 {req_id} · review-notes.md"));
                 }
+            }
+            Response::AnnotationSyncFailed {
+                checkout,
+                local_id,
+                message,
+                diverged,
+            } => {
+                let next_items = if let Some(p) = &mut self.git
+                    && Self::same_checkout(&p.query.checkout, &checkout)
+                {
+                    if let Some(slot) = p.annotations.items.iter_mut().find(|n| n.id == local_id) {
+                        slot.sync_state = if diverged {
+                            gitspace_workspace::AnnotationSyncState::Diverged
+                        } else {
+                            gitspace_workspace::AnnotationSyncState::Failed
+                        };
+                        slot.sync_error = Some(message.clone());
+                    }
+                    Some(p.annotations.items.clone())
+                } else {
+                    None
+                };
+                if let Some(items) = next_items {
+                    let _ = self.persist_git_annotations(&items, cx);
+                }
+                self.receipt = Some(message);
             }
             Response::AnnotationSyncNotice { checkout, message } => {
                 if self
@@ -6254,20 +6445,19 @@ impl WorkspacePreview {
         let title = format!("储藏内容预览 · {selector}（{} 项变更）", changes.len());
         w.open_dialog(cx, move |dialog, _, cx| {
             let t = cx.theme();
-            let mut body = v_flex()
-                .id("stash-preview-body")
-                .w_full()
-                .max_h(px(360.))
-                .overflow_y_scroll();
+            let mut body_inner = v_flex().w_full().min_w_0();
             if changes.is_empty() {
-                body = body.child(shell::empty("archive", "该储藏没有文件差异", "", cx));
+                body_inner =
+                    body_inner.child(shell::empty("archive", "该储藏没有文件差异", "", cx));
             } else {
                 for (i, c) in changes.iter().enumerate() {
                     let (badge_color, name_color, _) = view::git_change_style(c.code, cx);
-                    body = body.child(
+                    body_inner = body_inner.child(
                         h_flex()
                             .id(("stash-pv-row", i))
                             .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .h(px(28.))
                             .px_2p5()
                             .gap_2()
@@ -6306,6 +6496,13 @@ impl WorkspacePreview {
                     );
                 }
             }
+            let body = div()
+                .id("stash-preview-body")
+                .w_full()
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(body_inner);
             dialog
                 .w(px(580.))
                 .title(title.clone())
@@ -7060,8 +7257,10 @@ impl WorkspacePreview {
                 let mut list = v_flex()
                     .id("cf-hunk-cards")
                     .w_full()
+                    .min_w_0()
                     .max_h(px(210.))
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .gap_1p5()
                     .mb_2();
                 for h in &hunks {
@@ -7450,53 +7649,61 @@ impl WorkspacePreview {
             .unwrap_or_else(|| co.relative_path.display().to_string())
     }
 
-    /// 读取当前检出对应仓库的已启用命令清单（复用运维页装配逻辑）。
-    fn load_git_quick_commands(
-        &self,
-        co: &CheckoutIdentity,
-    ) -> Vec<super::ops::repo_ops::RepoCommand> {
-        let Some(prof) = &self.session.profile else {
-            return vec![];
+    /// 仅重新读取当前检出的快捷命令列表（后台异步读取，不阻塞 UI 线程且校验检出与代次）。
+    pub(super) fn reload_git_quick_commands(&mut self, cx: &mut Context<Self>) {
+        let (Some(prof), Some(co), Ok(db)) = (
+            self.session.profile.as_ref(),
+            self.git.as_ref().map(|p| p.snapshot.checkout.clone()),
+            self.workspace_db(),
+        ) else {
+            return;
         };
         let ws_key = prof.workspace.key;
         let checkout_root = prof.workspace.root.path.join(&co.relative_path);
-        let repo_rel = self.primary_repo_rel(co);
-        let Ok(db) = self.workspace_db() else {
-            return vec![];
-        };
-        let Ok(policy) = gitspace_workspace::repo_ops::read_ops_policy(&db, ws_key) else {
-            return vec![];
-        };
-        let (mut cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
-            &db,
-            ws_key,
-            &checkout_root,
-            &repo_rel,
-            &policy,
-        );
-        if let Some(order) = self.ui_state.repo_command_order.get(&repo_rel) {
-            gitspace_workspace::apply_repo_command_order(&mut cmds, order);
-        }
-        cmds.into_iter()
-            .filter(|cmd| {
-                cmd.show_in_shortcuts && !cmd.hidden && !cmd.disabled && !cmd.args.is_empty()
-            })
-            .collect()
-    }
-
-    /// 仅重新读取当前检出的快捷命令列表，不触发需求板加载（供静默刷新与外部事件反应复用）。
-    pub(super) fn reload_git_quick_commands(&mut self) {
-        if let Some(co) = self.git.as_ref().map(|p| p.snapshot.checkout.clone()) {
-            let cmds = self.load_git_quick_commands(&co);
-            if let Some(p) = &mut self.git {
-                p.quick_cmds = cmds;
+        let repo_rel = self.primary_repo_rel(&co);
+        let order = self.ui_state.repo_command_order.get(&repo_rel).cloned();
+        self.git_quick_cmds_seq = self.git_quick_cmds_seq.wrapping_add(1);
+        let seq = self.git_quick_cmds_seq;
+        let task = cx.background_spawn(async move {
+            let Ok(policy) = gitspace_workspace::repo_ops::read_ops_policy(&db, ws_key) else {
+                return vec![];
+            };
+            let (mut cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
+                &db,
+                ws_key,
+                &checkout_root,
+                &repo_rel,
+                &policy,
+            );
+            if let Some(order) = order {
+                gitspace_workspace::apply_repo_command_order(&mut cmds, &order);
             }
-        }
+            cmds.into_iter()
+                .filter(|cmd| {
+                    cmd.show_in_shortcuts && !cmd.hidden && !cmd.disabled && !cmd.args.is_empty()
+                })
+                .collect()
+        });
+        cx.spawn(async move |owner, cx| {
+            let cmds = task.await;
+            let _ = owner.update(cx, |v, cx| {
+                if v.workspace_key() != Some(ws_key) || v.git_quick_cmds_seq != seq {
+                    return;
+                }
+                if let Some(p) = &mut v.git
+                    && Self::same_checkout(&p.query.checkout, &co)
+                {
+                    p.quick_cmds = cmds;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 刷新工作区变更页快捷栏所需的命令列表，并在尚未加载需求库时静默读取。
     pub(super) fn refresh_changes_context(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.reload_git_quick_commands();
+        self.reload_git_quick_commands(cx);
         if self.board.is_none() {
             self.read_work(false, w, cx);
         }
@@ -7522,32 +7729,66 @@ impl WorkspacePreview {
         self.spawn_git_terminal_exec(title, display, cwd, checkout, Ok(args), false, w, cx);
     }
 
-    /// 将当前工作区的 Git 行级批注持久化写入本地 `git-annotations.json`。
-    fn persist_git_annotations(&mut self, items: &[gitspace_workspace::GitLineAnnotation]) -> bool {
+    /// 将当前工作区的 Git 行级批注异步串行持久化写入本地 `git-annotations.json`。
+    /// UI 状态先行更新以便连续操作保持期望基线；写入失败时若仍停留在同一检出与代次则回滚并提示错误。
+    fn persist_git_annotations(
+        &mut self,
+        items: &[gitspace_workspace::GitLineAnnotation],
+        cx: &mut Context<Self>,
+    ) -> bool {
         let (Some(ws_key), Some(page)) = (self.workspace_key(), &self.git) else {
             return false;
         };
-        let co = &page.query.checkout;
+        let co = page.query.checkout.clone();
         if co.repo.workspace != ws_key {
             return false;
         }
-        let result = self.workspace_db().and_then(|db| {
-            db.save_checkout_annotations(
-                ws_key,
-                &co.relative_path.to_string_lossy(),
-                &page.annotations.saved,
-                items,
-            )
-            .map_err(|e| e.to_string())
-        });
-        if let Err(error) = result {
-            self.receipt = None;
-            self.error = Some(format!("批注未写入磁盘，请保留输入 · {error}"));
-            return false;
-        }
+        let db = match self.workspace_db() {
+            Ok(db) => db,
+            Err(error) => {
+                self.receipt = None;
+                self.error = Some(format!("批注未写入磁盘，请保留输入 · {error}"));
+                return false;
+            }
+        };
+        let prev_saved = page.annotations.saved.clone();
+        let next_items = items.to_vec();
+        let checkout_rel = co.relative_path.to_string_lossy().into_owned();
+        let save_lock = Arc::clone(&self.annotations_save_lock);
+        self.annotations_save_seq = self.annotations_save_seq.wrapping_add(1);
+        let seq = self.annotations_save_seq;
         if let Some(p) = &mut self.git {
-            p.annotations.saved = items.to_vec();
+            p.annotations.saved = next_items.clone();
         }
+        let task_prev = prev_saved.clone();
+        let task_next = next_items.clone();
+        let task = cx.background_spawn(async move {
+            let _guard = save_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            db.save_checkout_annotations(ws_key, &checkout_rel, &task_prev, &task_next)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |owner, cx| {
+            let result = task.await;
+            if let Err(error) = result {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(ws_key) {
+                        return;
+                    }
+                    if let Some(p) = &mut v.git
+                        && Self::same_checkout(&p.query.checkout, &co)
+                        && v.annotations_save_seq == seq
+                    {
+                        p.annotations.saved = prev_saved;
+                    }
+                    v.receipt = None;
+                    v.error = Some(format!("批注未写入磁盘，请保留输入 · {error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         true
     }
 
@@ -7774,6 +8015,12 @@ impl WorkspacePreview {
                                                         resolved: false,
                                                         linked_req_id: req,
                                                         linked_note_id: None,
+                                                        sync_state: if sync.is_some() {
+                                                            gitspace_workspace::AnnotationSyncState::Pending
+                                                        } else {
+                                                            gitspace_workspace::AnnotationSyncState::LocalOnly
+                                                        },
+                                                        sync_error: None,
                                                         created_at: Self::now_annotation_timestamp(),
                                                     },
                                                 );
@@ -7786,7 +8033,7 @@ impl WorkspacePreview {
                                         } else {
                                             None
                                         };
-                                        if let Some(items) = next_items && !v.persist_git_annotations(&items) {
+                                        if let Some(items) = next_items && !v.persist_git_annotations(&items, cx) {
                                             cx.notify();
                                             return;
                                         }
@@ -7822,15 +8069,21 @@ impl WorkspacePreview {
                                                             }
                                                             .outcome(),
                                                         ),
-                                                        Err(err) => Ok(
-                                                            Response::AnnotationSyncNotice {
+                                                        Err(err) => {
+                                                            let msg = err.to_string();
+                                                            let diverged = msg.contains("核销凭据不符")
+                                                                || msg.contains("正文")
+                                                                || msg.contains("归属");
+                                                            Ok(Response::AnnotationSyncFailed {
                                                                 checkout: co_bg,
+                                                                local_id,
                                                                 message: format!(
-                                                                    "本地批注已保存；需求审阅文档未同步：{err}"
+                                                                    "本地批注已保存；需求审阅文档未同步：{msg}"
                                                                 ),
+                                                                diverged,
                                                             }
-                                                            .outcome(),
-                                                        ),
+                                                            .outcome())
+                                                        }
                                                     }
                                                 },
                                             );
@@ -7861,6 +8114,9 @@ impl WorkspacePreview {
                     && let Some(note_id) = slot.linked_note_id
                 {
                     sync = Some((p.query.checkout.clone(), note_id));
+                } else if !slot.resolved && slot.linked_note_id.is_some() {
+                    slot.sync_state = gitspace_workspace::AnnotationSyncState::Diverged;
+                    slot.sync_error = Some("本地已重新打开，官方审阅文档需复核".into());
                 }
             }
             (Some(p.annotations.items.clone()), sync)
@@ -7868,7 +8124,7 @@ impl WorkspacePreview {
             (None, None)
         };
         if let Some(items) = next_items {
-            if !self.persist_git_annotations(&items) {
+            if !self.persist_git_annotations(&items, cx) {
                 cx.notify();
                 return;
             }
@@ -7888,16 +8144,156 @@ impl WorkspacePreview {
                             message: "已标记本地批注为已解决".into(),
                         }
                         .outcome()),
-                        Err(err) => Ok(Response::AnnotationSyncNotice {
-                            checkout: co_bg,
-                            message: format!("本地已标记解决；需求审阅文档需人工复核：{err}"),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let diverged = msg.contains("核销凭据不符")
+                                || msg.contains("正文")
+                                || msg.contains("归属");
+                            Ok(Response::AnnotationSyncFailed {
+                                checkout: co_bg,
+                                local_id: id,
+                                message: format!("本地已标记解决；需求审阅文档需人工复核：{msg}"),
+                                diverged,
+                            }
+                            .outcome())
                         }
-                        .outcome()),
                     }
                 });
             }
             cx.notify();
         }
+    }
+
+    /// 重试同步未完成或失败的受管批注至官方 `review-notes.md`。
+    pub(super) fn retry_annotation_sync(
+        &mut self,
+        id: gitspace_application::review::Uuid,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target_co, note, target_change)) = self.git.as_ref().and_then(|p| {
+            let note = p.annotations.items.iter().find(|n| n.id == id)?.clone();
+            let ch = p
+                .detail
+                .files
+                .iter()
+                .find(|c| c.path.display().to_string() == note.file_path)
+                .cloned();
+            Some((p.query.checkout.clone(), note, ch))
+        }) else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let co_bg = target_co.clone();
+        if let Some(note_id) = note.linked_note_id {
+            if !note.resolved {
+                self.receipt = Some("官方审阅文档不支持反向重开，如需重置请先备份并重置".into());
+                cx.notify();
+                return;
+            }
+            self.run_repo_write(
+                &target_co,
+                "重试核销关联需求批注",
+                w,
+                cx,
+                move |db| {
+                    let ws = LocalWorkspace::new(db, catalog);
+                    match ws.resolve_checkout_review_note(&co_bg, note_id) {
+                        Ok(true) => Ok(Response::AnnotationSynced {
+                            checkout: co_bg,
+                            local_id: id,
+                            req_id: note.linked_req_id.unwrap_or_default(),
+                            note_id,
+                        }
+                        .outcome()),
+                        Ok(false) => Ok(Response::AnnotationSyncNotice {
+                            checkout: co_bg,
+                            message: "当前检出非受管需求树，无需核销".into(),
+                        }
+                        .outcome()),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let diverged = msg.contains("核销凭据不符")
+                                || msg.contains("正文")
+                                || msg.contains("归属");
+                            Ok(Response::AnnotationSyncFailed {
+                                checkout: co_bg,
+                                local_id: id,
+                                message: format!("重试核销失败：{msg}"),
+                                diverged,
+                            }
+                            .outcome())
+                        }
+                    }
+                },
+            );
+            return;
+        }
+        let Some(target_ch) = target_change else {
+            self.error = Some("请先在文件列表中选中该批注所在文件，再重试同步".into());
+            cx.notify();
+            return;
+        };
+        self.run_repo_write(
+            &target_co,
+            "重试同步批注至需求审阅",
+            w,
+            cx,
+            move |db| {
+                let ws = LocalWorkspace::new(db, catalog);
+                match ws.sync_checkout_review_note(
+                    &co_bg,
+                    &target_ch,
+                    note.left,
+                    note.line_no,
+                    note.body,
+                ) {
+                    Ok(Some((req_id, note_id))) => Ok(Response::AnnotationSynced {
+                        checkout: co_bg,
+                        local_id: id,
+                        req_id,
+                        note_id,
+                    }
+                    .outcome()),
+                    Ok(None) => Ok(Response::AnnotationSyncNotice {
+                        checkout: co_bg,
+                        message: "当前检出非受管需求树，仅保留本地批注".into(),
+                    }
+                    .outcome()),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let diverged = msg.contains("核销凭据不符")
+                            || msg.contains("正文")
+                            || msg.contains("归属");
+                        Ok(Response::AnnotationSyncFailed {
+                            checkout: co_bg,
+                            local_id: id,
+                            message: format!("重试同步失败：{msg}"),
+                            diverged,
+                        }
+                        .outcome())
+                    }
+                }
+            },
+        );
+    }
+
+    /// 备份并重置被外部修改导致校验失败的受管 `review-notes.md`。
+    pub(super) fn recover_review_notes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_co) = self.git.as_ref().map(|p| p.query.checkout.clone()) else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let co_bg = target_co.clone();
+        self.run_repo_write(&target_co, "备份并重置审阅文档", w, cx, move |db| {
+            let ws = LocalWorkspace::new(db, catalog);
+            let backup = ws.recover_external_review_notes(&co_bg)?;
+            Ok(Response::AnnotationSyncNotice {
+                checkout: co_bg,
+                message: format!("已备份原审阅文档至 {} 并重置空台账", backup.display()),
+            }
+            .outcome())
+        });
     }
 
     /// 更新偏移或孤立批注的锚点行号与上下文并持久化。
@@ -7926,7 +8322,7 @@ impl WorkspacePreview {
             None
         };
         if let Some(items) = next_items {
-            self.persist_git_annotations(&items);
+            self.persist_git_annotations(&items, cx);
             self.receipt = Some(format!("已更新批注锚点至 L{line_no}"));
             cx.notify();
         }
@@ -7945,7 +8341,7 @@ impl WorkspacePreview {
             None
         };
         if let Some(items) = next_items {
-            self.persist_git_annotations(&items);
+            self.persist_git_annotations(&items, cx);
             cx.notify();
         }
     }
@@ -8552,10 +8948,19 @@ impl WorkspacePreview {
             let mut list = v_flex()
                 .id("ai-risk-findings")
                 .w_full()
+                .min_w_0()
                 .max_h(px(380.))
                 .overflow_y_scroll()
+                .overflow_x_hidden()
                 .gap_2();
-            if report.findings.is_empty() {
+            if report.findings.is_empty() && report.parse_failed {
+                list = list.child(shell::empty(
+                    "triangle-alert",
+                    "AI 返回结果未能解析为结构化报告",
+                    "模型输出不符合 JSON 契约，不代表无风险；请参考下方摘要或重试。",
+                    cx,
+                ));
+            } else if report.findings.is_empty() {
                 list = list.child(shell::empty(
                     "circle-check",
                     "未发现明显风险",
@@ -8582,6 +8987,8 @@ impl WorkspacePreview {
                     list = list.child(
                         v_flex()
                             .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .p_2p5()
                             .gap_1p5()
                             .rounded_md()
@@ -8605,6 +9012,9 @@ impl WorkspacePreview {
                                     )
                                     .child(
                                         div()
+                                            .max_w(px(260.))
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(t.mono_font_family.clone())
                                             .text_size(px(11.))
                                             .text_color(t.muted_foreground)
@@ -8884,6 +9294,12 @@ impl WorkspacePreview {
                     resolved: false,
                     linked_req_id: req.clone(),
                     linked_note_id: None,
+                    sync_state: if req.is_some() && target_change.is_some() {
+                        gitspace_workspace::AnnotationSyncState::Pending
+                    } else {
+                        gitspace_workspace::AnnotationSyncState::LocalOnly
+                    },
+                    sync_error: None,
                     created_at: Self::now_annotation_timestamp(),
                 });
             if !p.annotations.open {
@@ -8899,7 +9315,7 @@ impl WorkspacePreview {
             return;
         };
         if let Some(items) = next_items
-            && !self.persist_git_annotations(&items)
+            && !self.persist_git_annotations(&items, cx)
         {
             cx.notify();
             return;
@@ -8937,13 +9353,16 @@ impl WorkspacePreview {
                                     {
                                         slot.linked_req_id = Some(req_id.clone());
                                         slot.linked_note_id = Some(note_id);
+                                        slot.sync_state =
+                                            gitspace_workspace::AnnotationSyncState::Synced;
+                                        slot.sync_error = None;
                                     }
                                     Some(p.annotations.items.clone())
                                 } else {
                                     None
                                 };
                                 if let Some(items) = next_items
-                                    && v.persist_git_annotations(&items)
+                                    && v.persist_git_annotations(&items, cx)
                                 {
                                     v.receipt = Some(format!(
                                         "批注已同步至需求 {req_id} · review-notes.md"
@@ -8958,12 +9377,35 @@ impl WorkspacePreview {
                                 }
                             }
                             Err(err) => {
-                                if v.git.as_ref().is_some_and(|p| {
-                                    Self::same_checkout(&p.query.checkout, &target_co)
-                                }) {
-                                    v.receipt =
-                                        Some(format!("本地批注已保存；需求审阅文档未同步：{err}"));
+                                let msg = err.to_string();
+                                let diverged = msg.contains("核销凭据不符")
+                                    || msg.contains("正文")
+                                    || msg.contains("归属");
+                                let next_items = if let Some(p) = &mut v.git
+                                    && Self::same_checkout(&p.query.checkout, &target_co)
+                                {
+                                    if let Some(slot) = p
+                                        .annotations
+                                        .items
+                                        .iter_mut()
+                                        .find(|n| n.id == new_local_id)
+                                    {
+                                        slot.sync_state = if diverged {
+                                            gitspace_workspace::AnnotationSyncState::Diverged
+                                        } else {
+                                            gitspace_workspace::AnnotationSyncState::Failed
+                                        };
+                                        slot.sync_error = Some(msg.clone());
+                                    }
+                                    Some(p.annotations.items.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(items) = next_items {
+                                    let _ = v.persist_git_annotations(&items, cx);
                                 }
+                                v.receipt =
+                                    Some(format!("本地批注已保存；需求审阅文档未同步：{msg}"));
                             }
                         }
                         cx.notify();

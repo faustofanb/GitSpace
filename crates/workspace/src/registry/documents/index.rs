@@ -6,8 +6,8 @@ use gitspace_application::documents::{Library, SearchHit, SearchQuery};
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 当前 SQLite 索引结构版本（v1 旧库会自动经临时新库平滑重建为 v2）。
-pub(super) const SCOPE_VERSION: i64 = 2;
+/// 当前 SQLite 索引结构版本（v1/v2 旧库会自动经临时新库平滑重建为 v3）。
+pub(super) const SCOPE_VERSION: i64 = 3;
 
 /// SQLite 派生索引的只读状态摘要（供设置页与 MCP `doc_config_get` 独立展示）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ fn open(path: &Path, read: bool) -> io::Result<Connection> {
         mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ))?;
     sql(conn.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000;",
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4000;",
     ))?;
     Ok(conn)
 }
@@ -102,10 +102,10 @@ fn initialize(db: &Connection, key: &str) -> io::Result<()> {
             tokenize='trigram'
         );
         CREATE VIRTUAL TABLE sections_fts USING fts5(
-            section_id UNINDEXED,
-            doc_id UNINDEXED,
             heading_path,
             body_text,
+            content='sections',
+            content_rowid='section_id',
             tokenize='trigram'
         );
         CREATE TABLE edges (
@@ -118,7 +118,6 @@ fn initialize(db: &Connection, key: &str) -> io::Result<()> {
             PRIMARY KEY(src, dst, kind, line)
         );
         CREATE INDEX backlinks ON edges(dst);
-        CREATE TABLE tombstones (path TEXT PRIMARY KEY, id TEXT NOT NULL, digest TEXT NOT NULL);
         ",
     ))?;
     sql(db.execute(
@@ -174,6 +173,19 @@ fn verify(db: &Connection, library: &Library) -> io::Result<()> {
     if usize::try_from(fts_count).ok() != Some(actual.len()) {
         return Err(io::Error::other("全文索引缺少记录"));
     }
+    let expected_sections: usize = library
+        .pages
+        .values()
+        .map(|p| p.document.sections.len())
+        .sum();
+    let sec_count: i64 = sql(db.query_row("SELECT count(*) FROM sections", [], |r| r.get(0)))?;
+    if usize::try_from(sec_count).ok() != Some(expected_sections) {
+        return Err(io::Error::other("章节索引数量不一致"));
+    }
+    sql(db.execute(
+        "INSERT INTO sections_fts(sections_fts) VALUES('integrity-check')",
+        [],
+    ))?;
     Ok(())
 }
 
@@ -377,11 +389,11 @@ impl LocalVault {
         let pages = &shelf.library.pages;
         let mut unchanged = BTreeSet::new();
         {
-            let mut ins_tomb =
-                sql(tx.prepare_cached("INSERT OR REPLACE INTO tombstones VALUES (?1, ?2, ?3)"))?;
             let mut del_docs_fts = sql(tx.prepare_cached("DELETE FROM docs_fts WHERE id=?1"))?;
-            let mut del_sec_fts =
-                sql(tx.prepare_cached("DELETE FROM sections_fts WHERE doc_id=?1"))?;
+            let mut del_sec_fts = sql(tx.prepare_cached(
+                "INSERT INTO sections_fts(sections_fts, rowid, heading_path, body_text) \
+                 SELECT 'delete', section_id, heading_path, body_text FROM sections WHERE doc_id=?1",
+            ))?;
             let mut del_sec = sql(tx.prepare_cached("DELETE FROM sections WHERE doc_id=?1"))?;
             let mut del_doc = sql(tx.prepare_cached("DELETE FROM docs WHERE id=?1"))?;
             for (idx, (id, (path, digest))) in old.iter().enumerate() {
@@ -395,7 +407,6 @@ impl LocalVault {
                     unchanged.insert(id);
                     continue;
                 }
-                sql(ins_tomb.execute(params![path, id, digest]))?;
                 sql(del_docs_fts.execute([id]))?;
                 sql(del_sec_fts.execute([id]))?;
                 sql(del_sec.execute([id]))?;
@@ -413,9 +424,8 @@ impl LocalVault {
                 "INSERT INTO sections(doc_id, heading_path, anchor, start_line, end_line, body_text) VALUES (?1,?2,?3,?4,?5,?6)",
             ))?;
             let mut ins_sec_fts = sql(tx.prepare_cached(
-                "INSERT INTO sections_fts(section_id, doc_id, heading_path, body_text) VALUES (?1,?2,?3,?4)",
+                "INSERT INTO sections_fts(rowid, heading_path, body_text) VALUES (?1,?2,?3)",
             ))?;
-            let mut del_tomb = sql(tx.prepare_cached("DELETE FROM tombstones WHERE path=?1"))?;
             for (idx, (id, page)) in pages.iter().enumerate() {
                 if idx.is_multiple_of(256) && cancel.is_cancelled() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
@@ -476,19 +486,34 @@ impl LocalVault {
                         sec.text,
                     ]))?;
                     let sec_id = tx.last_insert_rowid();
-                    sql(ins_sec_fts.execute(params![
-                        sec_id,
-                        id,
-                        sec.heading_path.to_lowercase(),
-                        sec.text.to_lowercase(),
-                    ]))?;
+                    sql(ins_sec_fts.execute(params![sec_id, sec.heading_path, sec.text]))?;
                 }
-                sql(del_tomb.execute([path]))?;
             }
         }
-        // 标题或路径变更会改变其他文档双链的解析，始终以新关系集合为准。
+        // 标题或路径变更会改变其他文档双链的解析，始终以新关系集合为准；预分组反链避免 O(E*M)。
         sql(tx.execute("DELETE FROM edges", []))?;
         {
+            let mut mentions_by_edge: BTreeMap<
+                (&str, &str, gitspace_domain::documents::Relation),
+                Vec<&gitspace_application::documents::BacklinkMention>,
+            > = BTreeMap::new();
+            let mut seen_targets: BTreeSet<&str> = BTreeSet::new();
+            for e in &shelf.library.edges {
+                if seen_targets.insert(e.to.as_str()) {
+                    for m in shelf
+                        .library
+                        .backlink_mentions(&gitspace_domain::documents::DocKey {
+                            workspace: self.workspace(),
+                            id: e.to.clone(),
+                        })
+                    {
+                        mentions_by_edge
+                            .entry((m.from.as_str(), e.to.as_str(), m.kind))
+                            .or_default()
+                            .push(m);
+                    }
+                }
+            }
             let mut ins_edge =
                 sql(tx.prepare_cached("INSERT OR REPLACE INTO edges VALUES (?1,?2,?3,?4,?5,?6)"))?;
             let mut inserted = 0usize;
@@ -497,15 +522,8 @@ impl LocalVault {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
                 }
                 let kind_str = format!("{:?}", e.kind);
-                let mut wrote_detail = false;
-                for m in shelf
-                    .library
-                    .backlink_mentions(&gitspace_domain::documents::DocKey {
-                        workspace: self.workspace(),
-                        id: e.to.clone(),
-                    })
-                {
-                    if m.from == e.from && m.kind == e.kind {
+                if let Some(ms) = mentions_by_edge.get(&(e.from.as_str(), e.to.as_str(), e.kind)) {
+                    for m in ms {
                         sql(ins_edge.execute(params![
                             e.from,
                             e.to,
@@ -514,11 +532,9 @@ impl LocalVault {
                             m.context,
                             m.line.unwrap_or(0) as i64,
                         ]))?;
-                        wrote_detail = true;
                         inserted += 1;
                     }
-                }
-                if !wrote_detail {
+                } else {
                     sql(ins_edge.execute(params![e.from, e.to, kind_str, "", "", 0i64]))?;
                     inserted += 1;
                 }
@@ -630,9 +646,9 @@ impl LocalVault {
         if query.section_mode && char_len >= 3 {
             let mut stmt = sql(db.prepare(
                 "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
-                        -bm25(sections_fts, 0.0, 0.0, 6.0, 1.0) AS score
+                        -bm25(sections_fts, 6.0, 1.0) AS score
                  FROM sections_fts
-                 JOIN sections s ON s.section_id = sections_fts.section_id
+                 JOIN sections s ON s.section_id = sections_fts.rowid
                  JOIN docs d ON d.id = s.doc_id
                  WHERE sections_fts MATCH ?1
                    AND (?2 IS NULL OR d.origin = ?2)
@@ -731,14 +747,13 @@ impl LocalVault {
                 }
             }
         } else if query.section_mode {
-            // 1–2 字符短词章节切片检索：直接匹配预小写的 `sections_fts` 列，并回退无章节脚本文档。
+            // 1–2 字符短词章节切片检索：直接匹配 `sections` 列（external-content 不重复存储小写副本），并回退无章节脚本文档。
             let mut stmt = sql(db.prepare(
                 "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
-                        (CASE WHEN instr(sf.heading_path, ?1)>0 THEN 8.0 ELSE 0.0 END + 1.0) AS score
-                 FROM sections_fts sf
-                 JOIN sections s ON s.section_id = sf.section_id
+                        (CASE WHEN instr(lower(s.heading_path), ?1)>0 THEN 8.0 ELSE 0.0 END + 1.0) AS score
+                 FROM sections s
                  JOIN docs d ON d.id = s.doc_id
-                 WHERE (instr(sf.heading_path, ?1)>0 OR instr(sf.body_text, ?1)>0)
+                 WHERE (instr(lower(s.heading_path), ?1)>0 OR instr(lower(s.body_text), ?1)>0)
                    AND (?2 IS NULL OR d.origin = ?2)
                    AND (?3 IS NULL OR d.kind = ?3)
                    AND (?4 IS NULL OR d.format = ?4)
@@ -851,8 +866,7 @@ impl LocalVault {
             let mut sec_stmt = sql(db.prepare(
                 "SELECT s.heading_path, s.anchor, s.start_line, s.body_text
                  FROM sections s
-                 JOIN sections_fts sf ON sf.section_id = s.section_id
-                 WHERE s.doc_id=?1 AND (instr(sf.heading_path, ?2)>0 OR instr(sf.body_text, ?2)>0)
+                 WHERE s.doc_id=?1 AND (instr(lower(s.heading_path), ?2)>0 OR instr(lower(s.body_text), ?2)>0)
                  ORDER BY s.start_line LIMIT 1",
             ))?;
             for row in rows {

@@ -6,7 +6,11 @@ use editing::{EditorPort, MarkdownDraft};
 /// 先在后台复核所有树和文件，成功后才替换视图。
 pub(in crate::preview) enum Reply {
     Stored(Box<Drafts>, bool),
-    Resume(Option<Arc<Page>>, Option<Box<Restored>>),
+    Resume(
+        Option<Arc<Page>>,
+        BTreeMap<String, Arc<Page>>,
+        Option<Box<Restored>>,
+    ),
 }
 
 /// 从实际检出读取，与草稿中的旧版本分别传递。
@@ -337,6 +341,22 @@ impl WorkspacePreview {
             } else {
                 None
             };
+            let mut multi_originals = BTreeMap::new();
+            for (key, m) in &drafts.multi_markdown {
+                if let Some((path, raw)) = &m.opened {
+                    let page = Page::parse(
+                        vault.workspace(),
+                        vault.layout(),
+                        path.clone(),
+                        raw.clone().into(),
+                    )
+                    .map_err(io::Error::other)?;
+                    if page.document.key.id != m.id || page.document.kind != m.kind {
+                        return Err(io::Error::other(format!("草稿缓冲文档身份不符：{key}")));
+                    }
+                    multi_originals.insert(key.clone(), Arc::new(page));
+                }
+            }
             let tree = if let Some(s) = drafts.source {
                 let page = shelf
                     .library
@@ -362,7 +382,7 @@ impl WorkspacePreview {
             } else {
                 None
             };
-            Ok(Response::Draft(Box::new(Reply::Resume(original, tree))).outcome())
+            Ok(Response::Draft(Box::new(Reply::Resume(original, multi_originals, tree))).outcome())
         });
     }
 
@@ -527,22 +547,14 @@ impl WorkspacePreview {
                     }
                 }
             }
-            Reply::Resume(before, tree) => {
+            Reply::Resume(before, mut multi_originals, tree) => {
                 let vault = d.opened.vault.clone();
                 let shelf = d.opened.shelf.clone();
                 let primary_draft = d.opened.drafts.markdown.clone();
                 let multi = d.opened.drafts.multi_markdown.clone();
+                d.autosave_own_revision = true;
                 for (key, m) in multi {
-                    let b = m.opened.as_ref().and_then(|(path, raw)| {
-                        Page::parse(
-                            vault.workspace(),
-                            vault.layout(),
-                            path.clone(),
-                            raw.clone().into(),
-                        )
-                        .ok()
-                        .map(Arc::new)
-                    });
+                    let b = multi_originals.remove(&key);
                     let ed = Self::hydrate_editor_from_draft(&m, b, &vault, &shelf, w, cx);
                     if let Some(d) = &mut self.desk {
                         d.draft_buffers.insert(key, ed);

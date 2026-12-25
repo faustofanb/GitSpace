@@ -391,6 +391,7 @@ impl WorkspacePreview {
             .child(
                 div()
                     .w(px(76.))
+                    .flex_shrink_0()
                     .text_xs()
                     .text_color(if matches!(row.state, RepositoryState::Unavailable(_)) {
                         cx.theme().danger
@@ -407,13 +408,18 @@ impl WorkspacePreview {
                 .unwrap_or_default();
             content = content
                 .child(shell::text(("tools", index), tools(row)))
-                .child(div().w(px(48.)).text_right().text_color(muted).child(
-                    if row.repository().is_some() {
-                        occupied.to_string()
-                    } else {
-                        "—".into()
-                    },
-                ));
+                .child(
+                    div()
+                        .w(px(48.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_color(muted)
+                        .child(if row.repository().is_some() {
+                            occupied.to_string()
+                        } else {
+                            "—".into()
+                        }),
+                );
         }
         Some(content.into_any_element())
     }
@@ -428,13 +434,13 @@ fn columns(compact: bool, cx: &App) -> Div {
         .gap_2()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(div().w(px(20.)))
-        .child(div().flex_1().child("相对路径"))
-        .child(div().w(px(76.)).child("类型"))
-        .child(div().flex_1().child("当前引用"))
+        .child(div().w(px(20.)).flex_shrink_0())
+        .child(div().flex_1().min_w_0().truncate().child("相对路径"))
+        .child(div().w(px(76.)).flex_shrink_0().child("类型"))
+        .child(div().flex_1().min_w_0().truncate().child("当前引用"))
         .when(!compact, |r| {
-            r.child(div().flex_1().child("工具候选"))
-                .child(div().w(px(48.)).text_right().child("占用"))
+            r.child(div().flex_1().min_w_0().truncate().child("工具候选"))
+                .child(div().w(px(48.)).flex_shrink_0().text_right().child("占用"))
         })
 }
 

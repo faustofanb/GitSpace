@@ -652,7 +652,7 @@ fn resolve_repo_log_stage(
 }
 
 /// 按 Unicode 字符数温和截断长按钮标签，避免撑爆目标矩阵行宽。
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {

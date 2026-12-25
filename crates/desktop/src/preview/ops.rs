@@ -941,6 +941,7 @@ impl WorkspacePreview {
             ];
             dialog
                 .title(format!("运行命令 · {}", cmd.name))
+                .width(px(580.))
                 .child(shell::dialog_kv_card(&rows, true, cx))
                 .footer(
                     DialogFooter::new()

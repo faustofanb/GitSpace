@@ -573,9 +573,14 @@ impl LocalRegistry {
             MAX_COMPARE_BLOB_BYTES,
             None,
         )?;
+        let (left, right) = if raw.oversize {
+            (vec![], vec![])
+        } else {
+            (raw.left, raw.right)
+        };
         Ok(Sides {
-            left: raw.left,
-            right: raw.right,
+            left,
+            right,
             ordinary: false,
             fallback: raw.fallback,
         })

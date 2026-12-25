@@ -6,6 +6,10 @@ use super::*;
 use gitspace_domain::CheckoutIdentity;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// 后台命令退出时待还原的生成文件快照槽位。
+type GenFilesSlot =
+    Arc<std::sync::Mutex<Option<(PathBuf, Vec<String>, std::collections::BTreeSet<String>)>>>;
+
 /// 最多保留的已结束后台会话数（运行中任务永不裁剪）。
 const MAX_FINISHED_BG_RUNS: usize = 16;
 
@@ -108,14 +112,24 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        let toolchain = self.load_workspace_toolchain();
         let checkout_label = self.repo_short_name(checkout.relative_path.as_path());
         let shell_name = default_shell_title();
         let id = self.next_bg_run_id;
         self.next_bg_run_id = self.next_bg_run_id.saturating_add(1);
 
         let term_cwd = cwd.clone();
-        let terminal = cx.new(|cx| terminal::TerminalView::spawn(term_cwd, None, toolchain, cx));
+        let toolchain_source = self.workspace_db().ok().zip(self.workspace_key());
+        let terminal = cx.new(|cx| {
+            terminal::TerminalView::spawn(
+                terminal::TerminalSpawnConfig {
+                    cwd: term_cwd,
+                    argv: None,
+                    toolchain_source,
+                    gen_files_spec: None,
+                },
+                cx,
+            )
+        });
         let running = terminal.read(cx).running_flag();
         let focus = terminal.read(cx).focus_handle();
         let watch = running.clone();
@@ -134,7 +148,7 @@ impl WorkspacePreview {
         });
         self.prune_finished_bg_runs();
         self.publish_bg_projection();
-        self.spawn_bg_status_watcher(watch, true, None, w, cx);
+        self.spawn_bg_exit_watcher(watch, true, None, w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -194,7 +208,6 @@ impl WorkspacePreview {
             return existing_id;
         }
 
-        let toolchain = self.load_workspace_toolchain();
         let checkout_label = self.repo_short_name(checkout.relative_path.as_path());
         let id = self.next_bg_run_id;
         self.next_bg_run_id = self.next_bg_run_id.saturating_add(1);
@@ -212,19 +225,28 @@ impl WorkspacePreview {
         };
         let replay_argv = Some(spawn_argv.clone());
         let term_cwd = cwd.clone();
-        let gen_ctx = self.workspace_key().and_then(|key| {
-            let db = self.workspace_db().ok()?;
-            let policy = db.load_effective_policy(key);
-            let rel = checkout.relative_path.display().to_string();
-            let patterns = gitspace_domain::policy::resolved_generated_files(&policy, &rel);
-            (!patterns.is_empty()).then(|| {
-                let pre_dirty =
-                    gitspace_workspace::cicd::snapshot_dirty_generated_paths(&cwd, &patterns);
-                (cwd.clone(), patterns, pre_dirty)
-            })
+        let ws_ctx = self.workspace_db().ok().zip(self.workspace_key());
+        let toolchain_source = ws_ctx.clone();
+        let gen_slot: GenFilesSlot = Arc::new(std::sync::Mutex::new(None));
+        let gen_files_spec = ws_ctx.map(|(db, key)| {
+            (
+                db,
+                key,
+                checkout.relative_path.display().to_string(),
+                Arc::clone(&gen_slot),
+            )
         });
-        let terminal =
-            cx.new(|cx| terminal::TerminalView::spawn(term_cwd, Some(spawn_argv), toolchain, cx));
+        let terminal = cx.new(|cx| {
+            terminal::TerminalView::spawn(
+                terminal::TerminalSpawnConfig {
+                    cwd: term_cwd,
+                    argv: Some(spawn_argv),
+                    toolchain_source,
+                    gen_files_spec,
+                },
+                cx,
+            )
+        });
         let running = terminal.read(cx).running_flag();
         let focus = terminal.read(cx).focus_handle();
         let watch = running.clone();
@@ -243,7 +265,8 @@ impl WorkspacePreview {
         });
         self.prune_finished_bg_runs();
         self.publish_bg_projection();
-        self.spawn_bg_status_watcher(watch, false, gen_ctx, w, cx);
+        self.spawn_bg_exit_watcher(watch, false, Some(gen_slot), w, cx);
+        self.ensure_bg_ticker(w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -307,62 +330,79 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 定期轻刷工作区视图以更新活跃命令耗时、标签呼吸灯与状态胶囊；
-    /// 空闲交互 Shell 不在存活期间高频 `cx.notify()`，仅在进程退出后刷新一次。
-    fn spawn_bg_status_watcher(
-        &self,
-        running: Arc<AtomicBool>,
-        is_shell: bool,
-        gen_ctx: Option<(PathBuf, Vec<String>, std::collections::BTreeSet<String>)>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut gen_ctx = gen_ctx;
-        cx.spawn_in(w, async move |owner, cx| {
+    /// 确保工作区级仅存在一个 1s 刷新定时器，用于更新活跃后台命令耗时与呼吸灯；无活跃命令时自动退出。
+    fn ensure_bg_ticker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.bg_ticker.is_some() || !self.bg_runs.iter().any(BackgroundRun::is_active_command) {
+            return;
+        }
+        let ticker = cx.spawn_in(w, async move |owner, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(if is_shell {
-                        1000
-                    } else {
-                        500
-                    }))
+                    .timer(std::time::Duration::from_millis(1000))
                     .await;
-                let still_running = running.load(Ordering::Acquire);
-                if is_shell && still_running {
-                    continue;
-                }
-                let restored_names =
-                    if !still_running && let Some((cwd, patterns, pre_dirty)) = gen_ctx.take() {
-                        cx.background_executor()
-                            .spawn(async move {
-                                gitspace_workspace::cicd::restore_newly_dirty_generated_paths(
-                                    &cwd, &patterns, &pre_dirty,
-                                )
-                            })
-                            .await
-                    } else {
-                        Vec::new()
-                    };
-                let ok = cx.update(|w, cx| {
+                let keep = cx.update(|_, cx| {
                     owner.update(cx, |v, cx| {
-                        if !still_running {
-                            v.publish_bg_projection();
-                            if !restored_names.is_empty() {
-                                v.receipt = Some(format!(
-                                    "命令结束，已自动还原 {} 个构建生成文件：{}",
-                                    restored_names.len(),
-                                    restored_names.join("、")
-                                ));
-                                v.refresh_active_git_background(w, cx);
-                            }
+                        if v.bg_runs.iter().any(BackgroundRun::is_active_command) {
+                            cx.notify();
+                            true
+                        } else {
+                            v.bg_ticker = None;
+                            false
                         }
-                        cx.notify();
                     })
                 });
-                if !still_running || !matches!(ok, Ok(Ok(()))) {
+                if !matches!(keep, Ok(Ok(true))) {
                     break;
                 }
             }
+        });
+        self.bg_ticker = Some(ticker);
+    }
+
+    /// 进程退出监听器：运行期间零 UI 通知开销，仅在进程结束后触发一次生成文件还原与视图投影同步。
+    fn spawn_bg_exit_watcher(
+        &self,
+        running: Arc<AtomicBool>,
+        is_shell: bool,
+        gen_slot: Option<GenFilesSlot>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let poll_ms = if is_shell { 1000 } else { 400 };
+        cx.spawn_in(w, async move |owner, cx| {
+            while running.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(poll_ms))
+                    .await;
+            }
+            let restored_names = if let Some(slot) = gen_slot
+                && let Some((cwd, patterns, pre_dirty)) =
+                    slot.lock().ok().and_then(|mut g| g.take())
+            {
+                cx.background_executor()
+                    .spawn(async move {
+                        gitspace_workspace::cicd::restore_newly_dirty_generated_paths(
+                            &cwd, &patterns, &pre_dirty,
+                        )
+                    })
+                    .await
+            } else {
+                Vec::new()
+            };
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    v.publish_bg_projection();
+                    if !restored_names.is_empty() {
+                        v.receipt = Some(format!(
+                            "命令结束，已自动还原 {} 个构建生成文件：{}",
+                            restored_names.len(),
+                            restored_names.join("、")
+                        ));
+                        v.refresh_active_git_background(w, cx);
+                    }
+                    cx.notify();
+                });
+            });
         })
         .detach();
     }

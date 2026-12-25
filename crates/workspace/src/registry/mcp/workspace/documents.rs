@@ -53,6 +53,13 @@ impl WorkspaceMcpHandler<'_> {
                 "broken_links": report.broken_links.values().map(Vec::len).sum::<usize>(),
                 "orphans": report.orphans.len(),
                 "warnings": report.warnings.values().map(Vec::len).sum::<usize>(),
+                "parse_issues": report.parse_issues.len(),
+                "parse_issue_items": report
+                    .parse_issues
+                    .iter()
+                    .take(20)
+                    .map(|(p, e)| json!({ "path": p.display().to_string(), "error": e }))
+                    .collect::<Vec<_>>(),
                 "total": report.total_issues(),
             },
             "index_status": {

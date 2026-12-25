@@ -939,36 +939,48 @@ impl WorkspacePreview {
             let plan = preview_policy(&db, &reader, &catalog, Source::Active);
             let mut branches_map = BTreeMap::new();
             let mut checkouts_map = BTreeMap::new();
+            let mut policy_err: Option<String> = None;
             if let Some(prof) = profile {
-                let pol = db.load_effective_policy(prof.workspace.key);
-                for co in &prof.repositories {
-                    let rel = co.relative_path.display().to_string();
-                    if let Ok(brs) = reader.repo_local_branches(co) {
-                        branches_map.insert(rel.clone(), brs);
+                match db.load_effective_policy_checked(prof.workspace.key) {
+                    Ok(pol) => {
+                        for co in &prof.repositories {
+                            let rel = co.relative_path.display().to_string();
+                            if let Ok(brs) = reader.repo_local_branches(co) {
+                                branches_map.insert(rel.clone(), brs);
+                            }
+                            let tpl_path = match pol
+                                .repositories
+                                .get(&rel)
+                                .and_then(|l| l.get("template.path"))
+                                .or_else(|| pol.workspace.get("template.path"))
+                            {
+                                Some(Override::Set(v)) => {
+                                    v.first().map(|s| s.replace("{repo}", &rel))
+                                }
+                                Some(Override::Use(s)) => Some(s.replace("{repo}", &rel)),
+                                _ => None,
+                            };
+                            if let Ok(opts) =
+                                reader.repo_checkout_options_with_template(co, tpl_path.as_deref())
+                            {
+                                checkouts_map.insert(rel, opts);
+                            }
+                        }
                     }
-                    let tpl_path = match pol
-                        .repositories
-                        .get(&rel)
-                        .and_then(|l| l.get("template.path"))
-                        .or_else(|| pol.workspace.get("template.path"))
-                    {
-                        Some(Override::Set(v)) => v.first().map(|s| s.replace("{repo}", &rel)),
-                        Some(Override::Use(s)) => Some(s.replace("{repo}", &rel)),
-                        _ => None,
-                    };
-                    if let Ok(opts) =
-                        reader.repo_checkout_options_with_template(co, tpl_path.as_deref())
-                    {
-                        checkouts_map.insert(rel, opts);
+                    Err(e) => {
+                        policy_err = Some(format!("读取生效策略失败：{e}"));
                     }
                 }
             }
-            (plan, branches_map, checkouts_map)
+            (plan, branches_map, checkouts_map, policy_err)
         });
         cx.spawn_in(w, async move |owner, cx| {
-            let (res, branches_map, checkouts_map) = task.await;
+            let (res, branches_map, checkouts_map, policy_err) = task.await;
             let _ = cx.update(|_, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    if let Some(err) = policy_err {
+                        v.error = Some(err);
+                    }
                     if let Some(s) = &mut v.settings {
                         s.preview_loading = false;
                         if let Ok(plan) = res {
@@ -1115,7 +1127,14 @@ impl WorkspacePreview {
             return;
         };
         let Ok(db) = self.workspace_db() else { return };
-        let mut pol = db.load_effective_policy(key);
+        let mut pol = match db.load_effective_policy_checked(key) {
+            Ok(pol) => pol,
+            Err(e) => {
+                self.error = Some(format!("读取生效策略失败：{e}"));
+                cx.notify();
+                return;
+            }
+        };
         let layer = pol.repositories.entry(repo_rel).or_default();
         match value {
             Some(ov) => {
@@ -1172,7 +1191,14 @@ impl WorkspacePreview {
             return;
         };
         let Ok(db) = self.workspace_db() else { return };
-        let pol = db.load_effective_policy(key);
+        let pol = match db.load_effective_policy_checked(key) {
+            Ok(pol) => pol,
+            Err(e) => {
+                self.error = Some(format!("读取生效策略失败：{e}"));
+                cx.notify();
+                return;
+            }
+        };
         let mut list = gitspace_domain::policy::resolved_generated_files(&pol, &repo_rel);
         let norm = rel_path.trim().replace('\\', "/");
         if !norm.is_empty() && !list.contains(&norm) {
@@ -2366,7 +2392,7 @@ impl WorkspacePreview {
                         .text_xs()
                         .text_color(cx.theme().danger)
                         .child(shell::icon("circle-alert").size(px(13.)).mt(px(1.)))
-                        .child(div().flex_1().whitespace_normal().child(w)),
+                        .child(div().flex_1().min_w_0().whitespace_normal().child(w)),
                 );
             }
             return shell::pane(cx)
@@ -2597,7 +2623,7 @@ impl WorkspacePreview {
                     .text_xs()
                     .text_color(cx.theme().danger)
                     .child(shell::icon("circle-alert").size(px(13.)).mt(px(1.)))
-                    .child(div().flex_1().whitespace_normal().child(w)),
+                    .child(div().flex_1().min_w_0().whitespace_normal().child(w)),
             );
         }
         body = body.child(repos_card).child(
@@ -2759,7 +2785,7 @@ impl WorkspacePreview {
                             });
                         }));
                     }
-                    menu
+                    menu.scrollable(true).max_h(px(360.))
                 })
         });
 

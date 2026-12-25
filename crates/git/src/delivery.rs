@@ -2,7 +2,7 @@
 use super::{
     history::{ancestor, range, read_status, run},
     inspect, output_line, query,
-    review::{blob, content},
+    review::blob,
     trees::{resolve, safe_command},
 };
 use gitspace_domain::{
@@ -13,7 +13,7 @@ use gitspace_domain::{
 };
 use std::{
     collections::BTreeSet,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -245,7 +245,7 @@ fn triple(root: &Path, path: &Path) -> io::Result<Triple> {
         &[path],
         false,
     )?;
-    let mut sides = [None, None, None];
+    let mut slots: [Option<Oid>; 3] = [None, None, None];
     for row in bytes.split(|b| *b == 0).filter(|v| !v.is_empty()) {
         let invalid = || io::Error::other("未合并索引条目异常");
         let mut parts = row.splitn(2, |b| *b == b'\t');
@@ -256,7 +256,7 @@ fn triple(root: &Path, path: &Path) -> io::Result<Triple> {
         if super::decode_path(parts.next().ok_or_else(invalid)?)? != path {
             return Err(invalid());
         }
-        let [mode, id, stage] = fields.as_slice() else {
+        let [_mode, id, stage] = fields.as_slice() else {
             return Err(invalid());
         };
         let at = match *stage {
@@ -265,19 +265,33 @@ fn triple(root: &Path, path: &Path) -> io::Result<Triple> {
             "3" => 2,
             _ => return Err(invalid()),
         };
-        let oid = parse(id)?;
-        let raw = content(
-            root,
-            &super::review::Blob {
-                oid: oid.clone(),
-                mode: mode.to_string(),
-            },
-        )?;
-        let text = match std::str::from_utf8(&raw) {
-            Ok(t) if !t.contains('\0') && t.len() <= 65536 => t.to_owned(),
-            _ => "二进制或超过 64 KiB，按整项复核".into(),
-        };
-        sides[at] = Some((oid, text));
+        slots[at] = Some(parse(id)?);
+    }
+    let mut oids = Vec::with_capacity(3);
+    let mut slot_indices = [None, None, None];
+    for (at, oid_opt) in slots.iter().enumerate() {
+        if let Some(oid) = oid_opt {
+            slot_indices[at] = Some(oids.len());
+            oids.push(oid);
+        }
+    }
+    let batch = if oids.is_empty() {
+        Vec::new()
+    } else {
+        super::review::read_blobs_batch(root, &oids, 65536, None)?
+    };
+    let mut sides = [None, None, None];
+    for at in 0..3 {
+        if let (Some(oid), Some(idx)) = (slots[at].take(), slot_indices[at]) {
+            let text = match batch.get(idx).and_then(|v| v.as_ref()) {
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(t) if !t.contains('\0') && t.len() <= 65536 => t.to_owned(),
+                    _ => "二进制或超过 64 KiB，按整项复核".into(),
+                },
+                None => "二进制或超过 64 KiB，按整项复核".into(),
+            };
+            sides[at] = Some((oid, text));
+        }
     }
     Ok(Triple {
         path: path.into(),
@@ -499,25 +513,15 @@ fn execute_with_env(
         return Err(io::Error::other("交付路径越界"));
     }
     let mut cmd = checked_command_with_path(root, enable_hooks, allow_global_config, extra_path)?;
-    cmd.args(args)
-        .args(paths)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if message.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    let mut child = cmd.spawn()?;
-    let written = if let Some(m) = message {
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("提交消息管道缺失"))?
-            .write_all(m.as_bytes())
-    } else {
-        Ok(())
-    };
-    let output = child.wait_with_output()?;
-    written?;
+    cmd.args(args).args(paths);
+    let output = super::run_child_captured(
+        cmd,
+        "执行交付 Git 操作",
+        super::DEFAULT_MAX_OUTPUT,
+        super::LOCAL_WRITE_TIMEOUT,
+        None,
+        message.map(str::as_bytes),
+    )?;
     if !output.status.success() {
         return Err(io::Error::other(super::format_git_failure(
             "Git 操作",

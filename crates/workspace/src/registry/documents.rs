@@ -1842,7 +1842,14 @@ impl LocalVault {
             revision,
             warning: None,
         };
-        if shelf.library.issues.is_empty() {
+        let has_identity_conflict = shelf.library.issues.values().any(|msg| {
+            msg.contains("重复 ID")
+                || msg.contains("工作区或路径不符")
+                || msg.contains("工作区不匹配")
+                || msg.contains("不支持此文档版本")
+                || msg.contains("schema_version")
+        });
+        if !has_identity_conflict {
             match self.registry.lock_vault_index(self.workspace(), cancel) {
                 Ok(_idx_lock) => {
                     if let Err(error) = self.project_cancellable(&shelf, rebuild, cancel) {
@@ -1859,6 +1866,12 @@ impl LocalVault {
                 Err(err) => {
                     shelf.warning = Some(format!("索引暂不可用，改用原文查询 · {err}"));
                 }
+            }
+            if !shelf.library.issues.is_empty() && shelf.warning.is_none() {
+                shelf.warning = Some(format!(
+                    "有 {} 篇文档未通过解析校验，已索引其余有效文档",
+                    shelf.library.issues.len()
+                ));
             }
         } else {
             shelf.warning = Some("有文档未通过校验，保留上次有效索引".into());
@@ -1928,26 +1941,31 @@ impl LocalVault {
             plan.compare(disk)
         };
         compare()?;
-        // 优先借助 v2 SQLite 索引的 FileStamp 快速校验 ID 唯一性；若索引不可用或存在任何变动则回退全量核对。
+        // 优先借助 v2/v3 SQLite 索引的 FileStamp 快速校验 ID 唯一性；若索引不可用或存在任何变动则回退全量核对。
         let fast_ok = if let Some(idx_entries) = self.load_index_entries() {
+            let root_canon = self.root().canonicalize().ok();
             let current_paths = self.paths(None)?.paths;
-            let all_match = current_paths.len() == idx_entries.len()
-                && current_paths.iter().all(|p| {
-                    idx_entries.get(p).is_some_and(|(_, _, stamp)| {
-                        self.location(p, false)
-                            .and_then(|f| f.symlink_metadata())
-                            .is_ok_and(|m| {
-                                #[cfg(unix)]
-                                let single_link = {
-                                    use std::os::unix::fs::MetadataExt;
-                                    m.nlink() == 1
-                                };
-                                #[cfg(not(unix))]
-                                let single_link = true;
-                                m.is_file() && single_link && FileStamp::from_meta(&m) == *stamp
+            let all_match = root_canon.is_some_and(|rc| {
+                current_paths.len() == idx_entries.len()
+                    && current_paths.iter().all(|p| {
+                        let safe_rel = p
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)));
+                        safe_rel
+                            && idx_entries.get(p).is_some_and(|(_, _, stamp)| {
+                                rc.join(p).symlink_metadata().is_ok_and(|m| {
+                                    #[cfg(unix)]
+                                    let single_link = {
+                                        use std::os::unix::fs::MetadataExt;
+                                        m.nlink() == 1
+                                    };
+                                    #[cfg(not(unix))]
+                                    let single_link = true;
+                                    m.is_file() && single_link && FileStamp::from_meta(&m) == *stamp
+                                })
                             })
                     })
-                });
+            });
             if all_match {
                 let target_id = &page.document.key.id;
                 for (p, (id, _, _)) in &idx_entries {

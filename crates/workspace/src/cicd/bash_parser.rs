@@ -1964,7 +1964,6 @@ pub fn execute_external_bash_script_with_toolchain(
     }
 
     let mut log_tail: Vec<String> = Vec::new();
-    let mut drained = 0usize;
     let mut cancelled = false;
     let emit = |raw: &str, tail: &mut Vec<String>| {
         let safe = scrubber.scrub(raw);
@@ -1986,11 +1985,12 @@ pub fn execute_external_bash_script_with_toolchain(
             let st = child.wait()?;
             break st;
         }
-        if let Ok(g) = buf.lock() {
-            while drained < g.len() {
-                emit(&g[drained], &mut log_tail);
-                drained += 1;
-            }
+        let batch = buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for line in batch {
+            emit(&line, &mut log_tail);
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -2000,11 +2000,12 @@ pub fn execute_external_bash_script_with_toolchain(
     for h in handles {
         let _ = h.join();
     }
-    if let Ok(g) = buf.lock() {
-        while drained < g.len() {
-            emit(&g[drained], &mut log_tail);
-            drained += 1;
-        }
+    let batch = buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    for line in batch {
+        emit(&line, &mut log_tail);
     }
 
     let exit_code = status.code().unwrap_or(-1);
