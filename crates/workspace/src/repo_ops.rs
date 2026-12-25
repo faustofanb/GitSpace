@@ -1197,7 +1197,19 @@ pub fn upsert_repo_command_policy(
     policy_key: &str,
     value: Option<Override>,
 ) -> io::Result<bool> {
-    let _guard = db.lock_registry()?;
+    let _guard = db.lock_workspace(ws_key)?;
+    upsert_repo_command_policy_locked(db, ws_key, repo_rel, repo_scope, policy_key, value)
+}
+
+/// 调用方须已持有 `lock_workspace(ws_key)`：原子写入或移除单条仓库命令覆写到 `policy.json` 草稿。
+fn upsert_repo_command_policy_locked(
+    db: &LocalRegistry,
+    ws_key: WorkspaceKey,
+    repo_rel: &str,
+    repo_scope: bool,
+    policy_key: &str,
+    value: Option<Override>,
+) -> io::Result<bool> {
     let mut pol = read_ops_policy(db, ws_key)?;
     let existed = if repo_scope {
         pol.repositories
@@ -1447,7 +1459,10 @@ pub fn save_repo_command(
             .and_then(|m| m.get(sk).and_then(|sm| sm.get(old_key).copied()))
     });
 
-    let updated = upsert_repo_command_policy(
+    let guard = db
+        .lock_workspace(ws_key)
+        .map_err(|e| format!("获取工作区锁失败 · {e}"))?;
+    let updated = upsert_repo_command_policy_locked(
         db,
         ws_key,
         &req.repo_rel,
@@ -1463,10 +1478,10 @@ pub fn save_repo_command(
         ""
     };
     if let Some(origin) = req.origin.or(existing_origin) {
-        db.set_command_origin(ws_key, new_scope_key, &new_key, Some(origin))
+        db.set_command_origin_locked(ws_key, new_scope_key, &new_key, Some(origin))
             .map_err(|e| format!("已写入命令，但来源标记保存失败 · {e}"))?;
     }
-    db.set_command_meta(
+    db.set_command_meta_locked(
         ws_key,
         new_scope_key,
         &new_key,
@@ -1476,19 +1491,25 @@ pub fn save_repo_command(
 
     if relocated && let Some((old_scope, ref old_key)) = req.old_target {
         let old_scope_key = if old_scope { req.repo_rel.as_str() } else { "" };
-        let _ = upsert_repo_command_policy(db, ws_key, &req.repo_rel, old_scope, old_key, None);
-        let _ = db.set_command_origin(ws_key, old_scope_key, old_key, None);
-        let _ = db.set_command_meta(ws_key, old_scope_key, old_key, None);
-        if old_key != &new_key {
-            let _ = db.update_repo_command_order(ws_key, &req.repo_rel, |order| {
-                for item in order.iter_mut() {
-                    if item == old_key {
-                        *item = new_key.clone();
-                    }
+        let _ =
+            upsert_repo_command_policy_locked(db, ws_key, &req.repo_rel, old_scope, old_key, None);
+        let _ = db.set_command_origin_locked(ws_key, old_scope_key, old_key, None);
+        let _ = db.set_command_meta_locked(ws_key, old_scope_key, old_key, None);
+    }
+    drop(guard);
+
+    if relocated
+        && let Some((_, ref old_key)) = req.old_target
+        && old_key != &new_key
+    {
+        let _ = db.update_repo_command_order(ws_key, &req.repo_rel, |order| {
+            for item in order.iter_mut() {
+                if item == old_key {
+                    *item = new_key.clone();
                 }
-                order.dedup();
-            });
-        }
+            }
+            order.dedup();
+        });
     }
 
     Ok(SaveRepoCommandOutcome {
@@ -1541,7 +1562,7 @@ fn remove_command_overrides(
     keys: &[(&str, Option<&RepoCommand>)],
     root: Option<&Path>,
 ) -> Result<Vec<DeleteRepoCommandOutcome>, String> {
-    let guard = db.lock_registry().map_err(|e| e.to_string())?;
+    let guard = db.lock_workspace(ws_key).map_err(|e| e.to_string())?;
     let mut policy = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
     let before = LocalRegistry::format_policy(&policy);
     let scope = if repo_scope { repo_rel } else { "" };

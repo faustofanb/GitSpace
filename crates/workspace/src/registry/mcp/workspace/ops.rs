@@ -192,10 +192,11 @@ impl WorkspaceMcpHandler<'_> {
                     .0
                     .iter()
                     .any(|c| c.key == policy_key);
-            let temporary = args
-                .get("temporary")
-                .and_then(Value::as_bool)
-                .or_else(|| (!existed).then_some(!inherited));
+            let temporary = match args.get("temporary") {
+                None | Some(Value::Null) => (!existed).then_some(!inherited),
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err("temporary 必须为布尔值 true 或 false".into()),
+            };
             let meta_patch = RepoCommandMetaPatch {
                 temporary,
                 requirement_id: opt_str(args, "requirement_id").map(|v| Some(v.to_owned())),
@@ -235,10 +236,10 @@ impl WorkspaceMcpHandler<'_> {
                 .db
                 .load_command_metas(entry.key)
                 .map_err(|e| e.to_string())?;
-            let temporary = metas
-                .get(scope_key)
-                .and_then(|l| l.get(&policy_key))
-                .is_some_and(|m| m.temporary);
+            let saved_meta = metas.get(scope_key).and_then(|l| l.get(&policy_key));
+            let temporary = saved_meta.is_some_and(|m| m.temporary);
+            let requirement_id = saved_meta.and_then(|m| m.requirement_id.clone());
+            let purpose = saved_meta.and_then(|m| m.notes.clone());
             let command = if is_repo_scope {
                 let policy = self.load_ops_policy(&entry)?;
                 let root = entry.root.path.join(&repo_rel);
@@ -257,7 +258,10 @@ impl WorkspaceMcpHandler<'_> {
                 "repo": is_repo_scope.then_some(repo_rel),
                 "policy_key": policy_key,
                 "action": if saved.updated { "updated" } else { "created" },
-                "origin":origin, "temporary":temporary,
+                "origin": origin,
+                "temporary": temporary,
+                "requirement_id": requirement_id,
+                "purpose": purpose,
                 "command": command,
             }))
         })();

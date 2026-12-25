@@ -1070,6 +1070,17 @@ impl LocalRegistry {
             ));
         }
         let _guard = self.lock_workspace(key)?;
+        self.set_command_origin_locked(key, scope_key, policy_key, origin)
+    }
+
+    /// 调用方须已持有 `lock_workspace(key)`：原子写入或移除单条命令来源标记。
+    pub(crate) fn set_command_origin_locked(
+        &self,
+        key: WorkspaceKey,
+        scope_key: &str,
+        policy_key: &str,
+        origin: Option<crate::repo_ops::CommandOrigin>,
+    ) -> io::Result<()> {
         let dir = self.folder(key);
         require_directory(&dir)?;
         let path = dir.join("command-origins.json");
@@ -1130,6 +1141,17 @@ impl LocalRegistry {
             return Err(io::Error::other("超出授权工作区"));
         }
         let _guard = self.lock_workspace(key)?;
+        self.set_command_meta_locked(key, scope_key, policy_key, meta)
+    }
+
+    /// 调用方须已持有 `lock_workspace(key)`：原子写入或移除单条命令扩展元数据。
+    pub(crate) fn set_command_meta_locked(
+        &self,
+        key: WorkspaceKey,
+        scope_key: &str,
+        policy_key: &str,
+        meta: Option<crate::repo_ops::RepoCommandMeta>,
+    ) -> io::Result<()> {
         let dir = self.folder(key);
         require_directory(&dir)?;
         let path = dir.join("command-meta.json");
@@ -1210,7 +1232,10 @@ impl LocalRegistry {
         if repo.is_empty() || commands.is_empty() || commands.iter().any(|c| !c.repo_override) {
             return Err(io::Error::other("请选择本仓配置的命令"));
         }
-        let _guard = self.lock_registry()?;
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let _guard = self.lock_workspace(key)?;
         let mut scopes = self.load_command_metas(key)?;
         let policy = read_ops_policy(self, key)?;
         let (actual, _) = assemble_repo_commands_full(self, key, root, repo, &policy);

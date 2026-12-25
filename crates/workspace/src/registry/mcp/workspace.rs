@@ -397,13 +397,15 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                         Some(&["work", "git", "ops"])
                     }
                 }
+                "requirement_start" => {
+                    (val["transitioned"].as_bool() == Some(true)).then_some(&["work", "documents"])
+                }
                 "checkpoint_create" => Some(&["work", "git"]),
                 "cicd_change_apply" => Some(&["ops"]),
                 "ops_command_run" => Some(&["git", "ops"]),
                 "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
                 "requirement_create"
                 | "requirement_set_state"
-                | "requirement_start"
                 | "requirement_set_tags"
                 | "requirement_plan_draft"
                 | "requirement_doc_upsert"

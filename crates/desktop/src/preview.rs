@@ -364,6 +364,12 @@ struct WorkspaceWatchState {
     applied_scope_seqs: BTreeMap<String, u64>,
     /// 当前在途 `Lane::Work` 读取启动时快照的信号序号（防止吞掉并发 `N+1`）。
     in_flight_work_seq: u64,
+    /// 本地 `work-drafts.json` 变更代次（与外部 `refresh-signal.json` 序号隔离，避免吞掉 MCP 事件）。
+    pending_local_work_gen: u64,
+    /// 已成功应用的本地 `work-drafts.json` 代次。
+    applied_local_work_gen: u64,
+    /// 当前在途 `Lane::Work` 读取启动时覆盖的本地代次。
+    in_flight_local_work_gen: u64,
     /// 当前在途 `Lane::Documents` 读取启动时快照的信号序号（防止吞掉并发 `N+1`）。
     in_flight_doc_seq: u64,
     /// 失败重试退避状态 `(连续失败次数, 最早可重试时间)`，防止 500ms 无限重刷。
@@ -399,6 +405,9 @@ impl WorkspaceWatchState {
             received_scope_seqs: received,
             applied_scope_seqs: applied,
             in_flight_work_seq: 0,
+            pending_local_work_gen: 0,
+            applied_local_work_gen: 0,
+            in_flight_local_work_gen: 0,
             in_flight_doc_seq: 0,
             retry_backoff: BTreeMap::new(),
             pending_git_repos: BTreeSet::new(),
@@ -432,10 +441,23 @@ impl WorkspaceWatchState {
         }
     }
 
-    /// 供本地文件事件（如 `work-drafts.json`）独立递增对应范围待刷新序号。
-    fn bump_local(&mut self, scope: &str) {
-        let next = self.received(scope).saturating_add(1);
-        self.bump_received(scope, next);
+    /// 供本地文件事件（如 `work-drafts.json`）独立递增待刷新代次，不与外部信号 `seq` 共用空间。
+    fn mark_local_work_dirty(&mut self) {
+        self.pending_local_work_gen = self.pending_local_work_gen.saturating_add(1);
+        self.retry_backoff.remove("work");
+    }
+
+    fn pending_work(&self) -> bool {
+        self.pending("work") || self.pending_local_work_gen > self.applied_local_work_gen
+    }
+
+    fn mark_local_work_applied_up_to(&mut self, target_gen: u64) {
+        if target_gen > self.applied_local_work_gen {
+            self.applied_local_work_gen = target_gen;
+        }
+        if !self.pending_work() {
+            self.retry_backoff.remove("work");
+        }
     }
 
     /// 仅推进至本次读取启动时实际覆盖的序号，避免在途期间新到的 `N+1` 被吞掉。
@@ -584,6 +606,8 @@ pub(super) struct WorkspacePreview {
     commit_hub: CommitJobHub,
     pending_initial_mode: Option<(gitspace_domain::CheckoutIdentity, git::GitMode)>,
     ticket: u64,
+    /// 需求面板内联保存/预填/版本记录的独立代次，避免无关写入打断并卡死 `inline_saving`。
+    inline_op_seq: u64,
     loaded: bool,
 }
 
@@ -761,6 +785,7 @@ impl WorkspacePreview {
             commit_hub: CommitJobHub::default(),
             pending_initial_mode: None,
             ticket: 0,
+            inline_op_seq: 0,
             loaded: true,
         };
         view.focus_if_active(window, cx);
@@ -853,6 +878,7 @@ impl WorkspacePreview {
             commit_hub: CommitJobHub::default(),
             pending_initial_mode: None,
             ticket: 0,
+            inline_op_seq: 0,
             loaded: true,
         };
         view.focus_if_active(window, cx);
@@ -1055,7 +1081,7 @@ impl WorkspacePreview {
                                     let _ = v.ingest_external_refresh_signal(cx);
                                 }
                                 if signals.work_meta_changed {
-                                    v.watch.bump_local("work");
+                                    v.watch.mark_local_work_dirty();
                                 }
                                 if signals.policy_changed {
                                     v.watch.pending_config = true;
@@ -1166,14 +1192,14 @@ impl WorkspacePreview {
         let mut doc_watch_handled_work = true;
         let mut doc_watch_handled_docs = true;
 
-        if self.watch.pending("work") || doc_watch {
+        if self.watch.pending_work() || doc_watch {
             if self.editing_work() || !self.watch.can_retry_now("work") {
                 doc_watch_handled_work = false;
             } else if self.board.is_some()
-                || (self.watch.pending("work") && self.active_view == PrimaryView::Overview)
+                || (self.watch.pending_work() && self.active_view == PrimaryView::Overview)
             {
                 self.read_work(false, window, cx);
-            } else if self.watch.pending("work") {
+            } else if self.watch.pending_work() {
                 doc_watch_handled_work = false;
             }
         }
@@ -1573,6 +1599,7 @@ impl WorkspacePreview {
                         match lane {
                             Lane::Work => {
                                 view.watch.in_flight_work_seq = 0;
+                                view.watch.in_flight_local_work_gen = 0;
                                 view.watch.record_retry_failure("work");
                             }
                             Lane::Documents => {
@@ -3638,5 +3665,27 @@ impl Render for WorkspacePreview {
                 right_actions,
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod watch_state_tests {
+    use super::WorkspaceWatchState;
+
+    #[test]
+    fn local_work_dirty_does_not_swallow_external_signal_seq() {
+        let mut st = WorkspaceWatchState::new(10);
+        assert!(!st.pending_work());
+        st.mark_local_work_dirty();
+        assert!(st.pending_work());
+        assert_eq!(st.received("work"), 10);
+        st.mark_local_work_applied_up_to(1);
+        assert!(!st.pending_work());
+        // 随后到达的外部信号 seq=11 仍高于 received("work")=10，不会被本地代次吞掉。
+        st.bump_received("work", 11);
+        assert!(st.pending_work());
+        assert_eq!(st.received("work"), 11);
+        st.mark_applied_up_to("work", 11);
+        assert!(!st.pending_work());
     }
 }

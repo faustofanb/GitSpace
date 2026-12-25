@@ -10,22 +10,35 @@ use gitspace_domain::checkpoints::{CheckpointDiffMode, CheckpointEntry, Checkpoi
 /// 当前正在右栏展示的检查点差异上下文。
 #[derive(Clone, Debug)]
 pub(super) struct ActiveCheckpointDiff {
+    /// 关联需求编号。
     pub(super) req_id: String,
+    /// 关联仓库相对路径键。
     pub(super) repo: String,
+    /// 对比目标工作树绝对路径。
     pub(super) worktree_path: PathBuf,
+    /// 左侧基准显示标签。
     pub(super) left_label: String,
+    /// 右侧目标显示标签。
     pub(super) right_label: String,
 }
 
 /// 单仓 Git 页签下的编码检查点面板状态。
 pub(super) struct CheckpointDrawerState {
+    /// 抽屉是否展开。
     pub(super) open: bool,
+    /// 是否正在后台读取检查点历史。
     pub(super) loading: bool,
+    /// 已加载的检查点条目（最新在前）。
     pub(super) entries: Vec<CheckpointEntry>,
+    /// 右栏当前呈现的检查点差异上下文。
     pub(super) active_diff: Option<ActiveCheckpointDiff>,
+    /// 跨轮对比时已锁定的起点检查点 ID。
     pub(super) compare_from: Option<Uuid>,
+    /// 手动创建检查点弹窗开关。
     pub(super) save_modal_open: bool,
+    /// 手动检查点说明输入框。
     pub(super) save_summary: Entity<InputState>,
+    /// 是否将手动检查点标记为初始基线（CP #0）。
     pub(super) save_initial: bool,
 }
 
@@ -145,6 +158,7 @@ impl WorkspacePreview {
             summary_raw
         };
         let wt_path = ws_root.join(&checkout.relative_path);
+        let repo_sig = repo_rel.clone();
         let req = CaptureCheckpointRequest {
             req_id,
             repo: Some(repo_rel),
@@ -157,6 +171,19 @@ impl WorkspacePreview {
         };
         self.run("保存编码检查点", None, w, cx, move |db| {
             let outcome = db.capture_checkpoint(&entry, &req)?;
+            if outcome
+                .results
+                .iter()
+                .any(|r| matches!(r, RepoCheckpointStatus::Created { .. }))
+            {
+                let _ = db.emit_refresh_signal_with_paths(
+                    entry.key,
+                    &["work", "git"],
+                    Some(&repo_sig),
+                    Some("desktop_checkpoint"),
+                    &[],
+                );
+            }
             Ok(Response::CheckpointCreated { checkout, outcome }.outcome())
         });
     }
@@ -242,6 +269,14 @@ impl WorkspacePreview {
                 self.error = None;
                 self.receipt = Some(msg);
                 self.load_git_checkpoints(w, cx);
+                if self.board.is_some()
+                    && outcome
+                        .results
+                        .iter()
+                        .any(|r| matches!(r, RepoCheckpointStatus::Created { .. }))
+                {
+                    self.read_work(false, w, cx);
+                }
             }
             Response::CheckpointDiffLoaded { checkout, result } => {
                 let CheckpointDiffResult {
@@ -430,7 +465,10 @@ impl WorkspacePreview {
                 let cp_id = cp.id;
                 let req_id = cp.req_id.clone();
                 let repo = cp.repo.clone();
-                let prev_id = entries.get(idx + 1).map(|e| e.id);
+                let prev_id = entries[idx + 1..]
+                    .iter()
+                    .find(|e| e.req_id == cp.req_id && e.worktree_id == cp.worktree_id)
+                    .map(|e| e.id);
                 let is_anchor = p.checkpoints.compare_from == Some(cp_id);
                 let round_label = if cp.is_initial || cp.coding_round == 0 {
                     format!("CP #{} 初始", cp.coding_round)

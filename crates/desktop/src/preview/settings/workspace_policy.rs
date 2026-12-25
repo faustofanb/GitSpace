@@ -1972,30 +1972,61 @@ impl WorkspacePreview {
         .child(card_row(
             "全局默认 · 需求立项必须人工审核",
             "立即写入全局策略文件，对所有未单独覆盖的工作区实时生效。",
-            h_flex()
-                .gap_1()
-                .child(shell::segmented_bar_opt(
-                    "deliv-global-manual-seg",
-                    &["关闭（默认）", "开启"],
-                    global_idx,
-                    move |ix, w, cx| {
-                        let _ = owner_global.update(cx, |v, cx| {
-                            v.save_global_manual_project_approval(Some(ix == 1), w, cx);
-                        });
-                    },
-                ))
-                .when(global_ov.is_some(), |b| {
-                    b.child(
-                        Button::new("deliv-global-manual-reset")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("rotate-ccw").size(px(12.)))
-                            .tooltip("移除全局覆盖，恢复内置默认（关闭）")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.save_global_manual_project_approval(None, w, cx);
-                            })),
-                    )
-                }),
+            {
+                let global_ready = page.loaded
+                    && page.global_policy_error.is_none()
+                    && page.global_policy_fp.is_some();
+                let show_reset = page.loaded
+                    && (global_ov.is_some() || page.global_policy_error.is_some());
+                let is_corrupt = page.global_policy_error.is_some();
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(if global_ready {
+                        shell::segmented_bar_opt(
+                            "deliv-global-manual-seg",
+                            &["关闭（默认）", "开启"],
+                            global_idx,
+                            move |ix, w, cx| {
+                                let _ = owner_global.update(cx, |v, cx| {
+                                    v.save_global_manual_project_approval(Some(ix == 1), w, cx);
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        shell::badge(
+                            if is_corrupt {
+                                "全局策略异常（已保护）"
+                            } else {
+                                "加载全局策略中…"
+                            },
+                            if is_corrupt {
+                                shell::Tone::Danger
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        )
+                        .into_any_element()
+                    })
+                    .when(show_reset, |b| {
+                        b.child(
+                            Button::new("deliv-global-manual-reset")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .tooltip(if is_corrupt {
+                                    "重置损坏的全局策略文件为默认（关闭）"
+                                } else {
+                                    "移除全局覆盖，恢复内置默认（关闭）"
+                                })
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.save_global_manual_project_approval(None, w, cx);
+                                })),
+                        )
+                    })
+            },
             false,
             cx,
         ))

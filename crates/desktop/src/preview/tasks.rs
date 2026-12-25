@@ -277,12 +277,6 @@ impl TaskHub {
         (false, false)
     }
 
-    /// 结束指定代次的读取任务。仅当槽位仍属于该代次时返回 `true`。
-    #[allow(dead_code)]
-    pub(super) fn finish_read(&mut self, lane: Lane, epoch: u64) -> bool {
-        self.finish_read_with_rerun(lane, epoch).0
-    }
-
     /// 在发起或完成写操作时失效同域旧读取任务，防止旧快照回写覆盖最新本地状态。
     pub(super) fn invalidate_read_lane(&mut self, lane: Lane) {
         self.cancel_lane(lane);
@@ -404,7 +398,7 @@ mod tests {
         let second_diff = hub.begin_read(Lane::GitDiff, "diff", Some("b".into()));
         assert!(second_diff.is_some());
         assert!(old_tok.is_cancelled());
-        assert!(!hub.finish_read(Lane::GitDiff, old_gen));
+        assert!(!hub.finish_read_with_rerun(Lane::GitDiff, old_gen).0);
 
         // 写操作不受 cancel_all_reads 影响。
         let write_id = hub.begin_write("write");

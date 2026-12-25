@@ -39,16 +39,24 @@ const MAX_PATCH_BYTES: usize = 64 * 1024;
 const MAX_COMPARE_BLOB_BYTES: u64 = 2 * 1024 * 1024;
 
 impl LocalRegistry {
+    /// 检查点台账 JSON 文件路径。
     fn checkpoints_ledger_path(&self, key: WorkspaceKey) -> PathBuf {
         self.folder(key).join("checkpoints-ledger.json")
     }
 
+    /// 检查点台账短时互斥锁路径（仅保护 JSON 台账读写，不跨 Git 快照持有）。
     fn checkpoints_lock_path(&self, key: WorkspaceKey) -> PathBuf {
         self.folder(key).join("checkpoints.lock")
     }
 
+    /// 检查点影子裸库与索引存放目录。
     fn checkpoints_dir(&self, key: WorkspaceKey) -> PathBuf {
         self.folder(key).join("checkpoints")
+    }
+
+    /// 按工作树隔离的检查点快照锁路径（锁序固定为 `_wt_lock -> checkpoints.lock`）。
+    fn checkpoints_wt_lock_path(&self, key: WorkspaceKey, wt_id: &str) -> PathBuf {
+        self.checkpoints_dir(key).join(format!("wt-{wt_id}.lock"))
     }
 
     /// 影子裸库按物理仓库 `common_dir` 指纹隔离。
@@ -228,38 +236,46 @@ impl LocalRegistry {
         let (delivery_round, spec_version) = self.requirement_context(entry, req_id);
         let dir = self.folder(entry.key);
         require_directory(&dir)?;
-        let _lock = LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
-        let mut ledger = self.load_checkpoint_ledger(entry.key)?;
+        std::fs::create_dir_all(self.checkpoints_dir(entry.key))?;
         let mut results = Vec::with_capacity(targets.len());
-        let mut dirty = false;
 
         for (repo_rel, wt_path, git_dir, common_dir) in targets {
             let wt_id = Self::worktree_fingerprint(&git_dir);
-            let prev_entry = ledger.latest_for(req_id, &repo_rel, &wt_id).cloned();
-
-            // 显式幂等键优先命中：避免无意义重复快照。
-            if let Some(idem) = req
-                .idempotency_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Some(hit) = ledger.entries.iter().rev().find(|e| {
-                    e.req_id == req_id
-                        && e.repo == repo_rel
-                        && e.worktree_id == wt_id
-                        && e.idempotency_key.as_deref() == Some(idem)
-                })
-            {
-                results.push(RepoCheckpointStatus::Reused {
-                    entry: hit.clone(),
-                    reason: format!("幂等键 {idem} 已存在检查点"),
+            // 仅按具体工作树串行化 Git 快照；台账锁仅在读写 JSON 时短时持有，避免阻塞其他仓库。
+            let _wt_lock =
+                LocalRegistry::exclusive(&self.checkpoints_wt_lock_path(entry.key, &wt_id))?;
+            let (prev_entry, coding_round, reused_hit) = {
+                let _ledger_lock = LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
+                let ledger = self.load_checkpoint_ledger(entry.key)?;
+                let hit = req
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|idem| {
+                        ledger
+                            .entries
+                            .iter()
+                            .rev()
+                            .find(|e| {
+                                e.req_id == req_id
+                                    && e.repo == repo_rel
+                                    && e.worktree_id == wt_id
+                                    && e.idempotency_key.as_deref() == Some(idem)
+                            })
+                            .cloned()
+                            .map(|entry| (entry, format!("幂等键 {idem} 已存在检查点")))
+                    });
+                let prev = ledger.latest_for(req_id, &repo_rel, &wt_id).cloned();
+                let round = req.coding_round.unwrap_or_else(|| {
+                    ledger.next_coding_round(req_id, &repo_rel, &wt_id, req.is_initial)
                 });
+                (prev, round, hit)
+            };
+            if let Some((hit, reason)) = reused_hit {
+                results.push(RepoCheckpointStatus::Reused { entry: hit, reason });
                 continue;
             }
-
-            let coding_round = req.coding_round.unwrap_or_else(|| {
-                ledger.next_coding_round(req_id, &repo_rel, &wt_id, req.is_initial)
-            });
             let is_initial = req.is_initial || coding_round == 0;
             let now = jiff::Zoned::now()
                 .strftime("%Y-%m-%dT%H:%M:%S%:z")
@@ -301,31 +317,6 @@ impl LocalRegistry {
                 }
             };
 
-            if let Some(hit) = ledger.find_idempotent(
-                req_id,
-                &repo_rel,
-                &wt_id,
-                coding_round,
-                &snap.tree_oid,
-                req.idempotency_key.as_deref(),
-            ) {
-                results.push(RepoCheckpointStatus::Reused {
-                    entry: hit.clone(),
-                    reason: format!("轮次 #{coding_round} 快照内容未变化，复用已有检查点"),
-                });
-                continue;
-            }
-            if snap.reused_tree
-                && let Some(prev) = prev_entry.clone()
-                && req.coding_round.is_none()
-            {
-                results.push(RepoCheckpointStatus::Reused {
-                    entry: prev,
-                    reason: "工作树与上一检查点内容完全一致，未产生重复提交".into(),
-                });
-                continue;
-            }
-
             // 初始基线不将全仓 tracked 文件写入 JSON 台账（差异查询直接读影子库）；后续轮次最多保留 256 条摘要。
             let changed_files = if prev_entry.is_none() {
                 Vec::new()
@@ -355,42 +346,69 @@ impl LocalRegistry {
                 .and_then(|_| gitspace_git::inspect_checkout_brief(&wt_path).ok())
                 .unwrap_or((None, None));
 
-            let cp = CheckpointEntry {
-                id: Uuid::new_v4(),
-                workspace: entry.key,
-                req_id: req_id.to_owned(),
-                repo: repo_rel,
-                worktree_path: wt_path,
-                worktree_id: wt_id,
-                coding_round,
-                is_initial,
-                delivery_round,
-                spec_version,
-                created_at: now,
-                source: req.source,
-                summary,
-                base_head_oid,
-                base_branch,
-                commit_oid: snap.commit_oid,
-                tree_oid: snap.tree_oid,
-                parent_checkpoint_id: prev_entry.map(|e| e.id),
-                idempotency_key: req
-                    .idempotency_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                changed_files,
-                excluded_paths: snap.excluded_paths,
+            let outcome_item = {
+                let _ledger_lock = LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
+                let mut ledger = self.load_checkpoint_ledger(entry.key)?;
+                if let Some(hit) = ledger.find_idempotent(
+                    req_id,
+                    &repo_rel,
+                    &wt_id,
+                    coding_round,
+                    &snap.tree_oid,
+                    req.idempotency_key.as_deref(),
+                ) {
+                    RepoCheckpointStatus::Reused {
+                        entry: hit.clone(),
+                        reason: format!("轮次 #{coding_round} 快照内容未变化，复用已有检查点"),
+                    }
+                } else if snap.reused_tree
+                    && let Some(prev) = ledger.latest_for(req_id, &repo_rel, &wt_id).cloned()
+                    && req.coding_round.is_none()
+                {
+                    RepoCheckpointStatus::Reused {
+                        entry: prev,
+                        reason: "工作树与上一检查点内容完全一致，未产生重复提交".into(),
+                    }
+                } else {
+                    let parent_id = ledger
+                        .latest_for(req_id, &repo_rel, &wt_id)
+                        .map(|e| e.id);
+                    let cp = CheckpointEntry {
+                        id: Uuid::new_v4(),
+                        workspace: entry.key,
+                        req_id: req_id.to_owned(),
+                        repo: repo_rel,
+                        worktree_path: wt_path,
+                        worktree_id: wt_id,
+                        coding_round,
+                        is_initial,
+                        delivery_round,
+                        spec_version,
+                        created_at: now,
+                        source: req.source,
+                        summary,
+                        base_head_oid,
+                        base_branch,
+                        commit_oid: snap.commit_oid,
+                        tree_oid: snap.tree_oid,
+                        parent_checkpoint_id: parent_id,
+                        idempotency_key: req
+                            .idempotency_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        changed_files,
+                        excluded_paths: snap.excluded_paths,
+                    };
+                    ledger.entries.push(cp.clone());
+                    write_json(&self.checkpoints_ledger_path(entry.key), &ledger, true)?;
+                    RepoCheckpointStatus::Created { entry: cp }
+                }
             };
-            ledger.entries.push(cp.clone());
-            dirty = true;
-            results.push(RepoCheckpointStatus::Created { entry: cp });
+            results.push(outcome_item);
         }
 
-        if dirty {
-            write_json(&self.checkpoints_ledger_path(entry.key), &ledger, true)?;
-        }
         Ok(CaptureCheckpointOutcome {
             req_id: req_id.to_owned(),
             results,

@@ -719,6 +719,13 @@ impl WorkspacePreview {
                     )
                 }
             };
+            let _ = db.emit_refresh_signal_with_paths(
+                key,
+                &["ops", "git"],
+                Some(&rel),
+                Some("desktop_repo_ops"),
+                &[],
+            );
             let (repos, active) =
                 RepoOpsState::scan(&db, &catalog, key, Some(&rel), selected_checkout.as_deref())?;
             Ok::<_, io::Error>((repos, active, removed, receipt))
@@ -804,12 +811,22 @@ impl WorkspacePreview {
                 let scope_key = if repo_scope { repo_rel.as_str() } else { "" };
                 let _ = db.set_command_origin(ws_key, scope_key, &policy_key, mark);
             }
+            let _ = db.emit_refresh_signal_with_paths(
+                ws_key,
+                &["ops", "git"],
+                Some(&repo_rel),
+                Some("desktop_repo_ops"),
+                &[],
+            );
             RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_rel), None)
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(ws_key) {
+                        return;
+                    }
                     match res {
                         Ok((mut repos, active_repo)) => {
                             for repo in &mut repos {

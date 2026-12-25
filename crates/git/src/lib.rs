@@ -601,13 +601,31 @@ fn command(root: &Path, args: &[&str]) -> Command {
 }
 
 /// 仅用于不接受用户 pathspec 的内置子命令（如 `git stash push` 与 `git check-ignore`）：
-/// 移除全局 `--literal-pathspecs` 与对应环境变量，避免 Git 2.56+ 拒绝内部 `:/` 或 `literal` 魔法。
+/// 仅移除子命令之前的全局 `--literal-pathspecs` 与对应环境变量，保留后续参数（如储藏说明原文）。
 pub(crate) fn strip_literal_pathspecs(cmd: &Command) -> Command {
     let mut clean = Command::new(cmd.get_program());
+    let mut past_subcommand = false;
+    let mut expect_opt_value = false;
     for arg in cmd.get_args() {
-        if arg != std::ffi::OsStr::new("--literal-pathspecs") {
-            clean.arg(arg);
+        if !past_subcommand {
+            if expect_opt_value {
+                expect_opt_value = false;
+                clean.arg(arg);
+                continue;
+            }
+            if arg == std::ffi::OsStr::new("--literal-pathspecs") {
+                continue;
+            }
+            let bytes = arg.as_encoded_bytes();
+            if bytes == b"--" {
+                past_subcommand = true;
+            } else if matches!(bytes, b"-c" | b"-C" | b"--git-dir" | b"--work-tree" | b"--namespace") {
+                expect_opt_value = true;
+            } else if !bytes.starts_with(b"-") {
+                past_subcommand = true;
+            }
         }
+        clean.arg(arg);
     }
     if let Some(dir) = cmd.get_current_dir() {
         clean.current_dir(dir);
@@ -1283,5 +1301,43 @@ worktree /tmp/demo-unborn\0HEAD 0000000000000000000000000000000000000000\0detach
         assert!(trees[1].0.head.is_none());
         assert!(trees[1].1.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn strip_literal_pathspecs_keeps_subcommand_arguments() {
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "stash",
+            "push",
+            "-m",
+            "--literal-pathspecs",
+        ])
+        .env("GIT_LITERAL_PATHSPECS", "1");
+        let clean = strip_literal_pathspecs(&cmd);
+        let args: Vec<_> = clean
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "stash",
+                "push",
+                "-m",
+                "--literal-pathspecs",
+            ]
+        );
+        assert!(
+            !clean
+                .get_envs()
+                .any(|(k, _)| k == std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS"))
+        );
     }
 }

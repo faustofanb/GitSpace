@@ -2252,6 +2252,7 @@ impl WorkspacePreview {
             .filter(|(k, _)| *k == entry.key)
             .map(|(_, s)| s.clone());
         self.watch.in_flight_work_seq = self.watch.received("work");
+        self.watch.in_flight_local_work_gen = self.watch.pending_local_work_gen;
         self.run_read(
             Lane::Work,
             "读取需求",
@@ -2327,6 +2328,10 @@ impl WorkspacePreview {
                 let seq = std::mem::take(&mut self.watch.in_flight_work_seq);
                 if seq > 0 {
                     self.watch.mark_applied_up_to("work", seq);
+                }
+                let local_gen = std::mem::take(&mut self.watch.in_flight_local_work_gen);
+                if local_gen > 0 {
+                    self.watch.mark_local_work_applied_up_to(local_gen);
                 }
                 if self.pending_work_jump.take().is_some() {
                     self.receipt =
@@ -2424,6 +2429,10 @@ impl WorkspacePreview {
                 let work_seq = std::mem::take(&mut self.watch.in_flight_work_seq);
                 if work_seq > 0 {
                     self.watch.mark_applied_up_to("work", work_seq);
+                }
+                let local_gen = std::mem::take(&mut self.watch.in_flight_local_work_gen);
+                if local_gen > 0 {
+                    self.watch.mark_local_work_applied_up_to(local_gen);
                 }
                 let (triage, drafts, idle, active) = b.projection_counts();
                 self.runtime
@@ -2694,7 +2703,9 @@ impl WorkspacePreview {
         let Some(b) = &mut self.board else { return };
         b.inline_saving = true;
         let vault = b.data.vault.clone();
-        let ticket = self.ticket;
+        let expected_ws = page.document.key.workspace;
+        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
+        let op_seq = self.inline_op_seq;
         let changes = DocChanges {
             title: None,
             body: Some(body),
@@ -2705,7 +2716,7 @@ impl WorkspacePreview {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.ticket != ticket {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
                         return;
                     }
                     if let Some(b) = &mut v.board {
@@ -2848,7 +2859,9 @@ impl WorkspacePreview {
             }
         };
         b.inline_saving = true;
-        let ticket = self.ticket;
+        let expected_ws = ws_ref.key;
+        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
+        let op_seq = self.inline_op_seq;
         let expected_version = expected_before
             .as_deref()
             .map(|s| gitspace_application::sha256_hex(s.as_bytes()));
@@ -2859,13 +2872,21 @@ impl WorkspacePreview {
         };
         cx.notify();
         let task = cx.background_spawn(async move {
-            registry.compact_requirement_handoff_v2(&ws_ref, &req_id, &req_v2)
+            let saved = registry.compact_requirement_handoff_v2(&ws_ref, &req_id, &req_v2)?;
+            let _ = registry.emit_refresh_signal_with_paths(
+                ws_ref.key,
+                &["work", "documents"],
+                None,
+                Some("desktop_handoff"),
+                &[],
+            );
+            Ok::<_, io::Error>(saved)
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.ticket != ticket {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
                         return;
                     }
                     if let Some(b) = &mut v.board {
@@ -2911,14 +2932,16 @@ impl WorkspacePreview {
                 return;
             }
         };
-        let ticket = self.ticket;
+        let expected_ws = ws_ref.key;
+        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
+        let op_seq = self.inline_op_seq;
         let task =
             cx.background_spawn(async move { registry.prefill_handoff_state(&ws_ref, &req_id) });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.ticket != ticket {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
                         return;
                     }
                     match res {
@@ -3083,13 +3106,25 @@ impl WorkspacePreview {
                 return;
             }
         };
-        let ticket = self.ticket;
-        let task = cx.background_spawn(async move { registry.record_spec_version(&ws_ref, &req) });
+        let expected_ws = ws_ref.key;
+        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
+        let op_seq = self.inline_op_seq;
+        let task = cx.background_spawn(async move {
+            let rec = registry.record_spec_version(&ws_ref, &req)?;
+            let _ = registry.emit_refresh_signal_with_paths(
+                ws_ref.key,
+                &["work", "documents"],
+                None,
+                Some("desktop_spec_version"),
+                &[],
+            );
+            Ok::<_, io::Error>(rec)
+        });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.ticket != ticket {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
                         return;
                     }
                     match res {

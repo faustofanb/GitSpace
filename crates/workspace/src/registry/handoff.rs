@@ -7,7 +7,7 @@ use gitspace_application::{
     handoff::{HandoffRepoAnchor, HandoffStaleness, HandoffState, evaluate_staleness},
     sha256_hex,
 };
-use gitspace_domain::{WorkspaceKey, documents::matches_requirement_id, history::Oid};
+use gitspace_domain::{WorkspaceKey, documents::matches_requirement_id};
 use std::{io, path::PathBuf};
 
 /// `handoff-state` 持久化入参（L1 `HandoffDigest` + L2 扩展字段 + 可选 CAS 版本）。
@@ -271,6 +271,10 @@ impl LocalRegistry {
             VaultStatus::Ready(v) => v,
             _ => return Err(io::Error::other("请先确认文档根")),
         };
+        let dir = self.folder(entry.key);
+        require_directory(&dir)?;
+        // 须在读取与校验 expected_version 之前持有 handoff.lock，避免并发写入 TOCTOU。
+        let _lock = LocalRegistry::exclusive(&self.handoff_lock_path(entry.key))?;
         let current_md = vault.read_requirement_handoff(req_id)?;
         if let Some(expected) = req.expected_version.as_deref().map(str::trim) {
             let actual = current_md
@@ -325,16 +329,9 @@ impl LocalRegistry {
             human_decisions_needed: req.human_decisions_needed.clone(),
             evidence_refs: req.digest.evidence_refs.clone(),
         };
-        let dir = self.folder(entry.key);
-        require_directory(&dir)?;
-        let _lock = LocalRegistry::exclusive(&self.handoff_lock_path(entry.key))?;
         let state_dir = self.handoff_state_dir(entry.key);
         std::fs::create_dir_all(&state_dir)?;
         write_json(&self.handoff_state_path(entry.key, req_id), &state, true)?;
         Ok((path, state))
     }
 }
-
-/// 供 `Oid` 跨层编译检查保持类型导出一致。
-#[allow(dead_code)]
-pub(crate) fn _handoff_oid_check(_: &Oid) {}

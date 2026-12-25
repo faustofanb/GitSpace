@@ -520,6 +520,22 @@ fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
     assert_eq!(reset["action"], "reset");
     assert_eq!(reset["changed"], true);
 
+    // 复核回归：拒绝非布尔 temporary；工作区作用域回执须回显 requirement_id 与 purpose。
+    let extra = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_temp","kind":"check","args":["printf","x"],"temporary":"false"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"scope":"workspace","name":"ws_echo","kind":"check","args":["printf","w"],"temporary":true,"requirement_id":"REQ-20261224-005","purpose":"回显元数据验证"}}}),
+        ],
+    )?;
+    assert!(call_payload(&extra[1]).is_err_and(|e| e.contains("布尔值")));
+    let ws_echo = call_payload(&extra[2]).map_err(io::Error::other)?;
+    assert_eq!(ws_echo["scope"], "workspace");
+    assert_eq!(ws_echo["temporary"], true);
+    assert_eq!(ws_echo["requirement_id"], "REQ-20261224-005");
+    assert_eq!(ws_echo["purpose"], "回显元数据验证");
+
     // 验证三项写工具均记录审计
     let audit = db.mcp_history(ws_key)?;
     assert!(

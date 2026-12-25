@@ -1677,18 +1677,39 @@ impl WorkspacePreview {
         let Some(page) = &mut self.settings else {
             return;
         };
-        if let Some(err) = page.global_policy_error.clone() {
+        if !page.loaded {
+            page.notice = Some(("正在加载全局策略，请稍候".into(), true));
+            cx.notify();
+            return;
+        }
+        let is_corrupt_reset = value.is_none() && page.global_policy_error.is_some();
+        if let Some(err) = page.global_policy_error.clone()
+            && !is_corrupt_reset
+        {
             page.notice = Some((
-                format!("全局策略文件异常，已阻止覆盖，请先修复：{err}"),
+                format!("全局策略文件异常，已阻止覆盖，请先修复或点击重置按钮：{err}"),
                 true,
             ));
             cx.notify();
             return;
         }
+        if !is_corrupt_reset && page.global_policy_fp.is_none() {
+            page.notice = Some(("全局策略尚未完成校验读取，请刷新设置页后重试".into(), true));
+            cx.notify();
+            return;
+        }
         page.global_save_seq = page.global_save_seq.wrapping_add(1).max(1);
         let req_seq = page.global_save_seq;
-        let expected_fp = page.global_policy_fp.clone();
-        let mut next = page.global_policy.clone();
+        let expected_fp = if is_corrupt_reset {
+            None
+        } else {
+            page.global_policy_fp.clone()
+        };
+        let mut next = if is_corrupt_reset {
+            gitspace_domain::discovery::Layer::new()
+        } else {
+            page.global_policy.clone()
+        };
         match value {
             Some(flag) => {
                 next.insert(
@@ -1713,6 +1734,10 @@ impl WorkspacePreview {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    // 文件已成功落盘时，即使等待期间切换了工作区也须广播刷新其他打开标签页。
+                    if res.is_ok() {
+                        cx.emit(WorkspaceEvent::GlobalPolicyChanged);
+                    }
                     if v.workspace_key() != Some(key) {
                         return;
                     }
@@ -1743,7 +1768,6 @@ impl WorkspacePreview {
                                 b.set_approval_policy(eff.0, eff.1);
                             }
                             v.refresh_settings_preview(w, cx);
-                            cx.emit(WorkspaceEvent::GlobalPolicyChanged);
                         }
                         Err(e) => {
                             if let Some(page) = &mut v.settings {

@@ -81,6 +81,14 @@ pub enum ProjectApproval {
 }
 
 impl ProjectApproval {
+    /// 序列化与 MCP 返回使用的统一稳定键名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::AutoPolicy => "auto_policy",
+        }
+    }
+
     /// 界面与 MCP 返回使用的统一中文标签。
     pub fn label(self) -> &'static str {
         match self {
