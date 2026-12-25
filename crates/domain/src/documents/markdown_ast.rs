@@ -71,6 +71,15 @@ impl InlineStyle {
     }
 }
 
+/// 段落内嵌图片引用（保留原始路径与替代说明，供渲染层按需展示缩略图）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineImage {
+    /// Markdown 或 Obsidian 原始图片路径。
+    pub raw_path: String,
+    /// 图片说明文本（可能为空）。
+    pub alt: String,
+}
+
 /// 编译后的行内富文本：纯文本 + 严格不重叠的 UTF-8 样式区间与可点击链接区间。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InlineText {
@@ -80,6 +89,8 @@ pub struct InlineText {
     pub spans: Vec<(Range<usize>, InlineStyle)>,
     /// 可点击链接区间（严格按升序、互不重叠、UTF-8 边界对齐）。
     pub links: Vec<(Range<usize>, InlineLink)>,
+    /// 段落内嵌图片引用（保持与正文顺序一致，供渲染层展示缩略图）。
+    pub images: Vec<InlineImage>,
 }
 
 /// 单个列表项（支持任务复选框与嵌套块）。
@@ -200,6 +211,7 @@ struct InlineBuilder {
     plain: String,
     spans: Vec<(Range<usize>, InlineStyle)>,
     links: Vec<(Range<usize>, InlineLink)>,
+    images: Vec<InlineImage>,
 }
 
 impl InlineBuilder {
@@ -244,6 +256,7 @@ impl InlineBuilder {
             plain: self.plain,
             spans: self.spans,
             links: self.links,
+            images: self.images,
         }
     }
 }
@@ -315,6 +328,14 @@ fn push_text_with_wiki(builder: &mut InlineBuilder, text: &str, style: InlineSty
             } else {
                 format!("[图片: {label}]")
             };
+            builder.images.push(InlineImage {
+                raw_path: target_raw.to_owned(),
+                alt: if alias_part.is_some() {
+                    label
+                } else {
+                    String::new()
+                },
+            });
             builder.push_text(
                 &shown,
                 InlineStyle {
@@ -410,11 +431,16 @@ fn collect_inline_node(
             }
         }
         Node::Image(img) => {
-            let shown = if img.alt.trim().is_empty() {
+            let alt_trimmed = img.alt.trim();
+            let shown = if alt_trimmed.is_empty() {
                 format!("[图片: {}]", img.url)
             } else {
-                format!("[图片: {}]", img.alt.trim())
+                format!("[图片: {alt_trimmed}]")
             };
+            builder.images.push(InlineImage {
+                raw_path: img.url.clone(),
+                alt: alt_trimmed.to_owned(),
+            });
             let next = InlineStyle {
                 italic: true,
                 ..style
@@ -980,5 +1006,31 @@ MANAGED:START
         assert!(rendered.contains("保留段落"));
         assert!(!rendered.contains("行内隐藏注释"));
         assert!(!rendered.contains("MANAGED:START"));
+    }
+
+    #[test]
+    fn inline_images_are_preserved_in_paragraph_metadata() {
+        let src = "前文 ![说明图](assets/a.png) 中间 ![[b.png|图B]] 后文\n";
+        let doc = parse_markdown_doc(src, 0);
+        let Some(MarkdownBlock::Paragraph { inline, .. }) = doc.blocks.first() else {
+            panic!("expected paragraph block");
+        };
+        assert_eq!(inline.images.len(), 2);
+        assert_eq!(
+            inline.images[0],
+            InlineImage {
+                raw_path: "assets/a.png".into(),
+                alt: "说明图".into(),
+            }
+        );
+        assert_eq!(
+            inline.images[1],
+            InlineImage {
+                raw_path: "b.png".into(),
+                alt: "图B".into(),
+            }
+        );
+        assert!(inline.plain.contains("[图片: 说明图]"));
+        assert!(inline.plain.contains("[图片: 图B]"));
     }
 }

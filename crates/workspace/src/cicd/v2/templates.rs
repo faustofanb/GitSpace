@@ -1125,32 +1125,93 @@ pub fn reconcile_v2_config(
     existing
 }
 
-/// 复用 `bash_parser` 从 `deploy/` 目录自动提取非敏感 SSH 连接与脚本信息并回填至 v2 配置。
+/// 复用 `bash_parser` 从 `deploy/` 目录无损提取非敏感 SSH 连接与脚本信息并按默认 ID 合并至 v2 配置。
+/// 不会经有损 `project_v2_to_v1` 往返，也不会覆盖用户自定义的额外 SSH/HTTP/Webhook 连接档案。
 pub fn extract_v2_from_deploy_dir(
     workspace_root: &Path,
     cfg: &mut CicdWorkspaceConfigV2,
     current_branches: &BTreeMap<String, String>,
 ) -> bash_parser::ConfigExtractSummary {
-    let mut tmp_v1: CicdWorkspaceConfig = super::migrate::project_v2_to_v1(cfg);
+    let mut seed_targets = Vec::new();
+    let mut seen_target_keys = BTreeSet::new();
+    for p in &cfg.pipelines {
+        for j in &p.jobs {
+            if let Some(ref rb) = j.repo_binding {
+                let key = j.group_key.clone().unwrap_or_else(|| j.id.clone());
+                if seen_target_keys.insert(key.clone()) {
+                    seed_targets.push(crate::cicd::CicdTargetConfig {
+                        id: key.clone(),
+                        label: j.name.clone(),
+                        repo_rel: rb.repo_rel.clone(),
+                        dev_branch: rb.dev_branch.clone(),
+                        remote_name: rb.remote_name.clone(),
+                        reusable_deploy_dir: rb.reusable_deploy_dir.clone(),
+                        deploy_target_key: j
+                            .steps
+                            .iter()
+                            .find_map(|st| match &st.kind {
+                                StepKind::SshExec(sx) if !sx.target_key.trim().is_empty() => {
+                                    Some(sx.target_key.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(key),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    let mut tmp_v1 = CicdWorkspaceConfig {
+        log_dir: cfg.runner.log_dir.clone(),
+        artifact_dir: cfg.runner.artifact_dir.clone(),
+        deploy_repos_root: cfg.runner.deploy_repos_root.clone(),
+        external_bash_scripts: cfg.external_bash_scripts.clone(),
+        environments: cfg
+            .environments
+            .iter()
+            .map(|e| crate::cicd::DeployEnv {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                production: e.production,
+                config_path: e.credentials_file.clone(),
+                require_0600: e.require_0600,
+                ..Default::default()
+            })
+            .collect(),
+        targets: seed_targets,
+        ..Default::default()
+    };
     let summary = bash_parser::extract_cicd_config_from_deploy_dir(
         workspace_root,
         &mut tmp_v1,
         current_branches,
     );
-    // 将提取到的环境 SSH/本地脚本信息回填到对应 v2 环境连接档案（不覆盖用户自定义 HTTP API 连接）。
+    if cfg.runner.log_dir.is_none() {
+        cfg.runner.log_dir = tmp_v1.log_dir;
+    }
+    if cfg.runner.artifact_dir.is_none() {
+        cfg.runner.artifact_dir = tmp_v1.artifact_dir;
+    }
+    if cfg.runner.deploy_repos_root.is_none() {
+        cfg.runner.deploy_repos_root = tmp_v1.deploy_repos_root;
+    }
+    // 仅更新 `ssh-default` / `script-default` 档案或缺失时追加，绝不覆盖用户自定义额外连接档案。
     for env_v1 in &tmp_v1.environments {
         if let Some(env_v2) = cfg.environments.iter_mut().find(|e| e.id == env_v1.id) {
             if env_v2.credentials_file.is_none() && env_v1.config_path.is_some() {
                 env_v2.credentials_file = env_v1.config_path.clone();
             }
             if let Some(ref srv) = env_v1.server {
-                let ssh_spec = super::migrate::ssh_v1_to_v2(srv);
+                let ssh_spec = Box::new(super::migrate::ssh_v1_to_v2(srv));
                 if let Some(conn) = env_v2
                     .connections
                     .iter_mut()
-                    .find(|c| matches!(c.kind, ConnectionKind::SshHost(_)))
+                    .find(|c| c.id == "ssh-default")
                 {
-                    conn.kind = ConnectionKind::SshHost(ssh_spec);
+                    if matches!(conn.kind, ConnectionKind::SshHost(_)) {
+                        conn.kind = ConnectionKind::SshHost(ssh_spec);
+                    }
                 } else {
                     env_v2.connections.push(ConnectionProfile {
                         id: "ssh-default".into(),
@@ -1169,9 +1230,11 @@ pub fn extract_v2_from_deploy_dir(
                 if let Some(conn) = env_v2
                     .connections
                     .iter_mut()
-                    .find(|c| matches!(c.kind, ConnectionKind::LocalScript(_)))
+                    .find(|c| c.id == "script-default")
                 {
-                    conn.kind = ConnectionKind::LocalScript(ls);
+                    if matches!(conn.kind, ConnectionKind::LocalScript(_)) {
+                        conn.kind = ConnectionKind::LocalScript(ls);
+                    }
                 } else {
                     env_v2.connections.push(ConnectionProfile {
                         id: "script-default".into(),
@@ -1182,7 +1245,7 @@ pub fn extract_v2_from_deploy_dir(
             }
         }
     }
-    // 回填开发分支、独立部署目录与部署键。
+    // 仅补齐当前为空的开发分支、独立部署目录与部署键。
     for t in &tmp_v1.targets {
         for p in &mut cfg.pipelines {
             for j in &mut p.jobs {
@@ -1204,7 +1267,9 @@ pub fn extract_v2_from_deploy_dir(
                         if let StepKind::SshExec(ref mut sx) = st.kind
                             && !t.deploy_target_key.trim().is_empty()
                         {
-                            sx.target_key = t.deploy_target_key.clone();
+                            if sx.target_key.trim().is_empty() {
+                                sx.target_key = t.deploy_target_key.clone();
+                            }
                             if sx.remote_dest_path.is_none() {
                                 sx.remote_dest_path = t.remote_dest_path.clone();
                             }

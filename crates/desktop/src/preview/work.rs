@@ -2143,11 +2143,6 @@ impl WorkspacePreview {
             return;
         };
         match (jump.kind, repo_opt) {
-            (WorkJumpKind::Changes, Some(repo)) => {
-                if self.switch_work_tab_only(WorkTab::Execution, cx) {
-                    self.open_changes(repo, None, None, window, cx);
-                }
-            }
             (WorkJumpKind::Delivery, Some(repo)) => {
                 if self.switch_work_tab_only(WorkTab::Delivery, cx) {
                     self.open_delivery_tab(repo, delivery::DeliveryViewTab::Targets, window, cx);

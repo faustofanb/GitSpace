@@ -198,6 +198,9 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "仅筛选已建档需求中处于待分诊态势的需求（含待审草案或未立项文档需求）",
             ),
             p_str("query", "按编号、标题或业务标签模糊筛选", false),
+            p_int_range("limit", "每页最大返回条数（默认 50，范围 1–200）", 1, 200),
+            p_int_range("offset", "分页偏移量（默认 0）", 0, 100_000),
+            p_bool("compact", "精简模式：省略审批策略与冗余元数据字段"),
         ],
     },
     WsTool {
@@ -272,6 +275,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("id", "需求编号", true),
             p_str("state", "目标状态：new / active / review / done", true),
             p_str(
+                "expected_version",
+                "可选期望磁盘版本号（CAS 并发保护，不一致时拒绝覆盖）",
+                false,
+            ),
+            p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
                 false,
@@ -299,6 +307,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("id", "需求编号", true),
             p_req_str_array("tags", "完整业务标签数组（传空数组清空全部标签）"),
+            p_str(
+                "expected_version",
+                "可选期望磁盘版本号（CAS 并发保护，不一致时拒绝覆盖）",
+                false,
+            ),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -985,7 +998,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("workspace", "工作区 UUID 或路径", true),
             p_body(
                 "changes_json",
-                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（含 null）、remote_script_args、connection_id、http_fallback。"#,
+                r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（含 null）、remote_script_args、connection_id、pre_cmd（受限安装参数）、http_fallback。"#,
                 true,
             ),
             p_str("plan_id", "同客户端变更计划标识", true),
@@ -1274,6 +1287,8 @@ impl WorkspaceSession {
                 .map_or("denied", |t| t.name),
             Some("initialize") => "initialize",
             Some("tools/list") => "tools/list",
+            Some("prompts/list") => "prompts/list",
+            Some("prompts/get") => "prompts/get",
             Some("ping") => "ping",
             _ => "protocol",
         }

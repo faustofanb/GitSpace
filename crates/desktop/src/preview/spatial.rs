@@ -38,16 +38,11 @@ pub(crate) enum NotifyLevel {
 
 /// 通知卡片附带的快捷动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum NotifyAction {
     /// 无附加跳转动作。
     None,
     /// 跳转到当前工作区 CI/CD 流水线。
     OpenCicd,
-    /// 跳转到当前工作区 MCP 审批。
-    OpenMcp,
-    /// 复制指定文本到剪贴板。
-    CopyText(String),
 }
 
 /// 单条应用级通知记录（驻留于 `AppShell::notifications` 环形队列）。

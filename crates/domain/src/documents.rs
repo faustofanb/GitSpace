@@ -13,14 +13,14 @@ pub use lifecycle::{
 };
 mod markdown_ast;
 pub use markdown_ast::{
-    CalloutTone, InlineLink, InlineStyle, InlineText, ListItemBlock, MarkdownBlock, MarkdownDoc,
-    TableAlign, parse_markdown_doc,
+    CalloutTone, InlineImage, InlineLink, InlineStyle, InlineText, ListItemBlock, MarkdownBlock,
+    MarkdownDoc, TableAlign, parse_markdown_doc,
 };
 mod query;
 pub use query::{
     RequirementCounts, WorkBucket, WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter,
     WorkViewMode, WorktreeActivityFilter, classify_requirement_bucket, classify_work_item,
-    matches_query,
+    is_ready_blocked, matches_query,
 };
 mod rounds;
 pub use rounds::{Frozen, Origin};

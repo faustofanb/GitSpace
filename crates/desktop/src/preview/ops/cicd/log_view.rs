@@ -34,6 +34,9 @@ pub(in crate::preview::ops) struct CicdLogView {
     /// v2 战情台选中的节点/步骤日志文件覆写（`(标题, 路径)`）。
     override_file: Option<(String, String)>,
     override_lines: Vec<String>,
+    override_seq: u64,
+    override_refresh_inflight: bool,
+    override_last_len: Option<(String, u64)>,
 }
 
 impl EventEmitter<CicdLogEvent> for CicdLogView {}
@@ -62,6 +65,9 @@ impl CicdLogView {
             targets: initial_targets,
             override_file: None,
             override_lines: Vec::new(),
+            override_seq: 0,
+            override_refresh_inflight: false,
+            override_last_len: None,
         };
         this.sync_open_log_repos_inner();
         this
@@ -95,6 +101,9 @@ impl CicdLogView {
 
     /// 切换回「总日志」标签并跳到底部跟随。
     pub(super) fn focus_summary(&mut self, cx: &mut Context<Self>) {
+        self.override_seq = self.override_seq.wrapping_add(1);
+        self.override_refresh_inflight = false;
+        self.override_last_len = None;
         self.override_file = None;
         self.override_lines.clear();
         self.log_tab = LogViewTab::Summary;
@@ -106,46 +115,108 @@ impl CicdLogView {
         cx.notify();
     }
 
-    /// 聚焦展示 v2 战情台选中的指定节点/步骤日志文件。
+    /// 聚焦展示 v2 战情台选中的指定节点/步骤日志文件（后台线程读取，防阻塞 UI）。
     pub(super) fn focus_file_log(&mut self, label: String, path: String, cx: &mut Context<Self>) {
-        self.override_lines = read_log_tail_lines(Path::new(&path), 1500)
-            .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
-        self.override_file = Some((label, path));
+        self.override_seq = self.override_seq.wrapping_add(1);
+        let seq = self.override_seq;
+        self.override_refresh_inflight = false;
+        self.override_last_len = None;
+        self.override_lines = vec!["正在读取日志…".into()];
+        self.override_file = Some((label, path.clone()));
         self.log_follow = true;
         self.log_just_jumped = true;
         self.log_scroll.scroll_to_bottom();
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let lines = read_log_tail_lines(Path::new(&path), 1500)
+                        .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+                    (path, len, lines)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.override_seq != seq {
+                    return;
+                }
+                v.override_lines = loaded.2;
+                v.override_last_len = Some((loaded.0, loaded.1));
+                if v.log_follow {
+                    v.log_scroll.scroll_to_bottom();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// 刷新当前 v2 覆写日志文件内容（供 120ms 增量轮询使用）。
+    /// 刷新当前 v2 覆写日志文件内容（后台线程异步检测长度与读尾行，防阻塞 120ms 轮询）。
     pub(super) fn refresh_override_file_log(
         &mut self,
         last_override_len: &mut Option<(String, u64)>,
         cx: &mut Context<Self>,
     ) {
         let Some((_, ref path)) = self.override_file else {
+            self.override_last_len = None;
+            self.override_refresh_inflight = false;
             *last_override_len = None;
             return;
         };
-        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let changed = last_override_len
-            .as_ref()
-            .is_none_or(|(p, l)| p != path || *l != len);
-        if !changed {
+        if let Some(ref saved) = self.override_last_len
+            && saved.0 == *path
+        {
+            *last_override_len = Some(saved.clone());
+        }
+        if self.override_refresh_inflight {
             return;
         }
-        if let Ok(lines) = read_log_tail_lines(Path::new(path), 1500) {
-            self.override_lines = lines;
-            if self.log_follow {
-                self.log_scroll.scroll_to_bottom();
-            }
-            cx.notify();
-        }
-        *last_override_len = Some((path.clone(), len));
+        let path_owned = path.clone();
+        let prev_len = self
+            .override_last_len
+            .as_ref()
+            .and_then(|(p, l)| (p == path).then_some(*l))
+            .or_else(|| {
+                last_override_len
+                    .as_ref()
+                    .and_then(|(p, l)| (p == path).then_some(*l))
+            });
+        let seq = self.override_seq;
+        self.override_refresh_inflight = true;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let len = std::fs::metadata(&path_owned).map(|m| m.len()).unwrap_or(0);
+                    if prev_len == Some(len) {
+                        return (path_owned, len, None);
+                    }
+                    let lines = read_log_tail_lines(Path::new(&path_owned), 1500).ok();
+                    (path_owned, len, lines)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.override_seq != seq {
+                    return;
+                }
+                v.override_refresh_inflight = false;
+                v.override_last_len = Some((outcome.0, outcome.1));
+                if let Some(lines) = outcome.2 {
+                    v.override_lines = lines;
+                    if v.log_follow {
+                        v.log_scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 清空全部仓库日志标签状态并回到「总日志」。
     pub(super) fn reset_log_tabs_inner(&mut self) {
+        self.override_seq = self.override_seq.wrapping_add(1);
+        self.override_refresh_inflight = false;
+        self.override_last_len = None;
         self.override_file = None;
         self.override_lines.clear();
         self.log_tab = LogViewTab::Summary;

@@ -1,0 +1,271 @@
+//! 单工作区界面布局与视图偏好（`<workspace_uid>/ui-state.json`）的持久化模型与读写实现。
+
+use super::*;
+
+/// 单工作区可持久化的界面布局与视图偏好，严格隔离存储于 `<workspace_uid>/ui-state.json`，不含审批或正文。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceUiState {
+    /// 结构版本。
+    pub schema_version: u32,
+    /// 最后访问的一级视图：work | git | ops | documents | mcp。
+    pub view: String,
+    /// 详情栏停靠覆盖。
+    pub pinned: Option<bool>,
+    /// Git 页打开的检出相对路径顺序。
+    pub git_tabs: Vec<String>,
+    /// Git 页最后聚焦的检出相对路径。
+    pub git_active: Option<String>,
+    /// Git 引用树显隐覆盖。
+    pub git_refs_visible: Option<bool>,
+    /// Git 差异并排/统一覆盖。
+    pub git_split: Option<bool>,
+    /// Git 差异自动换行。
+    pub git_wrap: Option<bool>,
+    /// Git 差异完整上下文。
+    pub git_full: Option<bool>,
+    /// Git 文件面板是否采用树形展示。
+    pub git_file_tree: bool,
+    /// Git 变动详情是否停靠在下方（默认停靠右侧）。
+    #[serde(default)]
+    pub git_detail_bottom: bool,
+    /// Git 左侧引用分栏分组顺序。
+    #[serde(default)]
+    pub git_ref_order: Vec<String>,
+    /// Git 左侧引用分栏隐藏的分组键。
+    #[serde(default)]
+    pub git_ref_hidden: Vec<String>,
+    /// 各仓库左侧引用分组排序方式：current_first | name | name_desc。
+    #[serde(default)]
+    pub git_ref_sort: String,
+    /// 各仓库左侧分支显隐筛选持久化（仓库相对路径 → 选中的引用全名列表，空表示全部引用）。
+    #[serde(default)]
+    pub git_ref_anchors: std::collections::BTreeMap<String, Vec<String>>,
+    /// 各仓库左侧分支隐藏黑名单持久化（仓库相对路径 → 被隐藏的引用全名列表，与白名单互斥）。
+    #[serde(default)]
+    pub git_ref_hidden_refs: std::collections::BTreeMap<String, Vec<String>>,
+    /// 各规范仓库左侧隐藏的引用目录前缀（如 `refs/heads/feature/`），由该仓全部工作树继承并自动隐藏新分支。
+    #[serde(default)]
+    pub git_ref_hidden_prefixes: std::collections::BTreeMap<String, Vec<String>>,
+    /// 工作区级全局隐藏引用规则（精确引用全名或以 `/` 结尾的目录前缀），由工作区全部仓库与工作树继承。
+    #[serde(default)]
+    pub git_workspace_hidden_ref_rules: Vec<String>,
+    /// Git 左侧工作树名称是否允许自动换行显示。
+    #[serde(default = "default_true")]
+    pub git_worktree_wrap: bool,
+    /// Git 工作树与主仓切换时是否复用已打开的同检出页签（关闭则新开页签）。
+    #[serde(default = "default_true")]
+    pub git_reuse_tab: bool,
+    /// Git 提交历史是否显示作者列。
+    #[serde(default = "default_true")]
+    pub git_show_author: bool,
+    /// Git 提交历史是否显示日期列。
+    #[serde(default = "default_true")]
+    pub git_show_date: bool,
+    /// Git 提交历史是否显示提交号列。
+    #[serde(default = "default_true")]
+    pub git_show_sha: bool,
+    /// Git 差异与文件预览是否启用语法高亮。
+    #[serde(default = "default_true")]
+    pub git_syntax_highlight: bool,
+    /// 启动工作区时默认打开的一级视图。
+    #[serde(default = "default_view_name")]
+    pub default_view: String,
+    /// Git 提交历史每页加载条数（50..=1000）。
+    #[serde(default = "default_page_size")]
+    pub git_page_size: usize,
+    /// Git 提交时间是否使用相对时间格式（如「3 小时前」）。
+    #[serde(default)]
+    pub git_relative_time: bool,
+    /// 差异视图中 Tab 展开宽度（2/4/8）。
+    #[serde(default = "default_tab_width")]
+    pub git_tab_width: u8,
+    /// Git 差异变更行标记方式：both（行颜色 + +- 号）| color（仅行颜色）| sign（仅 +- 号）。
+    #[serde(default = "default_diff_marker")]
+    pub git_diff_marker_style: String,
+    /// 只读补丁缓存字节预算（MiB）。
+    #[serde(default = "default_cache_mb")]
+    pub cache_budget_mb: usize,
+    /// 后台并发读取槽位上限（2..=6）。
+    #[serde(default = "default_concurrency")]
+    pub read_concurrency: usize,
+    /// 用户自定义快捷键显示映射（动作键 → 组合键）。
+    #[serde(default)]
+    pub custom_shortcuts: std::collections::BTreeMap<String, String>,
+    /// 各仓库命令自定义显示顺序（仓库相对路径 → 按先后排列的命令策略键，如 `job.build`、`service.dev`）。
+    #[serde(default)]
+    pub repo_command_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Git 提交历史作者列宽（px）。
+    #[serde(default = "default_git_col_author")]
+    pub git_col_author_w: u16,
+    /// Git 提交历史日期列宽（px）。
+    #[serde(default = "default_git_col_date")]
+    pub git_col_date_w: u16,
+    /// Git 提交历史提交号列宽（px）。
+    #[serde(default = "default_git_col_sha")]
+    pub git_col_sha_w: u16,
+    /// Git 拉取与获取时是否同步所选远端的全部远程分支（`false` 仅当前检出分支，`true` 全部远端分支）。
+    #[serde(default)]
+    pub git_pull_all_branches: bool,
+    /// Git 拉取时的整合策略（默认 `PullStrategy::Rebase`，可选 `PullStrategy::Merge`）。
+    #[serde(default)]
+    pub git_pull_strategy: gitspace_domain::history::PullStrategy,
+    /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
+    #[serde(default)]
+    pub cicd_dismissed_run_id: Option<String>,
+    /// 文档目录树已折叠的节点键集合。
+    #[serde(default)]
+    pub doc_folded_dirs: Vec<String>,
+    /// 文档目录树分组模式：`semantic` | `physical` | `flat`。
+    #[serde(default = "default_doc_tree_grouping")]
+    pub doc_tree_grouping: String,
+    /// 文档右侧抽屉当前页签：`outline` | `properties` | `links` | `health`。
+    #[serde(default = "default_doc_right_tab")]
+    pub doc_right_tab: String,
+    /// 文档左侧导航栏显隐覆盖。
+    #[serde(default)]
+    pub doc_sidebar_visible: Option<bool>,
+    /// 文档默认视图模式：`reading` | `split` | `source`。
+    #[serde(default = "default_doc_view_mode")]
+    pub doc_view_mode: String,
+}
+
+fn default_doc_tree_grouping() -> String {
+    "semantic".into()
+}
+
+fn default_doc_right_tab() -> String {
+    "outline".into()
+}
+
+fn default_doc_view_mode() -> String {
+    "reading".into()
+}
+
+fn default_git_col_author() -> u16 {
+    96
+}
+
+fn default_git_col_date() -> u16 {
+    82
+}
+
+fn default_git_col_sha() -> u16 {
+    64
+}
+
+fn default_view_name() -> String {
+    "work".into()
+}
+
+fn default_page_size() -> usize {
+    200
+}
+
+fn default_tab_width() -> u8 {
+    4
+}
+
+fn default_diff_marker() -> String {
+    "both".into()
+}
+
+fn default_cache_mb() -> usize {
+    12
+}
+
+fn default_concurrency() -> usize {
+    3
+}
+
+impl Default for WorkspaceUiState {
+    /// 新建工作区默认进入需求首页并开启差异自动换行。
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            view: "work".into(),
+            pinned: None,
+            git_tabs: vec![],
+            git_active: None,
+            git_refs_visible: None,
+            git_split: None,
+            git_wrap: Some(true),
+            git_full: None,
+            git_file_tree: false,
+            git_detail_bottom: false,
+            git_ref_order: vec![],
+            git_ref_hidden: vec![],
+            git_ref_sort: String::new(),
+            git_ref_anchors: std::collections::BTreeMap::new(),
+            git_ref_hidden_refs: std::collections::BTreeMap::new(),
+            git_ref_hidden_prefixes: std::collections::BTreeMap::new(),
+            git_workspace_hidden_ref_rules: vec![],
+            git_worktree_wrap: true,
+            git_reuse_tab: true,
+            git_show_author: true,
+            git_show_date: true,
+            git_show_sha: true,
+            git_syntax_highlight: true,
+            default_view: default_view_name(),
+            git_page_size: default_page_size(),
+            git_relative_time: false,
+            git_tab_width: default_tab_width(),
+            git_diff_marker_style: default_diff_marker(),
+            cache_budget_mb: default_cache_mb(),
+            read_concurrency: default_concurrency(),
+            custom_shortcuts: std::collections::BTreeMap::new(),
+            repo_command_order: std::collections::BTreeMap::new(),
+            git_col_author_w: default_git_col_author(),
+            git_col_date_w: default_git_col_date(),
+            git_col_sha_w: default_git_col_sha(),
+            git_pull_all_branches: false,
+            git_pull_strategy: gitspace_domain::history::PullStrategy::Rebase,
+            cicd_dismissed_run_id: None,
+            doc_folded_dirs: Vec::new(),
+            doc_tree_grouping: default_doc_tree_grouping(),
+            doc_right_tab: default_doc_right_tab(),
+            doc_sidebar_visible: None,
+            doc_view_mode: default_doc_view_mode(),
+        }
+    }
+}
+
+impl LocalRegistry {
+    /// 读取单工作区界面布局状态；缺失或损坏时回退默认值，不阻断工作区打开。
+    pub fn load_ui_state(&self, key: WorkspaceKey) -> io::Result<WorkspaceUiState> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        if require_directory(&dir).is_err() {
+            return Ok(WorkspaceUiState::default());
+        }
+        match read_json::<WorkspaceUiState>(&dir.join("ui-state.json")) {
+            Ok(state) if state.schema_version == 1 => Ok(state),
+            Ok(_) | Err(_) => Ok(WorkspaceUiState::default()),
+        }
+    }
+
+    /// 内部无锁写入单工作区界面布局状态（调用方必须已持有 `lock_workspace(key)`）。
+    pub(super) fn save_ui_state_unlocked(
+        &self,
+        key: WorkspaceKey,
+        state: &WorkspaceUiState,
+    ) -> io::Result<()> {
+        if state.schema_version != 1 {
+            return Err(io::Error::other("不支持的界面状态版本"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        write_json(&dir.join("ui-state.json"), state, true)
+    }
+
+    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录并持有工作区短锁防并发覆写。
+    pub fn save_ui_state(&self, key: WorkspaceKey, state: &WorkspaceUiState) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let _lock = self.lock_workspace(key)?;
+        self.save_ui_state_unlocked(key, state)
+    }
+}

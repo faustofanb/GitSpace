@@ -229,6 +229,21 @@ impl WorkspaceMcpHandler<'_> {
         let query = opt_str(args, "query")
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        let compact = args
+            .get("compact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let (require_manual_approval, approval_policy_source) =
             match self.db.effective_manual_project_approval(entry.key) {
@@ -331,46 +346,67 @@ impl WorkspaceMcpHandler<'_> {
                 .is_some_and(|p| p.workflow == Workflow::Development)
                 && st == "new"
                 && managed_ready_repos > 0;
-            items.push(json!({
-                "id": doc.key.id,
-                "title": doc.title,
-                "slug": doc.slug,
-                "tags": doc.tags,
-                "state": st,
-                "state_label": requirement_state_label(st),
-                "queue_bucket": bucket.key(),
-                "queue_bucket_label": bucket.label(),
-                "round": doc.round.unwrap_or(1),
-                "year": summary.year,
-                "managed": doc.project.is_some(),
-                "approval_mode": approval_mode.map(ProjectApproval::key),
-                "approval_label": approval_mode.map(ProjectApproval::label),
-                "require_manual_project_approval": require_manual_approval,
-                "approval_policy_source": approval_policy_source,
-                "governance_mode": summary.governance.key(),
-                "governance_label": summary.governance.label(),
-                "lifecycle_sync_needed": lifecycle_sync_needed,
-                "assigned_repos": summary.assigned_repos,
-                "worktree_count": summary.worktrees.len(),
-                "managed_ready_repos": managed_ready_repos,
-                "idle_worktree_count": summary.idle_worktree_count,
-                "has_handoff": summary.artifacts.has_handoff,
-                "has_plan_draft": summary.plan_draft.is_some(),
-                "drift_count": summary.drift_warnings.len(),
-                "path": page.path.display().to_string(),
-            }));
+            if compact {
+                items.push(json!({
+                    "id": doc.key.id,
+                    "title": doc.title,
+                    "state": st,
+                    "queue_bucket": bucket.key(),
+                    "tags": doc.tags,
+                    "managed": doc.project.is_some(),
+                    "assigned_repos": summary.assigned_repos,
+                    "worktree_count": summary.worktrees.len(),
+                    "has_plan_draft": summary.plan_draft.is_some(),
+                    "drift_count": summary.drift_warnings.len(),
+                }));
+            } else {
+                items.push(json!({
+                    "id": doc.key.id,
+                    "title": doc.title,
+                    "slug": doc.slug,
+                    "tags": doc.tags,
+                    "state": st,
+                    "state_label": requirement_state_label(st),
+                    "queue_bucket": bucket.key(),
+                    "queue_bucket_label": bucket.label(),
+                    "round": doc.round.unwrap_or(1),
+                    "year": summary.year,
+                    "managed": doc.project.is_some(),
+                    "approval_mode": approval_mode.map(ProjectApproval::key),
+                    "approval_label": approval_mode.map(ProjectApproval::label),
+                    "governance_mode": summary.governance.key(),
+                    "governance_label": summary.governance.label(),
+                    "lifecycle_sync_needed": lifecycle_sync_needed,
+                    "assigned_repos": summary.assigned_repos,
+                    "worktree_count": summary.worktrees.len(),
+                    "managed_ready_repos": managed_ready_repos,
+                    "idle_worktree_count": summary.idle_worktree_count,
+                    "has_handoff": summary.artifacts.has_handoff,
+                    "has_plan_draft": summary.plan_draft.is_some(),
+                    "drift_count": summary.drift_warnings.len(),
+                    "path": page.path.display().to_string(),
+                }));
+            }
         }
         items.sort_by(|a, b| {
             let ai = a["id"].as_str().unwrap_or("");
             let bi = b["id"].as_str().unwrap_or("");
             bi.cmp(ai)
         });
+        let total = items.len();
+        let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset + page.len() < total;
         let available_tags: BTreeMap<String, usize> = available_tags_map.into_values().collect();
         Ok(json!({
             "workspace": entry.key.0.to_string(),
-            "requirements": items,
+            "requirements": page,
             "available_tags": available_tags,
-            "total": items.len(),
+            "require_manual_project_approval": require_manual_approval,
+            "approval_policy_source": approval_policy_source,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
         }))
     }
 
@@ -784,6 +820,9 @@ impl WorkspaceMcpHandler<'_> {
         let started = Instant::now();
         let id = req_str(args, "id")?;
         let next_state = req_str(args, "state")?;
+        let expected_version = opt_str(args, "expected_version")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
             let (vault, library) = self.open_vault_and_library(&entry)?;
@@ -795,6 +834,14 @@ impl WorkspaceMcpHandler<'_> {
                 .filter(|p| p.document.kind == Kind::Requirement)
                 .cloned()
                 .ok_or_else(|| format!("未找到需求：{id}"))?;
+            if !page.document.write_policy.is_writable() {
+                return Err(page.document.write_policy.reason_text().into());
+            }
+            if let Some(want_ver) = expected_version
+                && page.version.0 != want_ver
+            {
+                return Err("expected_version 与当前磁盘版本不一致，已拒绝覆盖".into());
+            }
             let prev = page.document.state.clone().unwrap_or_else(|| "new".into());
             let updated =
                 set_requirement_state(&vault, page, next_state).map_err(format_save_error)?;
@@ -853,6 +900,9 @@ impl WorkspaceMcpHandler<'_> {
     ) -> Result<Value, String> {
         let started = Instant::now();
         let id = req_str(args, "id")?;
+        let expected_version = opt_str(args, "expected_version")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let raw_tags = args
             .get("tags")
             .and_then(Value::as_array)
@@ -869,6 +919,14 @@ impl WorkspaceMcpHandler<'_> {
                 .filter(|p| p.document.kind == Kind::Requirement)
                 .cloned()
                 .ok_or_else(|| format!("未找到需求：{id}"))?;
+            if !page.document.write_policy.is_writable() {
+                return Err(page.document.write_policy.reason_text().into());
+            }
+            if let Some(want_ver) = expected_version
+                && page.version.0 != want_ver
+            {
+                return Err("expected_version 与当前磁盘版本不一致，已拒绝覆盖".into());
+            }
             let prev = page.document.tags.clone();
             let updated = set_requirement_tags(&vault, page, &tags).map_err(format_save_error)?;
             Ok(json!({
@@ -1974,7 +2032,7 @@ impl WorkspaceMcpHandler<'_> {
                 "repo_anchors": state.repos.len(),
             }))
         })();
-        record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
@@ -1982,8 +2040,19 @@ impl WorkspaceMcpHandler<'_> {
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
         )
-        .map_err(|e| format!("记录交接审计失败 · {e}"))?;
-        res
+        .err();
+        match (res, audit_err) {
+            (Ok(mut payload), Some(e)) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "audit_warning".into(),
+                        json!(format!("操作已落盘，但审计记录失败：{e}")),
+                    );
+                }
+                Ok(payload)
+            }
+            (other, _) => other,
+        }
     }
 
     pub(super) fn tool_requirement_asset_attach(

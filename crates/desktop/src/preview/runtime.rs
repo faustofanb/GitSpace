@@ -9,7 +9,6 @@ const MAX_EVENT_HISTORY: usize = 128;
 
 /// 工作区领域事件（保持精简、只含非敏感摘要信息）。
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum DomainEvent {
     /// 仓库分支指针发生变化。
     GitHeadChanged { repo_rel: String },
@@ -18,12 +17,8 @@ pub(crate) enum DomainEvent {
         repo_rel: String,
         dirty_count: usize,
     },
-    /// 远端拉取或获取完成。
-    GitFetchCompleted { repo_rel: String },
     /// 文档库快照刷新完成。
     DocVaultUpdated { doc_count: usize, req_count: usize },
-    /// 单个需求或交接摘要发生变化。
-    RequirementUpdated { req_id: String },
     /// CI/CD 运行状态或结果变化。
     CicdStageUpdated {
         env_name: String,
@@ -143,8 +138,7 @@ impl WorkspaceEventBus {
     /// 发布领域事件，同步更新读投影并维护有界历史记录。
     pub(super) fn publish(&mut self, event: DomainEvent) {
         match &event {
-            DomainEvent::GitHeadChanged { repo_rel }
-            | DomainEvent::GitFetchCompleted { repo_rel } => {
+            DomainEvent::GitHeadChanged { repo_rel } => {
                 self.projection
                     .repos
                     .entry(repo_rel.clone())
@@ -174,8 +168,7 @@ impl WorkspaceEventBus {
                 self.projection.docs.doc_count = *doc_count;
                 self.projection.docs.req_count = *req_count;
             }
-            DomainEvent::RequirementUpdated { .. }
-            | DomainEvent::ConfigUpdated
+            DomainEvent::ConfigUpdated
             | DomainEvent::ExternalRefreshSignaled { .. }
             | DomainEvent::AiCommitFinished { .. } => {}
             DomainEvent::CicdStageUpdated {
@@ -211,13 +204,13 @@ impl WorkspaceEventBus {
                 notify_view: true,
                 ..EventReactions::default()
             },
-            DomainEvent::GitWorkingTreeChanged { .. }
-            | DomainEvent::CicdStageUpdated { .. }
-            | DomainEvent::RequirementUpdated { .. } => EventReactions {
-                refresh_work: true,
-                notify_view: true,
-                ..EventReactions::default()
-            },
+            DomainEvent::GitWorkingTreeChanged { .. } | DomainEvent::CicdStageUpdated { .. } => {
+                EventReactions {
+                    refresh_work: true,
+                    notify_view: true,
+                    ..EventReactions::default()
+                }
+            }
             DomainEvent::ExternalRefreshSignaled {
                 scopes, repo_hint, ..
             } => {
@@ -232,8 +225,7 @@ impl WorkspaceEventBus {
                     notify_view: true,
                 }
             }
-            DomainEvent::GitFetchCompleted { .. }
-            | DomainEvent::DocVaultUpdated { .. }
+            DomainEvent::DocVaultUpdated { .. }
             | DomainEvent::BgJobChanged { .. }
             | DomainEvent::ConfigUpdated
             | DomainEvent::AiCommitFinished { .. } => EventReactions {
@@ -363,8 +355,9 @@ mod tests {
         assert_eq!(proj.open_shells, 1);
 
         for i in 0..200 {
-            bus.publish(DomainEvent::RequirementUpdated {
-                req_id: format!("R-{i}"),
+            bus.publish(DomainEvent::DocVaultUpdated {
+                doc_count: i,
+                req_count: i / 2,
             });
         }
         assert_eq!(bus.history.len(), MAX_EVENT_HISTORY);
@@ -397,10 +390,12 @@ mod tests {
         });
         assert!(cicd_rx.refresh_work);
 
-        let req_rx = bus.publish_and_plan(DomainEvent::RequirementUpdated {
-            req_id: "REQ-1".into(),
+        let doc_rx = bus.publish_and_plan(DomainEvent::DocVaultUpdated {
+            doc_count: 10,
+            req_count: 3,
         });
-        assert!(req_rx.refresh_work);
+        assert!(doc_rx.notify_view);
+        assert!(!doc_rx.refresh_documents);
 
         let all_rx = bus.publish_and_plan(DomainEvent::ExternalRefreshSignaled {
             seq: 5,

@@ -323,11 +323,14 @@ impl WorkspacePreview {
             "{} · 第 {} 轮 · {} · {path}",
             r.task.key.id, r.task.round, p.data.repo
         );
+        let err_state: Entity<Option<String>> = cx.new(|_| None);
         let owner = cx.weak_entity();
         let ticket = self.ticket;
         w.open_alert_dialog(cx, move |d, _, cx| {
             let owner = owner.clone();
             let original = r.clone();
+            let err_read = err_state.read(cx).clone();
+            let err_for_click = err_state.clone();
             let mut body = v_flex()
                 .w_full()
                 .gap_3()
@@ -343,7 +346,17 @@ impl WorkspacePreview {
                     cx,
                 ));
             if let Some(input) = &text {
-                body = body.child(Input::new(input).small());
+                body = body
+                    .child(Input::new(input).small())
+                    .when_some(err_read, |col, msg| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .whitespace_normal()
+                                .child(msg),
+                        )
+                    });
             }
             let dialog = d.width(px(560.)).title(title).child(body);
             let input = text.clone();
@@ -356,10 +369,26 @@ impl WorkspacePreview {
                     let mut edit = action.clone();
                     if let Some(input) = &input {
                         let value = input.read(cx).value().to_string();
-                        if value.trim().is_empty() || value.len() > 8192 {
+                        if value.trim().is_empty() {
+                            err_for_click.update(cx, |s, cx| {
+                                *s = Some("请输入批注或说明内容".into());
+                                cx.notify();
+                            });
                             input.read(cx).focus_handle(cx).focus(w, cx);
                             return;
                         }
+                        if value.len() > 8192 {
+                            err_for_click.update(cx, |s, cx| {
+                                *s = Some("内容不能超过 8192 字节".into());
+                                cx.notify();
+                            });
+                            input.read(cx).focus_handle(cx).focus(w, cx);
+                            return;
+                        }
+                        err_for_click.update(cx, |s, cx| {
+                            *s = None;
+                            cx.notify();
+                        });
                         match &mut edit {
                             Edit::Reject(_, v) | Edit::Respond(_, v) | Edit::Again(_, v) => {
                                 *v = value

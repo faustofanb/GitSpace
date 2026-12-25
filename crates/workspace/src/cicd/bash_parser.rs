@@ -208,6 +208,122 @@ fn looks_like_url(s: &str) -> bool {
         || s.starts_with("git@")
 }
 
+/// 在 URL 路径段内拆分 `URL@BRANCH`（避免将 `https://user@host/...` 或 `git@host:...` 中的 `@` 误判为分支分隔符）。
+fn split_url_and_branch(val: &str) -> (&str, Option<String>) {
+    let path_start = if let Some(scheme_pos) = val.find("://") {
+        let after_scheme = scheme_pos + 3;
+        val[after_scheme..]
+            .find('/')
+            .map(|rel| after_scheme + rel + 1)
+    } else {
+        val.find(':').map(|colon_pos| colon_pos + 1)
+    };
+    let Some(start) = path_start else {
+        return (val, None);
+    };
+    let suffix = &val[start..];
+    if let Some(at_rel) = suffix.rfind('@') {
+        let branch = &suffix[at_rel + 1..];
+        if !branch.is_empty() && !branch.chars().any(char::is_whitespace) {
+            return (&val[..start + at_rel], Some(branch.to_owned()));
+        }
+    }
+    (val, None)
+}
+
+/// 剥离 Bash 单行中位于引号与转义之外的 `# ...` 行尾注释。
+fn strip_unquoted_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if b == b'#' && !in_single && !in_double {
+            let prev_is_space = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+            if prev_is_space {
+                return line[..idx].trim_end();
+            }
+        }
+    }
+    line
+}
+
+/// 检测单行引号外是否开启了 Heredoc（如 `<<EOF`、`<<'EOF'`、`<<-END`），返回 `(是否剥离前导 Tab, 结束标记)`。
+fn detect_heredoc_start(line: &str) -> Option<(bool, String)> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            // 排除 `<<<` Here-String
+            if bytes.get(i + 2) == Some(&b'<') {
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            let strip_tabs = bytes.get(j) == Some(&b'-');
+            if strip_tabs {
+                j += 1;
+            }
+            let rest = line[j..].trim_start();
+            let raw_tok = rest.split_whitespace().next().unwrap_or("");
+            let cleaned = raw_tok
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim_start_matches('\\')
+                .trim_end_matches(';');
+            if !cleaned.is_empty()
+                && cleaned
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            {
+                return Some((strip_tabs, cleaned.to_owned()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 静态解析仓库锁定清单文件（兼容 `KEY|URL|BRANCH|DIR`、`KEY URL BRANCH DIR`、`KEY=URL@BRANCH`）。
 pub fn parse_repos_lock_file(path: &Path) -> io::Result<Vec<RepoLockEntry>> {
     let meta = fs::symlink_metadata(path)?;
@@ -278,14 +394,7 @@ pub fn parse_repos_lock_file(path: &Path) -> io::Result<Vec<RepoLockEntry>> {
             let val = v_raw.trim().trim_matches('\'').trim_matches('"');
             if !key.is_empty() && !val.is_empty() && !key.contains(' ') {
                 if looks_like_url(val) {
-                    let (url_part, branch_part) = if let Some((u, b)) = val.rsplit_once('@')
-                        && !u.ends_with(':')
-                        && !b.contains('/')
-                    {
-                        (u, Some(b.to_owned()))
-                    } else {
-                        (val, None)
-                    };
+                    let (url_part, branch_part) = split_url_and_branch(val);
                     entries.push(RepoLockEntry {
                         key: key.to_owned(),
                         branch: branch_part,
@@ -620,9 +729,32 @@ pub fn parse_bash_deploy_script(
     ];
 
     let lines: Vec<&str> = text.lines().collect();
+    let mut heredoc_end: Option<(bool, String)> = None;
     for (idx, &line) in lines.iter().enumerate() {
+        if let Some((strip_tabs, ref delim)) = heredoc_end {
+            let candidate = if strip_tabs {
+                line.trim_start_matches('\t').trim_end()
+            } else {
+                line.trim_end()
+            };
+            if candidate == delim.as_str() {
+                heredoc_end = None;
+            }
+            continue;
+        }
         let next_line = lines.get(idx + 1).copied().unwrap_or_default();
-        let trimmed = line.trim();
+        let raw_trimmed = line.trim();
+        if raw_trimmed.is_empty() || raw_trimmed.starts_with('#') {
+            continue;
+        }
+        let code_line = strip_unquoted_comment(raw_trimmed);
+        let trimmed = code_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hd) = detect_heredoc_start(code_line) {
+            heredoc_end = Some(hd);
+        }
 
         for fl in extract_flags_from_line(trimmed, next_line) {
             flag_map

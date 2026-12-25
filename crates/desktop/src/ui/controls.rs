@@ -696,13 +696,14 @@ pub fn section_header(title: impl Into<SharedString>, count: Option<usize>, cx: 
 }
 
 /// 底部或空态使用的键盘提示组合。
-pub fn kbd_hint(keys: &'static str, caption: &'static str, cx: &App) -> Div {
+pub fn kbd_hint(keys: impl Into<SharedString>, caption: impl Into<SharedString>, cx: &App) -> Div {
     let ts = type_scale(cx);
+    let caption: SharedString = caption.into();
     h_flex()
         .flex_shrink_0()
         .gap(px(4.))
         .items_center()
-        .child(Kbd::label(keys))
+        .child(Kbd::label(keys.into()))
         .when(!caption.is_empty(), |row| {
             row.child(
                 div()

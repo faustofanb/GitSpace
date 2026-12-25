@@ -95,7 +95,7 @@ impl WorkspaceMcpHandler<'_> {
                 "results": items,
             }))
         })();
-        record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
@@ -103,8 +103,19 @@ impl WorkspaceMcpHandler<'_> {
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
         )
-        .map_err(|e| format!("记录检查点审计失败 · {e}"))?;
-        res
+        .err();
+        match (res, audit_err) {
+            (Ok(mut payload), Some(e)) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "audit_warning".into(),
+                        json!(format!("操作已落盘，但审计记录失败：{e}")),
+                    );
+                }
+                Ok(payload)
+            }
+            (other, _) => other,
+        }
     }
 
     pub(super) fn tool_checkpoint_list(&self, args: &Value) -> Result<Value, String> {
@@ -312,7 +323,7 @@ impl WorkspaceMcpHandler<'_> {
                 "changes_count": record.changes.len(),
             }))
         })();
-        record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
@@ -320,7 +331,18 @@ impl WorkspaceMcpHandler<'_> {
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
         )
-        .map_err(|e| format!("记录需求版本审计失败 · {e}"))?;
-        res
+        .err();
+        match (res, audit_err) {
+            (Ok(mut payload), Some(e)) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "audit_warning".into(),
+                        json!(format!("操作已落盘，但审计记录失败：{e}")),
+                    );
+                }
+                Ok(payload)
+            }
+            (other, _) => other,
+        }
     }
 }

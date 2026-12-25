@@ -71,9 +71,16 @@ pub(super) fn render_local_graph(
         .filter(|e| incoming_1.contains(e.to.as_str()) && e.from != center_id)
         .map(|e| e.from.as_str())
         .collect();
+    let outgoing_2: BTreeSet<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| outgoing_1.contains(e.from.as_str()) && e.to != center_id)
+        .map(|e| e.to.as_str())
+        .collect();
 
     let mut in2_nodes: Vec<&LocalGraphNode> = Vec::new();
     let mut in1_nodes: Vec<&LocalGraphNode> = Vec::new();
+    let mut bridge2_nodes: Vec<&LocalGraphNode> = Vec::new();
     let mut out1_nodes: Vec<&LocalGraphNode> = Vec::new();
     let mut out2_nodes: Vec<&LocalGraphNode> = Vec::new();
     let mut center_node: Option<&LocalGraphNode> = None;
@@ -88,6 +95,8 @@ pub(super) fn render_local_graph(
             } else {
                 in1_nodes.push(node);
             }
+        } else if incoming_2.contains(id) && outgoing_2.contains(id) {
+            bridge2_nodes.push(node);
         } else if incoming_2.contains(id) {
             in2_nodes.push(node);
         } else {
@@ -98,24 +107,38 @@ pub(super) fn render_local_graph(
     let cap = if hops >= 2 { 5 } else { 6 };
     let hidden_count = in2_nodes.len().saturating_sub(cap)
         + in1_nodes.len().saturating_sub(cap)
+        + bridge2_nodes.len().saturating_sub(cap)
         + out1_nodes.len().saturating_sub(cap)
         + out2_nodes.len().saturating_sub(cap);
     in2_nodes.truncate(cap);
     in1_nodes.truncate(cap);
+    bridge2_nodes.truncate(cap);
     out1_nodes.truncate(cap);
     out2_nodes.truncate(cap);
 
     let max_rows = in2_nodes
         .len()
         .max(in1_nodes.len())
+        .max(bridge2_nodes.len())
         .max(out1_nodes.len())
         .max(out2_nodes.len())
         .max(2);
     let height = ((max_rows as f32) * 34.0 + 24.0).clamp(124.0, 240.0);
-    let two_hop_active = hops >= 2 && (!in2_nodes.is_empty() || !out2_nodes.is_empty());
+    let two_hop_active =
+        hops >= 2 && (!in2_nodes.is_empty() || !bridge2_nodes.is_empty() || !out2_nodes.is_empty());
 
     // 共享列归一化横坐标（与下方 DOM 列 `flex_1` 严格对齐）与 Y 坐标表，保证边端点精确落于节点中心。
-    let col_specs: Vec<(f32, Vec<&LocalGraphNode>)> = if two_hop_active {
+    let col_specs: Vec<(f32, Vec<&LocalGraphNode>)> = if two_hop_active && !bridge2_nodes.is_empty()
+    {
+        vec![
+            (0.0833, in2_nodes.clone()),
+            (0.25, in1_nodes.clone()),
+            (0.4167, center_node.into_iter().collect()),
+            (0.5833, bridge2_nodes.clone()),
+            (0.75, out1_nodes.clone()),
+            (0.9167, out2_nodes.clone()),
+        ]
+    } else if two_hop_active {
         vec![
             (0.10, in2_nodes.clone()),
             (0.30, in1_nodes.clone()),

@@ -494,3 +494,45 @@ fn manual_project_approval_layering_and_validation() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn resolved_template_path_respects_layers_clear_and_repo_placeholder() {
+    let mut pol = Policy::default();
+    assert_eq!(resolved_template_path(&pol, "api"), None);
+    pol.preset
+        .insert("template.path".into(), Override::Use(".tpl/{repo}".into()));
+    assert_eq!(
+        resolved_template_path(&pol, "api").as_deref(),
+        Some(".tpl/api")
+    );
+    pol.workspace.insert(
+        "template.path".into(),
+        Override::Set(vec![".worktrees/.templates/{repo}".into()]),
+    );
+    assert_eq!(
+        resolved_template_path(&pol, "web").as_deref(),
+        Some(".worktrees/.templates/web")
+    );
+    pol.repositories.insert(
+        "api".into(),
+        [("template.path".into(), Override::Disable)].into(),
+    );
+    assert_eq!(resolved_template_path(&pol, "api"), None);
+    assert_eq!(
+        resolved_template_path(&pol, "web").as_deref(),
+        Some(".worktrees/.templates/web")
+    );
+    pol.repositories.insert(
+        "api".into(),
+        [("template.path".into(), Override::Inherit)].into(),
+    );
+    assert_eq!(
+        resolved_template_path(&pol, "api").as_deref(),
+        Some(".worktrees/.templates/api")
+    );
+    pol.repositories.insert(
+        "api".into(),
+        [("template.path".into(), Override::Clear)].into(),
+    );
+    assert_eq!(resolved_template_path(&pol, "api"), None);
+}

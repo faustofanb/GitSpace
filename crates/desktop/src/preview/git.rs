@@ -529,6 +529,8 @@ struct SavedTab {
     checkpoints_active_diff: Option<checkpoints::ActiveCheckpointDiff>,
     checkpoints_compare_from: Option<gitspace_application::review::Uuid>,
     selected_req_id: Option<String>,
+    term_expanded: bool,
+    term_history: Vec<String>,
     cached: Option<CachedRepo>,
 }
 
@@ -1609,6 +1611,11 @@ impl GitPage {
             checkpoints_active_diff: self.checkpoints.active_diff,
             checkpoints_compare_from: self.checkpoints.compare_from,
             selected_req_id: self.selected_req_id,
+            term_expanded: self.term.expanded,
+            term_history: {
+                let len = self.term.history.len();
+                self.term.history[len.saturating_sub(30)..].to_vec()
+            },
             cached,
         }
     }
@@ -1635,12 +1642,6 @@ impl GitPage {
             name,
             h.oid.as_ref().map_or("无提交", Oid::short)
         )
-    }
-
-    /// 明示检出身份、分支和 HEAD。
-    #[allow(dead_code)]
-    pub(super) fn title(&self) -> String {
-        self.title_with_root(None)
     }
 
     /// 领先数只代表本地跟踪引用。
@@ -2573,20 +2574,7 @@ impl WorkspacePreview {
         let mut seen_git_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for primary in primaries {
             let rel = primary.relative_path.display().to_string();
-            let tpl_path = match pol
-                .repositories
-                .get(&rel)
-                .and_then(|l| l.get("template.path"))
-                .or_else(|| pol.workspace.get("template.path"))
-            {
-                Some(gitspace_domain::discovery::Override::Set(v)) => {
-                    v.first().map(|s| s.replace("{repo}", &rel))
-                }
-                Some(gitspace_domain::discovery::Override::Use(s)) => {
-                    Some(s.replace("{repo}", &rel))
-                }
-                _ => None,
-            };
+            let tpl_path = gitspace_domain::policy::resolved_template_path(&pol, &rel);
             let default_spec = gitspace_domain::policy::resolved_default_checkout(&pol, &rel);
             if let Ok(opts) =
                 reader.repo_checkout_options_with_template(primary, tpl_path.as_deref())
@@ -3264,9 +3252,9 @@ impl WorkspacePreview {
                         diff_find_open: target.diff_find_open,
                         term: TermDrawerState {
                             open: term_open,
-                            expanded: false,
+                            expanded: target.term_expanded,
                             active_bg_run,
-                            history: vec![],
+                            history: target.term_history,
                         },
                         selected_req_id: target.selected_req_id,
                         annotations: target.annotations,
@@ -6206,16 +6194,18 @@ impl WorkspacePreview {
         let co_write = q.checkout.clone();
         self.run_repo_write(&co_write, "复核引用和权限", w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            let plan = reader.prepare_action_with_all_options(
+            let plan = reader.prepare_action_with(
                 h,
                 q.tips(),
                 q.limit,
                 intent,
-                fetch_scope,
-                pull_strategy,
-                push_options,
-                stash_options,
-                rebase_messages,
+                gitspace_workspace::ActionPlanOptions {
+                    fetch_scope,
+                    pull_strategy,
+                    push_options,
+                    stash_options,
+                    rebase_messages,
+                },
             )?;
             Ok(Response::Impact(Box::new(plan)).outcome())
         });

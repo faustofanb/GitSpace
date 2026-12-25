@@ -30,17 +30,16 @@ pub use cicd::{
     build_effective_toolchain_env, build_effective_toolchain_env_for_dir, check_conf_0600,
     compare_target_with_deployed, create_bash_script_from_template, deploy_remote_target,
     deploy_remote_target_with_tail, describe_remote_failure, detect_toolchains,
-    discover_bash_deploy_scripts, discover_mise_tasks, effective_deploy_stage, execute_cicd_run,
-    execute_cicd_run_with_context, execute_external_bash_script,
-    execute_external_bash_script_with_toolchain, execute_mise_task, execute_remote_op,
-    extract_cicd_config_from_deploy_dir, fix_conf_0600, format_bytes, format_plan_waves_summary,
-    generate_mise_pipeline_toml, infer_latest_deployed_version, install_tool_with_mise,
-    load_env_from_conf, normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
-    preflight_remote_server, read_bash_script_content, read_conf_tool_bins, read_external_conf,
-    read_log_tail_lines, reconcile_cicd_targets, resolve_build_plan, resolve_deploy_plan,
-    resolve_env_server_preview, resolve_executable_in_path, resolve_remote_dest_path,
-    resolve_shell_env_var, save_bash_script_content, seed_cicd_targets, shell_quote,
-    suggest_config_from_bash_script, sync_env_to_conf, upload_artifacts_parallel,
+    discover_bash_deploy_scripts, discover_mise_tasks, effective_deploy_stage,
+    execute_external_bash_script, execute_external_bash_script_with_toolchain, execute_mise_task,
+    execute_remote_op, extract_cicd_config_from_deploy_dir, fix_conf_0600, format_bytes,
+    format_plan_waves_summary, generate_mise_pipeline_toml, infer_latest_deployed_version,
+    install_tool_with_mise, load_env_from_conf, normalize_conf_prefix, parse_bash_deploy_script,
+    parse_repos_lock_file, preflight_remote_server, read_bash_script_content, read_conf_tool_bins,
+    read_external_conf, read_log_tail_lines, reconcile_cicd_targets, resolve_build_plan,
+    resolve_deploy_plan, resolve_env_server_preview, resolve_executable_in_path,
+    resolve_remote_dest_path, resolve_shell_env_var, save_bash_script_content, seed_cicd_targets,
+    shell_quote, suggest_config_from_bash_script, sync_env_to_conf, upload_artifacts_parallel,
     upsert_conf_entries,
     v2::{
         CicdRunContextV2, JobSourceBinding, JobTemplateKind, build_job_from_template,
@@ -76,8 +75,8 @@ pub use gitspace_git::history::RepoFilePreview;
 pub use history::{CheckoutOption, pick_default_checkout, ref_matches_exclusion};
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
 pub use registry::actions::{
-    ActionPlan, ActionRecord, ConflictThreeWay, MigrateWorktreeResult, QuickIndexOp,
-    QuickIndexResult,
+    ActionPlan, ActionPlanOptions, ActionRecord, ConflictThreeWay, MigrateWorktreeResult,
+    QuickIndexOp, QuickIndexResult,
 };
 pub use registry::documents::{
     DocumentWatch, FileStamp, HandoffDigest, IndexStats, LocalVault, RequirementArtifacts, Shelf,

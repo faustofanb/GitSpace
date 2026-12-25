@@ -69,7 +69,6 @@ impl Dimensions for TermDims {
 struct TermEventProxy {
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     rev: Arc<AtomicU64>,
-    title: Arc<Mutex<Option<String>>>,
 }
 
 impl EventListener for TermEventProxy {
@@ -83,19 +82,10 @@ impl EventListener for TermEventProxy {
                     let _ = w.flush();
                 }
             }
-            TermEvent::Title(t) => {
-                if let Ok(mut guard) = self.title.lock() {
-                    *guard = Some(t);
-                }
-                self.rev.fetch_add(1, Ordering::Relaxed);
-            }
-            TermEvent::ResetTitle => {
-                if let Ok(mut guard) = self.title.lock() {
-                    *guard = None;
-                }
-                self.rev.fetch_add(1, Ordering::Relaxed);
-            }
-            TermEvent::Wakeup | TermEvent::CursorBlinkingChange => {
+            TermEvent::Title(_)
+            | TermEvent::ResetTitle
+            | TermEvent::Wakeup
+            | TermEvent::CursorBlinkingChange => {
                 self.rev.fetch_add(1, Ordering::Relaxed);
             }
             _ => {}
@@ -280,70 +270,98 @@ impl Default for CellMetrics {
 
 /// 在后台安全终止 PTY 进程及其整个后代进程树（无 `unsafe`，通过 `/bin/kill` 派发信号）。
 #[cfg(unix)]
+#[cfg(unix)]
 fn terminate_pty_tree(
     root_pid: Option<u32>,
     pgid: Option<i32>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
+    wait_for_kill: bool,
 ) {
-    std::thread::spawn(move || {
-        // 先收集子孙进程树，防止 root 退出后孤儿进程脱离 PPID 链。
-        let (desc_pids, desc_pgids) = root_pid.map(collect_descendant_tree).unwrap_or_default();
-        let own_pgid = std::process::Command::new("/bin/ps")
-            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
+    // 立即发送 Ctrl-C 与 SIGTERM，确保退出竞态前子进程组已收到终止信号。
+    let (desc_pids, desc_pgids) = root_pid.map(collect_descendant_tree).unwrap_or_default();
+    let own_pgid = std::process::Command::new("/bin/ps")
+        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
+    let mut pgids: BTreeSet<u32> = desc_pgids;
+    if let Some(g) = pgid.and_then(|v| u32::try_from(v).ok())
+        && g > 1
+    {
+        pgids.insert(g);
+    }
+    if let Some(self_g) = own_pgid {
+        pgids.remove(&self_g);
+    }
+    if let Ok(mut guard) = writer.lock()
+        && let Some(w) = guard.as_mut()
+    {
+        let _ = w.write_all(b"\x03");
+        let _ = w.flush();
+    }
+    let send_sig = |sig: &str, target: &str| {
+        let _ = std::process::Command::new("/bin/kill")
+            .args([sig, target])
+            .status();
+    };
+    for g in &pgids {
+        send_sig("-TERM", &format!("-{g}"));
+    }
+    for p in &desc_pids {
+        send_sig("-TERM", &p.to_string());
+    }
+    if let Some(root) = root_pid {
+        send_sig("-TERM", &root.to_string());
+    }
+
+    let finish_kill = move || {
+        // 最多等待 200ms（4 × 50ms），若根进程已退出则提前结束。
+        for _ in 0..4 {
+            let alive = root_pid.is_some_and(|root| {
+                std::process::Command::new("/bin/kill")
+                    .args(["-0", &root.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
             });
-        let mut pgids: BTreeSet<u32> = desc_pgids;
-        if let Some(g) = pgid.and_then(|v| u32::try_from(v).ok())
-            && g > 1
-        {
-            pgids.insert(g);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if let Some(self_g) = own_pgid {
-            pgids.remove(&self_g);
-        }
-
-        if let Ok(mut guard) = writer.lock()
-            && let Some(w) = guard.as_mut()
-        {
-            let _ = w.write_all(b"\x03");
-            let _ = w.flush();
-        }
-        std::thread::sleep(Duration::from_millis(120));
-
-        let send_sig = |sig: &str, target: &str| {
+        let send_kill = |target: &str| {
             let _ = std::process::Command::new("/bin/kill")
-                .args([sig, target])
+                .args(["-KILL", target])
                 .status();
         };
         for g in &pgids {
-            send_sig("-TERM", &format!("-{g}"));
+            send_kill(&format!("-{g}"));
         }
         for p in &desc_pids {
-            send_sig("-TERM", &p.to_string());
+            send_kill(&p.to_string());
         }
         if let Some(root) = root_pid {
-            send_sig("-TERM", &root.to_string());
-        }
-        std::thread::sleep(Duration::from_millis(260));
-        for g in &pgids {
-            send_sig("-KILL", &format!("-{g}"));
-        }
-        for p in &desc_pids {
-            send_sig("-KILL", &p.to_string());
+            send_kill(&root.to_string());
         }
         if let Ok(mut guard) = killer.lock()
             && let Some(mut k) = guard.take()
         {
             let _ = k.kill();
         }
-    });
+    };
+
+    if wait_for_kill {
+        finish_kill();
+    } else {
+        std::thread::spawn(finish_kill);
+    }
 }
 
 #[cfg(not(unix))]
@@ -352,6 +370,7 @@ fn terminate_pty_tree(
     _pgid: Option<i32>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
+    _wait_for_kill: bool,
 ) {
     std::thread::spawn(move || {
         if let Ok(mut guard) = writer.lock()
@@ -451,9 +470,6 @@ pub(super) struct TerminalView {
     ended_elapsed_ms: Arc<Mutex<Option<u64>>>,
     started: Instant,
     cancelled: Arc<AtomicBool>,
-    title: Arc<Mutex<Option<String>>>,
-    error: Arc<Mutex<Option<String>>>,
-    cwd: PathBuf,
     metrics: CellMetrics,
     last_bounds: Bounds<Pixels>,
     marked_text: Option<String>,
@@ -477,8 +493,6 @@ impl TerminalView {
         let exit_code = Arc::new(Mutex::new(None));
         let ended_elapsed_ms = Arc::new(Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let title = Arc::new(Mutex::new(None));
-        let error = Arc::new(Mutex::new(None));
         let writer: Arc<Mutex<Option<Box<dyn Write + Send>>>> = Arc::new(Mutex::new(None));
         let master_arc: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> = Arc::new(Mutex::new(None));
         let killer_arc: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>> =
@@ -504,7 +518,6 @@ impl TerminalView {
         let proxy = TermEventProxy {
             writer: Arc::clone(&writer),
             rev: Arc::clone(&rev),
-            title: Arc::clone(&title),
         };
         let term = Arc::new(Mutex::new(Term::new(term_cfg, &dims, proxy)));
 
@@ -522,14 +535,10 @@ impl TerminalView {
             let exit_bg = Arc::clone(&exit_code);
             let elapsed_bg = Arc::clone(&ended_elapsed_ms);
             let cancelled_bg = Arc::clone(&cancelled);
-            let error_bg = Arc::clone(&error);
             std::thread::spawn(move || {
                 let fail_with = |msg_prefix: &str, err_text: String| {
                     running_bg.store(false, Ordering::Release);
                     let full = format!("{msg_prefix} · {err_text}");
-                    if let Ok(mut g) = error_bg.lock() {
-                        *g = Some(full.clone());
-                    }
                     if let Ok(mut g) = exit_bg.lock() {
                         *g = Some(-1);
                     }
@@ -616,56 +625,43 @@ impl TerminalView {
                                         pgid_val,
                                         Arc::clone(&writer_bg),
                                         Arc::clone(&killer_bg),
+                                        false,
                                     );
                                     running_bg.store(false, Ordering::Release);
                                     rev_bg.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
-                                match pair.master.take_writer() {
-                                    Ok(w) => {
-                                        if let Ok(mut g) = writer_bg.lock() {
-                                            *g = Some(w);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Ok(mut g) = error_bg.lock() {
-                                            *g = Some(format!("打开终端写入端失败 · {e}"));
-                                        }
-                                    }
+                                if let Ok(w) = pair.master.take_writer()
+                                    && let Ok(mut g) = writer_bg.lock()
+                                {
+                                    *g = Some(w);
                                 }
-                                match pair.master.try_clone_reader() {
-                                    Ok(mut reader) => {
-                                        let term_r = Arc::clone(&term_bg);
-                                        let rev_r = Arc::clone(&rev_bg);
-                                        std::thread::spawn(move || {
-                                            let mut parser: Processor = Processor::new();
-                                            let mut buf = [0u8; 8192];
-                                            loop {
-                                                match reader.read(&mut buf) {
-                                                    Ok(0) => break,
-                                                    Ok(n) => {
-                                                        if let Ok(mut t) = term_r.lock() {
-                                                            parser.advance(&mut *t, &buf[..n]);
-                                                        }
-                                                        rev_r.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut reader) = pair.master.try_clone_reader() {
+                                    let term_r = Arc::clone(&term_bg);
+                                    let rev_r = Arc::clone(&rev_bg);
+                                    std::thread::spawn(move || {
+                                        let mut parser: Processor = Processor::new();
+                                        let mut buf = [0u8; 8192];
+                                        loop {
+                                            match reader.read(&mut buf) {
+                                                Ok(0) => break,
+                                                Ok(n) => {
+                                                    if let Ok(mut t) = term_r.lock() {
+                                                        parser.advance(&mut *t, &buf[..n]);
                                                     }
-                                                    Err(e)
-                                                        if e.kind()
-                                                            == std::io::ErrorKind::Interrupted =>
-                                                    {
-                                                        continue;
-                                                    }
-                                                    Err(_) => break,
+                                                    rev_r.fetch_add(1, Ordering::Relaxed);
                                                 }
+                                                Err(e)
+                                                    if e.kind()
+                                                        == std::io::ErrorKind::Interrupted =>
+                                                {
+                                                    continue;
+                                                }
+                                                Err(_) => break,
                                             }
-                                            rev_r.fetch_add(1, Ordering::Relaxed);
-                                        });
-                                    }
-                                    Err(e) => {
-                                        if let Ok(mut g) = error_bg.lock() {
-                                            *g = Some(format!("打开终端读取端失败 · {e}"));
                                         }
-                                    }
+                                        rev_r.fetch_add(1, Ordering::Relaxed);
+                                    });
                                 }
                                 if let Ok(latest) = size_bg.lock()
                                     && (latest.rows != initial_size.rows
@@ -759,9 +755,6 @@ impl TerminalView {
             ended_elapsed_ms,
             started,
             cancelled,
-            title,
-            error,
-            cwd,
             metrics: CellMetrics::default(),
             last_bounds: Bounds::default(),
             marked_text: None,
@@ -802,24 +795,6 @@ impl TerminalView {
             .ok()
             .and_then(|g| *g)
             .unwrap_or_else(|| self.started.elapsed().as_millis() as u64)
-    }
-
-    /// 启动错误信息（若存在）。
-    #[allow(dead_code)]
-    pub(super) fn error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|g| g.clone())
-    }
-
-    /// 获取最近由 OSC 标题转义序列设置的标题。
-    #[allow(dead_code)]
-    pub(super) fn title(&self) -> Option<String> {
-        self.title.lock().ok().and_then(|g| g.clone())
-    }
-
-    /// 工作目录。
-    #[allow(dead_code)]
-    pub(super) fn cwd(&self) -> &Path {
-        &self.cwd
     }
 
     /// 向 PTY 写入原始字节。
@@ -931,6 +906,7 @@ impl TerminalView {
             pgid_val,
             Arc::clone(&self.writer),
             Arc::clone(&self.killer),
+            false,
         );
         self.rev.fetch_add(1, Ordering::Relaxed);
         cx.notify();
@@ -1135,6 +1111,7 @@ impl Drop for TerminalView {
                 pgid_val,
                 Arc::clone(&self.writer),
                 Arc::clone(&self.killer),
+                true,
             );
         }
     }

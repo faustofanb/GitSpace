@@ -4,7 +4,7 @@ use super::{
     CicdResources, CicdTargetConfig, CicdToolchainConfig, RUN_SEQ, ReleaseCheckoutStrategy,
     SecretScrubber, build_effective_toolchain_env_for_dir, resolve_executable_in_path,
 };
-use gitspace_git::cicd::{ReleaseCheckoutMode, delete_local_branch, detach_head};
+use gitspace_git::cicd::ReleaseCheckoutMode;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -51,18 +51,6 @@ pub(super) fn is_install(argv: &[String]) -> bool {
             .is_some_and(|a| matches!(a.as_str(), "install" | "ci" | "i"))
 }
 
-/// RAII 临时游离工作树清理守卫。
-pub(crate) struct TempWorktreeGuard {
-    pub(super) repo_root: PathBuf,
-    pub(super) dir: PathBuf,
-}
-
-impl Drop for TempWorktreeGuard {
-    fn drop(&mut self) {
-        let _ = gitspace_git::remove_detached_worktree(&self.repo_root, &self.dir);
-    }
-}
-
 /// 格式化单调且唯一的运行 ID 与可读 UTC 时间标签。
 pub(crate) fn now_stamp() -> (String, String) {
     let dur = SystemTime::now()
@@ -78,39 +66,6 @@ pub(crate) fn now_stamp() -> (String, String) {
     let s = day_secs % 60;
     let label = format!("{h:02}:{m:02}:{s:02} UTC");
     (run_id, label)
-}
-
-/// 替换结构化参数模板占位符（跳过因 `dry_run_flag` 为空产生的空项）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn expand_deploy_args(
-    template: &[String],
-    env_id: &str,
-    target_key: &str,
-    artifact: &str,
-    extra: &str,
-    worktree: &str,
-    branch: &str,
-    commit: &str,
-    dry_run: bool,
-) -> Vec<String> {
-    let flag = if dry_run { "--dry-run" } else { "" };
-    let mut out = Vec::new();
-    for item in template {
-        let replaced = item
-            .replace("{env}", env_id)
-            .replace("{target}", target_key)
-            .replace("{artifact}", artifact)
-            .replace("{extra_artifact}", extra)
-            .replace("{worktree}", worktree)
-            .replace("{branch}", branch)
-            .replace("{commit}", commit)
-            .replace("{dry_run_flag}", flag);
-        if item == "{dry_run_flag}" && replaced.is_empty() {
-            continue;
-        }
-        out.push(replaced);
-    }
-    out
 }
 
 /// 从失败命令的退出状态与末尾输出中提取高信噪比、脱敏、可操作的中文诊断摘要。
@@ -851,34 +806,5 @@ pub(crate) fn to_git_checkout_mode(
             dir: tmp_dir.to_path_buf(),
         }),
         ReleaseCheckoutStrategy::InPlaceCheckout => Ok(ReleaseCheckoutMode::InPlace),
-    }
-}
-
-/// 单个目标完成源准备后的返回元组别名。
-pub(super) type SourcePrepOutput = (
-    PathBuf,
-    Option<TempWorktreeGuard>,
-    Option<(PathBuf, String)>,
-);
-
-/// 单个目标完成源准备与构建后的上下文。
-pub(crate) struct PreparedTarget {
-    pub(super) idx: usize,
-    pub(super) work_dir: PathBuf,
-    pub(super) artifact: Option<PathBuf>,
-    pub(super) extra_artifact: Option<PathBuf>,
-    pub(super) tmp_guard: Option<TempWorktreeGuard>,
-    /// 若 `keep_branch == false`，保存 `(目标仓目录, 分支名)` 供释放工作树后安全删除。
-    pub(super) cleanup_branch: Option<(PathBuf, String)>,
-}
-
-/// 释放临时工作树与可选临时发布分支（严格保证先删树再删分支）。
-pub(crate) fn cleanup_prepared(items: Vec<PreparedTarget>) {
-    for mut item in items {
-        drop(item.tmp_guard.take());
-        if let Some((repo_dir, branch)) = item.cleanup_branch.take() {
-            let _ = detach_head(&item.work_dir);
-            let _ = delete_local_branch(&repo_dir, &branch);
-        }
     }
 }

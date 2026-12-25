@@ -108,31 +108,6 @@ pub fn run_pre_commit_diff_risk_check(
     Ok(parse_risk_report(agent.name, &raw, checked_files))
 }
 
-/// 提取某仓库生效的 `template.path` 覆盖字符串（展开 `{repo}`）。
-fn effective_template_path(policy: &gitspace_domain::policy::Policy, repo: &str) -> Option<String> {
-    let mut raw: Option<&str> = None;
-    for item in [
-        policy.preset.get("template.path"),
-        policy.workspace.get("template.path"),
-        policy
-            .repositories
-            .get(repo)
-            .and_then(|l| l.get("template.path")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match item {
-            gitspace_domain::discovery::Override::Inherit => {}
-            gitspace_domain::discovery::Override::Disable
-            | gitspace_domain::discovery::Override::Clear => raw = None,
-            gitspace_domain::discovery::Override::Use(v) => raw = Some(v.as_str()),
-            gitspace_domain::discovery::Override::Set(vs) => raw = vs.first().map(String::as_str),
-        }
-    }
-    raw.map(|p| p.replace("{repo}", repo))
-}
-
 /// 统一扫描工作区全部已登记仓库的检出目录、命令装配、来源标记与持久化排序。
 pub fn scan_repo_ops_workspace(
     db: &LocalRegistry,
@@ -154,7 +129,7 @@ pub fn scan_repo_ops_workspace(
     let mut repos = Vec::with_capacity(profile.repositories.len());
     for co in &profile.repositories {
         let rel = co.relative_path.display().to_string();
-        let tpl_path = effective_template_path(&policy, &rel);
+        let tpl_path = gitspace_domain::policy::resolved_template_path(&policy, &rel);
         let configured_default = gitspace_domain::policy::resolved_default_checkout(&policy, &rel);
         let primary_root = entry.root.path.join(&co.relative_path);
         let checkout_options = port
@@ -288,7 +263,7 @@ pub fn scan_cicd_workspace(
         repo_pairs.push((rel.clone(), root.clone()));
         let tpl_path = policy
             .as_ref()
-            .and_then(|p| effective_template_path(p, &rel));
+            .and_then(|p| gitspace_domain::policy::resolved_template_path(p, &rel));
         let configured_default = policy
             .as_ref()
             .and_then(|p| gitspace_domain::policy::resolved_default_checkout(p, &rel));

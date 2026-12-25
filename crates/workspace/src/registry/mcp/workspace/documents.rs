@@ -134,13 +134,17 @@ impl WorkspaceMcpHandler<'_> {
             req_id: req_filter,
             writable_only,
             section_mode,
-            limit,
+            limit: (limit * 2).min(100),
         };
         let (hits, fallback) = vault
             .search_ranked(&shelf, &req)
             .map_err(|e| format!("文档检索失败 · {e}"))?;
-        let mut results = Vec::with_capacity(hits.len());
+        let mut results = Vec::with_capacity(limit.min(hits.len()));
+        let mut filtered_count = 0usize;
         for hit in hits {
+            if results.len() >= limit {
+                break;
+            }
             let Some(page) = shelf.library.pages.get(&hit.doc_id) else {
                 continue;
             };
@@ -150,6 +154,7 @@ impl WorkspaceMcpHandler<'_> {
             {
                 let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
                 if !snapshot_allowed(check_path, page.raw.as_bytes(), 1024 * 1024) {
+                    filtered_count += 1;
                     continue;
                 }
             }
@@ -184,6 +189,7 @@ impl WorkspaceMcpHandler<'_> {
             "fallback": fallback,
             "results": results,
             "total": results.len(),
+            "filtered_count": filtered_count,
         }))
     }
 
@@ -440,8 +446,12 @@ impl WorkspaceMcpHandler<'_> {
                     .pages
                     .values()
                     .find(|p| {
-                        p.path == rel_path
-                            || (!p.document.format.is_markdown() && p.document.key.id == id)
+                        if dir_arg.is_some() {
+                            p.path == rel_path
+                        } else {
+                            p.path == rel_path
+                                || (!p.document.format.is_markdown() && p.document.key.id == id)
+                        }
                     })
                     .cloned()
                 {
@@ -512,6 +522,15 @@ impl WorkspaceMcpHandler<'_> {
             {
                 if !existing.document.write_policy.is_writable() {
                     return Err(existing.document.write_policy.reason_text().into());
+                }
+                if let Some(d) = dir_arg {
+                    let expected_dir = PathBuf::from(d.trim_end_matches('/'));
+                    if existing.path.parent() != Some(expected_dir.as_path()) {
+                        return Err(format!(
+                            "文档 {id} 已位于 {}，与指定目录 {d} 不一致，已拒绝静默忽略 dir 参数",
+                            existing.path.display()
+                        ));
+                    }
                 }
                 if let Some(want_ver) = expected_version
                     && existing.version.0 != want_ver

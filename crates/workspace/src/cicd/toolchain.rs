@@ -57,6 +57,9 @@ pub struct CicdToolchainConfig {
     /// 是否继承用户登录 Shell 的 `PATH` 与白名单工具变量（默认开启，解决桌面端启动找不到 `mvn`/`node` 等问题）。
     #[serde(default = "default_true")]
     pub inherit_login_shell_env: bool,
+    /// 自定义 `mise` 可执行文件绝对路径（可选，优先于默认路径探测）。
+    #[serde(default)]
+    pub mise_bin_override: Option<String>,
     /// 是否优先接入 `~/.local/share/mise/shims`（默认开启）。
     #[serde(default = "default_true")]
     pub use_mise: bool,
@@ -73,6 +76,7 @@ impl Default for CicdToolchainConfig {
     fn default() -> Self {
         Self {
             inherit_login_shell_env: true,
+            mise_bin_override: None,
             use_mise: true,
             extra_path_dirs: Vec::new(),
             env_overrides: BTreeMap::new(),
@@ -705,7 +709,7 @@ pub fn build_effective_toolchain_env_for_dir(
                 push_unique_dir(&mut probe_dirs, &mut probe_seen, sys_dir);
             }
         }
-        let mise_bin = resolve_executable_in_path("mise", &probe_dirs.join(":"));
+        let mise_bin = resolve_mise_binary(cfg, &probe_dirs.join(":"));
         if Path::new(&mise_bin).is_file() {
             let mise_env = probe_mise_env_for_dir(&mise_bin, dir);
             if let Some(mpath) = mise_env.get("PATH").filter(|p| !p.trim().is_empty()) {
@@ -797,6 +801,22 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// 优先使用 `cfg.mise_bin_override`（需为可执行常规文件），否则在 `effective_path` 中查找 `mise`。
+fn resolve_mise_binary(cfg: &CicdToolchainConfig, effective_path: &str) -> String {
+    if let Some(ov) = cfg
+        .mise_bin_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(ov);
+        if is_executable_file(p) {
+            return ov.to_owned();
+        }
+    }
+    resolve_executable_in_path("mise", effective_path)
+}
+
 /// 在指定 `effective_path` 中解析命令绝对路径（已含 `/` 的路径原样返回）。
 pub fn resolve_executable_in_path(prog: &str, effective_path: &str) -> String {
     let trimmed = prog.trim();
@@ -839,7 +859,7 @@ fn classify_source(resolved: &str, cfg: &CicdToolchainConfig) -> String {
 pub fn detect_toolchains(cfg: &CicdToolchainConfig, workspace_root: &Path) -> ToolchainStatus {
     let cwd = workspace_root.is_dir().then_some(workspace_root);
     let (effective_path, _) = build_effective_toolchain_env_for_dir(cfg, &[], cwd);
-    let mise_resolved = resolve_executable_in_path("mise", &effective_path);
+    let mise_resolved = resolve_mise_binary(cfg, &effective_path);
     let mise_path = PathBuf::from(&mise_resolved)
         .is_file()
         .then(|| PathBuf::from(&mise_resolved));
@@ -1490,6 +1510,7 @@ mod tests {
     fn effective_toolchain_env_never_puts_mise_shims_first() {
         let cfg = CicdToolchainConfig {
             inherit_login_shell_env: true,
+            mise_bin_override: None,
             use_mise: true,
             extra_path_dirs: vec![],
             env_overrides: BTreeMap::new(),

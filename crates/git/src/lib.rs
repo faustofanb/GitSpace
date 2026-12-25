@@ -179,9 +179,12 @@ pub fn inspect_checkout_cancellable(
         ));
     }
     let mut registrations = parse_worktrees(&trees.stdout)?;
+    let root_canon = root.canonicalize().ok();
     let selected = registrations
         .iter()
-        .position(|(t, _)| t.path == root)
+        .position(|(t, _)| {
+            t.path == root || (root_canon.is_some() && t.path.canonicalize().ok() == root_canon)
+        })
         .ok_or_else(|| io::Error::other("检出位置不在 Git 注册内"))?;
     if primary_only && selected != 0 {
         return Err(io::Error::other("非主检出位置"));
@@ -990,36 +993,9 @@ pub fn head_status(root: &Path) -> io::Result<(String, Option<String>, bool)> {
     Ok((branch_label, oid, dirty))
 }
 
-/// 为隔离构建准备安全 Git 命令，禁用网络、钩子与交互提示。
+/// 为隔离构建准备安全 Git 命令，复用 `command()` 环境隔离并禁用网络、钩子与交互提示。
 fn worktree_cmd(repo_root: &Path, args: &[&str]) -> Command {
-    let mut git = Command::new("git");
-    git.current_dir(repo_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("LC_ALL", "C")
-        .args([
-            "--no-pager",
-            "--no-replace-objects",
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            if cfg!(windows) {
-                "core.hooksPath=NUL"
-            } else {
-                "core.hooksPath=/dev/null"
-            },
-        ])
-        .args(args)
-        .stdin(Stdio::null());
-    git
+    command(repo_root, args)
 }
 
 /// 在指定临时目录为本地分支创建游离工作树，用于隔离打包构建而不切换用户工作树。
@@ -1046,14 +1022,16 @@ pub fn add_detached_worktree(
     if let Some(parent) = target_dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let target_str = target_dir
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
-    let add_out = worktree_cmd(
-        repo_root,
-        &["worktree", "add", "--detach", target_str, &oid],
-    )
-    .output()?;
+    let mut cmd = worktree_cmd(repo_root, &["worktree", "add", "--detach", "--"]);
+    cmd.arg(target_dir.as_os_str()).arg(&oid);
+    let add_out = run_child_captured(
+        cmd,
+        "worktree add",
+        DEFAULT_MAX_OUTPUT,
+        NETWORK_TIMEOUT,
+        None,
+        None,
+    )?;
     if !add_out.status.success() {
         return Err(io::Error::other(format_git_failure(
             "创建隔离构建工作树",
@@ -1067,15 +1045,28 @@ pub fn add_detached_worktree(
 
 /// 移除由 CI/CD 自身创建的临时游离工作树，避免残留占用。
 pub fn remove_detached_worktree(repo_root: &Path, target_dir: &Path) -> io::Result<()> {
-    let target_str = target_dir
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
-    let out = worktree_cmd(repo_root, &["worktree", "remove", "--force", target_str]).output()?;
+    let mut cmd = worktree_cmd(repo_root, &["worktree", "remove", "--force", "--"]);
+    cmd.arg(target_dir.as_os_str());
+    let out = run_child_captured(
+        cmd,
+        "worktree remove",
+        DEFAULT_MAX_OUTPUT,
+        LOCAL_WRITE_TIMEOUT,
+        None,
+        None,
+    )?;
     if !out.status.success() {
         if target_dir.exists() {
             let _ = std::fs::remove_dir_all(target_dir);
         }
-        let _ = worktree_cmd(repo_root, &["worktree", "prune"]).output();
+        let _ = run_child_captured(
+            worktree_cmd(repo_root, &["worktree", "prune"]),
+            "worktree prune",
+            DEFAULT_MAX_OUTPUT,
+            LOCAL_WRITE_TIMEOUT,
+            None,
+            None,
+        );
     }
     Ok(())
 }

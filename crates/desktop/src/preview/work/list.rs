@@ -659,6 +659,12 @@ impl WorkspacePreview {
                                                 shell::Tone::Danger,
                                                 cx,
                                             ));
+                                        } else if entry.is_blocked {
+                                            row = row.child(shell::badge(
+                                                "受阻",
+                                                shell::Tone::Danger,
+                                                cx,
+                                            ));
                                         } else if entry.idle_wt_count > 0 {
                                             row = row.child(shell::badge(
                                                 "闲置",

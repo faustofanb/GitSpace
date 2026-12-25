@@ -12,7 +12,7 @@ use crate::discovery::{
 pub use parameters::{
     Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
     require_manual_project_approval, resolved_default_checkout, resolved_generated_files,
-    safe_default_checkout, safe_generated_pattern,
+    resolved_template_path, safe_default_checkout, safe_generated_pattern,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

@@ -154,12 +154,27 @@ pub fn content(root: &Path, entry: &Blob) -> io::Result<Vec<u8>> {
     content_cancellable(root, entry, None)
 }
 
-/// 可协作取消的裸 blob 对象字节读取。
+/// 可协作取消的裸 blob 对象字节读取（先用 `cat-file -s` 核对大小，超过 16 MiB 上限时提前拒绝）。
 pub fn content_cancellable(
     root: &Path,
     entry: &Blob,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<u8>> {
+    let size_raw = run_cancellable(
+        root,
+        &["cat-file", "-s", entry.oid.as_str()],
+        &[],
+        false,
+        cancel,
+    )?;
+    if let Ok(size_str) = std::str::from_utf8(&size_raw)
+        && let Ok(size) = size_str.trim().parse::<u64>()
+        && size > super::DEFAULT_MAX_OUTPUT
+    {
+        return Err(io::Error::other(format!(
+            "历史文件大小（{size} 字节）超过 16 MiB 预览上限"
+        )));
+    }
     run_cancellable(
         root,
         &["cat-file", "blob", entry.oid.as_str()],

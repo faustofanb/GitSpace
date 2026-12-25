@@ -277,6 +277,7 @@ impl WorkspacePreview {
         let (title, hint, label) = prompt.labels();
         let arg = hint.map(|v| cx.new(|cx| InputState::new(w, cx).placeholder(v)));
         let text = cx.new(|cx| TextareaState::new(w, cx).rows(4));
+        let err_state: Entity<Option<String>> = cx.new(|_| None);
         let owner = cx.weak_entity();
         let ticket = self.ticket;
         w.open_alert_dialog(cx, move |d, _, cx| {
@@ -284,6 +285,8 @@ impl WorkspacePreview {
             let body = text.clone();
             let arg = arg.clone();
             let prompt = prompt.clone();
+            let err_read = err_state.read(cx).clone();
+            let err_for_click = err_state.clone();
             let mut form = v_flex().w_full().gap_2p5();
             if let Some(a) = &arg {
                 form = form.child(Input::new(a).small());
@@ -295,7 +298,16 @@ impl WorkspacePreview {
                         .text_color(cx.theme().muted_foreground)
                         .child(label),
                 )
-                .child(Textarea::new(&text).h(px(126.)));
+                .child(Textarea::new(&text).h(px(126.)))
+                .when_some(err_read, |f, msg| {
+                    f.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .whitespace_normal()
+                            .child(msg),
+                    )
+                });
             let preview = Button::new("delivery-preview")
                 .small()
                 .primary()
@@ -305,19 +317,26 @@ impl WorkspacePreview {
                         .as_ref()
                         .map_or_else(String::new, |f| f.read(cx).value().to_string());
                     let value = body.read(cx).value().to_string();
-                    let event = prompt.event(&arg, &value);
+                    let event = match prompt.event(&arg, &value) {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            err_for_click.update(cx, |s, cx| {
+                                *s = Some(e.to_string());
+                                cx.notify();
+                            });
+                            return;
+                        }
+                    };
+                    err_for_click.update(cx, |s, cx| {
+                        *s = None;
+                        cx.notify();
+                    });
                     w.close_dialog(cx);
                     let _ = owner.update(cx, |v, cx| {
                         if v.ticket != ticket || v.busy() {
                             return;
                         }
-                        match event {
-                            Ok(event) => v.plan_delivery(event, w, cx),
-                            Err(e) => {
-                                v.error = Some(e.into());
-                                cx.notify()
-                            }
-                        }
+                        v.plan_delivery(event, w, cx);
                     });
                 });
             d.title(title)

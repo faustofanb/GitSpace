@@ -419,6 +419,21 @@ impl Receipt {
         }
     }
 }
+/// 单仓动作预检的扩展选项（收敛 `prepare_action_*` 多层重载，避免参数爆炸）。
+#[derive(Clone, Debug, Default)]
+pub struct ActionPlanOptions {
+    /// 远端获取/拉取的分支同步范围。
+    pub fetch_scope: FetchScope,
+    /// 拉取整合策略。
+    pub pull_strategy: PullStrategy,
+    /// 推送扩展选项。
+    pub push_options: PushOptions,
+    /// 储藏选项。
+    pub stash_options: StashOptions,
+    /// 交互式变基逐笔说明覆盖。
+    pub rebase_messages: BTreeMap<Oid, String>,
+}
+
 impl LocalWorkspace {
     /// 打开单仓页时读本检出的最近收据，不在启动时全量扫描其他仓。
     pub fn action_records(
@@ -481,11 +496,7 @@ impl LocalWorkspace {
             limit,
             intent,
             None,
-            FetchScope::CurrentBranch,
-            PullStrategy::default(),
-            PushOptions::default(),
-            StashOptions::default(),
-            BTreeMap::new(),
+            ActionPlanOptions::default(),
         )
     }
 
@@ -518,45 +529,29 @@ impl LocalWorkspace {
         fetch_scope: FetchScope,
         pull_strategy: PullStrategy,
     ) -> io::Result<ActionPlan> {
-        self.prepare_action_with_all_options(
+        self.prepare_action_with(
             shown,
             tips,
             limit,
             intent,
-            fetch_scope,
-            pull_strategy,
-            PushOptions::default(),
-            StashOptions::default(),
-            BTreeMap::new(),
+            ActionPlanOptions {
+                fetch_scope,
+                pull_strategy,
+                ..ActionPlanOptions::default()
+            },
         )
     }
 
-    /// 完整参数的动作预检入口，支持推送选项、储藏选项与交互式变基逐笔说明覆盖。
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_action_with_all_options(
+    /// 完整参数的动作预检入口，通过 `ActionPlanOptions` 传递同步、推送、储藏及变基说明覆盖选项。
+    pub fn prepare_action_with(
         &self,
         shown: std::sync::Arc<History>,
         tips: Vec<Oid>,
         limit: usize,
         intent: Intent,
-        fetch_scope: FetchScope,
-        pull_strategy: PullStrategy,
-        push_options: PushOptions,
-        stash_options: StashOptions,
-        rebase_messages: BTreeMap<Oid, String>,
+        options: ActionPlanOptions,
     ) -> io::Result<ActionPlan> {
-        self.build_plan(
-            shown,
-            tips,
-            limit,
-            intent,
-            None,
-            fetch_scope,
-            pull_strategy,
-            push_options,
-            stash_options,
-            rebase_messages,
-        )
+        self.build_plan(shown, tips, limit, intent, None, options)
     }
 
     /// 从当前变更行发起，按已加载的两侧指纹重算候选内容，不信任陈旧的行号。
@@ -591,16 +586,11 @@ impl LocalWorkspace {
             limit,
             intent,
             Some((selection, displayed)),
-            FetchScope::CurrentBranch,
-            PullStrategy::default(),
-            PushOptions::default(),
-            StashOptions::default(),
-            BTreeMap::new(),
+            ActionPlanOptions::default(),
         )
     }
 
     /// 所有单仓变更共享同一权限、占用检查和失效策略。
-    #[allow(clippy::too_many_arguments)]
     fn build_plan(
         &self,
         shown: std::sync::Arc<History>,
@@ -608,12 +598,15 @@ impl LocalWorkspace {
         limit: usize,
         intent: Intent,
         request: Option<(Selection, Fingerprint)>,
-        fetch_scope: FetchScope,
-        pull_strategy: PullStrategy,
-        push_options: PushOptions,
-        stash_options: StashOptions,
-        rebase_messages: BTreeMap<Oid, String>,
+        options: ActionPlanOptions,
     ) -> io::Result<ActionPlan> {
+        let ActionPlanOptions {
+            fetch_scope,
+            pull_strategy,
+            push_options,
+            stash_options,
+            rebase_messages,
+        } = options;
         let co = &shown.checkout;
         let root = self.checkout_root(co)?;
         let mut preview = preview_git_tips(
@@ -1142,11 +1135,13 @@ impl LocalWorkspace {
             plan.limit,
             old.intent.clone(),
             plan.index.as_ref().map(|i| i.request.clone()),
-            plan.fetch_scope,
-            plan.pull_strategy,
-            plan.push_options,
-            plan.stash_options.clone(),
-            plan.rebase_messages.clone(),
+            ActionPlanOptions {
+                fetch_scope: plan.fetch_scope,
+                pull_strategy: plan.pull_strategy,
+                push_options: plan.push_options,
+                stash_options: plan.stash_options.clone(),
+                rebase_messages: plan.rebase_messages.clone(),
+            },
         )?;
         if plan.issued.elapsed() >= Duration::from_secs(300) {
             return Err(io::Error::other(
@@ -1271,26 +1266,28 @@ impl LocalWorkspace {
                     | Push
             );
             let effective_path = needs_toolchain.then(|| {
-                crate::cicd::build_effective_toolchain_env_for_dir(
-                    &crate::cicd::CicdToolchainConfig::default(),
-                    &[],
-                    Some(&root),
-                )
-                .0
+                let toolchain = self
+                    .registry
+                    .load_cicd_config_v2(co.repo.workspace)
+                    .map(|cfg| crate::cicd::v2::migrate::toolchain_v2_to_v1(&cfg.runner.toolchain))
+                    .unwrap_or_default();
+                crate::cicd::build_effective_toolchain_env_for_dir(&toolchain, &[], Some(&root)).0
             });
-            actions::execute_with_all_options(
+            actions::execute_with(
                 &root,
                 &plan.shown,
                 &old.intent,
-                fresh.address.as_deref(),
-                &fresh.order,
-                effective_path.as_deref(),
-                !fresh.worktree_dirty.is_empty(),
-                fresh.fetch_scope,
-                fresh.pull_strategy,
-                fresh.push_options,
-                &fresh.stash_options,
-                &fresh.rebase_messages,
+                actions::ExecuteOptions {
+                    address: fresh.address.as_deref(),
+                    order: &fresh.order,
+                    extra_path: effective_path.as_deref(),
+                    force_worktree: !fresh.worktree_dirty.is_empty(),
+                    fetch_scope: fresh.fetch_scope,
+                    pull_strategy: fresh.pull_strategy,
+                    push_options: fresh.push_options,
+                    stash_options: Some(&fresh.stash_options),
+                    rebase_messages: Some(&fresh.rebase_messages),
+                },
             )
         };
         let is_index_action = matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll);
@@ -1418,7 +1415,6 @@ fn verify_after(
                 .any(|c| c.path == Path::new(name) && matches!(c.side, Side::Working | Side::New))
         }
         CommitIndex => {
-            let first_line = name.trim().lines().next().unwrap_or("").trim();
             let head_commit = h
                 .commits
                 .iter()
@@ -1431,15 +1427,13 @@ fn verify_after(
                             .flatten()
                     })
                 });
+            // 允许 `commit-msg` 钩子规范化改写提交标题，以父链与干净暂存区作为强校验依据。
             h.head == before.head
                 && h.oid != before.oid
                 && !h.status.changes.iter().any(|c| c.side == Side::Index)
-                && head_commit.is_some_and(|c| {
-                    c.parents.as_slice() == before.oid.as_slice() && c.subject == first_line
-                })
+                && head_commit.is_some_and(|c| c.parents.as_slice() == before.oid.as_slice())
         }
         AmendCommit => {
-            let first_line = name.trim().lines().next().unwrap_or("").trim();
             let old_commit = before
                 .commits
                 .iter()
@@ -1466,10 +1460,8 @@ fn verify_after(
                 });
             h.head == before.head
                 && !h.status.changes.iter().any(|c| c.side == Side::Index)
-                && head_commit.is_some_and(|c| {
-                    old_commit.is_some_and(|old| c.parents == old.parents)
-                        && (name.trim().is_empty() || c.subject == first_line)
-                })
+                && head_commit
+                    .is_some_and(|c| old_commit.is_some_and(|old| c.parents == old.parents))
         }
         NewBranch => same && find("heads") == target,
         DeleteBranch => same && find("heads").is_none(),
@@ -1550,10 +1542,13 @@ fn verify_after(
         SaveStash => same && h.stashes.first() != before.stashes.first(),
         WorktreeAdd => same && h.occupied.len() >= before.occupied.len(),
         WorktreeRemove => {
-            same && !h
-                .occupied
-                .iter()
-                .any(|o| o.path.to_string_lossy() == name.trim())
+            let target_path = Path::new(name.trim());
+            let target_canon = target_path.canonicalize().ok();
+            same && !h.occupied.iter().any(|o| {
+                o.path == target_path
+                    || o.path.to_string_lossy() == name.trim()
+                    || (target_canon.is_some() && o.path.canonicalize().ok() == target_canon)
+            })
         }
         WorktreePrune => same && h.occupied.len() <= before.occupied.len(),
     })
@@ -3993,7 +3988,7 @@ mod tests {
         // 1. 仅存在未跟踪文件时，StashOptions(include_untracked = true, message = "wip") 须放行并写入自定义说明。
         std::fs::write(repo.join("only-new.txt"), "draft\n")?;
         let h_new = std::sync::Arc::new(lw.history(&primary_co, None, 32)?);
-        let plan_stash = lw.prepare_action_with_all_options(
+        let plan_stash = lw.prepare_action_with(
             h_new,
             vec![],
             32,
@@ -4002,15 +3997,17 @@ mod tests {
                 parameter: String::new(),
                 commit: None,
             },
-            FetchScope::CurrentBranch,
-            PullStrategy::Rebase,
-            PushOptions::default(),
-            StashOptions {
-                message: "wip-untracked".into(),
-                include_untracked: true,
-                keep_index: true,
+            ActionPlanOptions {
+                fetch_scope: FetchScope::CurrentBranch,
+                pull_strategy: PullStrategy::Rebase,
+                push_options: PushOptions::default(),
+                stash_options: StashOptions {
+                    message: "wip-untracked".into(),
+                    include_untracked: true,
+                    keep_index: true,
+                },
+                rebase_messages: BTreeMap::new(),
             },
-            BTreeMap::new(),
         )?;
         assert!(
             plan_stash.preview().reasons.is_empty(),
