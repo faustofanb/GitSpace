@@ -11,8 +11,8 @@ use crate::discovery::{
 };
 pub use parameters::{
     Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
-    resolved_default_checkout, resolved_generated_files, safe_default_checkout,
-    safe_generated_pattern,
+    require_manual_project_approval, resolved_default_checkout, resolved_generated_files,
+    safe_default_checkout, safe_generated_pattern,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -227,6 +227,7 @@ fn field_supported(key: &str) -> bool {
             | "mcp.prompt"
             | "workflow.mode"
             | "workflow.skip"
+            | "workflow.require_manual_project_approval"
             | "delivery.requires"
             | "delivery.environment"
             | "delivery.targets"
@@ -304,10 +305,29 @@ impl Policy {
                 return Err(format!("未知策略字段 · {field}"));
             }
         }
+        if self
+            .preset
+            .contains_key("workflow.require_manual_project_approval")
+            || self
+                .repositories
+                .values()
+                .any(|l| l.contains_key("workflow.require_manual_project_approval"))
+        {
+            return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
+        }
         Ok(())
     }
 
-    /// 对本次仓身份对应的相对路径求值。上限来自受信任的调用端，不从配置反推。
+    /// 基于全局默认层与工作区层求值「需求立项必须人工审核」及来源标签（统一 GUI/MCP/应用层口径）。
+    pub fn effective_manual_project_approval(
+        &self,
+        global: Option<&Layer>,
+    ) -> Result<(bool, String), String> {
+        let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
+        require_manual_project_approval(&eff)
+    }
+
+    /// 对本次仓身份对应的相对路径求值（不含全局层，兼容既有调用方）。
     pub fn resolve(
         &self,
         repo: &str,
@@ -315,14 +335,35 @@ impl Policy {
         requirement: Option<&Layer>,
         ceiling: &[Operation],
     ) -> Result<Effective, String> {
+        self.resolve_with_global(None, repo, requirement, evidence, ceiling)
+    }
+
+    /// 在预设包与工作区之间叠加可选全局默认层后求值；上限来自受信任调用端。
+    pub fn resolve_with_global(
+        &self,
+        global: Option<&Layer>,
+        repo: &str,
+        requirement: Option<&Layer>,
+        evidence: &Evidence,
+        ceiling: &[Operation],
+    ) -> Result<Effective, String> {
         self.validate()?;
+        if global.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
+            return Err("未知全局策略字段".into());
+        }
         if requirement.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
             return Err("未知需求策略字段".into());
+        }
+        if requirement
+            .is_some_and(|l| l.contains_key("workflow.require_manual_project_approval"))
+        {
+            return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
         }
         let defaults = defaults::providers();
         let patch = defaults::patch(self.pack);
         let layers = [
             ("预设包", Some(&patch)),
+            ("全局", global),
             ("预设", Some(&self.preset)),
             ("工作区", Some(&self.workspace)),
             ("仓库", self.repositories.get(repo)),

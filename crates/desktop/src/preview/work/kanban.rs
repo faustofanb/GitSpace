@@ -1,30 +1,25 @@
-//! 精简 4 列状态看板（待分诊 / 实施中 / 验收中 / 已完成）。
-//! 卡片点击即回到三栏工作台定位详情；严禁通过拖拽绕过受管交付与审批门禁。
+//! 5 列状态看板（待分诊 / 已立项 / 进行中 / 验收中 / 已完成）。
+//! 与左侧筛选、分组、概览、底栏及 MCP 共用 `WorkBucket` 口径；严禁拖拽绕过交付门禁。
 
 use super::*;
 
 impl WorkspacePreview {
-    /// 渲染 4 列状态看板视图。
+    /// 渲染 5 列状态看板视图。
     pub(super) fn work_kanban(&self, b: &Board, cx: &Context<Self>) -> Div {
-        let mut cols: [(&'static str, shell::Tone, Vec<&Entry>); 4] = [
+        let mut cols: [(&'static str, shell::Tone, Vec<&Entry>); 5] = [
             ("待分诊", shell::Tone::Warning, Vec::new()),
-            ("实施中", shell::Tone::Primary, Vec::new()),
+            ("已立项", shell::Tone::Neutral, Vec::new()),
+            ("进行中", shell::Tone::Primary, Vec::new()),
             ("验收中", shell::Tone::Warning, Vec::new()),
             ("已完成", shell::Tone::Success, Vec::new()),
         ];
         for e in &b.entries {
-            if e.state_raw == "done" {
-                cols[3].2.push(e);
-            } else if e.state_raw == "review" {
-                cols[2].2.push(e);
-            } else if e.state_raw == "draft"
-                || e.has_pending_draft
-                || e.governance == Some(GovernanceMode::Triage)
-                || (e.state_raw == "new" && e.wt_count == 0)
-            {
-                cols[0].2.push(e);
-            } else {
-                cols[1].2.push(e);
+            match e.bucket() {
+                WorkBucket::Triage => cols[0].2.push(e),
+                WorkBucket::Ready => cols[1].2.push(e),
+                WorkBucket::InProgress => cols[2].2.push(e),
+                WorkBucket::Review => cols[3].2.push(e),
+                WorkBucket::Done => cols[4].2.push(e),
             }
         }
 

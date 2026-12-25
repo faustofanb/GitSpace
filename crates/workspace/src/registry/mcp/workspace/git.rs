@@ -529,9 +529,22 @@ impl WorkspaceMcpHandler<'_> {
         if !proposed.allowed.contains(&Operation::Mount) {
             return Err("当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into());
         }
-        let chosen_slug = slug_arg
+        let (style, max_chars) = slug_policy(&proposed)?;
+        let validated_explicit = slug_arg
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(|raw| {
+                resolve_slug(
+                    Some(raw),
+                    page.document.slug.as_deref(),
+                    Some(page.document.title.as_str()),
+                    style,
+                    max_chars,
+                )
+            })
+            .transpose()?;
+        let chosen_slug = validated_explicit
+            .as_deref()
             .or(page.document.slug.as_deref());
         let layout = Layout::resolve_with_slug(
             &task,
@@ -547,10 +560,10 @@ impl WorkspaceMcpHandler<'_> {
             return Err(format!("计算出的受管分支名无效：{}", layout.branch));
         }
 
-        // 与 `apply_tree` 保持一致加锁顺序：registry 锁 → repo 锁。
+        // 与 `apply_tree` 保持一致加锁顺序：workspace 锁 → repo 锁。
         let _reg_lock = self
             .db
-            .lock_registry()
+            .lock_workspace(primary.repo.workspace)
             .map_err(|e| format!("获取工作区锁失败 · {e}"))?;
         let _repo_lock = port
             .repo_lock(primary)
@@ -576,7 +589,9 @@ impl WorkspaceMcpHandler<'_> {
                         "受管绑定记录存在但工作树目录已失效或不存在，请在桌面端核对或重开轮次 · {e}"
                     )
                 })?;
-            return Ok(json!({
+            let (synced_state, transitioned, sync_warning) =
+                port.try_sync_managed_start_locked(page.document.key.clone());
+            let mut payload = json!({
                 "workspace": entry.key.0.to_string(),
                 "repo": repo_rel,
                 "req_id": page.document.key.id,
@@ -587,7 +602,15 @@ impl WorkspaceMcpHandler<'_> {
                 "is_claimed": existing_b.claimed,
                 "receipt": existing_b.receipt.to_string(),
                 "reused": true,
-            }));
+                "requirement_state": synced_state.or_else(|| page.document.state.clone()),
+                "lifecycle_transitioned": transitioned,
+            });
+            if let Some(warn) = sync_warning
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("lifecycle_sync_warning".into(), json!(warn));
+            }
+            return Ok(payload);
         }
 
         TreePort::vacant(&port, &task, &layout.path)
@@ -666,7 +689,9 @@ impl WorkspaceMcpHandler<'_> {
                 plan_digest,
             )
             .map_err(|e| format!("登记受管工作树凭据失败 · {e}"))?;
-        Ok(json!({
+        let (synced_state, transitioned, sync_warning) =
+            port.try_sync_managed_start_locked(page.document.key.clone());
+        let mut payload = json!({
             "workspace": entry.key.0.to_string(),
             "repo": repo_rel,
             "req_id": page.document.key.id,
@@ -679,7 +704,15 @@ impl WorkspaceMcpHandler<'_> {
             "is_claimed": binding.claimed,
             "receipt": operation.to_string(),
             "reused": false,
-        }))
+            "requirement_state": synced_state.or_else(|| page.document.state.clone()),
+            "lifecycle_transitioned": transitioned,
+        });
+        if let Some(warn) = sync_warning
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("lifecycle_sync_warning".into(), json!(warn));
+        }
+        Ok(payload)
     }
 
     pub(super) fn tool_repo_status(&self, args: &Value) -> Result<Value, String> {

@@ -165,6 +165,7 @@ mod tests {
             opened_by: Uuid::new_v4(),
             workflow: Workflow::Development,
             closure: None,
+            approval: None,
             delivery: None,
             history: vec![],
             repositories: vec![Assignment {

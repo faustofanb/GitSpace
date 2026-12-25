@@ -205,6 +205,7 @@ impl Reopen {
             before: Some(page.version.clone()),
             after: after.version.clone(),
             scope: work::scope(&after)?,
+            approval: None,
             at: self.created,
         };
         Ok(WritePlan {

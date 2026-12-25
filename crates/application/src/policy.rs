@@ -74,6 +74,10 @@ impl Fingerprint {
 pub struct Inputs {
     /// 最新发布的操作号。
     pub version: Option<Uuid>,
+    /// 全局默认策略层（来自 `global-policy.json`，缺省为空层）。
+    pub global: Layer,
+    /// 全局默认策略层的内容摘要（用于确认前检测全局切换）。
+    pub global_revision: Option<Fingerprint>,
     /// 当前生效的差量。
     pub active: Policy,
     /// 候选差量。
@@ -260,7 +264,7 @@ pub fn preview_policy(
     before: &Catalog,
     source: Source,
 ) -> io::Result<PolicyPlan> {
-    resolve_plan(db, reader, before, source, None)
+    resolve_plan(db, reader, before, None, source, None)
 }
 
 /// 已选仓才参与需求层预览。配置和真实仓证据沿用工作区求值入口，不允许在这里激活策略。
@@ -270,23 +274,44 @@ pub fn preview_scoped_policy(
     before: &Catalog,
     layers: &BTreeMap<String, Layer>,
 ) -> io::Result<PolicyPlan> {
-    resolve_plan(db, reader, before, Source::Active, Some(layers))
+    resolve_plan(db, reader, before, None, Source::Active, Some(layers))
 }
 
-/// 依据同一快照比较工作区及本需求生效值。
+/// 指定目标工作区预览需求层策略（允许针对非当前激活标签页的已登记工作区运行 MCP 用例）。
+pub fn preview_scoped_policy_for_workspace(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    before: &Catalog,
+    target: WorkspaceKey,
+    layers: &BTreeMap<String, Layer>,
+) -> io::Result<PolicyPlan> {
+    resolve_plan(
+        db,
+        reader,
+        before,
+        Some(target),
+        Source::Active,
+        Some(layers),
+    )
+}
+
+/// 依据同一目标工作区身份快照比较生效值与候选值（无关工作区增删不误报漂移）。
 fn resolve_plan(
     db: &impl PolicyStore,
     reader: &impl WorkspaceReader,
     before: &Catalog,
+    target: Option<WorkspaceKey>,
     source: Source,
     layers: Option<&BTreeMap<String, Layer>>,
 ) -> io::Result<PolicyPlan> {
     before.validate()?;
-    if db.load()? != *before {
+    let key = target
+        .or(before.active)
+        .ok_or_else(|| invalid("请先登记工作区"))?;
+    let entry = before.find(key)?;
+    if !db.load()?.same_workspace_entry(before, key) {
         return Err(invalid("工作区已变化，请重新加载登记"));
     }
-    let key = before.active.ok_or_else(|| invalid("请先登记工作区"))?;
-    let entry = before.find(key)?;
     let profile = read_checked(db, entry)?;
     let inputs = db.inputs(key, source)?;
     inputs.active.validate().map_err(invalid)?;
@@ -337,7 +362,7 @@ fn resolve_plan(
             .ok_or_else(|| invalid(format!("{name} 已离线、被排除或仓身份变化，请核对登记")))?;
         let resolve = |policy: &Policy, layer: Option<&Layer>| -> io::Result<Effective> {
             let mut result = policy
-                .resolve(name, &repo.evidence, layer, LIMIT)
+                .resolve_with_global(Some(&inputs.global), name, layer, &repo.evidence, LIMIT)
                 .map_err(invalid)?;
             let owned = match result.template.as_ref() {
                 Some(t) if matches!(t.placement, Placement::FixedTree(_)) && t.branch.is_some() => {
@@ -380,6 +405,7 @@ fn resolve_plan(
         entry,
         source,
         inputs.version,
+        &inputs.global_revision,
         &inputs.revision,
         &inputs.candidate,
         hashes,

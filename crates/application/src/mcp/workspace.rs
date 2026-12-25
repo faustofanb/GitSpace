@@ -210,7 +210,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_create",
-        description: "创建需求并归档。请传 original_text 原话及 image_paths 截图。研发默认提交待审立项草案，返回后检查 archive、plan，禁止自批。",
+        description: "创建需求并归档。请传 original_text 原话及 image_paths 截图。默认策略（workflow.require_manual_project_approval=false）下，研发/调查需求满足立项条件时自动完成正式立项；策略开启强制人工审核或信息不完整时保存待审草案。返回后核对 archive 与 plan（含 approval_mode / governance_mode / blockers）。",
         write: true,
         params: &[
             p_str("title", "需求标题", true),
@@ -231,7 +231,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_str(
                 "workflow",
-                "development（默认，研发待审）/ investigation（只读调查待审）/ lightweight（明确只记事）",
+                "development（默认，满足条件时按生效策略自动立项或提交待审草案）/ investigation（只读调查，支持零仓）/ lightweight（仅记事）",
                 false,
             ),
             p_opt_str_array(
@@ -245,7 +245,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_str(
                 "state",
-                "初始状态：new / active / review / done（默认 new）",
+                "初始状态：new（受管研发/调查创建时必须为 new）/ active / review（仅 lightweight 允许）/ done（历史归档）",
                 false,
             ),
             p_opt_str_array(
@@ -261,11 +261,25 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_set_state",
-        description: "更新轻量需求状态（new / active / review / done）；受管项目需求须经交付流程。",
+        description: "更新轻量需求状态（new / active / review / done）；受管项目需求须经交付流程（进入实施中请用 worktree_create 自动推进或调用 requirement_start）。",
         write: true,
         params: &[
             p_str("id", "需求编号", true),
             p_str("state", "目标状态：new / active / review / done", true),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_start",
+        description: "受管研发需求进入实施中（Event::Start：new → active）的受控入口；要求已通过立项校验且至少 1 个受管工作树已就绪，支持 dry_run 预览且幂等。不放开 review/done、验收或提交门禁。",
+        write: true,
+        params: &[
+            p_str("req_id", "受管研发需求编号", true),
+            p_bool("dry_run", "仅预览是否满足推进条件而不写入（默认 false）"),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -289,7 +303,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_plan_draft",
-        description: "为已有未立项需求提交跨仓研发立项草案（写入待人工确认草稿，不自动签发审批回执）；用户在桌面端「需求」页核对后一键确认立项即可进入受管任务树流程。",
+        description: "为已有未立项需求提交或续办跨仓立项计划：生效策略 workflow.require_manual_project_approval=false 且条件完整时复用正式立项用例自动立项（不可绕过强制人工审核策略），否则保存待人工确认草案；已立项需求重复提交相同分工幂等返回。",
         write: true,
         params: &[
             p_str("req_id", "已有未立项需求编号（如 REQ-20261221-003）", true),
@@ -1151,7 +1165,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 和 plan，缺项用 requirement_asset_attach 或 requirement_plan_draft 补齐。桌面人工确认后才是受管需求。",
+                    "instructions": "先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 与 plan（当生效策略 workflow.require_manual_project_approval=false 且条件完整时自动完成受管立项，开启时须人工确认；缺失或阻断项用 requirement_asset_attach 或 requirement_plan_draft 补齐）。提交、推送、CI/CD 审批、调查结案与人工验收仍须人工确认。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),

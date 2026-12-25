@@ -293,6 +293,11 @@ pub(super) struct SettingsPage {
     discovery: DiscoveryConfig,
     pub(super) policy: Policy,
     pub(super) policy_baseline: Option<Policy>,
+    pub(super) global_policy: Layer,
+    pub(super) global_policy_fp: Option<gitspace_application::policy::Fingerprint>,
+    pub(super) global_policy_error: Option<String>,
+    pub(super) global_save_seq: u64,
+    pub(super) effective_manual_approval: (bool, String),
     docs: DocSettingsDraft,
     doc_index_stats: Option<IndexStats>,
     external_apps: gitspace_workspace::ExternalAppsConfig,
@@ -875,6 +880,11 @@ impl WorkspacePreview {
                 discovery: DiscoveryConfig::default(),
                 policy: Policy::default(),
                 policy_baseline: None,
+                global_policy: Layer::new(),
+                global_policy_fp: None,
+                global_policy_error: None,
+                global_save_seq: 0,
+                effective_manual_approval: (false, "默认".into()),
                 docs: DocSettingsDraft::default(),
                 doc_index_stats: None,
                 external_apps: self
@@ -918,7 +928,7 @@ impl WorkspacePreview {
     }
 
     /// 静默在后台计算当前工作区策略预览并采集各仓本地分支与检出列表（供分支/目录友好下拉复用）。
-    fn refresh_settings_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_settings_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Ok(db) = self.workspace_db() else { return };
         let catalog = self.session.catalog.clone();
         let profile = self.session.profile.clone();
@@ -1356,6 +1366,11 @@ impl WorkspacePreview {
             let discovery = db.read_discovery_text(key)?;
             let policy = db.read_policy_draft_text(key)?;
             let documents = db.read_documents_settings_text(key)?;
+            let global_loaded = db.load_global_policy_layer_with_fingerprint();
+            let effective_manual = match db.effective_manual_project_approval(key) {
+                Ok(pair) => pair,
+                Err(e) => (true, format!("策略异常（已保护）：{e}")),
+            };
             let idx_stats = match entry {
                 Some(entry) => match db.inspect_vault(&entry) {
                     Ok(VaultStatus::Ready(v)) => Some(v.index_stats()),
@@ -1363,7 +1378,14 @@ impl WorkspacePreview {
                 },
                 None => None,
             };
-            Ok::<_, io::Error>((discovery, policy, documents, idx_stats))
+            Ok::<_, io::Error>((
+                discovery,
+                policy,
+                documents,
+                global_loaded.map_err(|e| e.to_string()),
+                effective_manual,
+                idx_stats,
+            ))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let result = task.await;
@@ -1374,8 +1396,26 @@ impl WorkspacePreview {
                     }
                     if let Some(page) = &mut v.settings {
                         match result {
-                            Ok((d, p, doc, idx_stats)) => {
+                            Ok((d, p, doc, global_loaded, effective_manual, idx_stats)) => {
                                 page.doc_index_stats = idx_stats;
+                                match global_loaded {
+                                    Ok((layer, fp)) => {
+                                        page.global_policy = layer;
+                                        page.global_policy_fp = Some(fp);
+                                        page.global_policy_error = None;
+                                    }
+                                    Err(err) => {
+                                        page.global_policy_error = Some(err.clone());
+                                        page.notice = Some((
+                                            format!("全局策略文件异常（已保护，禁止覆盖）：{err}"),
+                                            true,
+                                        ));
+                                    }
+                                }
+                                page.effective_manual_approval = effective_manual.clone();
+                                if let Some(b) = &mut v.board {
+                                    b.set_approval_policy(effective_manual.0, effective_manual.1);
+                                }
                                 page.discovery_editor
                                     .update(cx, |s, cx| s.set_value(d.clone(), w, cx));
                                 page.policy_editor
@@ -1612,6 +1652,103 @@ impl WorkspacePreview {
                         Err(e) => {
                             if let Some(page) = &mut v.settings {
                                 page.notice = Some((format!("保存失败 · {e}"), true));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 立即持久化全局默认「需求立项必须人工审核」配置并同步生效策略、需求板、预览及其他打开标签（带 CAS 与防乱序）。
+    pub(super) fn save_global_manual_project_approval(
+        &mut self,
+        value: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.workspace_key() else {
+            return;
+        };
+        let Ok(global_db) = self.registry.as_ref().cloned() else {
+            return;
+        };
+        let Some(page) = &mut self.settings else {
+            return;
+        };
+        if let Some(err) = page.global_policy_error.clone() {
+            page.notice = Some((
+                format!("全局策略文件异常，已阻止覆盖，请先修复：{err}"),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        page.global_save_seq = page.global_save_seq.wrapping_add(1).max(1);
+        let req_seq = page.global_save_seq;
+        let expected_fp = page.global_policy_fp.clone();
+        let mut next = page.global_policy.clone();
+        match value {
+            Some(flag) => {
+                next.insert(
+                    "workflow.require_manual_project_approval".into(),
+                    Override::Set(vec![if flag { "true" } else { "false" }.into()]),
+                );
+            }
+            None => {
+                next.remove("workflow.require_manual_project_approval");
+            }
+        }
+        let next_bg = next.clone();
+        let task = cx.background_spawn(async move {
+            let new_fp = global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
+            let eff = match global_db.effective_manual_project_approval(key) {
+                Ok(pair) => pair,
+                Err(e) => (true, format!("策略异常（已保护）：{e}")),
+            };
+            Ok::<_, io::Error>((next_bg, new_fp, eff))
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(key) {
+                        return;
+                    }
+                    let is_latest = v
+                        .settings
+                        .as_ref()
+                        .is_some_and(|p| p.global_save_seq == req_seq);
+                    if !is_latest {
+                        return;
+                    }
+                    match res {
+                        Ok((saved, new_fp, eff)) => {
+                            if let Some(page) = &mut v.settings {
+                                page.global_policy = saved;
+                                page.global_policy_fp = Some(new_fp);
+                                page.global_policy_error = None;
+                                page.effective_manual_approval = eff.clone();
+                                page.notice = Some((
+                                    format!(
+                                        "全局默认立项审核已更新（当前工作区生效：{} · 来源：{}）",
+                                        if eff.0 { "开启" } else { "关闭" },
+                                        eff.1
+                                    ),
+                                    false,
+                                ));
+                            }
+                            if let Some(b) = &mut v.board {
+                                b.set_approval_policy(eff.0, eff.1);
+                            }
+                            v.refresh_settings_preview(w, cx);
+                            cx.emit(WorkspaceEvent::GlobalPolicyChanged);
+                        }
+                        Err(e) => {
+                            if let Some(page) = &mut v.settings {
+                                page.notice = Some((format!("保存全局策略失败 · {e}"), true));
                             }
                         }
                     }

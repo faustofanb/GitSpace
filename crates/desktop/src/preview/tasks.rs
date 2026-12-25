@@ -160,6 +160,8 @@ struct ReadSlot {
     label: &'static str,
     dedup: Option<String>,
     cancel: CancelToken,
+    /// 同键在途时若又收到新的外部/补偿刷新请求，则置位以便完成后立即补跑一次。
+    rerun_pending: bool,
     _task: Option<Task<()>>,
 }
 
@@ -226,10 +228,11 @@ impl TaskHub {
         label: &'static str,
         dedup: Option<String>,
     ) -> Option<(u64, CancelToken)> {
-        if let Some(existing) = self.reads.get(&lane)
+        if let Some(existing) = self.reads.get_mut(&lane)
             && dedup.is_some()
             && existing.dedup == dedup
         {
+            existing.rerun_pending = true;
             return None;
         }
         if let Some(previous) = self.reads.remove(&lane) {
@@ -245,6 +248,7 @@ impl TaskHub {
                 label,
                 dedup,
                 cancel: cancel.clone(),
+                rerun_pending: false,
                 _task: None,
             },
         );
@@ -260,17 +264,28 @@ impl TaskHub {
         }
     }
 
-    /// 结束指定代次的读取任务。仅当槽位仍属于该代次时返回 `true`。
-    pub(super) fn finish_read(&mut self, lane: Lane, epoch: u64) -> bool {
+    /// 结束指定代次的读取任务；返回 `(是否匹配当前代次, 是否需要在结束后立即补跑一次)`。
+    pub(super) fn finish_read_with_rerun(&mut self, lane: Lane, epoch: u64) -> (bool, bool) {
         if self
             .reads
             .get(&lane)
             .is_some_and(|slot| slot.epoch == epoch)
+            && let Some(slot) = self.reads.remove(&lane)
         {
-            self.reads.remove(&lane);
-            return true;
+            return (true, slot.rerun_pending);
         }
-        false
+        (false, false)
+    }
+
+    /// 结束指定代次的读取任务。仅当槽位仍属于该代次时返回 `true`。
+    #[allow(dead_code)]
+    pub(super) fn finish_read(&mut self, lane: Lane, epoch: u64) -> bool {
+        self.finish_read_with_rerun(lane, epoch).0
+    }
+
+    /// 在发起或完成写操作时失效同域旧读取任务，防止旧快照回写覆盖最新本地状态。
+    pub(super) fn invalidate_read_lane(&mut self, lane: Lane) {
+        self.cancel_lane(lane);
     }
 
     /// 判断指定读取通道当前是否仍有在途任务。
@@ -458,5 +473,33 @@ mod tests {
             assert!(hub.finish_write(id));
         }
         assert!(!hub.is_writing());
+    }
+
+    /// 验证同键在途时再次请求会标记 `rerun_pending`，且 `invalidate_read_lane` 会丢弃旧读取代际。
+    #[test]
+    fn task_hub_rerun_pending_and_invalidate_read_lane() {
+        let mut hub = TaskHub::default();
+        let (ep1, tok1) = match hub.begin_read(Lane::Work, "读取需求", Some("ws:false".into()))
+        {
+            Some(pair) => pair,
+            None => return,
+        };
+        // 同键重复触发不再返回新任务，而是在完成时触发补跑。
+        assert!(
+            hub.begin_read(Lane::Work, "读取需求", Some("ws:false".into()))
+                .is_none()
+        );
+        assert_eq!(hub.finish_read_with_rerun(Lane::Work, ep1), (true, true));
+        assert!(!tok1.is_cancelled());
+
+        // 写操作失效读取通道后，旧在途读取结果必须被丢弃且令牌取消。
+        let (ep2, tok2) = match hub.begin_read(Lane::Work, "读取需求", Some("ws:false".into()))
+        {
+            Some(pair) => pair,
+            None => return,
+        };
+        hub.invalidate_read_lane(Lane::Work);
+        assert!(tok2.is_cancelled());
+        assert_eq!(hub.finish_read_with_rerun(Lane::Work, ep2), (false, false));
     }
 }

@@ -407,6 +407,9 @@ impl Effective {
                     }),
                     "mcp.prompt" => value.len() <= 2048,
                     "workflow.mode" => matches!(value.as_str(), "standard" | "lite" | "strict"),
+                    "workflow.require_manual_project_approval" => {
+                        matches!(value.as_str(), "true" | "false")
+                    }
                     "workflow.skip" => r.values.iter().all(|s| valid_id(s)),
                     _ if key.starts_with("branch.pattern.") => {
                         !value.is_empty() && value.len() <= 160
@@ -550,4 +553,41 @@ impl Effective {
             }
         }
     }
+}
+
+/// 从生效策略解析「需求立项必须人工审核」及生效来源标签（冲突时失败闭合，缺省为 `false`）。
+pub fn require_manual_project_approval(effective: &Effective) -> Result<(bool, String), String> {
+    let Some(field) = effective
+        .fields
+        .get("workflow.require_manual_project_approval")
+    else {
+        return Ok((false, "默认".into()));
+    };
+    if let Some(conflict) = &field.conflict {
+        return Err(conflict.clone());
+    }
+    let enabled = if field.disabled {
+        false
+    } else {
+        match field.values.first().map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(other) => {
+                return Err(format!(
+                    "workflow.require_manual_project_approval 取值无效 · {other}"
+                ));
+            }
+        }
+    };
+    let origin = field
+        .trace
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let prefix = line.split(" · ").next()?.trim();
+            matches!(prefix, "工作区" | "预设" | "全局" | "预设包" | "需求" | "仓库")
+                .then_some(prefix.to_owned())
+        })
+        .unwrap_or_else(|| "默认".into());
+    Ok((enabled, origin))
 }

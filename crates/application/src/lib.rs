@@ -155,6 +155,13 @@ impl Catalog {
         })
     }
 
+    /// 判断指定工作区在两份登记索引中是否具有完全一致的身份（忽略其他无关工作区变更）。
+    pub fn same_workspace_entry(&self, other: &Self, id: WorkspaceKey) -> bool {
+        self.find(id)
+            .ok()
+            .is_some_and(|a| other.find(id).ok() == Some(a))
+    }
+
     /// 按稳定 ID 查找，显示名不能用来切换。
     pub fn find(&self, id: WorkspaceKey) -> io::Result<&WorkspaceRef> {
         self.workspaces

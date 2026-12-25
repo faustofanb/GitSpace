@@ -443,13 +443,13 @@ impl WorkspacePreview {
             return;
         }
         let (Ok(db), Some(Review::Delivery(panel))) = (
-            &self.registry,
+            self.workspace_db(),
             self.board.as_ref().and_then(|b| b.review.as_ref()),
         ) else {
             return;
         };
         let repo = panel.repo.clone();
-        let port = LocalWorkspace::new(db.clone(), self.session.catalog.clone());
+        let port = LocalWorkspace::new(db, self.session.catalog.clone());
         self.verification = Some(port.clone());
         self.run("验证当前送验版本", None, w, cx, move |_| {
             let result = port.execute_jobs(&plan)?;

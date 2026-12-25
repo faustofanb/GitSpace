@@ -14,26 +14,27 @@ mod view;
 
 use super::*;
 use gitspace_application::{
+    Registry,
     documents::{DocumentStore, Page, SaveError, save_document},
     trees::TreePort,
     work::{
         Action, Focus, Notebook, Proposal, ProposalSource, TaskInput, WorkPlan, WorkStore,
-        confirm_work,
+        confirm_work, confirm_work_with_approval,
         overview::{
             ArtifactsSummary, CicdLinkSummary, PlanDraftSummary, RequirementSummary, SummaryInput,
             WorktreeLiveStatus, build_requirement_summary, derive_delivery_signals,
         },
-        prepare_work, project_policy,
+        prepare_work, prepare_work_with_approval, project_policy,
     },
 };
 use gitspace_domain::{
     CheckoutIdentity,
     delivery::SuggestedAction,
     documents::{
-        Changes as DocChanges, GovernanceMode, Kind, StageKind, WorkGroupBy, WorkItemMeta,
-        WorkQuery, WorkQueueFilter, WorkViewMode, Workflow, WorktreeActivityFilter,
-        extract_requirement_from_worktree, matches_query, matches_requirement_id,
-        requirement_state_label,
+        Changes as DocChanges, GovernanceMode, Kind, ProjectApproval, RequirementCounts, StageKind,
+        WorkBucket, WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter, WorkViewMode, Workflow,
+        WorktreeActivityFilter, classify_work_item, extract_requirement_from_worktree,
+        matches_query, matches_requirement_id, requirement_state_label,
     },
 };
 use gitspace_workspace::{
@@ -307,6 +308,8 @@ pub(super) struct Snapshot {
     handoff_cache: BTreeMap<String, Option<String>>,
     original_cache: BTreeMap<String, Option<String>>,
     artifacts_cache: BTreeMap<String, RequirementArtifacts>,
+    require_manual_approval: bool,
+    approval_policy_source: String,
 }
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
@@ -327,6 +330,12 @@ fn load_with_worktrees(
     cancel: &gitspace_workspace::CancelToken,
 ) -> io::Result<Outcome> {
     let mut data = snapshot_cancellable(vault, prev_shelf, cancel)?;
+    let (manual, src) = match db.effective_manual_project_approval(profile.workspace.key) {
+        Ok(pair) => pair,
+        Err(e) => (true, format!("策略异常（已保护）：{e}")),
+    };
+    data.require_manual_approval = manual;
+    data.approval_policy_source = src;
     let ((reqs, templates), live_all) = scan_worktrees_full(db, catalog, profile);
     data.worktree_reqs = reqs;
     data.template_worktrees = templates;
@@ -368,6 +377,8 @@ fn snapshot_cancellable(
         handoff_cache: BTreeMap::new(),
         original_cache: BTreeMap::new(),
         artifacts_cache: BTreeMap::new(),
+        require_manual_approval: false,
+        approval_policy_source: "默认".into(),
     })
 }
 
@@ -479,14 +490,18 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
             artifacts_cache.insert(id.clone(), a);
         }
 
-        let plan_draft = drafts_by_id.get(id).map(|d| PlanDraftSummary {
-            token: d.token,
-            source: d.source,
-            workflow: d.workflow,
-            repo_count: d.tasks.len(),
-            rationale: d.rationale.clone(),
-            uncertainties: d.uncertainties.clone(),
-        });
+        let plan_draft = if is_managed {
+            None
+        } else {
+            drafts_by_id.get(id).map(|d| PlanDraftSummary {
+                token: d.token,
+                source: d.source,
+                workflow: d.workflow,
+                repo_count: d.tasks.len(),
+                rationale: d.rationale.clone(),
+                uncertainties: d.uncertainties.clone(),
+            })
+        };
 
         let mut latest_cicd: Vec<CicdLinkSummary> = Vec::new();
         if let Some(reg) = db {
@@ -783,6 +798,14 @@ pub(super) struct Entry {
     pub(super) idle_wt_count: usize,
     pub(super) drift_count: usize,
     pub(super) is_blocked: bool,
+    pub(super) bucket: WorkBucket,
+}
+
+impl Entry {
+    /// 返回在 `Board::update` 中预计算的唯一业务队列桶（渲染零分配）。
+    pub(super) fn bucket(&self) -> WorkBucket {
+        self.bucket
+    }
 }
 
 /// 需求左侧分组树投影行（供 `uniform_list` 虚拟滚动渲染）。
@@ -903,27 +926,25 @@ fn build_work_rows(
             })
             .collect(),
         WorkGroupBy::Status => {
-            let mut buckets: [(&'static str, &'static str, Vec<usize>); 5] = [
+            let mut buckets: [(&'static str, &'static str, Vec<usize>); 6] = [
                 ("@st:triage", "待分诊", Vec::new()),
-                ("@st:active", "实施中", Vec::new()),
+                ("@st:ready", "已立项", Vec::new()),
+                ("@st:active", "进行中", Vec::new()),
                 ("@st:review", "验收中", Vec::new()),
                 ("@st:draft", "本地草稿", Vec::new()),
                 ("@st:done", "已完成", Vec::new()),
             ];
             for (idx, e) in entries.iter().enumerate() {
                 if e.state_raw == "draft" {
-                    buckets[3].2.push(idx);
-                } else if e.state_raw == "done" {
                     buckets[4].2.push(idx);
-                } else if e.state_raw == "review" {
-                    buckets[2].2.push(idx);
-                } else if e.governance == Some(GovernanceMode::Triage)
-                    || e.has_pending_draft
-                    || (e.state_raw == "new" && e.wt_count == 0)
-                {
-                    buckets[0].2.push(idx);
-                } else {
-                    buckets[1].2.push(idx);
+                    continue;
+                }
+                match e.bucket() {
+                    WorkBucket::Triage => buckets[0].2.push(idx),
+                    WorkBucket::Ready => buckets[1].2.push(idx),
+                    WorkBucket::InProgress => buckets[2].2.push(idx),
+                    WorkBucket::Review => buckets[3].2.push(idx),
+                    WorkBucket::Done => buckets[5].2.push(idx),
                 }
             }
             let mut out = Vec::new();
@@ -1133,6 +1154,22 @@ impl Board {
         (docs, wt_only)
     }
 
+    /// 返回当前筛选结果中正式已建档需求（`Focus::Page`）可见数，不含独立草稿。
+    pub(super) fn visible_req_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.focus, ItemFocus::Saved(Focus::Page(_, _))))
+            .count()
+    }
+
+    /// 根据需求编号查询预计算的 `WorkBucket`（供命令中心等跨视图复用）。
+    pub(super) fn bucket_for_id(&self, id: &str) -> Option<WorkBucket> {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(Entry::bucket)
+    }
+
     /// 返回当前筛选结果下所有可批量修改状态的已建档需求 ID（按展示顺序）。
     pub(super) fn selectable_entry_ids(&self) -> Vec<String> {
         self.entries
@@ -1228,38 +1265,32 @@ impl Board {
             .find(|d| d.action == Action::Adopt && d.id == id)
     }
 
-    /// 计算供空间事件总线投影使用的轻量计数 `(triage, drafts, idle_wts, active)`。
-    pub(super) fn projection_counts(&self) -> (usize, usize, usize, usize) {
-        let mut triage = 0usize;
-        let mut active = 0usize;
-        let mut idle_wts = 0usize;
-        for s in self.data.summaries.values() {
-            if s.governance == GovernanceMode::Triage {
-                triage += 1;
-            }
-            if matches!(s.state.as_str(), "active" | "review") {
-                active += 1;
-            }
-            idle_wts += s.idle_worktree_count;
-        }
-        (triage, self.data.book.drafts.len(), idle_wts, active)
+    /// 实时同步「需求立项必须人工审核」配置与来源（供设置变更后立即刷新提示条）。
+    pub(super) fn set_approval_policy(&mut self, manual: bool, source: String) {
+        self.data.require_manual_approval = manual;
+        self.data.approval_policy_source = source;
     }
 
-    /// 返回 `(需求总数, 进行中/验收中数, 草稿数)` 供顶栏/底栏摘要使用。
-    pub(super) fn summary_counts(&self) -> (usize, usize, usize) {
-        let mut active = 0usize;
-        let mut reqs = 0usize;
-        for p in self.data.shelf.library.pages.values() {
-            if p.document.kind != Kind::Requirement {
-                continue;
-            }
-            reqs += 1;
-            if matches!(p.document.state.as_deref(), Some("active" | "review")) {
-                active += 1;
-            }
-        }
-        let drafts = self.data.book.drafts.len();
-        (reqs + drafts, active, drafts)
+    /// 返回严格去重后的 5 桶需求与草案统计（主记录与附着草案绝不重复累加）。
+    pub(super) fn requirement_counts(&self) -> RequirementCounts {
+        compute_requirement_counts(
+            &self.data.shelf.library.pages,
+            &self.data.book.drafts,
+            &self.data.summaries,
+            &self.data.worktree_reqs,
+        )
+    }
+
+    /// 计算供空间事件总线投影使用的轻量计数 `(triage, drafts, idle_wts, active)`。
+    pub(super) fn projection_counts(&self) -> (usize, usize, usize, usize) {
+        let counts = self.requirement_counts();
+        let idle_wts = self
+            .data
+            .summaries
+            .values()
+            .map(|s| s.idle_worktree_count)
+            .sum();
+        (counts.triage, counts.total_drafts(), idle_wts, counts.active())
     }
 
     /// 返回当前生效的多选标签筛选个数。
@@ -1277,7 +1308,12 @@ impl Board {
     pub(super) fn selected_summary(&self) -> Option<(String, String)> {
         let cur = self.active_focus()?;
         let entry = self.entries.iter().find(|e| e.focus == cur)?;
-        Some((entry.id.clone(), entry.state_label.clone()))
+        let label = if entry.bucket == WorkBucket::Ready && entry.state_raw == "new" {
+            "已立项".to_owned()
+        } else {
+            entry.state_label.clone()
+        };
+        Some((entry.id.clone(), label))
     }
 
     /// 返回当前文档库根路径。
@@ -1367,10 +1403,10 @@ impl Board {
         let mut years_set: BTreeSet<String> = BTreeSet::new();
 
         for draft in self.data.book.drafts.values() {
-            if draft.action == Action::Adopt
+            if matches!(draft.action, Action::Adopt | Action::Conclude)
                 && self.data.shelf.library.pages.contains_key(&draft.id)
             {
-                // 已存在原文档的 `Adopt` 草案以待审卡片呈现在原需求内，孤立草案仍显示以便人工清理。
+                // 已存在原文档的 `Adopt`/`Conclude` 草案归属于原需求，不作为独立列表行重复计数。
                 continue;
             }
             for tag in &draft.tags {
@@ -1404,6 +1440,7 @@ impl Board {
                 idle_wt_count: 0,
                 drift_count: 0,
                 is_blocked: false,
+                bucket: WorkBucket::Triage,
             });
         }
 
@@ -1458,14 +1495,31 @@ impl Board {
             let drift_count = summary.map_or(0, |s| s.drift_warnings.len());
             let is_blocked = summary.is_some_and(|s| s.block_drift_count > 0)
                 || (d.project.is_some() && !self.data.approved.contains(id));
-            let has_pending_draft = summary.is_some_and(|s| s.plan_draft.is_some());
+            let has_pending_draft = d.project.is_none() && summary.is_some_and(|s| s.plan_draft.is_some());
+            let governance = summary.map(|s| s.governance);
+            let bucket = classify_work_item(&WorkItemMeta {
+                id: id.clone(),
+                title: d.title.clone(),
+                slug: d.slug.clone(),
+                state: raw_state.to_owned(),
+                governance,
+                is_draft: false,
+                has_pending_draft,
+                is_blocked,
+                year: year.clone(),
+                tags: d.tags.clone(),
+                repos: repos_vec.clone(),
+                worktree_count: wt_count,
+                dirty_worktrees: 0,
+                idle_worktrees: idle_wt_count,
+            });
             req_rows.push(Entry {
                 focus: ItemFocus::Saved(Focus::Page(id.clone(), d.round.unwrap_or_default())),
                 title: d.title.clone(),
                 id: id.clone(),
                 state_raw: raw_state.to_owned(),
                 state_label,
-                governance: summary.map(|s| s.governance),
+                governance,
                 rel_path: Some(p.path.clone()),
                 tags: d.tags.clone(),
                 year,
@@ -1475,6 +1529,7 @@ impl Board {
                 idle_wt_count,
                 drift_count,
                 is_blocked,
+                bucket,
             });
         }
 
@@ -1513,6 +1568,7 @@ impl Board {
                 idle_wt_count: summary.map_or(0, |s| s.idle_worktree_count),
                 drift_count: summary.map_or(0, |s| s.drift_warnings.len()),
                 is_blocked: false,
+                bucket: WorkBucket::Triage,
             });
         }
 
@@ -1583,7 +1639,11 @@ impl Board {
         });
 
         let cur = self.active_focus();
-        if !rows.iter().any(|r| Some(&r.focus) == cur.as_ref()) {
+        let panel_open = self.form.is_some()
+            || self.inline_editor.is_some()
+            || self.review.is_some()
+            || self.changes.is_some();
+        if !panel_open && !rows.iter().any(|r| Some(&r.focus) == cur.as_ref()) {
             match rows.first().map(|r| &r.focus) {
                 Some(ItemFocus::Saved(f)) => {
                     self.current = Some(f.clone());
@@ -2086,6 +2146,7 @@ impl WorkspacePreview {
             .as_ref()
             .filter(|(k, _)| *k == entry.key)
             .map(|(_, s)| s.clone());
+        self.watch.in_flight_work_seq = self.watch.received("work");
         self.run_read(
             Lane::Work,
             "读取需求",
@@ -2158,6 +2219,10 @@ impl WorkspacePreview {
             Response::NoVault => {
                 self.board = None;
                 self.board_rev = self.board_rev.wrapping_add(1);
+                let seq = std::mem::take(&mut self.watch.in_flight_work_seq);
+                if seq > 0 {
+                    self.watch.mark_applied_up_to("work", seq);
+                }
                 if self.pending_work_jump.take().is_some() {
                     self.receipt =
                         Some("本区尚未初始化需求文档库，可在需求页新建或初始化。".into());
@@ -2242,11 +2307,24 @@ impl WorkspacePreview {
                     }
                 };
                 b.update(cx);
+                let doc_count = b.data.shelf.library.pages.len();
+                let req_count = b.requirement_counts().total_requirements;
+                self.shelf_seq = self.shelf_seq.wrapping_add(1);
+                self.board_shelf_seq = self.shelf_seq;
                 self.cached_shelf = Some((workspace, b.data.shelf.clone()));
+                let work_seq = std::mem::take(&mut self.watch.in_flight_work_seq);
+                if work_seq > 0 {
+                    self.watch.mark_applied_up_to("work", work_seq);
+                }
                 let (triage, drafts, idle, active) = b.projection_counts();
                 self.runtime
                     .sync_work_projection(triage, drafts, idle, active);
+                self.runtime.publish(runtime::DomainEvent::DocVaultUpdated {
+                    doc_count,
+                    req_count,
+                });
                 self.board = Some(b);
+                self.rebind_anchor_watcher_if_docs_changed(window, cx);
                 self.board_rev = self.board_rev.wrapping_add(1);
                 if new {
                     self.pending_work_triage = false;
@@ -2264,6 +2342,7 @@ impl WorkspacePreview {
                 }
             }
             Response::Changed(book, close) => {
+                let db = self.workspace_db().ok();
                 if let Some(b) = &mut self.board {
                     let changed = b.form.is_some();
                     b.form = None;
@@ -2276,7 +2355,7 @@ impl WorkspacePreview {
                         b.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
-                    populate_summaries_and_caches(&mut b.data, self.registry.as_ref().ok());
+                    populate_summaries_and_caches(&mut b.data, db.as_ref());
                     b.update(cx);
                     let (triage, drafts, idle, active) = b.projection_counts();
                     self.runtime
@@ -2291,6 +2370,7 @@ impl WorkspacePreview {
             Response::Verify(plan) => self.confirm_jobs(None, *plan, window, cx),
             Response::DeliveryPlan(plan) => self.confirm_delivery(*plan, window, cx),
             Response::Delivered(snapshot, panel, message) => {
+                let db = self.workspace_db().ok();
                 if let Some(b) = &mut self.board {
                     if b.data.book.workspace != snapshot.book.workspace {
                         return;
@@ -2304,9 +2384,11 @@ impl WorkspacePreview {
                         b.data.template_worktrees = prev_tpl;
                         b.data.live_worktrees = prev_live;
                     }
-                    populate_summaries_and_caches(&mut b.data, self.registry.as_ref().ok());
+                    populate_summaries_and_caches(&mut b.data, db.as_ref());
                     b.review = panel.map(Review::Delivery);
                     b.update(cx);
+                    self.shelf_seq = self.shelf_seq.wrapping_add(1);
+                    self.board_shelf_seq = self.shelf_seq;
                     let (triage, drafts, idle, active) = b.projection_counts();
                     self.runtime
                         .sync_work_projection(triage, drafts, idle, active);
@@ -2315,22 +2397,32 @@ impl WorkspacePreview {
                 self.focus_if_active(window, cx)
             }
             Response::BatchStateUpdated(shelf, message) => {
+                let db = self.workspace_db().ok();
                 if let Some(b) = &mut self.board {
                     let workspace = b.data.book.workspace;
                     b.data.shelf = shelf.clone();
                     b.selected_ids.clear();
                     b.last_selected_id = None;
                     b.batch_mode = false;
-                    populate_summaries_and_caches(&mut b.data, self.registry.as_ref().ok());
+                    populate_summaries_and_caches(&mut b.data, db.as_ref());
                     b.update(cx);
+                    let doc_count = shelf.library.pages.len();
+                    let req_count = b.requirement_counts().total_requirements;
+                    self.shelf_seq = self.shelf_seq.wrapping_add(1);
+                    self.board_shelf_seq = self.shelf_seq;
                     self.cached_shelf = Some((workspace, shelf));
                     let (triage, drafts, idle, active) = b.projection_counts();
                     self.runtime
                         .sync_work_projection(triage, drafts, idle, active);
+                    self.runtime.publish(runtime::DomainEvent::DocVaultUpdated {
+                        doc_count,
+                        req_count,
+                    });
                     if let Some(d) = &mut self.desk
                         && d.opened.vault.workspace() == workspace
                     {
                         d.opened.shelf = b.data.shelf.clone();
+                        self.desk_shelf_seq = self.shelf_seq;
                         d.filter(cx);
                     }
                 }
@@ -2346,13 +2438,18 @@ impl WorkspacePreview {
                 self.focus_if_active(window, cx);
             }
             Response::Review(plan) => {
+                let mut should_reload_board = false;
                 if let Some(b) = &mut self.board {
-                    if matches!(plan, Review::Trees(_)) {
+                    if let Review::Trees(ref panel) = plan {
                         b.active_tab = WorkTab::Execution;
                         b.changes = None;
+                        should_reload_board = panel.applied_ok();
                     }
                     b.review = Some(plan);
                     b.repo = 0;
+                }
+                if should_reload_board {
+                    self.read_work(false, window, cx);
                 }
                 self.focus_if_active(window, cx);
             }
@@ -2361,6 +2458,7 @@ impl WorkspacePreview {
                 self.board_rev = self.board_rev.wrapping_add(1);
                 self.focus_if_active(window, cx);
                 self.read_work(false, window, cx);
+                self.flush_pending_refreshes(window, cx);
                 let message = warning.map_or_else(
                     || format!("需求 {id} 已保存"),
                     |e| format!("需求 {id} 已保存，草稿列表未更新 · {e}"),
@@ -2513,6 +2611,7 @@ impl WorkspacePreview {
                             v.receipt = Some("已保存需求正文".into());
                             v.desk = None;
                             v.read_work(false, w, cx);
+                            v.flush_pending_refreshes(w, cx);
                         }
                         Err(SaveError::Conflict(_)) => {
                             v.error = Some("需求文档在外部已变更，请刷新后再保存".into());
@@ -2654,6 +2753,7 @@ impl WorkspacePreview {
                             v.receipt = Some("已更新滚动 Handoff 摘要".into());
                             v.desk = None;
                             v.read_work(false, w, cx);
+                            v.flush_pending_refreshes(w, cx);
                         }
                         Err(e) => {
                             v.error = Some(format!("写入 handoff.md 失败 · {e}"));
@@ -2868,24 +2968,31 @@ impl WorkspacePreview {
         }
     }
 
-    /// 真实重扫与需求级策略预览。未选仓的只读流程仅校验当前登记和规则版本。
+    /// 真实重扫与需求级策略预览。自动读取最新目录，无关工作区变化不误阻断当前需求立项。
     fn review_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(b), Ok(db)) = (&self.board, &self.registry) else {
-            return;
-        };
+        let Some(b) = &self.board else { return };
         let vault = b.data.vault.clone();
         let page = b.page().cloned();
         let draft = b.form.as_ref().map(|f| f.capture(cx));
-        let catalog = self.session.catalog.clone();
-        let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+        let expected_catalog = self.session.catalog.clone();
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
         self.run("核对需求和仓库", None, window, cx, move |db| {
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请先重新核对登记（已保留当前草稿）",
+                ));
+            }
+            let reader = LocalWorkspace::new(db.clone(), live_catalog.clone());
             let shelf = vault.refresh(None, false)?;
             let review = if let Some(draft) = draft {
                 Review::Decide(Box::new(prepare_work(
                     &db,
                     &reader,
                     &vault,
-                    &catalog,
+                    &live_catalog,
                     &shelf.library,
                     draft,
                 )?))
@@ -2904,31 +3011,37 @@ impl WorkspacePreview {
                     .project
                     .as_ref()
                     .ok_or_else(|| io::Error::other("请先立项"))?;
-                Review::Inspect(Box::new(project_policy(&db, &reader, &catalog, work)?))
+                Review::Inspect(Box::new(project_policy(&db, &reader, &live_catalog, work)?))
             };
             Ok(Response::Review(review).outcome())
         });
     }
 
-    /// 只有确认按钮可以消费预览。主记录已写入而偏好保存失败时单独报告。
+    /// 只有确认按钮可以消费预览。主记录已写入后重新读取最新草稿本再移除已消费令牌，防止覆盖并发草案。
     fn publish_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
-        let (Some(b), Ok(db)) = (&mut self.board, &self.registry) else {
-            return;
-        };
+        let Some(b) = &mut self.board else { return };
         let Some(Review::Decide(plan)) = b.review.take() else {
             return;
         };
-        let mut book = b.data.book.clone();
         let vault = b.data.vault.clone();
-        let catalog = self.session.catalog.clone();
-        let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+        let expected_catalog = self.session.catalog.clone();
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
         self.run("复核并保存需求", None, window, cx, move |db| {
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请先重新核对登记（已保留当前草稿）",
+                ));
+            }
+            let reader = LocalWorkspace::new(db.clone(), live_catalog.clone());
             let shelf = vault.refresh(None, false)?;
             let token = plan.draft().token;
-            let page = confirm_work(&db, &reader, &vault, &catalog, &shelf.library, *plan)
+            let page = confirm_work(&db, &reader, &vault, &live_catalog, &shelf.library, *plan)
                 .map_err(|e| match e {
                     SaveError::Refused(e) => e,
                     SaveError::Conflict(_) => {
@@ -2936,14 +3049,324 @@ impl WorkspacePreview {
                     }
                 })?;
             let id = page.document.key.id.clone();
-            book.drafts.remove(&token);
-            book.selected = Some(Focus::Page(
-                id.clone(),
-                page.document.round.unwrap_or_default(),
-            ));
-            let warning = vault.save_notebook(book).err().map(|e| e.to_string());
+            let warning = vault
+                .notebook()
+                .and_then(|mut fresh_book| {
+                    fresh_book.drafts.remove(&token);
+                    fresh_book.selected = Some(Focus::Page(
+                        id.clone(),
+                        page.document.round.unwrap_or_default(),
+                    ));
+                    vault.save_notebook(fresh_book)
+                })
+                .err()
+                .map(|e| e.to_string());
+            let _ = db.emit_refresh_signal_with_paths(
+                ws_key,
+                &["work", "documents"],
+                None,
+                Some("confirm_work"),
+                &[],
+            );
             Ok(Response::Published(id, warning).outcome())
         });
+    }
+
+    /// 在生效策略已关闭强制人工审核时，显式按当前策略对历史待审草案执行受管自动立项。
+    pub(super) fn auto_approve_pending_draft(
+        &mut self,
+        req_id: String,
+        token: gitspace_application::review::Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(b) = &self.board else { return };
+        let vault = b.data.vault.clone();
+        let expected_catalog = self.session.catalog.clone();
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
+        self.run("按当前策略自动立项", None, window, cx, move |db| {
+            let (require_manual, source) = db.effective_manual_project_approval(ws_key)?;
+            if require_manual {
+                return Err(io::Error::other(format!(
+                    "当前生效策略（来源：{source}）已启用强制人工审核，请点击「审核立项草案」人工确认"
+                )));
+            }
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请先重新核对登记（已保留草案）",
+                ));
+            }
+            let reader = LocalWorkspace::new(db.clone(), live_catalog.clone());
+            let shelf = vault.refresh(None, false)?;
+            let page = shelf
+                .library
+                .pages
+                .get(&req_id)
+                .ok_or_else(|| io::Error::other(format!("未找到需求 {req_id}")))?
+                .clone();
+            let draft = vault
+                .notebook()?
+                .drafts
+                .get(&token)
+                .cloned()
+                .ok_or_else(|| io::Error::other("待审草案已不存在，请刷新列表"))?;
+            if draft.id != req_id || draft.action != Action::Adopt {
+                return Err(io::Error::other("待审草案与目标需求不匹配，已拒绝自动立项"));
+            }
+            if draft.workflow == Workflow::Development && draft.tasks.is_empty() {
+                return Err(io::Error::other("研发草案缺少仓库分工，请先补充分工"));
+            }
+            if draft.base.as_ref().is_some_and(|b| b != &page.version) {
+                return Err(io::Error::other(
+                    "需求原文自草案生成后已发生变化，请点击「审核立项草案」人工复核",
+                ));
+            }
+            let plan = prepare_work_with_approval(
+                &db,
+                &reader,
+                &vault,
+                &live_catalog,
+                &shelf.library,
+                draft,
+                ProjectApproval::AutoPolicy,
+            )?;
+            let saved = confirm_work_with_approval(
+                &db,
+                &reader,
+                &vault,
+                &live_catalog,
+                &shelf.library,
+                plan,
+                ProjectApproval::AutoPolicy,
+            )
+            .map_err(|e| match e {
+                SaveError::Refused(e) => e,
+                SaveError::Conflict(_) => {
+                    io::Error::other("磁盘原文已变化，已保留草案，请刷新后重试")
+                }
+            })?;
+            let id = saved.document.key.id.clone();
+            let warning = vault
+                .notebook()
+                .and_then(|mut fresh_book| {
+                    fresh_book
+                        .drafts
+                        .retain(|_, d| !(d.action == Action::Adopt && d.id == id));
+                    fresh_book.selected = Some(Focus::Page(
+                        id.clone(),
+                        saved.document.round.unwrap_or_default(),
+                    ));
+                    vault.save_notebook(fresh_book)
+                })
+                .err()
+                .map(|e| e.to_string());
+            let _ = db.emit_refresh_signal_with_paths(
+                ws_key,
+                &["work", "documents"],
+                None,
+                Some("auto_approve_draft"),
+                &[],
+            );
+            Ok(Response::Published(id, warning).outcome())
+        });
+    }
+
+    /// 预览并显式确认将历史 `new + managed + 就绪工作树` 异常需求推进至「进行中」（复用 `Event::Start`）。
+    pub(super) fn preview_and_start_managed_req(
+        &mut self,
+        req_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(page) = self
+            .board
+            .as_ref()
+            .and_then(|b| b.data.shelf.library.pages.get(&req_id).cloned())
+        else {
+            return;
+        };
+        let Ok(db) = self.workspace_db() else { return };
+        let expected_catalog = self.session.catalog.clone();
+        let owner = cx.weak_entity();
+        let doc_key = page.document.key.clone();
+        let expected_ws = doc_key.workspace;
+        let expected_ver = page.version.clone();
+        let ticket = self.ticket;
+        let title = page.document.title.clone();
+        let catalog_for_bg = expected_catalog.clone();
+        let task = cx.background_spawn(async move {
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&catalog_for_bg, expected_ws) {
+                return Err(io::Error::other("工作区登记已变化，请刷新后重试"));
+            }
+            let port = LocalWorkspace::new(db, live_catalog);
+            port.preview_managed_start(&page)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(expected_ws) || v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(preview) if preview.already_active => {
+                            v.receipt = Some(format!("需求 {req_id} 已处于进行中，无需重复操作"));
+                            v.read_work(false, w, cx);
+                        }
+                        Ok(preview) if !preview.can_start => {
+                            v.error = Some(format!(
+                                "暂不满足进入进行中条件 · {}",
+                                preview
+                                    .reason
+                                    .unwrap_or_else(|| "请先创建并绑定受管工作树".into())
+                            ));
+                            cx.notify();
+                        }
+                        Ok(preview) => {
+                            let ready_list = preview.managed_ready_repos.join("、");
+                            let view = cx.weak_entity();
+                            let key_run = doc_key.clone();
+                            let req_id_dlg = req_id.clone();
+                            let title_dlg = title.clone();
+                            let exp_ver_dlg = expected_ver.clone();
+                            let exp_cat_dlg = expected_catalog.clone();
+                            w.open_alert_dialog(cx, move |dialog, _, cx| {
+                                let view_ok = view.clone();
+                                let key_ok = key_run.clone();
+                                let id_ok = req_id_dlg.clone();
+                                let exp_ver_ok = exp_ver_dlg.clone();
+                                let exp_cat_ok = exp_cat_dlg.clone();
+                                let content = v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(format!("{req_id_dlg} · {title_dlg}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child("状态变更：新建（new）→ 进行中（active）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("已核验就绪的受管工作树：{ready_list}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("复用正式交付事件 Event::Start 写入受管审定记录，不修改代码、不创建额外工作树。"),
+                                    );
+                                dialog
+                                    .width(px(460.))
+                                    .title("确认同步进入进行中")
+                                    .child(content)
+                                    .footer(
+                                        DialogFooter::new()
+                                            .child(
+                                                Button::new("cancel-start-managed")
+                                                    .small()
+                                                    .label("取消")
+                                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                                            )
+                                            .child(
+                                                Button::new("confirm-start-managed")
+                                                    .small()
+                                                    .primary()
+                                                    .label("确认进入进行中")
+                                                    .on_click(move |_, w, cx| {
+                                                        w.close_dialog(cx);
+                                                        let _ = view_ok.update(cx, |this, cx| {
+                                                            if this.workspace_key() != Some(expected_ws)
+                                                                || this.ticket != ticket
+                                                            {
+                                                                return;
+                                                            }
+                                                            let k = key_ok.clone();
+                                                            let rid = id_ok.clone();
+                                                            let ver = exp_ver_ok.clone();
+                                                            let cat = exp_cat_ok.clone();
+                                                            this.run(
+                                                                "同步进入进行中",
+                                                                None,
+                                                                w,
+                                                                cx,
+                                                                move |db| {
+                                                                    let live = db.load()?;
+                                                                    if !live.same_workspace_entry(
+                                                                        &cat,
+                                                                        k.workspace,
+                                                                    ) {
+                                                                        return Err(io::Error::other(
+                                                                            "工作区登记已变化，请刷新后重新预览",
+                                                                        ));
+                                                                    }
+                                                                    let entry = live.find(k.workspace)?;
+                                                                    if let Ok(VaultStatus::Ready(v)) =
+                                                                        db.inspect_vault(entry)
+                                                                        && let Ok(shelf) =
+                                                                            v.refresh(None, false)
+                                                                        && shelf
+                                                                            .library
+                                                                            .find(&k)
+                                                                            .is_none_or(|p| {
+                                                                                p.version != ver
+                                                                            })
+                                                                    {
+                                                                        return Err(io::Error::other(
+                                                                            "需求原文在预览后已变化，请刷新后重新确认",
+                                                                        ));
+                                                                    }
+                                                                    let port = LocalWorkspace::new(
+                                                                        db.clone(),
+                                                                        live,
+                                                                    );
+                                                                    let (_, _) = port
+                                                                        .start_managed_implementation(
+                                                                            k.clone(),
+                                                                        )?;
+                                                                    let _ = db
+                                                                        .emit_refresh_signal_with_paths(
+                                                                            k.workspace,
+                                                                            &["work", "documents"],
+                                                                            None,
+                                                                            Some("requirement_start"),
+                                                                            &[],
+                                                                        );
+                                                                    Ok(Response::Published(rid, None)
+                                                                        .outcome())
+                                                                },
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                            });
+                        }
+                        Err(e) => {
+                            v.error = Some(format!("预览进入进行中失败 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// 确认更新轻量需求状态（受管项目需求直接跳往「交付与清理」流程；标为 `done` 时带工作树安全软护栏）。
@@ -3227,9 +3650,111 @@ impl WorkspacePreview {
     }
 }
 
+/// 委派应用层 `count_requirements`，保证桌面端、概览、底栏与 MCP 统计口径完全唯一。
+pub(super) fn compute_requirement_counts(
+    pages: &BTreeMap<String, Arc<Page>>,
+    drafts: &BTreeMap<gitspace_application::review::Uuid, Proposal>,
+    summaries: &BTreeMap<String, RequirementSummary>,
+    worktree_reqs: &BTreeMap<String, DiscoveredReq>,
+) -> RequirementCounts {
+    let wt_counts: BTreeMap<String, usize> = summaries
+        .iter()
+        .filter(|(_, s)| !s.worktrees.is_empty())
+        .map(|(id, s)| (id.clone(), s.worktrees.len()))
+        .collect();
+    let wt_only_ids: BTreeSet<String> = worktree_reqs.keys().cloned().collect();
+    gitspace_application::work::count_requirements(pages, drafts, &wt_counts, &wt_only_ids)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_handoff_section;
+    use super::{compute_requirement_counts, parse_handoff_section};
+    use gitspace_application::work::{Action, Proposal};
+    use gitspace_domain::{WorkspaceKey, documents::Layout};
+    use std::{collections::BTreeMap, sync::Arc};
+    use gitspace_application::review::Uuid;
+
+    fn make_req_page(
+        ws: WorkspaceKey,
+        id: &str,
+        state: &str,
+        managed: bool,
+    ) -> Result<Arc<gitspace_application::documents::Page>, String> {
+        let layout = Layout::default();
+        let (path, base_raw) = gitspace_domain::documents::Draft {
+            id: id.to_owned(),
+            kind: gitspace_domain::documents::Kind::Requirement,
+            title: id.to_owned(),
+            slug: None,
+            tags: Vec::new(),
+            body: format!("# {id}\n"),
+        }
+        .render(ws, &layout, 2026)?;
+        let with_state = gitspace_domain::documents::Document::replace_property(
+            &base_raw,
+            &layout,
+            gitspace_domain::documents::Property::State,
+            state,
+        )?;
+        let raw: Arc<str> = if managed {
+            gitspace_domain::documents::Project {
+                opened_by: Uuid::new_v4(),
+                workflow: gitspace_domain::documents::Workflow::Investigation,
+                repositories: vec![],
+                closure: None,
+                approval: Some(gitspace_domain::documents::ProjectApproval::AutoPolicy),
+                delivery: None,
+                history: vec![],
+            }
+            .initiate(&with_state, &layout)?
+            .into()
+        } else {
+            with_state.into()
+        };
+        let page = gitspace_application::documents::Page::parse(ws, &layout, path, raw)?;
+        assert_eq!(page.document.project.is_some(), managed);
+        Ok(Arc::new(page))
+    }
+
+    #[test]
+    fn requirement_counts_dedup_attached_adopt_and_conclude_drafts() -> Result<(), String> {
+        let ws = WorkspaceKey(Uuid::new_v4());
+        let mut pages = BTreeMap::new();
+        for i in 1..=54 {
+            let id = format!("REQ-20261201-{i:03}");
+            pages.insert(id.clone(), make_req_page(ws, &id, "done", true)?);
+        }
+        let new_id = "REQ-20261225-001".to_owned();
+        pages.insert(new_id.clone(), make_req_page(ws, &new_id, "new", false)?);
+
+        let mut drafts = BTreeMap::new();
+        let mut adopt = Proposal::new(ws);
+        adopt.action = Action::Adopt;
+        adopt.id = new_id.clone();
+        drafts.insert(adopt.token, adopt.clone());
+
+        let mut conclude = Proposal::new(ws);
+        conclude.action = Action::Conclude;
+        conclude.id = "REQ-20261201-001".into();
+        drafts.insert(conclude.token, conclude);
+
+        // 54 已完成 + 1 新建（附着 1 份 Adopt + 1 份 Conclude）：需求总数必须为 55，绝不出现 56/57。
+        let before = compute_requirement_counts(&pages, &drafts, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(before.total_requirements, 55);
+        assert_eq!(before.triage, 1);
+        assert_eq!(before.attached_plan_drafts, 2);
+        assert_eq!(before.standalone_drafts, 0);
+
+        // 立项完成后需求总数仍为 55，状态进入 Ready（已立项）。
+        pages.insert(new_id.clone(), make_req_page(ws, &new_id, "new", true)?);
+        drafts.remove(&adopt.token);
+        let after = compute_requirement_counts(&pages, &drafts, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(after.total_requirements, 55);
+        assert_eq!(after.triage, 0);
+        assert_eq!(after.ready, 1);
+        assert_eq!(after.attached_plan_drafts, 1);
+        Ok(())
+    }
 
     #[test]
     fn parse_handoff_section_supports_numbered_and_unnumbered_headings() {

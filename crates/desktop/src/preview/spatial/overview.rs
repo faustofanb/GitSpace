@@ -264,9 +264,22 @@ impl WorkspacePreview {
                 .take(40)
             {
                 let id = page.document.key.id.clone();
-                let st_label = gitspace_domain::documents::requirement_state_label(
-                    page.document.state.as_deref().unwrap_or("new"),
-                );
+                let st_label = board
+                    .bucket_for_id(&id)
+                    .map(|bk| {
+                        if bk == gitspace_domain::documents::WorkBucket::Ready
+                            && page.document.state.as_deref() == Some("new")
+                        {
+                            "已立项"
+                        } else {
+                            bk.label()
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        gitspace_domain::documents::requirement_state_label(
+                            page.document.state.as_deref().unwrap_or("new"),
+                        )
+                    });
                 out.push(CommandEntry {
                     group: "需求工作台",
                     label: format!("{id} · {}", page.document.title),
@@ -1096,65 +1109,70 @@ impl WorkspacePreview {
                     .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
             );
 
-        // 上半区卡片 1：文档与需求动态（主阅读卡，放大标题与行字号）。
-        let desk_counts = self.desk.as_ref().map(super::documents::Desk::doc_counts);
-        let work_count = desk_counts
-            .map(|(_, req, _)| req)
-            .or_else(|| {
-                self.board.as_ref().map(|b| {
-                    b.pages()
-                        .filter(|pg| {
-                            pg.document.kind == gitspace_domain::documents::Kind::Requirement
-                        })
-                        .count()
-                })
+        // 上半区卡片 1：文档与需求动态（严格取最新 `shelf_seq` 数据源与统一领域统计口径）。
+        let board_is_fresher = self.board.is_some()
+            && (self.desk.is_none() || self.board_shelf_seq >= self.desk_shelf_seq);
+        let board_counts = self.board.as_ref().map(super::work::Board::requirement_counts);
+        let desk_unified_counts = self.desk.as_ref().map(|d| {
+            let empty_drafts = std::collections::BTreeMap::new();
+            let empty_wts = std::collections::BTreeMap::new();
+            let empty_wt_only = std::collections::BTreeSet::new();
+            gitspace_application::work::count_requirements(
+                &d.opened.shelf.library.pages,
+                &empty_drafts,
+                &empty_wts,
+                &empty_wt_only,
+            )
+        });
+        let work_count = if board_is_fresher {
+            board_counts.map(|c| c.total_requirements)
+        } else {
+            desk_unified_counts
+                .map(|c| c.total_requirements)
+                .or_else(|| board_counts.map(|c| c.total_requirements))
+        }
+        .unwrap_or_else(|| self.runtime.projection().docs.req_count);
+        let board_recent = || {
+            self.board.as_ref().map(|b| {
+                let mut list: Vec<_> = b
+                    .pages()
+                    .filter(|pg| pg.document.kind == gitspace_domain::documents::Kind::Requirement)
+                    .map(|pg| {
+                        let st = pg.document.state.clone().unwrap_or_else(|| "new".into());
+                        (
+                            pg.document.key.id.clone(),
+                            pg.document.title.clone(),
+                            st,
+                            pg.document.tags.clone(),
+                            true,
+                        )
+                    })
+                    .collect();
+                list.sort_by(|a, b| b.0.cmp(&a.0));
+                list.truncate(8);
+                list
             })
-            .unwrap_or_else(|| self.runtime.projection().docs.req_count);
-        let recent_docs: Vec<(String, String, String, Vec<String>, bool)> = self
-            .desk
-            .as_ref()
-            .map(super::documents::Desk::recent_pages)
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                self.board.as_ref().map(|b| {
-                    let mut list: Vec<_> = b
-                        .pages()
-                        .filter(|pg| {
-                            pg.document.kind == gitspace_domain::documents::Kind::Requirement
-                        })
-                        .map(|pg| {
-                            let st = pg.document.state.clone().unwrap_or_else(|| "new".into());
-                            (
-                                pg.document.key.id.clone(),
-                                pg.document.title.clone(),
-                                st,
-                                pg.document.tags.clone(),
-                                true,
-                            )
-                        })
-                        .collect();
-                    list.sort_by(|a, b| b.0.cmp(&a.0));
-                    list.truncate(8);
-                    list
-                })
-            })
-            .unwrap_or_default();
-        let active_req_count = desk_counts
-            .map(|(_, _, active)| active)
-            .or_else(|| {
-                self.board.as_ref().map(|b| {
-                    b.pages()
-                        .filter(|pg| {
-                            pg.document.kind == gitspace_domain::documents::Kind::Requirement
-                                && matches!(
-                                    pg.document.state.as_deref(),
-                                    Some("active" | "review" | "in_progress")
-                                )
-                        })
-                        .count()
-                })
-            })
-            .unwrap_or(0);
+        };
+        let recent_docs: Vec<(String, String, String, Vec<String>, bool)> = if board_is_fresher {
+            board_recent()
+                .filter(|v| !v.is_empty())
+                .or_else(|| self.desk.as_ref().map(super::documents::Desk::recent_pages))
+        } else {
+            self.desk
+                .as_ref()
+                .map(super::documents::Desk::recent_pages)
+                .filter(|v| !v.is_empty())
+                .or_else(board_recent)
+        }
+        .unwrap_or_default();
+        let active_req_count = if board_is_fresher {
+            board_counts.map(|c| c.active())
+        } else {
+            desk_unified_counts
+                .map(|c| c.active())
+                .or_else(|| board_counts.map(|c| c.active()))
+        }
+        .unwrap_or(0);
 
         let mut docs_body = v_flex().w_full().flex_1().p_2().gap_0();
         if recent_docs.is_empty() {

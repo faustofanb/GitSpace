@@ -4,10 +4,19 @@ use super::{
     LocalRegistry, Registry, WorkspaceKey, read_json, read_regular, require_directory, write_json,
 };
 use gitspace_application::policy::{Activation, Audit, Fingerprint, Inputs, PolicyStore, Source};
-use gitspace_domain::policy::Policy;
+use gitspace_domain::{discovery::Layer, policy::Policy};
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
 use uuid::Uuid;
+
+/// 全局默认策略文件（存储于登记根 `global-policy.json`，对所有工作区实时生效）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GlobalPolicyFile {
+    schema_version: u32,
+    #[serde(default)]
+    layer: Layer,
+}
 
 /// 唯一可变指针。不能引用其他工作区的版本。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +32,95 @@ impl LocalRegistry {
     /// 用户可自行编写的差量。只读此文件，不覆盖编辑器里的修改。
     pub fn policy_path(&self, key: WorkspaceKey) -> PathBuf {
         self.folder(key).join("policy.json")
+    }
+
+    /// 全局默认策略文件路径（`global-policy.json`）。
+    pub fn global_policy_path(&self) -> PathBuf {
+        self.directory.join("global-policy.json")
+    }
+
+    /// 读取全局默认策略层（缺失时返回空层；文件损坏时显式报错）。
+    pub fn load_global_policy_layer(&self) -> io::Result<Layer> {
+        match require_directory(&self.directory) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Layer::new()),
+            res => res?,
+        }
+        let path = self.global_policy_path();
+        match read_json::<GlobalPolicyFile>(&path) {
+            Ok(file) if file.schema_version == 1 => {
+                Policy {
+                    workspace: file.layer.clone(),
+                    ..Policy::default()
+                }
+                .validate()
+                .map_err(io::Error::other)?;
+                Ok(file.layer)
+            }
+            Ok(_) => Err(io::Error::other("全局策略版本不受支持，已保留原文件")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Layer::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 读取全局默认策略层及其内容指纹（文件损坏时显式报错）。
+    pub fn load_global_policy_layer_with_fingerprint(&self) -> io::Result<(Layer, Fingerprint)> {
+        let layer = self.load_global_policy_layer()?;
+        let fp = Fingerprint::of(&layer)?;
+        Ok((layer, fp))
+    }
+
+    /// 原子保存全局默认策略层（禁止受限工作区句柄写入；校验合法性并支持预期指纹 CAS 防覆盖）。
+    pub fn save_global_policy_layer_checked(
+        &self,
+        layer: &Layer,
+        expected: Option<&Fingerprint>,
+    ) -> io::Result<Fingerprint> {
+        if self.pinned.is_some() {
+            return Err(io::Error::other("受限工作区句柄不可修改全局策略"));
+        }
+        Policy {
+            workspace: layer.clone(),
+            ..Policy::default()
+        }
+        .validate()
+        .map_err(io::Error::other)?;
+        if !self.directory.exists() {
+            std::fs::create_dir_all(&self.directory)?;
+        }
+        let _guard = self.lock_registry()?;
+        if let Some(want) = expected {
+            let (_, cur_fp) = self.load_global_policy_layer_with_fingerprint()?;
+            if &cur_fp != want {
+                return Err(io::Error::other("全局策略已被其他操作修改，请刷新后重试"));
+            }
+        }
+        let path = self.global_policy_path();
+        let overwrite = path.exists();
+        write_json(
+            &path,
+            &GlobalPolicyFile {
+                schema_version: 1,
+                layer: layer.clone(),
+            },
+            overwrite,
+        )?;
+        Fingerprint::of(layer)
+    }
+
+    /// 原子保存全局默认策略层（校验合法性后在全局登记锁下写入，无需重启立即对 GUI/MCP 生效）。
+    pub fn save_global_policy_layer(&self, layer: &Layer) -> io::Result<()> {
+        self.save_global_policy_layer_checked(layer, None)
+            .map(|_| ())
+    }
+
+    /// 读取指定工作区严格基于生效指针（及全局默认层）的「需求立项必须人工审核」配置与来源。
+    /// 绝不回退至未激活的 `policy.json` 草稿，确保与 `confirm_work` / `record_decision` 严格一致。
+    pub fn effective_manual_project_approval(&self, key: WorkspaceKey) -> io::Result<(bool, String)> {
+        let inputs = self.inputs(key, Source::Active)?;
+        inputs
+            .active
+            .effective_manual_project_approval(Some(&inputs.global))
+            .map_err(io::Error::other)
     }
 
     /// 只读取明确指向的版本，并用审计摘要核对差量。
@@ -108,8 +206,12 @@ impl PolicyStore for LocalRegistry {
                 (old, revision)
             }
         };
+        let global = self.load_global_policy_layer()?;
+        let global_revision = Some(Fingerprint::of(&global)?);
         Ok(Inputs {
             version: audit.map(|a| a.operation),
+            global,
+            global_revision,
             active,
             candidate,
             revision,
@@ -118,11 +220,11 @@ impl PolicyStore for LocalRegistry {
 
     /// 先同步两个不可变文件，最后替换指针。发布前失败不影响有效配置。
     fn activate(&self, change: Activation<'_>) -> io::Result<()> {
-        let _guard = self.lock_registry()?;
         let audit = change.audit();
         let key = audit.workspace;
+        let _guard = self.lock_workspace(key)?;
         let check = || -> io::Result<()> {
-            if self.load()? != *change.catalog()
+            if !self.load()?.same_workspace_entry(change.catalog(), key)
                 || self.read(&change.profile().workspace)? != *change.profile()
                 || self.inputs(key, audit.source)? != *change.inputs()
             {

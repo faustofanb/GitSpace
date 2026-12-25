@@ -38,17 +38,20 @@ use gitspace_application::{
         set_requirement_tags,
     },
     work::{
-        Action as WorkAction, Proposal, ProposalSource, TaskInput,
+        Action as WorkAction, Proposal, ProposalSource, TaskInput, WorkStore,
+        confirm_work_with_approval,
         overview::{
             ArtifactsSummary, CicdLinkSummary, PlanDraftSummary, RequirementSummary, SummaryInput,
             WorktreeLiveStatus, build_requirement_summary, derive_delivery_signals,
         },
+        prepare_work_with_approval,
     },
 };
 use gitspace_domain::{
     documents::{
-        DocKey, Draft, Kind, Workflow, is_sensitive_doc_name, matches_requirement_id,
-        normalize_tags, parse_numeric_prefix, requirement_state_label, valid_extension,
+        DocKey, Draft, Kind, ProjectApproval, WorkBucket, Workflow, classify_requirement_bucket,
+        is_sensitive_doc_name, matches_requirement_id, normalize_tags, parse_numeric_prefix,
+        requirement_state_label, valid_extension,
     },
     trees::{SlugStyle, resolve_slug, safe_relative, slug_policy},
 };
@@ -225,13 +228,26 @@ impl WorkspaceMcpHandler<'_> {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
+        let (require_manual_approval, approval_policy_source) = match self
+            .db
+            .effective_manual_project_approval(entry.key)
+        {
+            Ok(pair) => pair,
+            Err(e) => (true, format!("策略异常（已保护）：{e}")),
+        };
         let all_wts = self.collect_all_worktrees_live(&entry);
         let drafts_by_id: BTreeMap<String, Proposal> = vault
             .notebook()
             .map(|book| {
                 book.drafts
                     .into_values()
-                    .filter(|d| d.action == WorkAction::Adopt)
+                    .filter(|d| {
+                        d.action == WorkAction::Adopt
+                            && library
+                                .pages
+                                .get(&d.id)
+                                .is_none_or(|p| p.document.project.is_none())
+                    })
                     .map(|d| (d.id.clone(), d))
                     .collect()
             })
@@ -295,11 +311,30 @@ impl WorkspaceMcpHandler<'_> {
             {
                 continue;
             }
-            if only_triage
-                && summary.governance != gitspace_domain::documents::GovernanceMode::Triage
-            {
+            let bucket = classify_requirement_bucket(
+                doc.project.is_some(),
+                st,
+                summary.plan_draft.is_some(),
+                summary.worktrees.len(),
+            );
+            if only_triage && bucket != WorkBucket::Triage {
                 continue;
             }
+            let approval_mode = doc.project.as_ref().map(|p| {
+                p.approval
+                    .unwrap_or(ProjectApproval::Human)
+            });
+            let managed_ready_repos = summary
+                .worktrees
+                .iter()
+                .filter(|w| w.is_managed)
+                .count();
+            let lifecycle_sync_needed = doc
+                .project
+                .as_ref()
+                .is_some_and(|p| p.workflow == Workflow::Development)
+                && st == "new"
+                && managed_ready_repos > 0;
             items.push(json!({
                 "id": doc.key.id,
                 "title": doc.title,
@@ -307,13 +342,24 @@ impl WorkspaceMcpHandler<'_> {
                 "tags": doc.tags,
                 "state": st,
                 "state_label": requirement_state_label(st),
+                "queue_bucket": bucket.key(),
+                "queue_bucket_label": bucket.label(),
                 "round": doc.round.unwrap_or(1),
                 "year": summary.year,
                 "managed": doc.project.is_some(),
+                "approval_mode": approval_mode.map(|m| match m {
+                    ProjectApproval::Human => "human",
+                    ProjectApproval::AutoPolicy => "auto_policy",
+                }),
+                "approval_label": approval_mode.map(ProjectApproval::label),
+                "require_manual_project_approval": require_manual_approval,
+                "approval_policy_source": approval_policy_source,
                 "governance_mode": summary.governance.key(),
                 "governance_label": summary.governance.label(),
+                "lifecycle_sync_needed": lifecycle_sync_needed,
                 "assigned_repos": summary.assigned_repos,
                 "worktree_count": summary.worktrees.len(),
+                "managed_ready_repos": managed_ready_repos,
                 "idle_worktree_count": summary.idle_worktree_count,
                 "has_handoff": summary.artifacts.has_handoff,
                 "has_plan_draft": summary.plan_draft.is_some(),
@@ -348,12 +394,23 @@ impl WorkspaceMcpHandler<'_> {
             })
             .filter(|p| p.document.kind == Kind::Requirement)
             .ok_or_else(|| format!("未找到需求：{id}"))?;
+        let (require_manual_approval, approval_policy_source) = match self
+            .db
+            .effective_manual_project_approval(entry.key)
+        {
+            Ok(pair) => pair,
+            Err(e) => (true, format!("策略异常（已保护）：{e}")),
+        };
         let all_wts = self.collect_all_worktrees_live(&entry);
-        let draft = vault.notebook().ok().and_then(|book| {
-            book.drafts
-                .into_values()
-                .find(|d| d.action == WorkAction::Adopt && d.id == id)
-        });
+        let draft = if page.document.project.is_some() {
+            None
+        } else {
+            vault.notebook().ok().and_then(|book| {
+                book.drafts
+                    .into_values()
+                    .find(|d| d.action == WorkAction::Adopt && d.id == id)
+            })
+        };
         let summary = summarize_requirement(
             self.db,
             &entry,
@@ -414,6 +471,29 @@ impl WorkspaceMcpHandler<'_> {
         }
         let related_by_tags: Vec<Value> = related.into_iter().map(|(_, v)| v).collect();
         let st = page.document.state.as_deref().unwrap_or("new");
+        let bucket = classify_requirement_bucket(
+            page.document.project.is_some(),
+            st,
+            summary.plan_draft.is_some(),
+            summary.worktrees.len(),
+        );
+        let approval_mode = page
+            .document
+            .project
+            .as_ref()
+            .map(|p| p.approval.unwrap_or(ProjectApproval::Human));
+        let managed_ready_repos = summary
+            .worktrees
+            .iter()
+            .filter(|w| w.is_managed)
+            .count();
+        let lifecycle_sync_needed = page
+            .document
+            .project
+            .as_ref()
+            .is_some_and(|p| p.workflow == Workflow::Development)
+            && st == "new"
+            && managed_ready_repos > 0;
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
@@ -423,10 +503,21 @@ impl WorkspaceMcpHandler<'_> {
             "related_by_tags": related_by_tags,
             "state": st,
             "state_label": requirement_state_label(st),
+            "queue_bucket": bucket.key(),
+            "queue_bucket_label": bucket.label(),
             "round": page.document.round.unwrap_or(1),
             "managed": page.document.project.is_some(),
+            "approval_mode": approval_mode.map(|m| match m {
+                ProjectApproval::Human => "human",
+                ProjectApproval::AutoPolicy => "auto_policy",
+            }),
+            "approval_label": approval_mode.map(ProjectApproval::label),
+            "require_manual_project_approval": require_manual_approval,
+            "approval_policy_source": approval_policy_source,
             "governance_mode": summary.governance.key(),
             "governance_label": summary.governance.label(),
+            "lifecycle_sync_needed": lifecycle_sync_needed,
+            "managed_ready_repos": managed_ready_repos,
             "stages": summary.ledger.stages,
             "dod_summary": summary.dod,
             "drift_warnings": summary.drift_warnings,
@@ -474,6 +565,12 @@ impl WorkspaceMcpHandler<'_> {
             .unwrap_or("new");
         if !matches!(want_state, "new" | "active" | "review" | "done") {
             return Err(format!("不支持的需求状态：{want_state}"));
+        }
+        if workflow != "lightweight" && !matches!(want_state, "new" | "done") {
+            return Err(
+                "受管研发或调查需求创建时初始状态必须为 new（仅 lightweight 或历史 done 归档允许指定其他状态）"
+                    .into(),
+            );
         }
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
@@ -751,6 +848,88 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
+    /// 受管研发需求进入实施中（`Event::Start`: `new → active`）的受控入口；支持 `dry_run` 预览。
+    pub(super) fn tool_requirement_start(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (_vault, library) = self.open_vault_and_library(&entry)?;
+            let page = library
+                .find(&DocKey {
+                    workspace: entry.key,
+                    id: req_id.to_owned(),
+                })
+                .filter(|p| p.document.kind == Kind::Requirement)
+                .cloned()
+                .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+            let scoped = self.db.scoped(entry.clone());
+            let catalog = scoped
+                .load()
+                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(scoped, catalog);
+            let preview = port
+                .preview_managed_start(&page)
+                .map_err(|e| format!("核对实施条件失败 · {e}"))?;
+            if dry_run || preview.already_active || !preview.can_start {
+                let status = if preview.already_active {
+                    "already_active"
+                } else if preview.can_start {
+                    "ready_to_start"
+                } else {
+                    "blocked"
+                };
+                return Ok(json!({
+                    "workspace": entry.key.0.to_string(),
+                    "req_id": req_id,
+                    "dry_run": dry_run,
+                    "status": status,
+                    "current_state": preview.current_state,
+                    "target_state": preview.target_state,
+                    "managed_ready_repos": preview.managed_ready_repos,
+                    "assigned_repos": preview.assigned_repos,
+                    "can_start": preview.can_start,
+                    "already_active": preview.already_active,
+                    "transitioned": false,
+                    "reason": preview.reason,
+                }));
+            }
+            let (updated, transitioned) = port
+                .start_managed_implementation(page.document.key.clone())
+                .map_err(|e| format!("推进实施中状态失败 · {e}"))?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": req_id,
+                "dry_run": false,
+                "status": if transitioned { "started" } else { "already_active" },
+                "current_state": updated.document.state.as_deref().unwrap_or("active"),
+                "target_state": "active",
+                "managed_ready_repos": preview.managed_ready_repos,
+                "assigned_repos": preview.assigned_repos,
+                "can_start": false,
+                "already_active": !transitioned,
+                "transitioned": transitioned,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_start",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
     /// 显式提交立项草案时要求完整分工。
     pub(super) fn tool_requirement_plan_draft(
         &self,
@@ -761,6 +940,7 @@ impl WorkspaceMcpHandler<'_> {
     }
 
     /// 新建阶段允许无分工的待分诊草稿，正式研发立项仍由领域层强制校验仓库。
+    /// 生效策略 `workflow.require_manual_project_approval=false` 且条件完整时复用正式立项核心自动立项。
     fn save_intake_plan(
         &self,
         client: Uuid,
@@ -769,6 +949,7 @@ impl WorkspaceMcpHandler<'_> {
     ) -> Result<Value, String> {
         let started = Instant::now();
         let req_id = req_str(args, "req_id")?;
+        let raw_repos_specified = matches!(args.get("repos"), Some(Value::Array(_)));
         let raw_repos: Vec<String> = match args.get("repos") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(arr)) => arr
@@ -779,11 +960,10 @@ impl WorkspaceMcpHandler<'_> {
                 .collect(),
             Some(_) => return Err("参数 repos 必须是字符串数组".to_owned()),
         };
-        let workflow = match opt_str(args, "workflow")
+        let workflow_explicit = opt_str(args, "workflow")
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("development")
-        {
+            .filter(|s| !s.is_empty());
+        let requested_workflow = match workflow_explicit.unwrap_or("development") {
             "development" => Workflow::Development,
             "investigation" => Workflow::Investigation,
             other => {
@@ -796,105 +976,447 @@ impl WorkspaceMcpHandler<'_> {
         let res = (|| -> Result<Value, String> {
             let (vault, library) = self.open_vault_and_library(&entry)?;
             let profile = self.read_profile(&entry)?;
+            let (require_manual, policy_source) = self
+                .db
+                .effective_manual_project_approval(entry.key)
+                .map_err(|e| format!("读取立项审核策略失败 · {e}"))?;
             let page = library
                 .pages
                 .get(req_id)
+                .cloned()
                 .ok_or_else(|| format!("未找到需求：{req_id}"))?;
-            let mut draft = Proposal::from_page(page).map_err(|e| e.to_string())?;
+            let parse_repos = |items: &[String]| -> Result<(std::collections::BTreeMap<String, TaskInput>, Vec<Value>), String> {
+                let mut tasks = std::collections::BTreeMap::new();
+                let mut repos_out = Vec::with_capacity(items.len());
+                for raw in items {
+                    let (repo_query, desc) = if let Some((l, r)) = raw.split_once(':') {
+                        (l.trim(), r.trim())
+                    } else if let Some((l, r)) = raw.split_once('：') {
+                        (l.trim(), r.trim())
+                    } else {
+                        (raw.trim(), "")
+                    };
+                    if repo_query.is_empty() {
+                        return Err(format!("无效的分工条目：{raw}"));
+                    }
+                    let co = pick_repo(&profile.repositories, Some(repo_query))?;
+                    let repo_rel = co.relative_path.display().to_string();
+                    if tasks.contains_key(&repo_rel) {
+                        return Err(format!("分工仓重复：{repo_rel}"));
+                    }
+                    let mut task =
+                        TaskInput::for_checkout(co).map_err(|e| format!("构造仓库身份失败 · {e}"))?;
+                    task.item = if desc.is_empty() {
+                        format!("{} · {repo_rel} 实现", page.document.title)
+                    } else {
+                        desc.to_owned()
+                    };
+                    repos_out.push(json!({
+                        "repo": repo_rel,
+                        "item": task.item,
+                    }));
+                    tasks.insert(repo_rel, task);
+                }
+                Ok((tasks, repos_out))
+            };
+
+            let initiated_matches = |proj: &gitspace_domain::documents::Project| -> Result<bool, String> {
+                let existing_repos: std::collections::BTreeSet<String> =
+                    proj.repositories.iter().map(|r| r.repo.clone()).collect();
+                if !creating && !raw_repos_specified {
+                    Ok(workflow_explicit.is_none() || proj.workflow == requested_workflow)
+                } else {
+                    let (parsed, _) = parse_repos(&raw_repos)?;
+                    let req_set: std::collections::BTreeSet<String> =
+                        parsed.keys().cloned().collect();
+                    Ok(proj.workflow == requested_workflow && req_set == existing_repos)
+                }
+            };
+            let build_initiated_reply = |proj: &gitspace_domain::documents::Project, next_step: &str| -> Value {
+                let repos_json: Vec<Value> = proj
+                    .repositories
+                    .iter()
+                    .map(|r| json!({"repo": r.repo, "item": r.item}))
+                    .collect();
+                let mode = proj.approval.unwrap_or(ProjectApproval::Human);
+                let gov = if proj.workflow == Workflow::Investigation {
+                    "investigation"
+                } else {
+                    "managed_delivery"
+                };
+                json!({
+                    "workspace": entry.key.0.to_string(),
+                    "req_id": req_id,
+                    "status": "already_initiated",
+                    "idempotent": true,
+                    "managed": true,
+                    "governance_mode": gov,
+                    "workflow": match proj.workflow {
+                        Workflow::Development => "development",
+                        Workflow::Investigation => "investigation",
+                    },
+                    "approval_mode": match mode {
+                        ProjectApproval::Human => "human",
+                        ProjectApproval::AutoPolicy => "auto_policy",
+                    },
+                    "approval_label": mode.label(),
+                    "require_manual_project_approval": require_manual,
+                    "approval_policy_source": policy_source,
+                    "repos": repos_json,
+                    "blockers": [],
+                    "next_step": next_step,
+                })
+            };
+
+            // 若目标需求已正式立项且收据有效：匹配分工幂等返回，冲突分工明确拦截。
+            if let Some(proj) = page.document.project.as_ref() {
+                let approved = vault.approved(&page).unwrap_or(false);
+                if approved {
+                    if initiated_matches(proj)? {
+                        let next_step = if proj.workflow == Workflow::Investigation {
+                            "需求已立项为只读调查，无需重复立项；调查完成后请由人工确认结案。"
+                        } else {
+                            "需求已正式立项，无需重复执行；可按实际修改需要调用 worktree_create 创建工作树。"
+                        };
+                        return Ok(build_initiated_reply(proj, next_step));
+                    }
+                    return Err(format!("需求 {req_id} 已正式立项，不可通过草案覆盖既有分工"));
+                }
+                return Err(format!("需求 {req_id} 存在未核实的立项声明，请先在桌面端核对收据"));
+            }
+
+            let mut draft = Proposal::from_page(&page).map_err(|e| e.to_string())?;
             if draft.action != WorkAction::Adopt {
                 return Err(format!("需求 {req_id} 已立项或不可提交立项草案"));
             }
-            draft.workflow = workflow;
-            draft.source = ProposalSource::ExternalMcp;
-            draft.rationale = opt_str(args, "rationale")
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            draft.uncertainties = opt_str_vec(args, "uncertainties")
-                .into_iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let rationale_out = draft.rationale.clone();
-            draft.tasks.clear();
-            let mut repos_out = Vec::with_capacity(raw_repos.len());
-            for raw in &raw_repos {
-                let (repo_query, desc) = if let Some((l, r)) = raw.split_once(':') {
-                    (l.trim(), r.trim())
-                } else if let Some((l, r)) = raw.split_once('：') {
-                    (l.trim(), r.trim())
-                } else {
-                    (raw.trim(), "")
-                };
-                if repo_query.is_empty() {
-                    return Err(format!("无效的分工条目：{raw}"));
-                }
-                let co = pick_repo(&profile.repositories, Some(repo_query))?;
-                let repo_rel = co.relative_path.display().to_string();
-                if draft.tasks.contains_key(&repo_rel) {
-                    return Err(format!("分工仓重复：{repo_rel}"));
-                }
-                let mut task =
-                    TaskInput::for_checkout(co).map_err(|e| format!("构造仓库身份失败 · {e}"))?;
-                task.item = if desc.is_empty() {
-                    format!("{} · {repo_rel} 实现", page.document.title)
-                } else {
-                    desc.to_owned()
-                };
-                repos_out.push(json!({
-                    "repo": repo_rel,
-                    "item": task.item,
-                }));
-                draft.tasks.insert(repo_rel, task);
-            }
-            let needs_repos = workflow == Workflow::Development && draft.tasks.is_empty();
-            if needs_repos {
-                if !creating {
-                    return Err("研发立项草案至少需指定一个已登记仓库".into());
-                }
-                draft
-                    .uncertainties
-                    .push("待核实分工仓库。请在审核前补充仓库与任务。".into());
-            }
-            let mut book = vault
+            let existing_book = vault
                 .notebook()
                 .map_err(|e| format!("读取立项草稿本失败 · {e}"))?;
-            let existing_token = book
+            let existing_draft = existing_book
                 .drafts
                 .values()
                 .find(|d| d.action == WorkAction::Adopt && d.id == req_id)
-                .map(|d| d.token);
-            let action_label = if let Some(tok) = existing_token {
-                draft.token = tok;
+                .cloned();
+            if creating && existing_draft.is_some() {
+                return Err("已有待审草稿，请先核对分工，未覆盖".into());
+            }
+
+            // 续办历史待审草案时，仅在未显式传 `repos` 且目标不是只读调查时才复用既有草案分工。
+            let (workflow, repos_out) = if requested_workflow == Workflow::Investigation
+                && !raw_repos_specified
+            {
+                if let Some(old) = existing_draft.as_ref() {
+                    if opt_str(args, "rationale").is_none() {
+                        draft.rationale = old.rationale.clone();
+                    }
+                    if args.get("uncertainties").is_none() {
+                        draft.uncertainties = old.uncertainties.clone();
+                    }
+                }
+                draft.tasks.clear();
+                (Workflow::Investigation, Vec::new())
+            } else if !creating && !raw_repos_specified && existing_draft.is_some() {
+                let old = existing_draft.as_ref().ok_or_else(|| "草稿读取异常".to_owned())?;
+                let wf = if workflow_explicit.is_some() {
+                    requested_workflow
+                } else {
+                    old.workflow
+                };
+                if wf == Workflow::Investigation {
+                    draft.tasks.clear();
+                } else {
+                    draft.tasks = old.tasks.clone();
+                }
+                if opt_str(args, "rationale").is_none() {
+                    draft.rationale = old.rationale.clone();
+                }
+                if args.get("uncertainties").is_none() {
+                    draft.uncertainties = old.uncertainties.clone();
+                }
+                let out: Vec<Value> = draft
+                    .tasks
+                    .iter()
+                    .map(|(repo, task)| json!({"repo": repo, "item": task.item}))
+                    .collect();
+                (wf, out)
+            } else {
+                let (tasks, out) = parse_repos(&raw_repos)?;
+                if requested_workflow == Workflow::Investigation && !tasks.is_empty() {
+                    return Err("只读调查（investigation）不可携带研发分工仓库".to_owned());
+                }
+                draft.tasks = tasks;
+                (requested_workflow, out)
+            };
+            draft.workflow = workflow;
+            draft.source = ProposalSource::ExternalMcp;
+            if let Some(r) = opt_str(args, "rationale") {
+                draft.rationale = r.trim().to_owned();
+            }
+            if args.get("uncertainties").is_some() {
+                draft.uncertainties = opt_str_vec(args, "uncertainties")
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if let Some(ref old) = existing_draft {
+                draft.token = old.token;
+            }
+            let action_label = if existing_draft.is_some() {
                 "updated"
             } else {
                 "created"
             };
-            if creating && existing_token.is_some() {
-                return Err("已有待审草稿，请先核对分工，未覆盖".into());
+            let rationale_out = draft.rationale.clone();
+            let needs_repos = workflow == Workflow::Development && draft.tasks.is_empty();
+
+            let persist_pending = |mut pending: Proposal| -> Result<(String, Vec<String>), String> {
+                let mut book = vault
+                    .notebook()
+                    .map_err(|e| format!("读取立项草稿本失败 · {e}"))?;
+                if let Some(tok) = book
+                    .drafts
+                    .values()
+                    .find(|d| d.action == WorkAction::Adopt && d.id == req_id)
+                    .map(|d| d.token)
+                {
+                    pending.token = tok;
+                }
+                let uncert = pending.uncertainties.clone();
+                let tok = pending.token;
+                book.drafts.insert(tok, pending);
+                vault
+                    .save_notebook(book)
+                    .map_err(|e| format!("保存立项草案失败 · {e}"))?;
+                Ok((tok.to_string(), uncert))
+            };
+
+            if needs_repos {
+                draft
+                    .uncertainties
+                    .push("待核实分工仓库。请在立项前补充仓库与任务。".into());
+                let (draft_token, uncertainties_out) = persist_pending(draft)?;
+                return Ok(json!({
+                    "workspace": entry.key.0.to_string(),
+                    "req_id": req_id,
+                    "draft_token": draft_token,
+                    "action": action_label,
+                    "managed": false,
+                    "governance_mode": "triage",
+                    "workflow": "development",
+                    "approval_mode": Value::Null,
+                    "require_manual_project_approval": require_manual,
+                    "approval_policy_source": policy_source,
+                    "repos": repos_out,
+                    "source": "external_mcp",
+                    "rationale": rationale_out,
+                    "uncertainties": uncertainties_out,
+                    "status": "needs_repos",
+                    "blockers": ["缺少研发分工仓库"],
+                    "next_step": "请用 workspace_overview 核实仓库后调用 requirement_plan_draft 补充分工；满足条件后将按生效策略自动立项或提交人工审核。",
+                }));
             }
-            let uncertainties_out = draft.uncertainties.clone();
-            let draft_token = draft.token;
-            book.drafts.insert(draft_token, draft);
-            vault
-                .save_notebook(book)
-                .map_err(|e| format!("保存立项草案失败 · {e}"))?;
-            Ok(json!({
-                "workspace": entry.key.0.to_string(),
-                "req_id": &req_id,
-                "draft_token": draft_token.to_string(),
-                "action": action_label,
-                "workflow": match workflow {
-                    Workflow::Development => "development",
-                    Workflow::Investigation => "investigation",
-                },
-                "repos": repos_out,
-                "source": "external_mcp",
-                "rationale": rationale_out,
-                "uncertainties": uncertainties_out,
-                "status": if needs_repos {"needs_repos"} else {"draft_pending_human_confirmation"},
-                "next_step": if needs_repos {"请用 workspace_overview 核实仓库后调用 requirement_plan_draft 补充分工"} else {"请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项，随后即可进入受管任务树流程。"},
-            }))
+
+            if require_manual {
+                let (draft_token, uncertainties_out) = persist_pending(draft)?;
+                return Ok(json!({
+                    "workspace": entry.key.0.to_string(),
+                    "req_id": req_id,
+                    "draft_token": draft_token,
+                    "action": action_label,
+                    "managed": false,
+                    "governance_mode": "triage",
+                    "workflow": match workflow {
+                        Workflow::Development => "development",
+                        Workflow::Investigation => "investigation",
+                    },
+                    "approval_mode": Value::Null,
+                    "require_manual_project_approval": true,
+                    "approval_policy_source": policy_source,
+                    "repos": repos_out,
+                    "source": "external_mcp",
+                    "rationale": rationale_out,
+                    "uncertainties": uncertainties_out,
+                    "status": "draft_pending_human_confirmation",
+                    "blockers": [],
+                    "next_step": format!("当前生效策略（来源：{policy_source}）要求人工确认立项，请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项。"),
+                }));
+            }
+
+            if page.document.state.as_deref().unwrap_or("new") != "new" {
+                let (draft_token, uncertainties_out) = persist_pending(draft)?;
+                return Ok(json!({
+                    "workspace": entry.key.0.to_string(),
+                    "req_id": req_id,
+                    "draft_token": draft_token,
+                    "action": action_label,
+                    "managed": false,
+                    "governance_mode": "triage",
+                    "workflow": match workflow {
+                        Workflow::Development => "development",
+                        Workflow::Investigation => "investigation",
+                    },
+                    "approval_mode": Value::Null,
+                    "require_manual_project_approval": false,
+                    "approval_policy_source": policy_source,
+                    "repos": repos_out,
+                    "uncertainties": uncertainties_out,
+                    "status": "blocked",
+                    "blockers": [format!(
+                        "当前需求状态为 {}，自动立项仅适用于 new 状态以免卡死调查结案或跳过交付门禁",
+                        page.document.state.as_deref().unwrap_or("unknown")
+                    )],
+                    "next_step": "请先由人工在桌面端核对并将需求状态确认或改为 new 后再续办立项。",
+                }));
+            }
+
+            // 生效策略关闭强制人工审核：复用正式立项核心 `prepare_work_with_approval` + `confirm_work_with_approval`。
+            let scoped_db = self.db.scoped(entry.clone());
+            let catalog = scoped_db
+                .load()
+                .map_err(|e| format!("读取工作区登记失败 · {e}"))?;
+            let reader = LocalWorkspace::new(scoped_db.clone(), catalog.clone());
+            let attempt = (|| -> Result<std::sync::Arc<gitspace_application::documents::Page>, gitspace_application::documents::SaveError> {
+                let plan = prepare_work_with_approval(
+                    &scoped_db,
+                    &reader,
+                    &vault,
+                    &catalog,
+                    &library,
+                    draft.clone(),
+                    ProjectApproval::AutoPolicy,
+                )?;
+                if !plan.allowed() {
+                    return Err(std::io::Error::other("存在策略冲突，无法自动立项，请先修复冲突配置").into());
+                }
+                confirm_work_with_approval(
+                    &scoped_db,
+                    &reader,
+                    &vault,
+                    &catalog,
+                    &library,
+                    plan,
+                    ProjectApproval::AutoPolicy,
+                )
+            })();
+
+            let cleanup_adopt_draft = || {
+                for _ in 0..3 {
+                    let Ok(mut book) = vault.notebook() else {
+                        break;
+                    };
+                    let before = book.drafts.len();
+                    book.drafts
+                        .retain(|_, d| !(d.action == WorkAction::Adopt && d.id == req_id));
+                    if book.drafts.len() == before {
+                        break;
+                    }
+                    if vault.save_notebook(book).is_ok() {
+                        break;
+                    }
+                }
+            };
+
+            match attempt {
+                Ok(initiated) => {
+                    cleanup_adopt_draft();
+                    let gov = if workflow == Workflow::Investigation {
+                        "investigation"
+                    } else {
+                        "managed_delivery"
+                    };
+                    Ok(json!({
+                        "workspace": entry.key.0.to_string(),
+                        "req_id": req_id,
+                        "action": "auto_approved",
+                        "managed": true,
+                        "governance_mode": gov,
+                        "state": initiated.document.state.as_deref().unwrap_or("new"),
+                        "workflow": match workflow {
+                            Workflow::Development => "development",
+                            Workflow::Investigation => "investigation",
+                        },
+                        "approval_mode": "auto_policy",
+                        "approval_label": ProjectApproval::AutoPolicy.label(),
+                        "require_manual_project_approval": false,
+                        "approval_policy_source": policy_source,
+                        "repos": repos_out,
+                        "source": "external_mcp",
+                        "rationale": rationale_out,
+                        "status": "auto_approved",
+                        "blockers": [],
+                        "next_step": if workflow == Workflow::Investigation {
+                            "已按生效策略自动立项为只读调查（无需建树）；调查完成后仍须由人工确认结案。"
+                        } else {
+                            "已按生效策略自动完成受管研发立项；请仅针对确需改动的仓库按需调用 worktree_create（建树后将自动进入进行中）。"
+                        },
+                    }))
+                }
+                Err(gitspace_application::documents::SaveError::Conflict(_)) => {
+                    // 并发立项竞争：回读盘面区分「已由他人/人工按相同分工立项」与「冲突分工/原文并发修改」。
+                    if let Ok(fresh_shelf) = vault.refresh(None, false)
+                        && let Some(fresh_page) = fresh_shelf.library.pages.get(req_id)
+                        && let Some(proj) = fresh_page.document.project.as_ref()
+                        && vault.approved(fresh_page).unwrap_or(false)
+                    {
+                        if !initiated_matches(proj)? {
+                            return Err(format!(
+                                "需求 {req_id} 已被并发立项，但工作流或仓库分工与本次请求不一致，请先调用 requirement_get 核对"
+                            ));
+                        }
+                        cleanup_adopt_draft();
+                        return Ok(build_initiated_reply(
+                            proj,
+                            "该需求已被并发或人工完成立项，无需重复执行。",
+                        ));
+                    }
+                    let (draft_token, uncertainties_out) = persist_pending(draft)?;
+                    Ok(json!({
+                        "workspace": entry.key.0.to_string(),
+                        "req_id": req_id,
+                        "draft_token": draft_token,
+                        "action": action_label,
+                        "managed": false,
+                        "governance_mode": "triage",
+                        "workflow": match workflow {
+                            Workflow::Development => "development",
+                            Workflow::Investigation => "investigation",
+                        },
+                        "approval_mode": Value::Null,
+                        "require_manual_project_approval": false,
+                        "approval_policy_source": policy_source,
+                        "repos": repos_out,
+                        "uncertainties": uncertainties_out,
+                        "status": "blocked",
+                        "blockers": ["磁盘需求原文发生并发冲突，已保留草案"],
+                        "next_step": "请重新调用 requirement_get 核对最新内容后再调用 requirement_plan_draft 继续自动立项（无需重复创建需求）。",
+                    }))
+                }
+                Err(gitspace_application::documents::SaveError::Refused(err)) => {
+                    let msg = err.to_string();
+                    let (draft_token, uncertainties_out) = persist_pending(draft)?;
+                    Ok(json!({
+                        "workspace": entry.key.0.to_string(),
+                        "req_id": req_id,
+                        "draft_token": draft_token,
+                        "action": action_label,
+                        "managed": false,
+                        "governance_mode": "triage",
+                        "workflow": match workflow {
+                            Workflow::Development => "development",
+                            Workflow::Investigation => "investigation",
+                        },
+                        "approval_mode": Value::Null,
+                        "require_manual_project_approval": false,
+                        "approval_policy_source": policy_source,
+                        "repos": repos_out,
+                        "uncertainties": uncertainties_out,
+                        "status": "blocked",
+                        "blockers": [msg],
+                        "next_step": "请按阻断原因补充仓库分工或修复策略冲突后，再次调用 requirement_plan_draft 继续自动立项（无需重复创建需求）。",
+                    }))
+                }
+            }
         })();
         let _ = record_workspace_event(
             self.db,

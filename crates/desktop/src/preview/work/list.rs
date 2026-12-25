@@ -23,6 +23,7 @@ impl WorkspacePreview {
         for (id, kind) in [
             ("q-all", WorkQueueFilter::All),
             ("q-triage", WorkQueueFilter::Triage),
+            ("q-ready", WorkQueueFilter::Ready),
             ("q-active", WorkQueueFilter::Active),
             ("q-review", WorkQueueFilter::Review),
             ("q-blocked", WorkQueueFilter::Blocked),
@@ -287,7 +288,17 @@ impl WorkspacePreview {
                     }),
             );
 
-        let (doc_count, wt_only_count) = b.entry_doc_and_wt_counts();
+        let (_, wt_only_count) = b.entry_doc_and_wt_counts();
+        let visible_reqs = b.visible_req_count();
+        let req_counts = b.requirement_counts();
+        let is_filtered = b.query.queue != WorkQueueFilter::All
+            || b.query.extra_filter_count() > 0
+            || !b.query.search.trim().is_empty();
+        let heading = if is_filtered {
+            format!("需求  {visible_reqs}/{}", req_counts.total_requirements)
+        } else {
+            format!("需求  {}", req_counts.total_requirements)
+        };
         let batch_mode = b.batch_mode;
         let selected_count = b.selected_ids.len();
         let selectable_ids = b.selectable_entry_ids();
@@ -297,7 +308,7 @@ impl WorkspacePreview {
             .track_focus(&list_focus)
             .child(
                 shell::toolbar(cx)
-                    .child(shell::title(format!("需求  {doc_count}")))
+                    .child(shell::title(heading))
                     .when(wt_only_count > 0, |bar| {
                         bar.child(shell::badge(
                             format!("+{wt_only_count} 待建档"),
@@ -324,7 +335,7 @@ impl WorkspacePreview {
                             })),
                     )
                     .child(
-                        shell::tool("work-board-toggle", "layout-grid", "切换 4 列状态看板")
+                        shell::tool("work-board-toggle", "layout-grid", "切换 5 列状态看板")
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 if let Some(b) = &mut v.board {
@@ -661,12 +672,15 @@ impl WorkspacePreview {
                                                 cx,
                                             ));
                                         }
+                                        let display_state = if entry.bucket() == WorkBucket::Ready
+                                            && entry.state_raw == "new"
+                                        {
+                                            "已立项".to_owned()
+                                        } else {
+                                            entry.state_label.clone()
+                                        };
                                         row = row
-                                            .child(shell::badge(
-                                                entry.state_label.clone(),
-                                                state_tone,
-                                                cx,
-                                            ))
+                                            .child(shell::badge(display_state, state_tone, cx))
                                             .tooltip(move |w, cx| {
                                                 Tooltip::new(tip.clone()).build(w, cx)
                                             })

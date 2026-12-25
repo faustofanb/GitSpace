@@ -18,9 +18,11 @@ use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
 use gitspace_domain::{WorkspaceKey, discovery::DiscoveryConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// 全局索引与工作区数据分离。启动或预览不会创建文件。
@@ -135,6 +137,15 @@ struct CommandMetasFile {
     scopes: crate::repo_ops::CommandMetas,
 }
 
+/// 单条带单调序号的外部刷新路径记录（有界环形缓冲，防止连续写覆盖路径）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshPathEvent {
+    /// 发出该路径变更的刷新序号。
+    pub seq: u64,
+    /// 文档相对路径。
+    pub path: String,
+}
+
 /// 外部工具（如 MCP 客户端）向桌面端发送的轻量工作区刷新信号（存储于 `<workspace_uid>/refresh-signal.json`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRefreshSignal {
@@ -147,6 +158,12 @@ pub struct WorkspaceRefreshSignal {
     /// 建议刷新的视图范围（`git` / `work` / `documents` / `ops` / `all`）。
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// 各刷新范围最近一次被触达的单调序号（合并写入时保留其他范围历史序号不丢失）。
+    #[serde(default)]
+    pub scope_seqs: BTreeMap<String, u64>,
+    /// 最近变更路径的有界环形记录（最多保留 64 条）。
+    #[serde(default)]
+    pub recent_paths: Vec<RefreshPathEvent>,
     /// 可选目标仓库相对路径或工作树路径提示。
     #[serde(default)]
     pub repo: Option<String>,
@@ -869,13 +886,15 @@ impl LocalRegistry {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_refresh_signal(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
-        let prev_seq = match read_json::<WorkspaceRefreshSignal>(&dir.join("refresh-signal.json")) {
-            Ok(sig) if sig.schema_version == 1 => sig.seq,
-            _ => 0,
+        let prev = match read_json::<WorkspaceRefreshSignal>(&dir.join("refresh-signal.json")) {
+            Ok(sig) if sig.schema_version == 1 => Some(sig),
+            _ => None,
         };
+        let prev_seq = prev.as_ref().map_or(0, |s| s.seq);
+        let new_seq = prev_seq.saturating_add(1);
         let mut normalized_scopes: Vec<String> = Vec::new();
         for s in scopes {
             let trimmed = s.trim();
@@ -886,6 +905,19 @@ impl LocalRegistry {
         if normalized_scopes.is_empty() {
             normalized_scopes.push("git".to_owned());
         }
+        let mut scope_seqs = prev
+            .as_ref()
+            .map(|s| s.scope_seqs.clone())
+            .unwrap_or_default();
+        for s in &normalized_scopes {
+            if s == "all" {
+                for target in ["git", "work", "documents", "ops", "all"] {
+                    scope_seqs.insert(target.to_owned(), new_seq);
+                }
+            } else {
+                scope_seqs.insert(s.clone(), new_seq);
+            }
+        }
         let normalized_paths: Vec<String> = paths
             .iter()
             .map(|p| p.trim())
@@ -893,15 +925,30 @@ impl LocalRegistry {
             .take(64)
             .map(ToOwned::to_owned)
             .collect();
+        let mut recent_paths = prev
+            .map(|s| s.recent_paths)
+            .unwrap_or_default();
+        for p in &normalized_paths {
+            recent_paths.push(RefreshPathEvent {
+                seq: new_seq,
+                path: p.clone(),
+            });
+        }
+        if recent_paths.len() > 64 {
+            let drop_n = recent_paths.len() - 64;
+            recent_paths.drain(0..drop_n);
+        }
         let updated_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let sig = WorkspaceRefreshSignal {
             schema_version: 1,
-            seq: prev_seq.saturating_add(1),
+            seq: new_seq,
             updated_at_ms,
             scopes: normalized_scopes,
+            scope_seqs,
+            recent_paths,
             repo: repo
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -940,7 +987,7 @@ impl LocalRegistry {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
         let file = GitAnnotationsFile {
@@ -950,7 +997,7 @@ impl LocalRegistry {
         write_json(&dir.join("git-annotations.json"), &file, true)
     }
 
-    /// 在登记锁中比对当前检出的打开版。其他仓与其他工作树的较新批注原样保留。
+    /// 在工作区锁中比对当前检出的打开版。其他仓与其他工作树的较新批注原样保留。
     pub fn save_checkout_annotations(
         &self,
         key: WorkspaceKey,
@@ -959,7 +1006,7 @@ impl LocalRegistry {
         items: &[GitLineAnnotation],
     ) -> io::Result<()> {
         self.check_scope(key)?;
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         let mut current = self.load_git_annotations(key)?;
         let here = |n: &&GitLineAnnotation| n.checkout_rel == checkout;
         if !current.iter().filter(here).eq(expected.iter().filter(here)) {
@@ -1019,7 +1066,7 @@ impl LocalRegistry {
                 "仅允许持久化记录 manual 或 ai 命令来源",
             ));
         }
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
         let path = dir.join("command-origins.json");
@@ -1079,7 +1126,7 @@ impl LocalRegistry {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
         let path = dir.join("command-meta.json");
@@ -1445,20 +1492,91 @@ impl LocalRegistry {
         crate::themes::export_theme_to_dir(&dir, spec)
     }
 
-    /// 切换、登记和策略启用共用同一锁。返回文件的生命周期覆盖比较与发布。
+    /// 全局索引（`index.json`）与全局策略文件共用此锁；单工作区业务操作请改用 `lock_workspace(key)`。
     fn lock_registry(&self) -> io::Result<File> {
         require_directory(&self.directory)?;
         let lock_path = self.directory.join("registry.lock");
-        Self::exclusive(&lock_path)
+        Self::exclusive_with_budget(
+            &lock_path,
+            Duration::from_millis(1200),
+            None,
+            "登记表正在写入，请稍后重试",
+        )
     }
 
-    /// 物理仓和资源门禁保留独立锁文件，不以文件存在与否推断进程存活。
-    /// 遇到瞬态锁争用时做有界短重试（上限约 45ms），避免并发测试下 `fork/exec` 抖动误报失败。
+    /// 按工作区隔离的独占写锁（避免多工作区之间或与全局登记表相互阻塞）。
+    pub(crate) fn lock_workspace(&self, key: WorkspaceKey) -> io::Result<File> {
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Self::exclusive_with_budget(
+            &dir.join("workspace.lock"),
+            Duration::from_millis(1200),
+            None,
+            "工作区正在写入，请稍后重试",
+        )
+    }
+
+    /// 机会式短超时工作区锁（用于只读探测时的可选自动绑定，避免同线程持锁下长阻塞）。
+    pub(crate) fn try_lock_workspace(&self, key: WorkspaceKey) -> io::Result<File> {
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Self::exclusive_with_budget(
+            &dir.join("workspace.lock"),
+            Duration::from_millis(15),
+            None,
+            "工作区正在写入，请稍后重试",
+        )
+    }
+
+    /// 独立轻量刷新信号锁（仅保护 `refresh-signal.json` 原子递增，不与扫描或 Git 争用）。
+    fn lock_refresh_signal(&self, key: WorkspaceKey) -> io::Result<File> {
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Self::exclusive_with_budget(
+            &dir.join("refresh-signal.lock"),
+            Duration::from_millis(800),
+            None,
+            "刷新信号正在写入，请稍后重试",
+        )
+    }
+
+    /// 独立 SQLite 文档索引投影锁（仅保护 `project_cancellable`，不阻塞文件读取与立项）。
+    pub(crate) fn lock_vault_index(
+        &self,
+        key: WorkspaceKey,
+        cancel: &crate::CancelToken,
+    ) -> io::Result<File> {
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Self::exclusive_with_budget(
+            &dir.join("vault-index.lock"),
+            Duration::from_millis(600),
+            Some(cancel),
+            "文档索引正在更新，请稍后重试",
+        )
+    }
+
+    /// 物理仓和资源门禁保留短超时快速失败锁（不掩盖真实系统/权限错误）。
     fn exclusive(lock_path: &Path) -> io::Result<File> {
+        Self::exclusive_with_budget(
+            lock_path,
+            Duration::from_millis(45),
+            None,
+            "目标资源正在使用中，请稍后重试",
+        )
+    }
+
+    /// 有界指数退避与可取消的文件锁获取；严格区分瞬态争用（`WouldBlock`）与真实 I/O 异常。
+    fn exclusive_with_budget(
+        lock_path: &Path,
+        max_wait: Duration,
+        cancel: Option<&crate::CancelToken>,
+        busy_msg: &str,
+    ) -> io::Result<File> {
         if let Ok(meta) = lock_path.symlink_metadata()
             && !meta.is_file()
         {
-            return Err(io::Error::other("登记锁不是普通文件"));
+            return Err(io::Error::other("锁文件不是普通文件"));
         }
         let mut options = File::options();
         #[cfg(unix)]
@@ -1472,15 +1590,29 @@ impl LocalRegistry {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        let mut attempt = 0u8;
+        let started = Instant::now();
+        let mut step_ms = 10u64;
         loop {
             match lock.try_lock() {
                 Ok(()) => return Ok(lock),
-                Err(_) if attempt < 3 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "等待文件锁已取消"));
+                    }
+                    let elapsed = started.elapsed();
+                    if elapsed >= max_wait {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, busy_msg));
+                    }
+                    let remain = max_wait.saturating_sub(elapsed);
+                    std::thread::sleep(Duration::from_millis(step_ms).min(remain));
+                    step_ms = (step_ms + 10).min(50);
                 }
-                Err(_) => return Err(io::Error::other("登记表正在写入，请稍后重试")),
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("锁文件异常（{}） · {err}", lock_path.display()),
+                    ));
+                }
             }
         }
     }
@@ -1925,7 +2057,7 @@ mod tests {
         let stale = preview()?;
         fs::write(&draft, format!("{raw}\n"))?;
         assert!(confirm_policy(&db, &reader, stale).is_err());
-        let lock = db.lock_registry()?;
+        let lock = db.lock_workspace(key)?;
         assert!(confirm_policy(&db, &reader, preview()?).is_err());
         drop(lock);
         assert_eq!(db.inputs(key, Source::Active)?.version, None);

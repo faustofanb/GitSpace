@@ -233,6 +233,7 @@ fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), Stri
         workflow: gitspace_domain::documents::Workflow::Development,
         repositories: vec![],
         closure: None,
+        approval: None,
         delivery: None,
         history: vec![],
     });

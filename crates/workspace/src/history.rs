@@ -130,12 +130,13 @@ impl LocalWorkspace {
         Ok(())
     }
 
-    /// 核验当前登记快照未变，且目标工作区为活动区或被 `scoped` 明确固定的工作区。
+    /// 核验目标工作区自身登记身份未变（无关工作区增删或激活变化不触发误报）。
     pub(crate) fn workspace_authorized(
         &self,
         key: gitspace_domain::WorkspaceKey,
     ) -> io::Result<bool> {
-        if self.registry.load()? != self.catalog {
+        let live = self.registry.load()?;
+        if !live.same_workspace_entry(&self.catalog, key) {
             return Ok(false);
         }
         Ok(match &self.registry.pinned {

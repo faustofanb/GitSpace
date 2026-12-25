@@ -729,11 +729,12 @@ impl WorkspacePreview {
                                         .xsmall()
                                         .ghost()
                                         .label("取消")
-                                        .on_click(cx.listener(|v, _, _, cx| {
+                                        .on_click(cx.listener(|v, _, w, cx| {
                                             if let Some(b) = &mut v.board {
                                                 b.inline_editor = None;
-                                                cx.notify();
                                             }
+                                            v.flush_pending_refreshes(w, cx);
+                                            cx.notify();
                                         })),
                                 )
                                 .child(
@@ -818,11 +819,12 @@ impl WorkspacePreview {
                                         .xsmall()
                                         .ghost()
                                         .label("取消")
-                                        .on_click(cx.listener(|v, _, _, cx| {
+                                        .on_click(cx.listener(|v, _, w, cx| {
                                             if let Some(b) = &mut v.board {
                                                 b.inline_editor = None;
-                                                cx.notify();
                                             }
+                                            v.flush_pending_refreshes(w, cx);
+                                            cx.notify();
                                         })),
                                 )
                                 .child(

@@ -652,7 +652,7 @@ impl ReviewPort for LocalWorkspace {
     /// 独占登记和仓。先复查版本，再独立处理索引、批注及审批。
     fn apply_review(&self, approved: Approval<'_>) -> io::Result<()> {
         let r = approved.review();
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(r.tree.checkout.repo.workspace)?;
         let _repo = self.repo_lock(&r.tree.checkout)?;
         let mut update = approved.recheck(self)?;
         let file = self.review_path(&r.task)?;

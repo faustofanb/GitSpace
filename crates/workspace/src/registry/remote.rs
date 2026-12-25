@@ -177,7 +177,7 @@ impl LocalWorkspace {
     /// 触发超时仍保留原请求号。CLI 启动或通信失败不能作为未触发的证明。
     pub fn execute_pipeline(&self, call: &Invocation) -> io::Result<()> {
         let row = call.plan.row();
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(row.tree.checkout.repo.workspace)?;
         let _repo = self.repo_lock(&row.tree.checkout)?;
         let _resource = self.registry.heavy()?;
         let (cmd, path, digest) = self.provider(&call.plan)?;

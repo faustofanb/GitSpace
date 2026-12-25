@@ -29,7 +29,7 @@ impl LocalRegistry {
     }
     /// 仅在用户显式切换、旧值和活动工作区仍相同时提交。
     pub fn protect_acceptance(&self, key: WorkspaceKey, before: bool) -> io::Result<()> {
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(key)?;
         if self.load()?.active != Some(key) || self.manual(key)? != before {
             return Err(io::Error::other("验收保护或活动工作区已经更新"));
         }
@@ -62,7 +62,7 @@ impl LocalRegistry {
     }
     /// 异常中断只能由用户核对后标为未通过，不能补造成功事实。
     pub fn dismiss_job(&self, board: &Board, record: &Record) -> io::Result<()> {
-        let _guard = self.lock_registry()?;
+        let _guard = self.lock_workspace(board.page.document.key.workspace)?;
         let job = board
             .graph
             .get(&record.id)
@@ -90,7 +90,7 @@ impl LocalWorkspace {
         let page = &plan.board().page;
         let key = page.document.key.workspace;
         {
-            let _guard = self.registry.lock_registry()?;
+            let _guard = self.registry.lock_workspace(key)?;
             plan.recheck(self, self.registry.manual(key)?)?;
             for (id, record) in plan.reuse() {
                 let root = &plan.board().roots[&plan.board().graph[id].repo];
@@ -142,7 +142,7 @@ impl LocalWorkspace {
     ) -> io::Result<(Record, Vec<String>)> {
         let page = &plan.board().page;
         let key = page.document.key.workspace;
-        let _guard = self.registry.lock_registry()?;
+        let _guard = self.registry.lock_workspace(key)?;
         let _repo = self.repo_lock(&root.binding.checkout)?;
         let _resource = self.registry.heavy()?;
         let workspace = &self.catalog.find(key)?.root.path;

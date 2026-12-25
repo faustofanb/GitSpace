@@ -30,6 +30,12 @@ pub(super) fn providers() -> Vec<Provider> {
         ("task-name", "task.branch", "task/{id}--{round}", 0),
         ("task-slug-style", "task.slug_style", "doc_slug", 0),
         ("task-slug-max", "task.slug_max_chars", "12", 0),
+        (
+            "manual-project-approval",
+            "workflow.require_manual_project_approval",
+            "false",
+            0,
+        ),
     ] {
         defaults.push(Provider {
             id: id.into(),
