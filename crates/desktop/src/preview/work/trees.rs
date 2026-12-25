@@ -294,6 +294,67 @@ impl WorkspacePreview {
         match &p.plan {
             Err(e) => {
                 body = body.child(shell::field(1, "本仓暂停", e.clone(), cx));
+                let rec_opt = b.page().and_then(|pg| {
+                    b.recovery_for(&pg.document.key.id)
+                        .iter()
+                        .find(|r| r.repo == p.repo)
+                });
+                if let Some(info) = rec_opt {
+                    let mut rec_actions = h_flex().w_full().flex_wrap().gap_2().px_3().py_1();
+                    match &info.health {
+                        RepoTreeHealth::StaleBinding { branch_exists, .. } => {
+                            if *branch_exists {
+                                let r_re = p.repo.clone();
+                                rec_actions = rec_actions.child(
+                                    Button::new("tree-err-reattach")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label("重新挂载分支")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.preview_reattach_branch_ui(r_re.clone(), w, cx);
+                                        })),
+                                );
+                            }
+                            let r_rel = p.repo.clone();
+                            rec_actions = rec_actions.child(
+                                Button::new("tree-err-release")
+                                    .small()
+                                    .outline()
+                                    .disabled(busy)
+                                    .label("解除失效绑定")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.preview_release_stale_binding_ui(r_rel.clone(), w, cx);
+                                    })),
+                            );
+                        }
+                        RepoTreeHealth::ExistingBranchNoBinding { .. } => {
+                            let r_re = p.repo.clone();
+                            rec_actions = rec_actions.child(
+                                Button::new("tree-err-mount")
+                                    .small()
+                                    .primary()
+                                    .disabled(busy)
+                                    .label("挂载已有分支")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.preview_reattach_branch_ui(r_re.clone(), w, cx);
+                                    })),
+                            );
+                        }
+                        _ => {}
+                    }
+                    rec_actions = rec_actions.child(
+                        Button::new("tree-err-settle")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .label("外部交付结案")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.preview_external_settle_ui(w, cx);
+                            })),
+                    );
+                    body = body.child(rec_actions);
+                }
                 if sync {
                     let name = p.repo.clone();
                     body = body.child(
@@ -937,6 +998,672 @@ impl WorkspacePreview {
                                     }),
                             )
                         }),
+                )
+        });
+    }
+
+    /// 预检并弹出「解除失效受管绑定」两阶段确认对话框（仅清理僵尸绑定，绝不删分支）。
+    pub(super) fn preview_release_stale_binding_ui(
+        &mut self,
+        repo: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(page), Ok(db)) = (
+            self.board.as_ref().and_then(Board::page).cloned(),
+            self.workspace_db(),
+        ) else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let ticket = self.ticket;
+        let bg = cx.background_spawn(async move {
+            let port = LocalWorkspace::new(db, catalog);
+            preview_release_stale_binding(&port, page, &repo)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = bg.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(plan) => v.confirm_release_stale_dialog(plan, w, cx),
+                        Err(e) => {
+                            v.error = Some(format!("解除失效绑定预检未通过 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_release_stale_dialog(
+        &self,
+        plan: gitspace_application::trees::StaleBindingReleasePlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let req_id = plan.task().key.id.clone();
+        let rel_path = plan.binding().checkout.relative_path.display().to_string();
+        let branch = plan.binding().branch.clone();
+        let branch_state = match (plan.branch_exists(), plan.branch_head()) {
+            (true, Some(h)) => format!("仍保留（{}）", h.short()),
+            _ => "本地分支已不存在".into(),
+        };
+        let show_tech = cx.new(|_| false);
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            let p = plan.clone();
+            let rid = req_id.clone();
+            dialog
+                .width(px(600.))
+                .title(format!("解除失效受管绑定 · {req_id}"))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_kv_card(
+                            &[
+                                ("失效路径", rel_path.clone()),
+                                ("原受管分支", branch.clone()),
+                                ("本地分支状态", branch_state.clone()),
+                            ],
+                            true,
+                            cx,
+                        ))
+                        .child(shell::dialog_notice(
+                            "info",
+                            "仅移除台账中指向已删除目录的失效绑定并写入收据，不删除任何本地分支或提交；解除后可重新挂载分支或执行外部交付结案。",
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                        .child(shell::dialog_fingerprint_toggle(
+                            "release-stale-tech",
+                            "技术核对指纹",
+                            show_tech.clone(),
+                            vec![(1, "解绑摘要", plan.digest().0.clone())],
+                            vec![],
+                            cx,
+                        )),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("release-stale-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("release-stale-confirm")
+                                .small()
+                                .danger()
+                                .label("确认解除失效绑定")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        let Ok(db) = v.workspace_db() else { return };
+                                        let expected_catalog = v.session.catalog.clone();
+                                        let ws_key = p.task().key.workspace;
+                                        let plan_run = p.clone();
+                                        let rid_ok = rid.clone();
+                                        let bg = cx.background_spawn(async move {
+                                            let live_catalog = db.load()?;
+                                            if !live_catalog
+                                                .same_workspace_entry(&expected_catalog, ws_key)
+                                            {
+                                                return Err(io::Error::other(
+                                                    "工作区登记或仓库列表已变化，请刷新后重试",
+                                                ));
+                                            }
+                                            let port = LocalWorkspace::new(db, live_catalog);
+                                            confirm_release_stale_binding(&port, &plan_run)
+                                        });
+                                        cx.spawn_in(w, async move |owner2, cx| {
+                                            let res = bg.await;
+                                            let _ = cx.update(|w, cx| {
+                                                let _ = owner2.update(cx, |v, cx| {
+                                                    if v.ticket != ticket {
+                                                        return;
+                                                    }
+                                                    match res {
+                                                        Ok(_) => {
+                                                            v.error = None;
+                                                            v.receipt = Some(format!(
+                                                                "已解除需求 {rid_ok} 的失效受管绑定（已保留本地分支）"
+                                                            ));
+                                                            if let Some(b) = &mut v.board {
+                                                                b.delivery_error = None;
+                                                                b.review = None;
+                                                            }
+                                                            v.read_work(false, w, cx);
+                                                        }
+                                                        Err(e) => {
+                                                            v.error = Some(format!(
+                                                                "解除失效绑定失败 · {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 预检并弹出「重新挂载既有本地分支」两阶段确认对话框（`git worktree add` 检出已有分支）。
+    pub(super) fn preview_reattach_branch_ui(
+        &mut self,
+        repo: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(page), Ok(db)) = (
+            self.board.as_ref().and_then(Board::page).cloned(),
+            self.workspace_db(),
+        ) else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let ticket = self.ticket;
+        let bg = cx.background_spawn(async move {
+            let port = LocalWorkspace::new(db, catalog);
+            preview_reattach_existing_branch(&port, page, &repo)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = bg.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(plan) => v.confirm_reattach_branch_dialog(plan, w, cx),
+                        Err(e) => {
+                            v.error = Some(format!("挂载已有分支预检未通过 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_reattach_branch_dialog(
+        &self,
+        plan: gitspace_application::trees::ReattachBranchPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let req_id = plan.task().key.id.clone();
+        let branch = plan.branch().to_owned();
+        let head = plan.head().short().to_owned();
+        let base = plan.base().short().to_owned();
+        let rel = plan.relative_path().display().to_string();
+        let replaces = plan.replaces_stale();
+        let show_tech = cx.new(|_| false);
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            let p = plan.clone();
+            let rid = req_id.clone();
+            dialog
+                .width(px(620.))
+                .title(format!("挂载已有本地分支 · {req_id}"))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_kv_card(
+                            &[
+                                ("本地分支", branch.clone()),
+                                ("分支尖端", head.clone()),
+                                ("记录基线", base.clone()),
+                                ("挂载相对路径", rel.clone()),
+                                (
+                                    "替换失效绑定",
+                                    if replaces { "是" } else { "否（新增绑定）" }.into(),
+                                ),
+                            ],
+                            true,
+                            cx,
+                        ))
+                        .child(shell::dialog_notice(
+                            "info",
+                            "将使用现有本地分支直接检出工作树（不会重置分支提交），核验双向指针后写入受管绑定并自动进入进行中。",
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                        .child(shell::dialog_fingerprint_toggle(
+                            "reattach-tech",
+                            "技术核对指纹",
+                            show_tech.clone(),
+                            vec![(1, "重挂摘要", plan.digest().0.clone())],
+                            vec![],
+                            cx,
+                        )),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("reattach-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("reattach-confirm")
+                                .small()
+                                .primary()
+                                .label("确认挂载并纳入受管")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        let Ok(db) = v.workspace_db() else { return };
+                                        let expected_catalog = v.session.catalog.clone();
+                                        let ws_key = p.task().key.workspace;
+                                        let plan_run = p.clone();
+                                        let rid_ok = rid.clone();
+                                        let bg = cx.background_spawn(async move {
+                                            let live_catalog = db.load()?;
+                                            if !live_catalog
+                                                .same_workspace_entry(&expected_catalog, ws_key)
+                                            {
+                                                return Err(io::Error::other(
+                                                    "工作区登记或仓库列表已变化，请刷新后重试",
+                                                ));
+                                            }
+                                            let port = LocalWorkspace::new(db, live_catalog);
+                                            confirm_reattach_existing_branch(&port, &plan_run)
+                                        });
+                                        cx.spawn_in(w, async move |owner2, cx| {
+                                            let res = bg.await;
+                                            let _ = cx.update(|w, cx| {
+                                                let _ = owner2.update(cx, |v, cx| {
+                                                    if v.ticket != ticket {
+                                                        return;
+                                                    }
+                                                    match res {
+                                                        Ok(_) => {
+                                                            v.error = None;
+                                                            v.receipt = Some(format!(
+                                                                "已挂载需求 {rid_ok} 的本地分支并纳入受管"
+                                                            ));
+                                                            if let Some(b) = &mut v.board {
+                                                                b.delivery_error = None;
+                                                                b.review = None;
+                                                            }
+                                                            v.read_work(false, w, cx);
+                                                        }
+                                                        Err(e) => {
+                                                            v.error = Some(format!(
+                                                                "挂载已有分支失败 · {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 预检并弹出「人工核对外部交付并结案 / 终止关闭」两阶段确认对话框。
+    pub(super) fn preview_external_settle_ui(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(page), Ok(db)) = (
+            self.board.as_ref().and_then(Board::page).cloned(),
+            self.workspace_db(),
+        ) else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let ticket = self.ticket;
+        let bg = cx.background_spawn(async move {
+            let port = LocalWorkspace::new(db, catalog);
+            port.preview_external_settle(&page).map(|p| (page, p))
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = bg.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok((page, preview)) => {
+                            v.confirm_external_settle_dialog(page, preview, w, cx)
+                        }
+                        Err(e) => {
+                            v.error = Some(format!("外部交付结案预检未通过 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_external_settle_dialog(
+        &self,
+        page: Arc<Page>,
+        preview: ExternalSettlePreview,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::input::{Input, Textarea};
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let mode_state = cx.new(|_| ExternalSettleMode::ExternalDelivered);
+        let evidence_state = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(3)
+                .placeholder("填写已核对的提交号/分支/验证范围，或取消/作废原因")
+        });
+        let remaining_state = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("未覆盖项（无请填写「无」）")
+                .default_value("无".to_owned())
+        });
+        let err_state: Entity<Option<String>> = cx.new(|_| None);
+        let show_tech = cx.new(|_| false);
+        let blocked = !preview.blocked_reasons.is_empty();
+        let req_id = preview.req_id.clone();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            let p_page = page.clone();
+            let prev = preview.clone();
+            let mode = *mode_state.read(cx);
+            let mode_set_ok = mode_state.clone();
+            let mode_set_cancel = mode_state.clone();
+            let ev_inp = evidence_state.clone();
+            let rem_inp = remaining_state.clone();
+            let err_read = err_state.read(cx).clone();
+            let err_write = err_state.clone();
+            let rid = req_id.clone();
+
+            let mut facts_card = v_flex()
+                .w_full()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .p_2()
+                .gap_1();
+            for r in &preview.repos {
+                let state_tag = if r.live_blocked_reason.is_some() {
+                    ("有阻因", shell::Tone::Danger)
+                } else if r.has_stale_binding {
+                    ("失效绑定待清", shell::Tone::Warning)
+                } else if r.has_live_worktree {
+                    ("活跃干净树", shell::Tone::Neutral)
+                } else {
+                    ("无活跃工作树", shell::Tone::Success)
+                };
+                facts_card = facts_card.child(
+                    v_flex()
+                        .w_full()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(shell::badge(r.repo.clone(), shell::Tone::Primary, cx))
+                                .child(shell::badge(state_tag.0, state_tag.1, cx))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{} · {}", r.branch, r.head.short())),
+                                ),
+                        )
+                        .when_some(r.live_blocked_reason.clone(), |c, reason| {
+                            c.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .whitespace_normal()
+                                    .child(reason),
+                            )
+                        }),
+                );
+            }
+
+            let mut body = v_flex().w_full().gap_3().child(facts_card);
+            if blocked {
+                body = body.child(shell::dialog_notice(
+                    "shield-alert",
+                    format!(
+                        "存在未收尾阻因，请先清理或提交后再结案：{}",
+                        preview.blocked_reasons.join("；")
+                    ),
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            }
+            body = body
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            shell::pill(
+                                "settle-mode-delivered",
+                                "已外部交付并人工验收结案".into(),
+                                mode == ExternalSettleMode::ExternalDelivered,
+                            )
+                            .on_click(move |_, w, cx| {
+                                mode_set_ok.update(cx, |m, cx| {
+                                    *m = ExternalSettleMode::ExternalDelivered;
+                                    cx.notify();
+                                });
+                                w.refresh();
+                            }),
+                        )
+                        .child(
+                            shell::pill(
+                                "settle-mode-cancelled",
+                                "终止 / 作废关闭（不标记验收通过）".into(),
+                                mode == ExternalSettleMode::CancelledOrAbandoned,
+                            )
+                            .on_click(move |_, w, cx| {
+                                mode_set_cancel.update(cx, |m, cx| {
+                                    *m = ExternalSettleMode::CancelledOrAbandoned;
+                                    cx.notify();
+                                });
+                                w.refresh();
+                            }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(match mode {
+                                    ExternalSettleMode::ExternalDelivered => {
+                                        "交付与人工验收依据（必填，将写入证据与收据）"
+                                    }
+                                    ExternalSettleMode::CancelledOrAbandoned => {
+                                        "终止 / 作废原因（必填，保持 acceptance: pending）"
+                                    }
+                                }),
+                        )
+                        .child(Textarea::new(&evidence_state).h(px(92.))),
+                )
+                .when(mode == ExternalSettleMode::ExternalDelivered, |b| {
+                    b.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("未覆盖项（必填，无则填「无」）"),
+                            )
+                            .child(Input::new(&remaining_state).small()),
+                    )
+                })
+                .when_some(err_read, |b, msg| {
+                    b.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .whitespace_normal()
+                            .child(msg),
+                    )
+                })
+                .child(shell::dialog_fingerprint_toggle(
+                    "external-settle-tech",
+                    "技术核对指纹",
+                    show_tech.clone(),
+                    vec![(1, "预检摘要", preview.digest.0.clone())],
+                    vec![],
+                    cx,
+                ));
+
+            dialog
+                .width(px(640.))
+                .title(format!("人工核对结案 · {req_id}"))
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("settle-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("settle-confirm")
+                                .small()
+                                .when(mode == ExternalSettleMode::ExternalDelivered, |btn| {
+                                    btn.primary()
+                                })
+                                .when(mode == ExternalSettleMode::CancelledOrAbandoned, |btn| {
+                                    btn.danger()
+                                })
+                                .disabled(blocked)
+                                .label(match mode {
+                                    ExternalSettleMode::ExternalDelivered => {
+                                        "确认外部交付结案"
+                                    }
+                                    ExternalSettleMode::CancelledOrAbandoned => "确认终止关闭",
+                                })
+                                .on_click(move |_, w, cx| {
+                                    let ev_text = ev_inp.read(cx).value().to_string();
+                                    let rem_text = rem_inp.read(cx).value().to_string();
+                                    if ev_text.trim().is_empty() {
+                                        err_write.update(cx, |e, cx| {
+                                            *e = Some("请填写依据或原因".into());
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    if mode == ExternalSettleMode::ExternalDelivered
+                                        && rem_text.trim().is_empty()
+                                    {
+                                        err_write.update(cx, |e, cx| {
+                                            *e = Some("请填写未覆盖项（无则填「无」）".into());
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        let Ok(db) = v.workspace_db() else { return };
+                                        let expected_catalog = v.session.catalog.clone();
+                                        let ws_key = p_page.document.key.workspace;
+                                        let page_run = p_page.clone();
+                                        let digest = prev.digest.clone();
+                                        let rid_ok = rid.clone();
+                                        let bg = cx.background_spawn(async move {
+                                            let live_catalog = db.load()?;
+                                            if !live_catalog
+                                                .same_workspace_entry(&expected_catalog, ws_key)
+                                            {
+                                                return Err(io::Error::other(
+                                                    "工作区登记或仓库列表已变化，请刷新后重试",
+                                                ));
+                                            }
+                                            let port = LocalWorkspace::new(db, live_catalog);
+                                            port.confirm_external_settle(
+                                                page_run, &digest, mode, &ev_text, &rem_text,
+                                            )
+                                        });
+                                        cx.spawn_in(w, async move |owner2, cx| {
+                                            let res = bg.await;
+                                            let _ = cx.update(|w, cx| {
+                                                let _ = owner2.update(cx, |v, cx| {
+                                                    if v.ticket != ticket {
+                                                        return;
+                                                    }
+                                                    match res {
+                                                        Ok((_, released)) => {
+                                                            v.error = None;
+                                                            v.receipt = Some(if released > 0 {
+                                                                format!(
+                                                                    "需求 {rid_ok} 已{}（同步清理 {released} 个失效绑定）",
+                                                                    mode.label()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "需求 {rid_ok} 已{}",
+                                                                    mode.label()
+                                                                )
+                                                            });
+                                                            if let Some(b) = &mut v.board {
+                                                                b.delivery_error = None;
+                                                                b.review = None;
+                                                            }
+                                                            v.read_work(false, w, cx);
+                                                        }
+                                                        Err(e) => {
+                                                            v.error = Some(format!(
+                                                                "结案失败 · {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    });
+                                }),
+                        ),
                 )
         });
     }

@@ -2258,6 +2258,7 @@ impl WorkspacePreview {
             && let Some(board) = &mut self.board
             && (board.changes.take().is_some() || board.review.take().is_some())
         {
+            board.delivery_error = None;
             self.error = None;
             self.focus_if_active(window, cx);
             self.flush_pending_refreshes(window, cx);

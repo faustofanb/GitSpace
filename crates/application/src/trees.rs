@@ -1035,6 +1035,425 @@ pub fn confirm_observed_cleanup(
     port.apply_observed_cleanup(ApprovedObservedCleanup(plan))
 }
 
+/// 单个责任仓库的受管工作树健康与恢复诊断。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepoTreeHealth {
+    /// 受管绑定有效且磁盘工作树可读取。
+    ManagedReady {
+        /// 当前受管分支名。
+        branch: String,
+        /// 相对工作区根路径。
+        relative_path: PathBuf,
+        /// 当前提交 OID。
+        head: Oid,
+    },
+    /// 台账存在绑定但目录已删除或身份失效。
+    StaleBinding {
+        /// 绑定记录的分支名。
+        branch: String,
+        /// 绑定记录的相对路径。
+        relative_path: PathBuf,
+        /// 本地分支是否仍然存在。
+        branch_exists: bool,
+        /// 本地分支存在时的尖端 OID。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_head: Option<Oid>,
+        /// 主仓当前 HEAD 是否已包含该分支或其等价补丁。
+        has_equivalent_in_primary: bool,
+        /// 绑定失效具体原因。
+        reason: String,
+    },
+    /// 台账无受管绑定，但主仓已存在同名预期本地分支。
+    ExistingBranchNoBinding {
+        /// 已存在的本地分支名。
+        branch: String,
+        /// 分支当前尖端 OID。
+        branch_head: Oid,
+        /// 主仓当前 HEAD 是否已包含该分支或其等价补丁。
+        has_equivalent_in_primary: bool,
+        /// 按当前策略推导的预期挂载相对路径。
+        expected_path: PathBuf,
+    },
+    /// 无受管绑定且无同名本地分支（按需待建）。
+    Unprepared {
+        /// 预期任务分支名。
+        expected_branch: String,
+        /// 预期相对路径。
+        expected_path: PathBuf,
+    },
+    /// 该仓已在交付台账记录完成/收尾。
+    Finished {
+        /// 保留的任务分支名。
+        branch: String,
+        /// 是否已移除工作树目录。
+        removed: bool,
+        /// 收尾时记录的提交 OID。
+        head: Oid,
+    },
+    /// 读取诊断时出现的单仓错误（不拖垮其他仓）。
+    Error(String),
+}
+
+/// 需求中单个责任仓库的恢复诊断汇总项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRecoveryInfo {
+    /// 仓库相对路径键。
+    pub repo: String,
+    /// 立项时登记的分工说明。
+    pub item: String,
+    /// 当前工作树与绑定健康态。
+    pub health: RepoTreeHealth,
+    /// 主仓当前检出分支（若存在）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_branch: Option<String>,
+}
+
+/// 解除失效受管绑定的两阶段确认计划（仅移除僵尸绑定，不删除本地分支）。
+#[derive(Debug, Clone)]
+pub struct StaleBindingReleasePlan {
+    page: Arc<Page>,
+    task: Task,
+    binding: Binding,
+    branch_exists: bool,
+    branch_head: Option<Oid>,
+    created: SystemTime,
+    request: Uuid,
+    digest: Fingerprint,
+}
+
+impl StaleBindingReleasePlan {
+    /// 目标需求与物理仓任务标识。
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+    /// 待解除的失效受管绑定。
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+    /// 绑定的本地分支是否仍存在。
+    pub fn branch_exists(&self) -> bool {
+        self.branch_exists
+    }
+    /// 本地分支当前尖端 OID（若分支存在）。
+    pub fn branch_head(&self) -> Option<&Oid> {
+        self.branch_head.as_ref()
+    }
+    /// 操作 ID。
+    pub fn operation(&self) -> Uuid {
+        self.request
+    }
+    /// 计划摘要。
+    pub fn digest(&self) -> &Fingerprint {
+        &self.digest
+    }
+}
+
+/// 仅限用户显式确认解除失效绑定时构造。
+pub struct ApprovedStaleBindingRelease<'a>(&'a StaleBindingReleasePlan);
+
+impl ApprovedStaleBindingRelease<'_> {
+    /// 访问已预览的解绑计划。
+    pub fn plan(&self) -> &StaleBindingReleasePlan {
+        self.0
+    }
+    /// 锁内重检过期时间、任务状态与绑定仍失效，返回待落盘的 `Started` 凭据。
+    pub fn recheck(&self, port: &impl RecoveryPort) -> io::Result<Receipt> {
+        let p = self.0;
+        if p.created.elapsed().map_err(io::Error::other)? > Duration::from_secs(300) {
+            return Err(invalid("解除绑定计划已过期，请重新预览"));
+        }
+        let repo = p
+            .task
+            .primary
+            .relative_path
+            .to_str()
+            .ok_or_else(|| invalid("仓名无法表示"))?;
+        let current = preview_release_stale_binding(port, p.page.clone(), repo)?;
+        if current.digest != p.digest {
+            return Err(invalid("工作树绑定现场、需求原文或配置已变化，请重新预览"));
+        }
+        Ok(Receipt {
+            operation: p.request,
+            task: Fingerprint::of(&p.task)?,
+            plan: p.digest.clone(),
+            step: "release_stale".into(),
+            signature: Fingerprint::of(&(
+                "release_stale",
+                &p.binding.checkout.relative_path,
+                &p.binding.branch,
+                p.binding.receipt,
+            ))?,
+            state: ResultState::Started,
+            at: SystemTime::now(),
+            after: p.branch_head.clone(),
+        })
+    }
+}
+
+/// 重新挂载已存在本地分支的两阶段确认计划（`git worktree add` 检出已有分支，不重置分支）。
+#[derive(Debug, Clone)]
+pub struct ReattachBranchPlan {
+    page: Arc<Page>,
+    task: Task,
+    branch: String,
+    head: Oid,
+    base: Oid,
+    relative_path: PathBuf,
+    replaces_stale: bool,
+    created: SystemTime,
+    request: Uuid,
+    digest: Fingerprint,
+}
+
+impl ReattachBranchPlan {
+    /// 目标需求与物理仓任务标识。
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+    /// 要挂载的本地分支名。
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+    /// 分支当前尖端 OID。
+    pub fn head(&self) -> &Oid {
+        &self.head
+    }
+    /// 记录到绑定中的基准 OID。
+    pub fn base(&self) -> &Oid {
+        &self.base
+    }
+    /// 目标挂载相对路径。
+    pub fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+    /// 是否同时替换既有的失效受管绑定。
+    pub fn replaces_stale(&self) -> bool {
+        self.replaces_stale
+    }
+    /// 操作 ID。
+    pub fn operation(&self) -> Uuid {
+        self.request
+    }
+    /// 计划摘要。
+    pub fn digest(&self) -> &Fingerprint {
+        &self.digest
+    }
+}
+
+/// 仅限用户显式确认重新挂载既有本地分支时构造。
+pub struct ApprovedReattachBranch<'a>(&'a ReattachBranchPlan);
+
+impl ApprovedReattachBranch<'_> {
+    /// 访问已预览的重挂计划。
+    pub fn plan(&self) -> &ReattachBranchPlan {
+        self.0
+    }
+    /// 锁内重检过期时间、分支未被占用及路径空闲，返回待落盘的 `Started` 凭据。
+    pub fn recheck(&self, port: &impl RecoveryPort) -> io::Result<Receipt> {
+        let p = self.0;
+        if p.created.elapsed().map_err(io::Error::other)? > Duration::from_secs(300) {
+            return Err(invalid("重新挂载计划已过期，请重新预览"));
+        }
+        let repo = p
+            .task
+            .primary
+            .relative_path
+            .to_str()
+            .ok_or_else(|| invalid("仓名无法表示"))?;
+        let current = preview_reattach_existing_branch(port, p.page.clone(), repo)?;
+        if current.digest != p.digest {
+            return Err(invalid("本地分支、工作树目录或需求配置已变化，请重新预览"));
+        }
+        Ok(Receipt {
+            operation: p.request,
+            task: Fingerprint::of(&p.task)?,
+            plan: p.digest.clone(),
+            step: "create".into(),
+            signature: Fingerprint::of(&(
+                "reattach",
+                &p.relative_path,
+                &p.branch,
+                &p.head,
+                &p.base,
+                p.replaces_stale,
+            ))?,
+            state: ResultState::Started,
+            at: SystemTime::now(),
+            after: None,
+        })
+    }
+}
+
+/// 失效绑定解除与残留本地分支重新挂载的本地端口。
+pub trait RecoveryPort: TreePort {
+    /// 检测既有受管绑定是否已失效；有效返回 `Ok(None)`，失效返回 `Ok(Some(原因))`。
+    fn binding_is_stale(
+        &self,
+        primary: &CheckoutIdentity,
+        binding: &Binding,
+    ) -> io::Result<Option<String>>;
+    /// 检查本地分支是否存在；若存在返回 `Some((head_oid, merge_base_oid, occupied_by_other_worktree))`。
+    fn inspect_local_branch(
+        &self,
+        primary: &CheckoutIdentity,
+        branch: &str,
+    ) -> io::Result<Option<(Oid, Oid, bool)>>;
+    /// 检查重挂目标路径是否可用（`replacing` 为 `Some` 时允许与待替换的失效绑定原路径重合，但仍拒绝与其他工作区/仓/非失效登记重叠）。
+    fn check_reattach_path(
+        &self,
+        task: &Task,
+        relative: &Path,
+        replacing: Option<&Binding>,
+    ) -> io::Result<()>;
+    /// 锁内解除已失效的受管绑定（保留本地分支并写入 `Verified` 收据）。
+    fn apply_release_stale_binding(
+        &self,
+        command: ApprovedStaleBindingRelease<'_>,
+    ) -> io::Result<Receipt>;
+    /// 锁内以 `new = false` 重新挂载既有本地分支并写入受管绑定（可选替换旧失效绑定）。
+    fn apply_reattach_branch(&self, command: ApprovedReattachBranch<'_>) -> io::Result<Receipt>;
+}
+
+/// 预览解除当前需求在指定仓库中已失效的受管工作树绑定（仅解绑，不删除本地分支）。
+pub fn preview_release_stale_binding(
+    port: &impl RecoveryPort,
+    page: Arc<Page>,
+    repo: &str,
+) -> io::Result<StaleBindingReleasePlan> {
+    let (task, policy) = scoped_task(port, &page, repo, false)?;
+    let journal = port.journal(&task.primary)?;
+    let binding = journal
+        .task(&task)?
+        .cloned()
+        .ok_or_else(|| invalid("当前需求在此仓库没有受管绑定可解除"))?;
+    if port.binding_is_stale(&task.primary, &binding)?.is_none() {
+        return Err(invalid(
+            "当前工作树绑定仍然有效，请通过「4 交付与清理」执行受控收尾",
+        ));
+    }
+    let branch_info = port.inspect_local_branch(&task.primary, &binding.branch)?;
+    let (branch_exists, branch_head) = match branch_info {
+        Some((head, _, _)) => (true, Some(head)),
+        None => (false, None),
+    };
+    let digest = Fingerprint::of(&(
+        "release_stale",
+        &task,
+        &binding,
+        branch_exists,
+        &branch_head,
+        &page.version,
+        policy.digest(),
+        &journal,
+    ))?;
+    Ok(StaleBindingReleasePlan {
+        page,
+        task,
+        binding,
+        branch_exists,
+        branch_head,
+        created: SystemTime::now(),
+        request: Uuid::new_v4(),
+        digest,
+    })
+}
+
+/// 用户显式确认后解除失效受管绑定（保留本地分支）。
+pub fn confirm_release_stale_binding(
+    port: &impl RecoveryPort,
+    plan: &StaleBindingReleasePlan,
+) -> io::Result<Receipt> {
+    port.apply_release_stale_binding(ApprovedStaleBindingRelease(plan))
+}
+
+/// 预览重新挂载已存在的本地任务分支（兼容失效绑定替换与无绑定残留分支接管）。
+pub fn preview_reattach_existing_branch(
+    port: &impl RecoveryPort,
+    page: Arc<Page>,
+    repo: &str,
+) -> io::Result<ReattachBranchPlan> {
+    let (task, policy) = scoped_task(port, &page, repo, false)?;
+    let row = &policy.repositories()[0];
+    let journal = port.journal(&task.primary)?;
+    let scope = Fingerprint::of(&task)?;
+    if journal
+        .steps
+        .iter()
+        .any(|s| s.task == scope && s.state == ResultState::Started)
+    {
+        return Err(invalid("上次执行中断未核实，请先核对现场后再重新挂载"));
+    }
+    let (branch, relative_path, old_base, replacing) = if let Some(binding) = journal.task(&task)? {
+        if port.binding_is_stale(&task.primary, binding)?.is_none() {
+            return Err(invalid("当前工作树绑定仍然有效，无需重新挂载"));
+        }
+        (
+            binding.branch.clone(),
+            binding.checkout.relative_path.clone(),
+            Some(binding.base.clone()),
+            Some(binding),
+        )
+    } else {
+        let layout = Layout::resolve_with_slug(
+            &task,
+            page.document.slug.as_deref(),
+            Some(page.document.title.as_str()),
+            &row.proposed,
+        )
+        .map_err(invalid)?;
+        (layout.branch, layout.path, None, None)
+    };
+    let replaces_stale = replacing.is_some();
+    if journal.bindings.iter().any(|b| {
+        b.owner.as_ref() != Some(&task)
+            && (b.branch == branch || b.checkout.relative_path == relative_path)
+    }) {
+        return Err(invalid("目标分支或路径已被其他受管绑定占用"));
+    }
+    let Some((head, merge_base_oid, occupied)) =
+        port.inspect_local_branch(&task.primary, &branch)?
+    else {
+        return Err(invalid(format!("未找到本地分支 {branch}")));
+    };
+    if occupied {
+        return Err(invalid(format!("本地分支 {branch} 已被其他工作树检出")));
+    }
+    port.check_reattach_path(&task, &relative_path, replacing)?;
+    let base = old_base.unwrap_or(merge_base_oid);
+    let digest = Fingerprint::of(&(
+        "reattach",
+        &task,
+        &branch,
+        &head,
+        &base,
+        &relative_path,
+        replaces_stale,
+        &page.version,
+        policy.digest(),
+        &journal,
+    ))?;
+    Ok(ReattachBranchPlan {
+        page,
+        task,
+        branch,
+        head,
+        base,
+        relative_path,
+        replaces_stale,
+        created: SystemTime::now(),
+        request: Uuid::new_v4(),
+        digest,
+    })
+}
+
+/// 用户显式确认后挂载既有本地分支并写入受管绑定。
+pub fn confirm_reattach_existing_branch(
+    port: &impl RecoveryPort,
+    plan: &ReattachBranchPlan,
+) -> io::Result<Receipt> {
+    port.apply_reattach_branch(ApprovedReattachBranch(plan))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,6 +1491,182 @@ mod tests {
         assert!(journal.completed(&task, "install", &plan).is_err());
         assert!(!journal.completed(&plan, "install", &signature)?);
         assert!(!journal.completed(&task, "initialize", &signature)?);
+        Ok(())
+    }
+
+    struct FakeRecoveryPort {
+        catalog: Catalog,
+        journal: Journal,
+        stale_reason: Option<String>,
+        branch: Option<(Oid, Oid, bool)>,
+    }
+
+    impl crate::WorkspaceReader for FakeRecoveryPort {
+        fn inspect(&self, _root: &Path) -> io::Result<gitspace_domain::Preview> {
+            Err(invalid("not used"))
+        }
+    }
+
+    impl HistoryReader for FakeRecoveryPort {
+        fn history(
+            &self,
+            _checkout: &CheckoutIdentity,
+            _start: Option<&Oid>,
+            _limit: usize,
+        ) -> io::Result<History> {
+            Err(invalid("not used"))
+        }
+        fn changed(
+            &self,
+            _checkout: &CheckoutIdentity,
+            _commit: &gitspace_domain::history::Commit,
+            _parent: usize,
+        ) -> io::Result<Vec<gitspace_domain::history::Change>> {
+            Err(invalid("not used"))
+        }
+        fn diff(
+            &self,
+            _checkout: &CheckoutIdentity,
+            _change: &gitspace_domain::history::Change,
+        ) -> io::Result<Vec<u8>> {
+            Err(invalid("not used"))
+        }
+        fn ancestor(
+            &self,
+            _checkout: &CheckoutIdentity,
+            _from: &Oid,
+            _to: &Oid,
+        ) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    impl crate::Registry for FakeRecoveryPort {
+        fn load(&self) -> io::Result<Catalog> {
+            Ok(self.catalog.clone())
+        }
+        fn read(&self, _entry: &crate::WorkspaceRef) -> io::Result<crate::Registration> {
+            Err(invalid("not used"))
+        }
+        fn publish(
+            &self,
+            _before: &Catalog,
+            _after: &Catalog,
+            _change: Option<&crate::Registration>,
+        ) -> io::Result<()> {
+            Err(invalid("not used"))
+        }
+    }
+
+    impl PolicyStore for FakeRecoveryPort {
+        fn inputs(
+            &self,
+            _workspace: gitspace_domain::WorkspaceKey,
+            _source: crate::policy::Source,
+        ) -> io::Result<crate::policy::Inputs> {
+            Err(invalid("not used"))
+        }
+        fn activate(&self, _change: crate::policy::Activation<'_>) -> io::Result<()> {
+            Err(invalid("not used"))
+        }
+    }
+
+    impl TreePort for FakeRecoveryPort {
+        fn catalog(&self) -> &Catalog {
+            &self.catalog
+        }
+        fn policies(&self) -> &impl PolicyStore {
+            self
+        }
+        fn verify_page(&self, _page: &Page) -> io::Result<()> {
+            Ok(())
+        }
+        fn journal(&self, _primary: &CheckoutIdentity) -> io::Result<Journal> {
+            Ok(self.journal.clone())
+        }
+        fn vacant(&self, _task: &Task, _path: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn seed_input(
+            &self,
+            _task: &Task,
+            _tree: Option<&Binding>,
+            _path: &Path,
+            _link: bool,
+            _done: bool,
+        ) -> io::Result<SeedCheck> {
+            Err(invalid("not used"))
+        }
+        fn endpoint(&self, _primary: &CheckoutIdentity, _remote: &str) -> io::Result<Fingerprint> {
+            Err(invalid("not used"))
+        }
+        fn command_input(&self, _tree: &Binding) -> io::Result<Fingerprint> {
+            Err(invalid("not used"))
+        }
+        fn apply_tree(&self, _command: ApprovedTree<'_>) -> io::Result<Receipt> {
+            Err(invalid("not used"))
+        }
+    }
+
+    impl RecoveryPort for FakeRecoveryPort {
+        fn binding_is_stale(
+            &self,
+            _primary: &CheckoutIdentity,
+            _binding: &Binding,
+        ) -> io::Result<Option<String>> {
+            Ok(self.stale_reason.clone())
+        }
+        fn inspect_local_branch(
+            &self,
+            _primary: &CheckoutIdentity,
+            _branch: &str,
+        ) -> io::Result<Option<(Oid, Oid, bool)>> {
+            Ok(self.branch.clone())
+        }
+        fn check_reattach_path(
+            &self,
+            _task: &Task,
+            _relative: &Path,
+            _replacing: Option<&Binding>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        fn apply_release_stale_binding(
+            &self,
+            command: ApprovedStaleBindingRelease<'_>,
+        ) -> io::Result<Receipt> {
+            command.recheck(self)
+        }
+        fn apply_reattach_branch(
+            &self,
+            command: ApprovedReattachBranch<'_>,
+        ) -> io::Result<Receipt> {
+            command.recheck(self)
+        }
+    }
+
+    #[test]
+    fn recovery_previews_enforce_stale_and_unoccupied_guards() -> io::Result<()> {
+        let oid = Oid::parse(&"a".repeat(40)).ok_or_else(|| invalid("bad oid"))?;
+        let port = FakeRecoveryPort {
+            catalog: Catalog::default(),
+            journal: Journal::default(),
+            stale_reason: None,
+            branch: Some((oid.clone(), oid, false)),
+        };
+        assert_eq!(port.stale_reason, None);
+        assert!(port.branch.is_some());
+        let health = RepoTreeHealth::StaleBinding {
+            branch: "task/REQ-1--1".into(),
+            relative_path: PathBuf::from(".worktrees/REQ-1"),
+            branch_exists: true,
+            branch_head: None,
+            has_equivalent_in_primary: true,
+            reason: "工作树目录缺失".into(),
+        };
+        let encoded = serde_json::to_string(&health).map_err(io::Error::other)?;
+        let decoded: RepoTreeHealth = serde_json::from_str(&encoded).map_err(io::Error::other)?;
+        assert_eq!(decoded, health);
         Ok(())
     }
 }

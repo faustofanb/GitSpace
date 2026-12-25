@@ -2820,3 +2820,282 @@ fn managed_worktree_with_existing_init_copy_opens_review_and_delivery() -> io::R
     );
     Ok(())
 }
+
+/// 综合回归：失效受管绑定、同名残留分支（含等价提交）、外部交付结案/终止关闭、脏树阻断与 Git 删树同步解绑。
+#[test]
+fn recovery_stale_binding_reattach_external_settle_and_git_remove() -> io::Result<()> {
+    use crate::LocalWorkspace;
+    use gitspace_application::{
+        delivery::ExternalSettleMode,
+        history::HistoryReader,
+        trees::{
+            RepoTreeHealth, confirm_reattach_existing_branch, confirm_release_stale_binding,
+            preview_reattach_existing_branch, preview_release_stale_binding,
+        },
+        work::WorkStore,
+    };
+    use gitspace_domain::{
+        RepoKey,
+        history::{GitAction, Intent},
+    };
+
+    let tmp_guard = tempfile::tempdir()?;
+    let tmp = tmp_guard.path();
+    let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let ws_root = tmp.join("ws");
+    let repo_dir = ws_root.join("api");
+    fs::create_dir_all(&repo_dir)?;
+    let _ = run_git(&repo_dir, &["init", "-b", "main"])?;
+    fs::write(repo_dir.join("README.md"), "# api\n")?;
+    let _ = run_git(&repo_dir, &["add", "."])?;
+    let _ = run_git(&repo_dir, &["commit", "-m", "init"])?;
+
+    let db = LocalRegistry::at(tmp.join("state"));
+    db.initialize()?;
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: crate::identity(&ws_root)?,
+        version: Uuid::new_v4(),
+    };
+    let common_id = crate::identity(&repo_dir.join(".git"))?;
+    let primary_co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: common_id.clone(),
+        },
+        git_dir: common_id.path,
+        relative_path: PathBuf::from("api"),
+    };
+    let catalog = gitspace_application::Catalog {
+        active: Some(ws_key),
+        workspaces: vec![entry.clone()],
+    };
+    let profile = gitspace_application::Registration {
+        workspace: entry.clone(),
+        repositories: vec![primary_co.clone()],
+    };
+    db.publish(
+        &gitspace_application::Catalog::default(),
+        &catalog,
+        Some(&profile),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("预期尚未初始化文档库"));
+    };
+    let vault = db.enable_vault(vplan)?;
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+
+    // 场景 A：创建受管工作树 → 外部移除工作树目录 → 验证 StaleBinding、解绑、重挂、外部结案
+    let created_a = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"失效绑定恢复","slug":"失效绑定","body":"说明","repos":["api: 修改接口"]}}}),
+        ],
+    )?;
+    let req_a = call_payload(&created_a[1]).map_err(io::Error::other)?["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let wt_a_resp = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_a,"repo":"api"}}}),
+        ],
+    )?;
+    let wt_a_json = call_payload(&wt_a_resp[1]).map_err(io::Error::other)?;
+    let wt_a_path = PathBuf::from(wt_a_json["path"].as_str().unwrap_or(""));
+    let wt_a_branch = wt_a_json["branch"].as_str().unwrap_or("").to_owned();
+    let _ = run_git(&wt_a_path, &["commit", "--allow-empty", "-m", "feat: a"])?;
+    // 外部直接移除工作树目录但保留分支
+    let _ = run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &wt_a_path.display().to_string(),
+        ],
+    )?;
+    let port = LocalWorkspace::new(db.clone(), db.load()?);
+    let page_a = vault.refresh(None, false)?.library.pages[&req_a].clone();
+    let rec_a = port.inspect_requirement_recovery(&page_a);
+    assert_eq!(rec_a.len(), 1);
+    assert!(matches!(
+        &rec_a[0].health,
+        RepoTreeHealth::StaleBinding { branch, branch_exists: true, .. } if *branch == wt_a_branch
+    ));
+
+    // A1: 重挂已有分支（替换失效绑定）
+    let reattach_plan = preview_reattach_existing_branch(&port, page_a.clone(), "api")?;
+    assert!(reattach_plan.replaces_stale());
+    let _ = confirm_reattach_existing_branch(&port, &reattach_plan)?;
+    assert!(wt_a_path.is_dir());
+
+    // A2: 再次移除目录 → 测试解除失效绑定 → 外部交付结案
+    let _ = run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &wt_a_path.display().to_string(),
+        ],
+    )?;
+    let page_a2 = vault.refresh(None, false)?.library.pages[&req_a].clone();
+    let release_plan = preview_release_stale_binding(&port, page_a2.clone(), "api")?;
+    let _ = confirm_release_stale_binding(&port, &release_plan)?;
+    let rec_a_after_rel = port.inspect_requirement_recovery(&page_a2);
+    assert!(matches!(
+        &rec_a_after_rel[0].health,
+        RepoTreeHealth::ExistingBranchNoBinding { .. }
+    ));
+    let settle_preview = port.preview_external_settle(&page_a2)?;
+    assert!(settle_preview.blocked_reasons.is_empty());
+    let (settled_a, _) = port.confirm_external_settle(
+        page_a2,
+        &settle_preview.digest,
+        ExternalSettleMode::ExternalDelivered,
+        "已在主开发线验证",
+        "无",
+    )?;
+    assert_eq!(settled_a.document.state.as_deref(), Some("done"));
+    assert_eq!(settled_a.document.acceptance.as_deref(), Some("passed"));
+    assert!(vault.approved(&settled_a)?);
+
+    // 场景 B：无绑定 + 已有同名分支（且补丁已 cherry-pick 到 main）→ 识别等价提交 → 终止关闭不伪造验收通过
+    let created_b = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"分支残留恢复","slug":"残留分支","body":"说明","repos":["api: 修改接口"]}}}),
+        ],
+    )?;
+    let req_b = call_payload(&created_b[1]).map_err(io::Error::other)?["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let page_b = vault.refresh(None, false)?.library.pages[&req_b].clone();
+    let rec_b0 = port.inspect_requirement_recovery(&page_b);
+    let expected_br_b = match &rec_b0[0].health {
+        RepoTreeHealth::Unprepared {
+            expected_branch, ..
+        } => expected_branch.clone(),
+        other => return Err(io::Error::other(format!("预期 Unprepared，实际 {other:?}"))),
+    };
+    let _ = run_git(&repo_dir, &["checkout", "-b", &expected_br_b])?;
+    fs::write(repo_dir.join("b.txt"), "hello b\n")?;
+    let _ = run_git(&repo_dir, &["add", "b.txt"])?;
+    let _ = run_git(&repo_dir, &["commit", "-m", "feat: b"])?;
+    let b_oid = run_git(&repo_dir, &["rev-parse", "HEAD"])?;
+    let _ = run_git(&repo_dir, &["checkout", "main"])?;
+    let _ = run_git(&repo_dir, &["cherry-pick", b_oid.trim()])?;
+
+    let rec_b1 = port.inspect_requirement_recovery(&page_b);
+    assert!(matches!(
+        &rec_b1[0].health,
+        RepoTreeHealth::ExistingBranchNoBinding {
+            branch,
+            has_equivalent_in_primary: true,
+            ..
+        } if *branch == expected_br_b
+    ));
+    let cancel_preview = port.preview_external_settle(&page_b)?;
+    let (cancelled_b, _) = port.confirm_external_settle(
+        page_b,
+        &cancel_preview.digest,
+        ExternalSettleMode::CancelledOrAbandoned,
+        "需求已取消",
+        "",
+    )?;
+    assert_eq!(cancelled_b.document.state.as_deref(), Some("done"));
+    assert_eq!(cancelled_b.document.acceptance.as_deref(), Some("pending"));
+    assert!(vault.approved(&cancelled_b)?);
+
+    // 场景 C：存在未提交脏改动的活跃工作树须阻断外部结案
+    let created_c = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"脏树阻断结案","slug":"脏树阻断","body":"说明","repos":["api: 修改接口"]}}}),
+        ],
+    )?;
+    let req_c = call_payload(&created_c[1]).map_err(io::Error::other)?["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let wt_c_resp = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_c,"repo":"api"}}}),
+        ],
+    )?;
+    let wt_c_path = PathBuf::from(
+        call_payload(&wt_c_resp[1]).map_err(io::Error::other)?["path"]
+            .as_str()
+            .unwrap_or(""),
+    );
+    fs::write(wt_c_path.join("dirty.txt"), "uncommitted\n")?;
+    let page_c = vault.refresh(None, false)?.library.pages[&req_c].clone();
+    let dirty_preview = port.preview_external_settle(&page_c)?;
+    assert!(!dirty_preview.blocked_reasons.is_empty());
+    assert!(
+        port.confirm_external_settle(
+            page_c.clone(),
+            &dirty_preview.digest,
+            ExternalSettleMode::CancelledOrAbandoned,
+            "尝试强制关闭",
+            "",
+        )
+        .is_err()
+    );
+
+    // 场景 D：Git 视图 WorktreeRemove 移除受管工作树时提示归属并同步解除绑定
+    let h_c = std::sync::Arc::new(port.history(&primary_co, None, 32)?);
+    let rm_plan = port.prepare_action(
+        h_c,
+        None,
+        32,
+        Intent {
+            action: GitAction::WorktreeRemove,
+            parameter: wt_c_path.display().to_string(),
+            commit: None,
+        },
+    )?;
+    assert!(
+        rm_plan
+            .detail()
+            .iter()
+            .any(|line| line.contains(&req_c) && line.contains("同步解除该仓受管绑定")),
+        "detail={:?}",
+        rm_plan.detail()
+    );
+    let rm_msg = port.execute_action(&rm_plan)?;
+    assert!(rm_msg.contains("已同步解除需求"), "msg={rm_msg}");
+    assert!(!wt_c_path.exists());
+    let rec_c_after = port.inspect_requirement_recovery(&page_c);
+    assert!(matches!(
+        &rec_c_after[0].health,
+        RepoTreeHealth::ExistingBranchNoBinding { .. }
+    ));
+    Ok(())
+}

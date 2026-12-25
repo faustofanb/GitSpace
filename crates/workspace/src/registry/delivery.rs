@@ -7,18 +7,21 @@ use super::{
 use crate::LocalWorkspace;
 use gitspace_application::{
     Registry,
-    delivery::{DeliveryPort, Observed, Plan, StartImplementationPreview, Update},
+    delivery::{
+        DeliveryPort, ExternalSettleMode, ExternalSettlePreview, ExternalSettleRepoFact, Observed,
+        Plan, StartImplementationPreview, Update,
+    },
     documents::{Library, Page},
     policy::{Fingerprint, PolicyStore, Source},
     review::ReviewPort,
-    trees::TreePort,
+    trees::{Receipt as TreeReceipt, ResultState, TreePort, task_for},
     work::WorkStore,
 };
 use gitspace_domain::{
     delivery::{Choice, Command},
-    documents::{DocKey, Workflow},
+    documents::{DocKey, Workflow, matches_requirement_id},
     history::{Oid, Side},
-    trees::{Binding, Task},
+    trees::{Binding, Layout, Task},
 };
 use gitspace_git::{delivery as git, history, review, trees};
 use serde::{Deserialize, Serialize};
@@ -529,5 +532,276 @@ impl LocalWorkspace {
             Ok((page, transitioned)) => (page.document.state.clone(), transitioned, None),
             Err(err) => (None, false, Some(err.to_string())),
         }
+    }
+
+    /// 只读预检受管研发需求是否允许执行人工外部交付结案或终止关闭。
+    pub fn preview_external_settle(&self, page: &Arc<Page>) -> io::Result<ExternalSettlePreview> {
+        let vault = self.review_vault(page)?;
+        self.preview_external_settle_with_vault(&vault, page)
+    }
+
+    fn preview_external_settle_with_vault(
+        &self,
+        vault: &crate::LocalVault,
+        page: &Arc<Page>,
+    ) -> io::Result<ExternalSettlePreview> {
+        let doc = &page.document;
+        let project = doc
+            .project
+            .as_ref()
+            .filter(|p| p.workflow == Workflow::Development)
+            .ok_or_else(|| io::Error::other("仅受管研发需求支持外部交付结案或终止关闭"))?;
+        if !vault.approved(page)? {
+            return Err(io::Error::other("需求立项收据核验未通过，拒绝执行结案"));
+        }
+        let current_state = doc.state.as_deref().unwrap_or("new").to_owned();
+        if current_state == "done" {
+            return Err(io::Error::other("需求已处于已完成状态，无需重复结案"));
+        }
+        let mut repos = Vec::with_capacity(project.repositories.len());
+        let mut blocked_reasons = Vec::new();
+        for assignment in &project.repositories {
+            let repo = assignment.repo.clone();
+            let (task, policy) = task_for(self, page, &repo)?;
+            let root = self.checkout_root(&task.primary)?;
+            let journal = TreePort::journal(self, &task.primary)?;
+            let binding = journal.task(&task)?.cloned();
+            let expected_branch = if let Some(b) = &binding {
+                b.branch.clone()
+            } else {
+                let row = &policy.repositories()[0];
+                Layout::resolve_with_slug(
+                    &task,
+                    doc.slug.as_deref(),
+                    Some(doc.title.as_str()),
+                    &row.proposed,
+                )
+                .map(|l| l.branch)
+                .unwrap_or_default()
+            };
+            let valid_bound = binding
+                .as_ref()
+                .and_then(|b| self.bound_root(&task.primary, &b.checkout).ok());
+            let has_stale_binding = binding.is_some() && valid_bound.is_none();
+
+            let mut live_paths: Vec<PathBuf> = Vec::new();
+            if let Some(p) = valid_bound {
+                live_paths.push(p);
+            }
+            let primary_snap = gitspace_git::inspect(&root)?;
+            let root_canon = root.canonicalize().ok();
+            for occ in &primary_snap.occupied {
+                if occ.prunable {
+                    continue;
+                }
+                if occ.path == root
+                    || (root_canon.is_some() && occ.path.canonicalize().ok() == root_canon)
+                {
+                    continue;
+                }
+                let occ_branch = match &occ.head {
+                    Some(gitspace_domain::Head::Branch(name)) => name.as_str(),
+                    _ => "",
+                };
+                let branch_hit = !expected_branch.is_empty() && occ_branch == expected_branch;
+                let id_hit = matches_requirement_id(&doc.key.id, occ_branch, &occ.path);
+                if (branch_hit || id_hit) && !live_paths.contains(&occ.path) {
+                    live_paths.push(occ.path.clone());
+                }
+            }
+            let has_live_worktree = !live_paths.is_empty();
+            let mut live_blocked_reason: Option<String> = None;
+            for lp in &live_paths {
+                let wt_git_dir = match gitspace_git::inspect_linked(lp) {
+                    Ok((_, gd)) => gd,
+                    Err(e) => {
+                        let msg = format!("读取活跃工作树 {} 失败：{e}", lp.display());
+                        live_blocked_reason = Some(msg);
+                        break;
+                    }
+                };
+                match history::read_status(lp, &wt_git_dir) {
+                    Ok(st) => {
+                        if let Some(op) = st.operation {
+                            live_blocked_reason =
+                                Some(format!("活跃工作树存在未完成 Git 操作：{op}"));
+                            break;
+                        }
+                        if !st.changes.is_empty() {
+                            live_blocked_reason = Some(format!(
+                                "活跃工作树仍有 {} 处未提交或未跟踪改动，请先处理后再结案",
+                                st.changes.len()
+                            ));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        live_blocked_reason =
+                            Some(format!("检查活跃工作树 {} 状态失败：{e}", lp.display()));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = &live_blocked_reason {
+                blocked_reasons.push(format!("{repo} · {reason}"));
+            }
+            let resolved_head = if !expected_branch.is_empty() {
+                trees::resolve(&root, &expected_branch).ok()
+            } else {
+                None
+            };
+            let head =
+                match resolved_head.or_else(|| primary_snap.oid.as_deref().and_then(Oid::parse)) {
+                    Some(oid) => oid,
+                    None => {
+                        return Err(io::Error::other(format!(
+                            "{repo} 无可用任务分支或主仓 HEAD 提交号"
+                        )));
+                    }
+                };
+            let branch_label = if expected_branch.is_empty() {
+                match primary_snap.head {
+                    gitspace_domain::Head::Branch(name) => name,
+                    gitspace_domain::Head::Detached(_) => "HEAD".into(),
+                }
+            } else {
+                expected_branch
+            };
+            repos.push(ExternalSettleRepoFact {
+                repo,
+                branch: branch_label,
+                head,
+                has_live_worktree,
+                has_stale_binding,
+                live_blocked_reason,
+            });
+        }
+        let digest = Fingerprint::of(&("external_settle_preview", &page.version, &repos))?;
+        Ok(ExternalSettlePreview {
+            req_id: doc.key.id.clone(),
+            current_state,
+            repos,
+            blocked_reasons,
+            digest,
+        })
+    }
+
+    /// 锁内复核并原子执行外部交付结案或终止关闭，随后清理已确认失效的受管绑定。
+    /// 返回 `(发布后的新 Page, 同步解除的失效绑定数量)`。
+    pub fn confirm_external_settle(
+        &self,
+        page: Arc<Page>,
+        expected_digest: &Fingerprint,
+        mode: ExternalSettleMode,
+        evidence: &str,
+        remaining: &str,
+    ) -> io::Result<(Arc<Page>, usize)> {
+        let key = page.document.key.clone();
+        let _lock = self.registry.lock_workspace(key.workspace)?;
+        let entry = self.catalog.find(key.workspace)?;
+        let vault = match self.registry.inspect_vault_locked(entry)? {
+            crate::VaultStatus::Ready(v) => v,
+            _ => return Err(io::Error::other("文档库尚未就绪")),
+        };
+        let sources = vault.collect(None, None)?;
+        let library = Library::assemble(key.workspace, &sources);
+        let fresh_page = library.find(&key).cloned().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("未找到需求：{}", key.id))
+        })?;
+        let preview = self.preview_external_settle_with_vault(&vault, &fresh_page)?;
+        if &preview.digest != expected_digest {
+            return Err(io::Error::other(
+                "需求原文或仓库工作树状态已变化，请重新预检",
+            ));
+        }
+        if !preview.blocked_reasons.is_empty() {
+            return Err(io::Error::other(format!(
+                "存在未收尾阻因，已拒绝结案：{}",
+                preview.blocked_reasons.join("；")
+            )));
+        }
+        let policy_ver = self.registry.inputs(key.workspace, Source::Active)?.version;
+        let write_plan = gitspace_application::delivery::build_external_settle_write_plan(
+            &vault,
+            fresh_page.clone(),
+            entry.version,
+            policy_ver,
+            &preview.repos,
+            mode,
+            evidence,
+            remaining,
+            std::time::SystemTime::now(),
+        )?;
+        let after = write_plan.proposed().clone();
+        vault
+            .publish_locked(write_plan)
+            .map_err(|e| io::Error::other(format!("发布结案记录失败 · {e:?}")))?;
+
+        let mut released_stale = 0usize;
+        let profile = self.registry.read(entry)?;
+        let round = fresh_page.document.round.unwrap_or(1);
+        let opened = fresh_page.document.project.as_ref().map(|p| p.opened_by);
+        for fact in preview.repos.iter().filter(|f| f.has_stale_binding) {
+            let (Some(opened_by), Some(primary)) = (
+                opened,
+                profile
+                    .repositories
+                    .iter()
+                    .find(|co| co.relative_path.to_str() == Some(fact.repo.as_str())),
+            ) else {
+                continue;
+            };
+            let Ok(_repo_lock) = self.repo_lock(primary) else {
+                continue;
+            };
+            let task = Task {
+                key: key.clone(),
+                opened: opened_by,
+                round,
+                primary: primary.clone(),
+            };
+            let Ok(mut journal) = TreePort::journal(self, primary) else {
+                continue;
+            };
+            let Ok(Some(binding)) = journal.task(&task).map(|b| b.cloned()) else {
+                continue;
+            };
+            if self.bound_root(primary, &binding.checkout).is_ok() {
+                continue;
+            }
+            journal.bindings.retain(|b| b.owner.as_ref() != Some(&task));
+            let Ok(task_fp) = Fingerprint::of(&task) else {
+                continue;
+            };
+            let Ok(sig_fp) = Fingerprint::of(&(
+                "release_stale",
+                &binding.checkout.relative_path,
+                &binding.branch,
+                binding.receipt,
+            )) else {
+                continue;
+            };
+            journal.steps.push(TreeReceipt {
+                operation: Uuid::new_v4(),
+                task: task_fp,
+                plan: preview.digest.clone(),
+                step: "release_stale".into(),
+                signature: sig_fp,
+                state: ResultState::Verified,
+                at: std::time::SystemTime::now(),
+                after: Some(fact.head.clone()),
+            });
+            if write_json(&self.tree_file(primary)?, &journal, true).is_ok() {
+                released_stale += 1;
+            }
+        }
+        let _ = self.registry.emit_refresh_signal_with_paths(
+            key.workspace,
+            &["work", "documents", "git"],
+            None,
+            Some("external_settle"),
+            &[],
+        );
+        Ok((after, released_stale))
     }
 }

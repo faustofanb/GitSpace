@@ -327,6 +327,7 @@ impl WorkspacePreview {
             }
         }
 
+        let rec_infos = b.recovery_for(req_id);
         let mut card = v_flex()
             .w_full()
             .flex_shrink_0()
@@ -428,6 +429,85 @@ impl WorkspacePreview {
                             .text_color(cx.theme().muted_foreground)
                             .child(lk.branch.clone()),
                     );
+            } else if let Some(rec_health) =
+                rec_infos.iter().find(|r| r.repo == repo).map(|r| &r.health)
+            {
+                match rec_health {
+                    RepoTreeHealth::StaleBinding {
+                        branch,
+                        has_equivalent_in_primary,
+                        ..
+                    } => {
+                        top = top.child(shell::badge(
+                            "绑定失效（目录已删）",
+                            shell::Tone::Danger,
+                            cx,
+                        ));
+                        if *has_equivalent_in_primary {
+                            top = top.child(shell::badge(
+                                "主仓已检出等价提交",
+                                shell::Tone::Success,
+                                cx,
+                            ));
+                        }
+                        top = top.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(branch.clone()),
+                        );
+                    }
+                    RepoTreeHealth::ExistingBranchNoBinding {
+                        branch,
+                        branch_head,
+                        has_equivalent_in_primary,
+                        ..
+                    } => {
+                        top = top.child(shell::badge(
+                            "已有同名分支（未挂载）",
+                            shell::Tone::Warning,
+                            cx,
+                        ));
+                        if *has_equivalent_in_primary {
+                            top = top.child(shell::badge(
+                                "主仓已检出等价提交",
+                                shell::Tone::Success,
+                                cx,
+                            ));
+                        }
+                        top = top.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{branch} ({})", branch_head.short())),
+                        );
+                    }
+                    _ => {
+                        top = top
+                            .child(shell::badge("按需待建", shell::Tone::Neutral, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if item_desc.is_empty() {
+                                        "尚未创建工作树（临近落笔再建）".to_owned()
+                                    } else {
+                                        item_desc.clone()
+                                    }),
+                            );
+                    }
+                }
             } else {
                 top = top
                     .child(shell::badge("按需待建", shell::Tone::Neutral, cx))
@@ -516,20 +596,64 @@ impl WorkspacePreview {
 
             // 动作条
             let mut actions = h_flex().w_full().flex_wrap().gap_1().items_center();
+            let rec_health = rec_infos.iter().find(|r| r.repo == repo).map(|r| &r.health);
             if is_managed_approved && is_assigned && live.is_none() && !is_done {
-                let r_create = repo.clone();
-                actions = actions.child(
-                    Button::new(("mx-create", idx))
-                        .xsmall()
-                        .primary()
-                        .disabled(busy)
-                        .label("按需建树")
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            if v.switch_work_tab_only(WorkTab::Execution, cx) {
-                                v.plan_tree(r_create.clone(), false, None, w, cx);
-                            }
-                        })),
-                );
+                match rec_health {
+                    Some(RepoTreeHealth::StaleBinding { branch_exists, .. }) => {
+                        if *branch_exists {
+                            let r_re = repo.clone();
+                            actions = actions.child(
+                                Button::new(("mx-reattach", idx))
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(busy)
+                                    .label("重新挂载分支")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.preview_reattach_branch_ui(r_re.clone(), w, cx);
+                                    })),
+                            );
+                        }
+                        let r_rel = repo.clone();
+                        actions = actions.child(
+                            Button::new(("mx-release-stale", idx))
+                                .xsmall()
+                                .outline()
+                                .disabled(busy)
+                                .label("解除失效绑定")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.preview_release_stale_binding_ui(r_rel.clone(), w, cx);
+                                })),
+                        );
+                    }
+                    Some(RepoTreeHealth::ExistingBranchNoBinding { .. }) => {
+                        let r_re = repo.clone();
+                        actions = actions.child(
+                            Button::new(("mx-mount-existing", idx))
+                                .xsmall()
+                                .primary()
+                                .disabled(busy)
+                                .label("挂载已有分支")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.preview_reattach_branch_ui(r_re.clone(), w, cx);
+                                })),
+                        );
+                    }
+                    _ => {
+                        let r_create = repo.clone();
+                        actions = actions.child(
+                            Button::new(("mx-create", idx))
+                                .xsmall()
+                                .primary()
+                                .disabled(busy)
+                                .label("按需建树")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if v.switch_work_tab_only(WorkTab::Execution, cx) {
+                                        v.plan_tree(r_create.clone(), false, None, w, cx);
+                                    }
+                                })),
+                        );
+                    }
+                }
             }
             if is_managed_approved
                 && is_assigned
@@ -654,6 +778,36 @@ impl WorkspacePreview {
             }
             row = row.child(actions);
             card = card.child(row);
+        }
+        if is_managed_approved && !is_done {
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(cx.theme().border.opacity(0.55))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("如已通过外部路径交付或需求取消，可人工核对后受控结案。"),
+                    )
+                    .child(
+                        Button::new("mx-external-settle")
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .label("外部交付结案 / 终止关闭")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.preview_external_settle_ui(w, cx);
+                            })),
+                    ),
+            );
         }
         card
     }

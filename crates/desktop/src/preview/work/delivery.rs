@@ -207,11 +207,17 @@ impl WorkspacePreview {
         let Some(page) = b.page().cloned() else {
             return;
         };
+        let req_id = page.document.key.id.clone();
         let catalog = self.session.catalog.clone();
         self.run("核对验收与交付", None, w, cx, move |db| {
             let port = LocalWorkspace::new(db, catalog);
-            let p = Panel::read(&port, page, repo, tab)?;
-            Ok(Response::Review(Review::Delivery(Box::new(p))).outcome())
+            match Panel::read(&port, page.clone(), repo, tab) {
+                Ok(p) => Ok(Response::Review(Review::Delivery(Box::new(p))).outcome()),
+                Err(e) => {
+                    let recovery = port.inspect_requirement_recovery(&page);
+                    Ok(Response::DeliveryBlocked(req_id, e.to_string(), recovery).outcome())
+                }
+            }
         })
     }
     /// 从正在显示的板面而非活动窗口全局仓号准备计划。

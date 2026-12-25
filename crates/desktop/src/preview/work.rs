@@ -15,8 +15,13 @@ mod view;
 use super::*;
 use gitspace_application::{
     Registry,
+    delivery::{ExternalSettleMode, ExternalSettlePreview},
     documents::{DocumentStore, Page, SaveError, save_document},
-    trees::TreePort,
+    trees::{
+        RepoRecoveryInfo, RepoTreeHealth, TreePort, confirm_reattach_existing_branch,
+        confirm_release_stale_binding, preview_reattach_existing_branch,
+        preview_release_stale_binding,
+    },
     work::{
         Action, Focus, Notebook, Proposal, ProposalSource, TaskInput, WorkPlan, WorkStore,
         confirm_work, confirm_work_with_approval,
@@ -321,6 +326,7 @@ pub(super) struct Snapshot {
     handoff_state_cache: BTreeMap<String, gitspace_application::handoff::HandoffState>,
     handoff_staleness_cache: BTreeMap<String, gitspace_application::handoff::HandoffStaleness>,
     checkpoints_cache: BTreeMap<String, Vec<gitspace_domain::checkpoints::CheckpointEntry>>,
+    recovery_cache: BTreeMap<String, Vec<RepoRecoveryInfo>>,
     require_manual_approval: bool,
     approval_policy_source: String,
 }
@@ -394,6 +400,7 @@ fn snapshot_cancellable(
         handoff_state_cache: BTreeMap::new(),
         handoff_staleness_cache: BTreeMap::new(),
         checkpoints_cache: BTreeMap::new(),
+        recovery_cache: BTreeMap::new(),
         require_manual_approval: false,
         approval_policy_source: "默认".into(),
     })
@@ -427,6 +434,7 @@ struct PopulatedCaches {
     handoff_state_cache: BTreeMap<String, gitspace_application::handoff::HandoffState>,
     handoff_staleness_cache: BTreeMap<String, gitspace_application::handoff::HandoffStaleness>,
     checkpoints_cache: BTreeMap<String, Vec<gitspace_domain::checkpoints::CheckpointEntry>>,
+    recovery_cache: BTreeMap<String, Vec<RepoRecoveryInfo>>,
 }
 
 /// 统一在后台线程预取三层产物缓存与 `RequirementSummary`。
@@ -451,6 +459,12 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
         String,
         Vec<gitspace_domain::checkpoints::CheckpointEntry>,
     > = BTreeMap::new();
+    let mut recovery_cache: BTreeMap<String, Vec<RepoRecoveryInfo>> = BTreeMap::new();
+    let recovery_port = db.and_then(|reg| {
+        reg.load()
+            .ok()
+            .map(|cat| LocalWorkspace::new(reg.clone(), cat))
+    });
     let mut seen_ids = BTreeSet::new();
 
     if let Some(reg) = db
@@ -523,6 +537,17 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
                     || linked_wts.iter().any(|w| &w.repo == *repo && w.is_managed)
             })
             .count();
+
+        if is_managed
+            && !is_investigation
+            && st != "done"
+            && let Some(port) = recovery_port.as_ref()
+        {
+            let info = port.inspect_requirement_recovery(page);
+            if !info.is_empty() {
+                recovery_cache.insert(id.clone(), info);
+            }
+        }
 
         let artifacts_raw = data.vault.inspect_requirement_artifacts(id).ok();
         let artifacts_summary = artifacts_raw
@@ -706,6 +731,7 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
     data.handoff_state_cache = handoff_state_cache;
     data.handoff_staleness_cache = handoff_staleness_cache;
     data.checkpoints_cache = checkpoints_cache;
+    data.recovery_cache = recovery_cache;
 }
 
 /// 应用结果须先通过窗口序号核对。已写入后的刷新失败不能当作可重复提交的失败。
@@ -718,6 +744,7 @@ pub(super) enum Response {
     Review(Review),
     Changes(Box<changes::Loaded>),
     DeliveryPlan(Box<gitspace_application::delivery::Plan>),
+    DeliveryBlocked(String, String, Vec<RepoRecoveryInfo>),
     Reopen(Box<gitspace_application::rounds::Reopen>),
     Prior(Arc<Page>),
     Delivered(Snapshot, Option<Box<delivery::Panel>>, String),
@@ -1221,6 +1248,8 @@ pub(super) struct Board {
     pub(super) expanded_rounds: BTreeSet<u64>,
     pub(super) review: Option<Review>,
     pub(super) changes: Option<changes::Panel>,
+    /// 当前需求打开证据/交付面板失败时的内联阻因（`(req_id, message)`），避免只进通知铃铛。
+    pub(super) delivery_error: Option<(String, String)>,
     /// 需求正文、交接摘要与原始需求的预编译 Markdown LRU 缓存（避免逐帧重新解析）。
     md_cache: std::cell::RefCell<super::documents::DocLru<Arc<super::documents::CompiledMarkdown>>>,
     repo: usize,
@@ -1479,6 +1508,15 @@ impl Board {
         self.update(cx);
     }
 
+    /// 返回指定需求的受管工作树健康与恢复诊断列表（只读缓存，渲染层零 I/O）。
+    pub(super) fn recovery_for(&self, id: &str) -> &[RepoRecoveryInfo] {
+        self.data
+            .recovery_cache
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// 返回当前选中需求项的 `(编号, 状态标签)` 轻量摘要。
     pub(super) fn selected_summary(&self) -> Option<(String, String)> {
         let cur = self.active_focus()?;
@@ -1539,6 +1577,7 @@ impl Board {
             self.form = None;
             self.review = None;
             self.changes = None;
+            self.delivery_error = None;
             self.active_tab = WorkTab::Spec;
             self.update(cx);
             self.unfold_selected();
@@ -1554,6 +1593,7 @@ impl Board {
             self.form = None;
             self.review = None;
             self.changes = None;
+            self.delivery_error = None;
             self.active_tab = WorkTab::Spec;
             self.update(cx);
             self.unfold_selected();
@@ -2012,6 +2052,7 @@ impl WorkspacePreview {
             handoff_state_cache: BTreeMap::new(),
             handoff_staleness_cache: BTreeMap::new(),
             checkpoints_cache: BTreeMap::new(),
+            recovery_cache: BTreeMap::new(),
             require_manual_approval: b.data.require_manual_approval,
             approval_policy_source: b.data.approval_policy_source.clone(),
         };
@@ -2028,6 +2069,7 @@ impl WorkspacePreview {
                 handoff_state_cache: tmp_snap.handoff_state_cache,
                 handoff_staleness_cache: tmp_snap.handoff_staleness_cache,
                 checkpoints_cache: tmp_snap.checkpoints_cache,
+                recovery_cache: tmp_snap.recovery_cache,
             }
         });
         cx.spawn(async move |owner, cx| {
@@ -2045,6 +2087,7 @@ impl WorkspacePreview {
                     b.data.handoff_state_cache = caches.handoff_state_cache;
                     b.data.handoff_staleness_cache = caches.handoff_staleness_cache;
                     b.data.checkpoints_cache = caches.checkpoints_cache;
+                    b.data.recovery_cache = caches.recovery_cache;
                     b.update(cx);
                     let (triage, drafts, idle, active) = b.projection_counts();
                     v.runtime.sync_work_projection(triage, drafts, idle, active);
@@ -2486,6 +2529,7 @@ impl WorkspacePreview {
                     let prev_tpl = std::mem::take(&mut b.data.template_worktrees);
                     let prev_live = std::mem::take(&mut b.data.live_worktrees);
                     let prev_sum = std::mem::take(&mut b.data.summaries);
+                    let prev_rec = std::mem::take(&mut b.data.recovery_cache);
                     b.current = b.current.or_else(|| data.book.selected.clone());
                     b.data = data;
                     if !b.data.worktrees_scanned {
@@ -2494,6 +2538,9 @@ impl WorkspacePreview {
                         b.data.live_worktrees = prev_live;
                         if b.data.summaries.is_empty() {
                             b.data.summaries = prev_sum;
+                        }
+                        if b.data.recovery_cache.is_empty() {
+                            b.data.recovery_cache = prev_rec;
                         }
                     }
                     b
@@ -2548,6 +2595,7 @@ impl WorkspacePreview {
                         expanded_rounds: BTreeSet::new(),
                         review: None,
                         changes: None,
+                        delivery_error: None,
                         md_cache: std::cell::RefCell::new(super::documents::DocLru::new(
                             16,
                             4 * 1024 * 1024,
@@ -2603,6 +2651,7 @@ impl WorkspacePreview {
                     let changed = b.form.is_some();
                     b.form = None;
                     b.review = None;
+                    b.delivery_error = None;
                     b.current = book.selected.clone();
                     b.data.book = book;
                     if changed {
@@ -2628,6 +2677,17 @@ impl WorkspacePreview {
             }
             Response::Verify(plan) => self.confirm_jobs(None, *plan, window, cx),
             Response::DeliveryPlan(plan) => self.confirm_delivery(*plan, window, cx),
+            Response::DeliveryBlocked(req_id, err, recovery) => {
+                if let Some(b) = &mut self.board {
+                    b.review = None;
+                    b.delivery_error = Some((req_id.clone(), err));
+                    if !recovery.is_empty() {
+                        b.data.recovery_cache.insert(req_id, recovery);
+                    }
+                    cx.notify();
+                }
+                self.focus_if_active(window, cx);
+            }
             Response::Delivered(snapshot, panel, message) => {
                 let mut need_refresh = false;
                 if let Some(b) = &mut self.board {
@@ -2637,13 +2697,18 @@ impl WorkspacePreview {
                     let prev_wt = std::mem::take(&mut b.data.worktree_reqs);
                     let prev_tpl = std::mem::take(&mut b.data.template_worktrees);
                     let prev_live = std::mem::take(&mut b.data.live_worktrees);
+                    let prev_rec = std::mem::take(&mut b.data.recovery_cache);
                     b.data = snapshot;
                     if !b.data.worktrees_scanned {
                         b.data.worktree_reqs = prev_wt;
                         b.data.template_worktrees = prev_tpl;
                         b.data.live_worktrees = prev_live;
+                        if b.data.recovery_cache.is_empty() {
+                            b.data.recovery_cache = prev_rec;
+                        }
                     }
                     b.review = panel.map(Review::Delivery);
+                    b.delivery_error = None;
                     b.update(cx);
                     self.shelf_seq = self.shelf_seq.wrapping_add(1);
                     self.board_shelf_seq = self.shelf_seq;
@@ -2709,6 +2774,9 @@ impl WorkspacePreview {
                         b.active_tab = WorkTab::Execution;
                         b.changes = None;
                         should_reload_board = panel.applied_ok();
+                    }
+                    if matches!(plan, Review::Delivery(_)) {
+                        b.delivery_error = None;
                     }
                     b.review = Some(plan);
                     b.repo = 0;
@@ -3364,6 +3432,7 @@ impl WorkspacePreview {
                 b.inline_editor = None;
                 b.review = None;
                 b.changes = None;
+                b.delivery_error = None;
                 b.active_tab = WorkTab::Spec;
                 b.locate();
                 cx.notify();
@@ -3376,6 +3445,7 @@ impl WorkspacePreview {
                     b.inline_editor = None;
                     b.review = None;
                     b.changes = None;
+                    b.delivery_error = None;
                     b.active_tab = WorkTab::Spec;
                 }
                 b.pick_seq = b.pick_seq.saturating_add(1);
