@@ -288,9 +288,7 @@ impl WorkspacePreview {
         .flex_1()
         .min_h_0()
         .mx_1();
-        let mut panel = shell::pane(cx)
-            .child(controls)
-            .child(columns(compact, cx));
+        let mut panel = shell::pane(cx).child(controls).child(columns(compact, cx));
         panel = if count == 0 {
             panel.child(shell::empty(
                 "file-search",
@@ -310,8 +308,8 @@ impl WorkspacePreview {
             );
         if docked {
             let width = if compact { 286. } else { 368. };
-            let mut details = shell::pane(cx)
-                .child(shell::toolbar(cx).child(shell::title("仓库详情")));
+            let mut details =
+                shell::pane(cx).child(shell::toolbar(cx).child(shell::title("仓库详情")));
             if let Some(index) = selection.current {
                 details = details.child(evidence(
                     &selection.snapshot,
@@ -336,7 +334,11 @@ impl WorkspacePreview {
                     .child(details),
             );
         }
-        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
+            .child(group)
+            .into_any_element()
     }
 
     /// 勾选框只控制登记范围，行点击只聚焦详情。其他行不伪装成可选仓。
@@ -511,7 +513,9 @@ fn kv_row(index: usize, label: &str, value: String, mono: bool, cx: &App) -> Div
         .child(
             shell::text(("ev-val", index), value.clone())
                 .text_xs()
-                .when(mono, |el| el.font_family(cx.theme().mono_font_family.clone())),
+                .when(mono, |el| {
+                    el.font_family(cx.theme().mono_font_family.clone())
+                }),
         )
         .child(
             shell::CopyButton::new(("ev-copy", index))
@@ -570,13 +574,11 @@ fn evidence(
             // 规则来源区
             let info = &repo.evidence;
             if !info.rules.is_empty() {
-                let mut rule_box = v_flex()
-                    .mt_2()
-                    .child(shell::section_header(
-                        "规则文件",
-                        Some(info.rules.len()),
-                        cx,
-                    ));
+                let mut rule_box = v_flex().mt_2().child(shell::section_header(
+                    "规则文件",
+                    Some(info.rules.len()),
+                    cx,
+                ));
                 for (i, source) in info.rules.iter().enumerate() {
                     let rule_path = snapshot.root.path.join(&source.path).display().to_string();
                     let scope = if source.path.components().count() == 1 {
@@ -651,13 +653,11 @@ fn evidence(
 
             // 工作树占用区
             if !repo.occupied.is_empty() {
-                let mut wt_box = v_flex()
-                    .mt_2()
-                    .child(shell::section_header(
-                        "工作树占用",
-                        Some(repo.occupied.len()),
-                        cx,
-                    ));
+                let mut wt_box = v_flex().mt_2().child(shell::section_header(
+                    "工作树占用",
+                    Some(repo.occupied.len()),
+                    cx,
+                ));
                 for (i, tree) in repo.occupied.iter().enumerate() {
                     let branch = tree
                         .head
@@ -771,13 +771,9 @@ fn evidence(
             list = list.child(adv);
         }
         RepositoryState::Linked(_) => {
-            list = list.child(summary).child(kv_row(
-                10,
-                "占用引用",
-                reference(row),
-                false,
-                cx,
-            ));
+            list = list
+                .child(summary)
+                .child(kv_row(10, "占用引用", reference(row), false, cx));
         }
         RepositoryState::Indirect => {
             list = list.child(summary).child(

@@ -356,7 +356,6 @@ const MCP_TOOLS: &[(&str, &str)] = &[
     ("policy", "生效策略"),
     ("review", "审阅清单"),
     ("diff", "文件差异"),
-    ("codegraph", "代码图谱"),
     ("reply", "回应批注"),
     ("propose", "编辑提案"),
     ("proposal_status", "提案状态"),

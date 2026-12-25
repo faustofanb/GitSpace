@@ -18,9 +18,7 @@ mod command_center;
 mod overview;
 
 pub(crate) use capsule::DrawerKind;
-pub(super) use capsule::{
-    IslandSnapshot, render_dynamic_island, render_notification_popover,
-};
+pub(super) use capsule::{IslandSnapshot, render_dynamic_island, render_notification_popover};
 pub(super) use command_center::{
     CommandAction, CommandCenter, CommandEntry, render_command_center_overlay,
 };
@@ -225,7 +223,6 @@ fn format_utc_hms() -> String {
     let day = secs % 86_400;
     format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
 }
-
 
 #[cfg(test)]
 mod tests {

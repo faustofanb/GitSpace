@@ -25,6 +25,81 @@ impl WorkspacePreview {
             ));
         };
         let doc = &page.document;
+        let sv_ledger_opt = b.cached_spec_versions(&doc.key.id);
+
+        // 需求业务版本历史（严格区别于交付轮次 R1/R2 与 AI 编码检查点 CP #0/#1）
+        if let Some(sv_ledger) = sv_ledger_opt {
+            let mut sv_card = v_flex()
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(crate::themes::elevated_border(cx))
+                .bg(shell::elevated_bg(cx))
+                .overflow_hidden()
+                .child(shell::section_header(
+                    "需求业务版本历史（v1/v2…，区别于交付轮次 R1/R2）",
+                    Some(sv_ledger.versions.len()),
+                    cx,
+                ));
+            let mut sv_inner = v_flex().p_3().gap_1p5();
+            for ver in sv_ledger.versions.iter().rev() {
+                let ts_short = ver
+                    .created_at
+                    .chars()
+                    .take(16)
+                    .collect::<String>()
+                    .replace('T', " ");
+                sv_inner = sv_inner.child(
+                    h_flex()
+                        .w_full()
+                        .p_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .child(shell::badge(
+                            format!("v{}", ver.spec_version),
+                            if ver.spec_version == sv_ledger.current_version {
+                                shell::Tone::Primary
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        ))
+                        .child(shell::badge(ver.source.label(), shell::Tone::Neutral, cx))
+                        .child(shell::badge(
+                            format!("R{}", ver.delivery_round),
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                        .when_some(ver.coding_round, |r, cr| {
+                            r.child(shell::badge(format!("CP #{cr}"), shell::Tone::Neutral, cx))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .child(ver.summary.clone()),
+                        )
+                        .child(shell::badge(
+                            format!("{} 条变更", ver.changes.len()),
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(ts_short),
+                        ),
+                );
+            }
+            sv_card = sv_card.child(sv_inner);
+            body = body.child(sv_card);
+        }
 
         // 垂直轮次时间轴
         let mut timeline = v_flex()

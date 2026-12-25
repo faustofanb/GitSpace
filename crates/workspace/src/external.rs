@@ -236,7 +236,10 @@ pub fn detect_installed_apps() -> Vec<ExternalApp> {
             "vscode",
             "VS Code",
             ExternalAppKind::Editor,
-            &["/Applications/Visual Studio Code.app", "Visual Studio Code.app"],
+            &[
+                "/Applications/Visual Studio Code.app",
+                "Visual Studio Code.app",
+            ],
         ),
         (
             "zed",
@@ -398,7 +401,13 @@ fn auto_editor_candidates(features: &[String]) -> (&'static [&'static str], &'st
     let has = |needle: &str| features.iter().any(|f| f.contains(needle));
     if has("pom.xml") || has("build.gradle") {
         (
-            &["intellij-idea", "intellij-idea-ce", "cursor", "vscode", "zed"],
+            &[
+                "intellij-idea",
+                "intellij-idea-ce",
+                "cursor",
+                "vscode",
+                "zed",
+            ],
             "自动装配 · JVM",
         )
     } else if has("pages.config") || has("manifest.json") || has("uniapp") {
@@ -407,17 +416,11 @@ fn auto_editor_candidates(features: &[String]) -> (&'static [&'static str], &'st
             "自动装配 · UniApp",
         )
     } else if has("Cargo.toml") {
-        (
-            &["rustrover", "zed", "cursor", "vscode"],
-            "自动装配 · Rust",
-        )
+        (&["rustrover", "zed", "cursor", "vscode"], "自动装配 · Rust")
     } else if has("go.mod") {
         (&["goland", "zed", "cursor", "vscode"], "自动装配 · Go")
     } else if has("package.json") {
-        (
-            &["webstorm", "cursor", "vscode", "zed"],
-            "自动装配 · Web",
-        )
+        (&["webstorm", "cursor", "vscode", "zed"], "自动装配 · Web")
     } else {
         (
             &["cursor", "vscode", "zed", "intellij-idea", "webstorm"],
@@ -498,7 +501,10 @@ pub fn resolve_repo_openers(
         "open.terminal",
         ExternalAppKind::Terminal,
         cfg.default_terminal.as_deref(),
-        (&["terminal", "iterm2", "ghostty", "warp", "wezterm"], "本机探测"),
+        (
+            &["terminal", "iterm2", "ghostty", "warp", "wezterm"],
+            "本机探测",
+        ),
     );
 
     ResolvedOpeners {
@@ -700,17 +706,45 @@ pub fn infer_app_from_path(path: &Path) -> ExternalApp {
     };
     let lower = name.to_ascii_lowercase();
     let kind = if [
-        "terminal", "iterm", "ghostty", "warp", "wezterm", "alacritty", "kitty", "tabby", "hyper",
-        "shell", "console", "tmux",
+        "terminal",
+        "iterm",
+        "ghostty",
+        "warp",
+        "wezterm",
+        "alacritty",
+        "kitty",
+        "tabby",
+        "hyper",
+        "shell",
+        "console",
+        "tmux",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
     {
         ExternalAppKind::Terminal
     } else if [
-        "code", "cursor", "idea", "webstorm", "rustrover", "goland", "pycharm", "datagrip", "zed",
-        "trae", "windsurf", "fleet", "sublime", "hbuilder", "xcode", "nova", "studio", "vim",
-        "neovim", "emacs", "antigravity",
+        "code",
+        "cursor",
+        "idea",
+        "webstorm",
+        "rustrover",
+        "goland",
+        "pycharm",
+        "datagrip",
+        "zed",
+        "trae",
+        "windsurf",
+        "fleet",
+        "sublime",
+        "hbuilder",
+        "xcode",
+        "nova",
+        "studio",
+        "vim",
+        "neovim",
+        "emacs",
+        "antigravity",
     ]
     .iter()
     .any(|kw| lower.contains(kw))

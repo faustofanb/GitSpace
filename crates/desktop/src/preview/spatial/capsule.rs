@@ -862,7 +862,9 @@ pub(in crate::preview) fn render_notification_popover(
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .text_size(crate::themes::type_scale(cx).micro)
+                                                            .text_size(
+                                                                crate::themes::type_scale(cx).micro,
+                                                            )
                                                             .font_family(t.mono_font_family.clone())
                                                             .text_color(t.muted_foreground)
                                                             .child(item.timestamp.clone()),
@@ -873,7 +875,9 @@ pub(in crate::preview) fn render_notification_popover(
                                                     div()
                                                         .w_full()
                                                         .truncate()
-                                                        .text_size(crate::themes::type_scale(cx).caption)
+                                                        .text_size(
+                                                            crate::themes::type_scale(cx).caption,
+                                                        )
                                                         .text_color(t.muted_foreground)
                                                         .child(single_line_preview(&item.message)),
                                                 )

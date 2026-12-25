@@ -1185,11 +1185,12 @@ impl WorkspacePreview {
         let owner_list = cx.weak_entity();
         let ticket = self.ticket;
         let state = p.nav.scroll.clone();
-        let cur_wt_abs = self
-            .session
-            .profile
-            .as_ref()
-            .map(|prof| prof.workspace.root.path.join(&p.snapshot.checkout.relative_path));
+        let cur_wt_abs = self.session.profile.as_ref().map(|prof| {
+            prof.workspace
+                .root
+                .path
+                .join(&p.snapshot.checkout.relative_path)
+        });
         let primary_wt_abs = self.session.profile.as_ref().and_then(|prof| {
             prof.repositories
                 .iter()
@@ -1638,9 +1639,10 @@ impl WorkspacePreview {
                             e.hover(|s| s.bg(cx.theme().list_hover))
                         })
                         .when(!busy && (can_open || has_wt_tip), |e| {
-                            e.cursor_pointer().on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                w.focus(&refs_focus_wt, cx);
-                            })
+                            e.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    w.focus(&refs_focus_wt, cx);
+                                })
                         })
                         .child(
                             shell::icon(r.icon)

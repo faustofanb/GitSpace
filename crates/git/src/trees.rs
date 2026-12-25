@@ -309,10 +309,7 @@ pub fn fetch(root: &Path, remote: &str, branch: &str, expected: &str) -> io::Res
 pub fn rev_list_counts(root: &Path, base_ref: &str) -> io::Result<(usize, usize)> {
     let trimmed = base_ref.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "基准引用无效",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "基准引用无效"));
     }
     let range = format!("{trimmed}...HEAD");
     let out = query(root, &["rev-list", "--left-right", "--count", &range, "--"])?;

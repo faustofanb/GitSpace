@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod cancel;
+pub mod checkpoints;
 pub mod cicd;
 pub mod delivery;
 pub mod history;
@@ -44,6 +45,21 @@ pub struct GitSnapshot {
 /// 固定主检出位置后核对分支与注册，拒绝探测过程中发生的引用错位。
 pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
     inspect_checkout(root, true)
+}
+
+/// 轻量读取任意检出目录（主仓或工作树）的 `(HEAD OID, 分支名)`，不扫描占用列表或远端。
+pub fn inspect_checkout_brief(
+    root: &Path,
+) -> io::Result<(Option<gitspace_domain::history::Oid>, Option<String>)> {
+    let snap = inspect_checkout(root, false)?;
+    let oid = snap
+        .oid
+        .and_then(|s| gitspace_domain::history::Oid::parse(&s));
+    let branch = match snap.head {
+        Head::Branch(name) => Some(name),
+        Head::Detached(_) => None,
+    };
+    Ok((oid, branch))
 }
 
 /// 核验已注册工作树的公共目录与独立控制目录，用于安全只读打开关联工作树。

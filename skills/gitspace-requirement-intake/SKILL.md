@@ -12,4 +12,4 @@ description: Use when recording a new user requirement or appending original req
 3. 涉及实现、修复、测试或跨仓交付时选 `workflow=development`，按已核实的仓库填写 `repos`，每项写相对路径与分工。只读调查选 `investigation`。只有明确仅记事时才选 `lightweight`。不要靠切换状态、建树或写 Markdown 代替立项。
 4. 检查返回的 `archive` 和 `plan`。缺分工或草案失败时用 `requirement_plan_draft` 补齐，旧轻量需求也可走此路径。草案须由人从需求页「审核立项草案」确认。用 `requirement_get` 核对治理模式与门禁。待审时不得代签、宣称已立项或通过轻量状态跳过验收。
 5. 追补原话或缺失截图只用 `requirement_asset_attach` 追加，勿重复归档。用 `requirement_handoff_get` 核对。原始需求.md 和 assets/ 只追加。不要存入凭据、未脱敏的秘密或无关文件。图片须为普通非符号链接文件，支持 png、jpg、jpeg、webp、gif。
-6. 先查 `requirement_doc_list` 再用 `requirement_doc_upsert` 按号保存有价值的方案和测试材料。滚动摘要用 `requirement_handoff_compact`，不超过 120 行。提交、推送、真实发布仍须独立授权。
+6. 先查 `requirement_doc_list` 再用 `requirement_doc_upsert` 按号保存有价值的方案和测试材料。业务规则变更用 `requirement_version_record` 记录（不覆写 `原始需求.md`），AI 编码前后用 `checkpoint_create` 留存检查点，滚动摘要用 `requirement_handoff_compact`（<= 120 行并同步状态锚点）。代码调查直接用 `rg` / `git grep` 阅读真实工作树源码，不再使用 CodeGraph。提交、推送、真实发布仍须独立授权。

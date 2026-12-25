@@ -4,7 +4,12 @@ use super::*;
 
 impl WorkspacePreview {
     /// 展示计划指纹、IDEA 风格文件清单、阻断卡片与可折叠审计指纹。
-    pub(in crate::preview::git) fn impact(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview::git) fn impact(
+        &self,
+        action: ActionPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let owner = cx.weak_entity();
         let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
@@ -1139,7 +1144,12 @@ impl WorkspacePreview {
     }
 
     /// 仅因本地存在未提交变更阻断拉取时，直接提供「前往工作区变更」与「丢弃并拉取」选项。
-    pub(super) fn open_dirty_pull_dialog(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_dirty_pull_dialog(
+        &self,
+        action: ActionPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gitspace_application::policy::{PolicyStore, Source};
         let Some(p) = &self.git else { return };
         let plan = action.preview();
@@ -1188,10 +1198,16 @@ impl WorkspacePreview {
                 .find(|r| r.repo == p.query.checkout.repo)
                 .and_then(|r| r.relative_path.to_str())?;
             let inputs = db.inputs(ws_key, Source::Active).ok()?;
-            if let Err(e) = inputs.active.allows_git_action(primary_name, GitAction::SaveStash) {
+            if let Err(e) = inputs
+                .active
+                .allows_git_action(primary_name, GitAction::SaveStash)
+            {
                 return Some(format!("策略不允许创建储藏：{e}"));
             }
-            if let Err(e) = inputs.active.allows_git_action(primary_name, GitAction::PopStash) {
+            if let Err(e) = inputs
+                .active
+                .allows_git_action(primary_name, GitAction::PopStash)
+            {
                 return Some(format!("策略不允许弹出储藏：{e}"));
             }
             None
@@ -1255,6 +1271,7 @@ impl WorkspacePreview {
                     Side::New => "未跟踪",
                     Side::Conflict => "冲突",
                     Side::Commit { .. } => "已提交",
+                    Side::TreeToWorking { .. } => "检查点",
                 };
                 let fname = file
                     .path

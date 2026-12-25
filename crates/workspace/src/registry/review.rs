@@ -181,6 +181,9 @@ impl LocalWorkspace {
                 left_work = Some((vec![], false));
                 right_work = Some(working(root, &c.path)?);
             }
+            Side::TreeToWorking { .. } => {
+                return Err(io::Error::other("检查点到工作区差异请通过影子库适配器读取"));
+            }
         }
         let mut batch_oids: Vec<&Oid> = Vec::new();
         let left_slot = left_meta.as_ref().map(|b| {
@@ -217,7 +220,8 @@ impl LocalWorkspace {
             }
         };
         let (left_bytes, left_normal, left_oversize) = unpack(left_meta, left_slot, left_work);
-        let (right_bytes, right_normal, right_oversize) = unpack(right_meta, right_slot, right_work);
+        let (right_bytes, right_normal, right_oversize) =
+            unpack(right_meta, right_slot, right_work);
         let fallback = if c.side == Side::Conflict
             || (!left_oversize && !right_oversize && left_bytes == right_bytes)
             || left_bytes.contains(&0)

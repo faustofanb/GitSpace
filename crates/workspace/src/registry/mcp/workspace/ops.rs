@@ -143,7 +143,11 @@ impl WorkspaceMcpHandler<'_> {
         }))
     }
 
-    pub(super) fn tool_ops_command_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_ops_command_upsert(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let name = req_str(args, "name")?;
         let kind = req_str(args, "kind")?;
@@ -226,7 +230,11 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
-    pub(super) fn tool_ops_command_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_ops_command_set_state(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let raw_key = req_str(args, "key")?.trim();
         let action = req_str(args, "action")?.trim();
@@ -438,5 +446,4 @@ impl WorkspaceMcpHandler<'_> {
         );
         res
     }
-
 }

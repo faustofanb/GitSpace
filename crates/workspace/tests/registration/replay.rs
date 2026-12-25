@@ -581,16 +581,18 @@ fn quick_index_stages_unstages_and_respects_manual_protection() -> io::Result<()
 
     // 单文件暂存
     let res = port.quick_index_action(co, has_head, QuickIndexOp::StageFile(edited))?;
-    assert!(res
-        .status
-        .changes
-        .iter()
-        .any(|c| c.path == Path::new(FILE) && c.side == Side::Index));
-    assert!(res
-        .status
-        .changes
-        .iter()
-        .any(|c| c.path == Path::new("extra.txt") && c.side == Side::New));
+    assert!(
+        res.status
+            .changes
+            .iter()
+            .any(|c| c.path == Path::new(FILE) && c.side == Side::Index)
+    );
+    assert!(
+        res.status
+            .changes
+            .iter()
+            .any(|c| c.path == Path::new("extra.txt") && c.side == Side::New)
+    );
 
     // 单文件取消暂存
     let staged = res
@@ -605,11 +607,7 @@ fn quick_index_stages_unstages_and_respects_manual_protection() -> io::Result<()
 
     // 全部暂存
     let res = port.quick_index_action(co, has_head, QuickIndexOp::StageAll)?;
-    assert!(res
-        .status
-        .changes
-        .iter()
-        .all(|c| c.side == Side::Index));
+    assert!(res.status.changes.iter().all(|c| c.side == Side::Index));
     assert_eq!(res.status.changes.len(), 2);
 
     // 全部取消暂存
@@ -619,6 +617,9 @@ fn quick_index_stages_unstages_and_respects_manual_protection() -> io::Result<()
 
     // 人工验收保护中必须拒绝快速暂存
     db.protect_acceptance(co.repo.workspace, false)?;
-    assert!(port.quick_index_action(co, has_head, QuickIndexOp::StageAll).is_err());
+    assert!(
+        port.quick_index_action(co, has_head, QuickIndexOp::StageAll)
+            .is_err()
+    );
     Ok(())
 }

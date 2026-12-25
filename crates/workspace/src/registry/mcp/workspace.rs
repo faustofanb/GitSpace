@@ -2,6 +2,7 @@
 //! 复用既有 `LocalRegistry`、`LocalVault`、`LocalWorkspace`、`gitspace_git::trees` 与审计日志，
 //! 不开放自动提交、推送、强推、合并或删分支。
 
+mod checkpoints;
 mod cicd;
 mod documents;
 mod git;
@@ -317,6 +318,11 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "ops_command_run" => self.tool_ops_command_run(client, args),
             "requirement_handoff_get" => self.tool_requirement_handoff_get(args),
             "requirement_handoff_compact" => self.tool_requirement_handoff_compact(client, args),
+            "requirement_version_history" => self.tool_requirement_version_history(args),
+            "requirement_version_record" => self.tool_requirement_version_record(client, args),
+            "checkpoint_create" => self.tool_checkpoint_create(client, args),
+            "checkpoint_list" => self.tool_checkpoint_list(args),
+            "checkpoint_diff" => self.tool_checkpoint_diff(args),
             "requirement_asset_attach" => self.tool_requirement_asset_attach(client, args),
             "git_sync_status" => self.tool_git_sync_status(args),
             "git_diff_summary" => self.tool_git_diff_summary(args),
@@ -333,6 +339,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
         if let Ok(ref val) = result {
             let scopes: Option<&[&str]> = match name {
                 "worktree_create" => Some(&["work", "git", "ops"]),
+                "checkpoint_create" => Some(&["work", "git"]),
                 "cicd_change_apply" => Some(&["ops"]),
                 "ops_command_run" => Some(&["git", "ops"]),
                 "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
@@ -342,6 +349,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 | "requirement_plan_draft"
                 | "requirement_doc_upsert"
                 | "requirement_handoff_compact"
+                | "requirement_version_record"
                 | "requirement_asset_attach" => Some(&["work", "documents"]),
                 // `doc_upsert` 已在处理器内部携变更路径发出刷新信号，避免二次递增覆盖 `paths`。
                 _ => None,

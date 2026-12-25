@@ -1570,6 +1570,9 @@ pub fn diff_cancellable(
         Side::Commit { .. } => {
             args = vec!["diff-tree", "--root", "--no-commit-id", "-r", "-p"];
         }
+        Side::TreeToWorking { .. } => {
+            return Err(io::Error::other("检查点到工作区差异请通过影子库适配器读取"));
+        }
     }
     let paths = change
         .previous

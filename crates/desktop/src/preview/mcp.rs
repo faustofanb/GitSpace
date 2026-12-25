@@ -38,7 +38,6 @@ pub(super) struct Panel {
     selected: Option<Target>,
     replies: bool,
     issue: Option<String>,
-    coverage: Option<String>,
     audit: Vec<Event>,
     debug: Entity<InputState>,
     output: Option<String>,
@@ -55,7 +54,6 @@ pub(super) enum Reply {
     Decision(String),
     Debug(String),
     Started(Server),
-    Coverage(Target, String),
 }
 
 impl WorkspacePreview {
@@ -129,7 +127,6 @@ impl WorkspacePreview {
                     list,
                     replies: false,
                     issue,
-                    coverage: None,
                 });
                 self.set_active_view(PrimaryView::Mcp, cx);
                 self.focus_if_active(w, cx);
@@ -141,13 +138,6 @@ impl WorkspacePreview {
             Reply::Debug(out) => {
                 if let Some(p) = &mut self.mcp {
                     p.output = Some(out)
-                }
-            }
-            Reply::Coverage(t, s) => {
-                if let Some(p) = &mut self.mcp
-                    && p.selected.as_ref() == Some(&t)
-                {
-                    p.coverage = Some(s)
                 }
             }
             _ => {}
@@ -599,57 +589,6 @@ impl WorkspacePreview {
             inner = inner.child(card);
         }
 
-        if let Some(target) = &p.selected {
-            let target = target.clone();
-            inner = inner.child(
-                h_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().muted.opacity(0.2))
-                    .child(
-                        Button::new("graph-coverage")
-                            .small()
-                            .outline()
-                            .label("核对独立索引")
-                            .disabled(self.busy())
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                let Some(profile) = &v.session.profile else {
-                                    return;
-                                };
-                                let entry = profile.workspace.clone();
-                                let target = target.clone();
-                                if let Some(p) = &mut v.mcp {
-                                    p.coverage = None
-                                }
-                                v.run("核对任务树索引", None, w, cx, move |db| {
-                                    let summary = db.coverage(&entry, &target)?;
-                                    Ok(Outcome::Mcp(Box::new(Reply::Coverage(target, summary))))
-                                })
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                p.coverage
-                                    .clone()
-                                    .unwrap_or_else(|| "仅查本树，不构建或同步索引".into()),
-                            ),
-                    ),
-            );
-        }
-
         if let Some(issue) = &p.issue {
             inner = inner.child(shell::dialog_notice(
                 "circle-alert",
@@ -757,7 +696,6 @@ impl WorkspacePreview {
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = &mut v.mcp {
                                 p.selected = p.list.get(i).cloned();
-                                p.coverage = None;
                                 p.replies = false;
                                 cx.notify()
                             }

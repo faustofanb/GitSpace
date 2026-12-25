@@ -4,30 +4,51 @@ use gitspace_application::mcp::approval::Ticket;
 use gitspace_workspace::mcp::Operator;
 use std::time::{Duration, SystemTime};
 
-/// 将工具标识映射为简短中文用途标签（覆盖 20 项工作区常驻工具与单仓协作工具）。
+/// 将工具标识映射为简短中文用途标签（覆盖工作区常驻工具与单仓协作工具）。
 pub(super) fn tool_cn_label(command: &str) -> &'static str {
     match command {
-        // 工作区级常驻 MCP（20 项）
+        // 工作区级常驻 MCP 工具
+        "workflow_guide_get" => "读取内置工作流指引",
         "workspace_list" => "列出已登记工作区",
         "workspace_overview" => "查看工作区概况",
+        "workspace_refresh" => "触发工作区刷新",
         "requirement_list" => "列出需求",
         "requirement_get" => "查看需求详情",
         "requirement_create" => "新建需求",
         "requirement_set_state" => "更新需求状态",
+        "requirement_set_tags" => "更新需求标签",
         "requirement_plan_draft" => "提交需求立项草案",
-        "doc_config_get" => "读取文档配置",
         "requirement_doc_list" => "列出需求子文档",
         "requirement_doc_upsert" => "写入需求子文档",
+        "requirement_handoff_get" => "读取需求交接上下文",
+        "requirement_handoff_compact" => "压缩更新需求交接",
+        "requirement_asset_attach" => "追加原始需求与附件",
+        "requirement_version_history" => "查看需求版本与差异",
+        "requirement_version_record" => "记录需求变更版本",
+        "checkpoint_create" => "创建 AI 编码检查点",
+        "checkpoint_list" => "列出编码检查点",
+        "checkpoint_diff" => "比较检查点差异",
+        "doc_config_get" => "读取文档配置",
         "doc_search" => "检索文档",
         "doc_read" => "读取文档内容",
         "doc_upsert" => "写入文档",
         "worktree_list" => "列出隔离工作树",
         "worktree_create" => "创建隔离工作树",
         "repo_status" => "查询仓库状态",
+        "git_sync_status" => "查看多仓同步态势",
+        "git_diff_summary" => "查看差异统计",
+        "git_log_recent" => "查看近期提交",
         "ops_command_list" => "列出运维命令",
         "ops_command_upsert" => "保存运维命令",
         "ops_command_set_state" => "切换运维命令状态",
         "ops_command_run" => "执行运维命令",
+        "cicd_status" => "查看流水线状态",
+        "cicd_run_logs" => "查看流水线日志",
+        "cicd_run_get" => "查看流水线运行详情",
+        "cicd_resume_plan" => "查看流水线恢复计划",
+        "cicd_execution_plan" => "预览流水线执行计划",
+        "cicd_change_plan" => "预览流水线配置变更",
+        "cicd_change_apply" => "应用流水线配置变更",
         // 单仓临时协作 MCP 工具
         "scope" => "查看授权范围",
         "bind" => "绑定会话摘要",
@@ -39,7 +60,7 @@ pub(super) fn tool_cn_label(command: &str) -> &'static str {
         "propose" => "申请行级返工",
         "proposal_status" => "查询返工状态",
         "cancel" => "撤销待审返工",
-        "codegraph" => "检索代码图谱",
+        "codegraph" => "检索代码图谱（已停用）",
         // 协议事件
         "initialize" => "协议握手初始化",
         "tools/list" => "拉取工具列表",

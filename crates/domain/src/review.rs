@@ -750,7 +750,11 @@ pub fn parse_conflict_hunks(text: &str) -> Vec<ConflictHunk> {
 }
 
 /// 内部冲突块重写器：`target` 为 `Some(i)` 时仅消解第 `i` 块，为 `None` 时批量消解全部完整块。
-fn rewrite_conflict_hunks(text: &str, target: Option<usize>, choice: ConflictChoice) -> Option<String> {
+fn rewrite_conflict_hunks(
+    text: &str,
+    target: Option<usize>,
+    choice: ConflictChoice,
+) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut raw_block = Vec::<&str>::new();
     let mut ours = Vec::<&str>::new();
@@ -891,7 +895,11 @@ fn rewrite_conflict_hunks(text: &str, target: Option<usize>, choice: ConflictCho
 }
 
 /// 精确消解第 `hunk_index` 个完整冲突块（无匹配块或选 `Base` 但无 diff3 基线时返回 `None`）。
-pub fn resolve_conflict_hunk(text: &str, hunk_index: usize, choice: ConflictChoice) -> Option<String> {
+pub fn resolve_conflict_hunk(
+    text: &str,
+    hunk_index: usize,
+    choice: ConflictChoice,
+) -> Option<String> {
     rewrite_conflict_hunks(text, Some(hunk_index), choice)
 }
 
@@ -1025,7 +1033,8 @@ mod tests {
     }
 
     #[test]
-    fn text_ignore_whitespace_ignores_indent_changes_and_keeps_code_changes() -> Result<(), String> {
+    fn text_ignore_whitespace_ignores_indent_changes_and_keeps_code_changes() -> Result<(), String>
+    {
         let old = b"fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
         let new = b"fn main() {\n        let a  =  1;\n    let b = 3;\n}\n";
         let cmp = Comparison::text_ignore_whitespace(old, new).ok_or("缺少比较结果")?;
@@ -1035,8 +1044,15 @@ mod tests {
             .filter(|l| l.hunk.is_some())
             .map(|l| (l.sign(), l.text.trim_end()))
             .collect();
-        assert_eq!(changed, vec![('-', "    let b = 2;"), ('+', "    let b = 3;")]);
-        assert!(cmp.0.iter().any(|l| l.hunk.is_none() && l.text.contains("let a  =  1")));
+        assert_eq!(
+            changed,
+            vec![('-', "    let b = 2;"), ('+', "    let b = 3;")]
+        );
+        assert!(
+            cmp.0
+                .iter()
+                .any(|l| l.hunk.is_none() && l.text.contains("let a  =  1"))
+        );
         Ok(())
     }
 
@@ -1140,12 +1156,16 @@ mod tests {
         // 未闭合标记不得被吞掉。
         let unclosed = "top\n<<<<<<< HEAD\na\n=======\nb\n";
         assert!(parse_conflict_hunks(unclosed).is_empty());
-        assert_eq!(resolve_all_conflict_hunks(unclosed, ConflictChoice::Ours), unclosed);
+        assert_eq!(
+            resolve_all_conflict_hunks(unclosed, ConflictChoice::Ours),
+            unclosed
+        );
 
         // Markdown/RST 长等号或带文本等号不得误判为 Git 冲突分隔符。
         let md = "Title\n=========\n======= not a marker\n<<<<<<<note\n|||||||note\n>>>>>>>note\n";
         assert!(!has_any_conflict_marker(md));
-        let hunk_with_rst = "<<<<<<< HEAD\nTitle\n=========\n======= extra\n=======\ntheirs\n>>>>>>> feat\n";
+        let hunk_with_rst =
+            "<<<<<<< HEAD\nTitle\n=========\n======= extra\n=======\ntheirs\n>>>>>>> feat\n";
         let parsed = parse_conflict_hunks(hunk_with_rst);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].ours, "Title\n=========\n======= extra\n");

@@ -189,7 +189,10 @@ pub fn read_blobs_batch(
         query_input.push(b'\n');
     }
     let check_out = super::run_child_captured(
-        command(root, &["cat-file", "--batch-check=%(objecttype) %(objectsize)"]),
+        command(
+            root,
+            &["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+        ),
         "cat-file-check",
         (oids.len() as u64 * 128 + 4096).max(65536),
         super::READ_TIMEOUT,
@@ -220,7 +223,8 @@ pub fn read_blobs_batch(
             continue;
         };
         let mut parts = text.split(' ');
-        let (Some("blob"), Some(size_str), None) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some("blob"), Some(size_str), None) = (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
         let Ok(size) = size_str.parse::<u64>() else {
@@ -461,7 +465,11 @@ pub fn unstage_partial(
     let expected = Blob { oid: id, ..item };
     let mut verify_cmd = command(root, &["ls-files", "--stage", "-z", "--"]);
     verify_cmd.env("GIT_INDEX_FILE", index).arg(&change.path);
-    let staged = entry(&capture(verify_cmd, "ls-files", false)?, &change.path, false)?;
+    let staged = entry(
+        &capture(verify_cmd, "ls-files", false)?,
+        &change.path,
+        false,
+    )?;
     if staged.as_ref() != Some(&expected) || content(root, &expected)?.as_slice() != partial {
         return Err(io::Error::other("局部取消暂存结果与批准内容不符"));
     }
@@ -580,10 +588,7 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         let res = (|| -> io::Result<()> {
             let run_git = |args: &[&str]| -> io::Result<String> {
-                let out = Command::new("git")
-                    .current_dir(&root)
-                    .args(args)
-                    .output()?;
+                let out = Command::new("git").current_dir(&root).args(args).output()?;
                 if !out.status.success() {
                     return Err(io::Error::other(format!("git {args:?} failed")));
                 }

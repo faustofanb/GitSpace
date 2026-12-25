@@ -9,21 +9,17 @@ Keep long-running requirement context crisp and reusable across agent sessions w
 
 ## Workflow
 
-1. **Resume from compact state**
-   - Call `requirement_handoff_get` with `req_id` (and `workspace` when multiple workspaces are registered).
-   - Inspect `content`, `handoff_lines`, and `artifacts` (`has_original`, `assets`, `extra_docs`) before reading full history docs.
-2. **Execute bounded work**
-   - Work strictly inside the assigned isolated worktree.
-   - Save durable design/verification facts rather than raw transcript dumps.
+1. **Resume with layered context**
+   - Call `requirement_handoff_get` with `req_id` and `level: "summary"` (default L1). Inspect `staleness`, `handoff_version`, `spec_version`, `latest_checkpoints`, and `artifacts`.
+   - If `staleness.stale == true`, re-verify real worktree source (`rg` / `git grep` + direct reads, no CodeGraph) and diff against the latest checkpoint before editing.
+   - Escalate to `level: "detail"` (L2 `handoff_state` + `effective_spec`) or `level: "full"` (L3 original excerpt + recent spec versions + checkpoints) only when needed.
+2. **Track checkpoints and requirement versions cleanly**
+   - Before round 1 edits, call `checkpoint_create` with `is_initial: true`.
+   - After each coding round, call `checkpoint_create` with a concise `summary` (keeps business branch history and staging area untouched).
+   - When business rules are added, modified, cancelled, superseded, or rejected, call `requirement_version_record` (never overwrite `原始需求.md`). Keep `spec_version` (`v1`/`v2`), `coding_round` (`CP #0`/`#1`), and delivery `round` (`R1`/`R2`) distinct.
 3. **Overwrite-compact at turn end**
-   - Call `requirement_handoff_compact` with:
-     - `goal`: single-sentence current objective.
-     - `completed`: verified milestones only.
-     - `decisions`: locked product or architecture choices.
-     - `blockers_or_risks`: active risks or external dependencies.
-     - `next_actions`: immediately actionable next steps.
-     - `evidence_refs`: concise file paths, commit SHAs, or test summaries.
-   - `handoff.md` is overwritten atomically and hard-capped at 120 lines.
+   - Call `requirement_handoff_compact` with `goal`, `completed`, `decisions`, `blockers_or_risks`, `next_actions`, `evidence_refs`, and optional L2 fields (`effective_rules`, `confirmed_conclusions`, `rejected_options`, `verified_results`, `unverified_items`, `human_decisions_needed`, `expected_version`).
+   - Both L1 `handoff.md` (<= 120 lines, guaranteed space for next actions) and L2 `handoff-state` (with live worktree & checkpoint anchors) update atomically.
 
 ## Guardrails
 

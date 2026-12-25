@@ -1,5 +1,6 @@
 //! GitSpace 领域对象。发现仅产生预览，不持有 I/O、界面或 Git 命令。
 
+pub mod checkpoints;
 pub mod cicd;
 pub mod delivery;
 pub mod discovery;
@@ -11,6 +12,7 @@ pub mod policy;
 pub mod remote;
 pub mod review;
 pub mod services;
+pub mod spec_versions;
 pub mod trees;
 
 use discovery::{DiscoveryConfig, Evidence};

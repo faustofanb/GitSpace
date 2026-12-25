@@ -22,16 +22,26 @@ impl WorkspacePreview {
                     .collect();
                 first.join("\n")
             });
-            let lines_text = artifacts
-                .filter(|a| a.has_handoff)
-                .map(|a| format!("{}/120 行", a.handoff_lines))
-                .unwrap_or_else(|| "未生成".into());
+            let stale_opt = b.cached_handoff_staleness(id);
+            let is_stale = stale_opt.is_some_and(|st| st.stale);
+            let lines_text = if is_stale {
+                "已过期".into()
+            } else {
+                artifacts
+                    .filter(|a| a.has_handoff)
+                    .map(|a| format!("{}/120 行", a.handoff_lines))
+                    .unwrap_or_else(|| "未生成".into())
+            };
             let h_card = v_flex()
                 .w_full()
                 .flex_shrink_0()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(crate::themes::elevated_border(cx))
+                .border_color(if is_stale {
+                    cx.theme().warning.opacity(0.6)
+                } else {
+                    crate::themes::elevated_border(cx)
+                })
                 .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(
@@ -49,12 +59,32 @@ impl WorkspacePreview {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Handoff 摘要"),
                         )
-                        .child(shell::badge(lines_text, shell::Tone::Neutral, cx)),
+                        .child(shell::badge(
+                            lines_text,
+                            if is_stale {
+                                shell::Tone::Warning
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        )),
                 )
                 .child(
                     v_flex()
                         .p_2p5()
                         .gap_1p5()
+                        .when(is_stale, |el| {
+                            let first_reason = stale_opt
+                                .and_then(|s| s.reasons.first().cloned())
+                                .unwrap_or_else(|| "交接后工作树或需求发生变化".into());
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().warning)
+                                    .whitespace_normal()
+                                    .child(format!("⚠ {first_reason}")),
+                            )
+                        })
                         .child(
                             div()
                                 .text_xs()

@@ -20,6 +20,8 @@ struct RequirementHandoffGetArgs {
     workspace: Option<String>,
     #[serde(default)]
     req_id: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
 }
 
 use super::{
@@ -414,6 +416,28 @@ impl WorkspaceMcpHandler<'_> {
         }
         let related_by_tags: Vec<Value> = related.into_iter().map(|(_, v)| v).collect();
         let st = page.document.state.as_deref().unwrap_or("new");
+        let spec_ledger = self.db.read_spec_versions(&entry, &id).ok();
+        let effective_spec = spec_ledger.as_ref().map(|l| l.effective_view());
+        let spec_version = spec_ledger.as_ref().map(|l| l.current_version);
+        let latest_checkpoints: Vec<Value> = self
+            .db
+            .latest_checkpoints_by_repo(entry.key, &id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "id": c.id.to_string(),
+                    "repo": c.repo,
+                    "coding_round": c.coding_round,
+                    "is_initial": c.is_initial,
+                    "source": c.source,
+                    "summary": c.summary,
+                    "created_at": c.created_at,
+                    "changed_file_count": c.changed_files.len(),
+                })
+            })
+            .collect();
+        let handoff_staleness = self.db.evaluate_handoff_staleness(&entry, &id);
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
@@ -424,6 +448,10 @@ impl WorkspaceMcpHandler<'_> {
             "state": st,
             "state_label": requirement_state_label(st),
             "round": page.document.round.unwrap_or(1),
+            "spec_version": spec_version,
+            "effective_spec": effective_spec,
+            "latest_checkpoints": latest_checkpoints,
+            "handoff_staleness": handoff_staleness,
             "managed": page.document.project.is_some(),
             "governance_mode": summary.governance.key(),
             "governance_label": summary.governance.label(),
@@ -1243,6 +1271,11 @@ impl WorkspaceMcpHandler<'_> {
     pub(super) fn tool_requirement_handoff_get(&self, args: &Value) -> Result<Value, String> {
         let params: RequirementHandoffGetArgs = parse_args(args)?;
         let req_id = require_arg(params.req_id, "req_id")?;
+        let tier = match params.level.as_deref() {
+            Some(raw) => gitspace_application::handoff::HandoffTier::parse(raw)
+                .ok_or_else(|| format!("不支持的 level：{raw}（可选 summary / detail / full）"))?,
+            None => gitspace_application::handoff::HandoffTier::Summary,
+        };
         let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
         let (vault, _) = self.open_vault_and_library(&entry)?;
         let artifacts = vault
@@ -1251,19 +1284,91 @@ impl WorkspaceMcpHandler<'_> {
         let content = vault
             .read_requirement_handoff(&req_id)
             .map_err(|e| format!("读取 handoff.md 失败 · {e}"))?;
-        Ok(json!({
+        let handoff_version = content
+            .as_deref()
+            .map(|s| gitspace_application::sha256_hex(s.as_bytes()));
+        let staleness = self.db.evaluate_handoff_staleness(&entry, &req_id);
+        let spec_ledger = self.db.read_spec_versions(&entry, &req_id).ok();
+        let latest_checkpoints = self
+            .db
+            .latest_checkpoints_by_repo(entry.key, &req_id)
+            .unwrap_or_default();
+        let mut resp = json!({
             "workspace": entry.key.0.to_string(),
             "req_id": &req_id,
+            "level": tier,
             "exists": content.is_some(),
+            "handoff_version": handoff_version,
             "handoff_lines": artifacts.handoff_lines,
             "content": content,
+            "staleness": staleness,
+            "spec_version": spec_ledger.as_ref().map(|l| l.current_version),
+            "latest_checkpoints": latest_checkpoints.iter().map(|c| json!({
+                "id": c.id.to_string(),
+                "repo": c.repo,
+                "coding_round": c.coding_round,
+                "is_initial": c.is_initial,
+                "summary": c.summary,
+                "created_at": c.created_at,
+                "changed_file_count": c.changed_files.len(),
+            })).collect::<Vec<_>>(),
             "artifacts": {
                 "has_original": artifacts.has_original,
                 "has_handoff": artifacts.has_handoff,
                 "assets": artifacts.assets,
                 "extra_docs": artifacts.extra_docs,
             },
-        }))
+        });
+        if matches!(
+            tier,
+            gitspace_application::handoff::HandoffTier::Detail
+                | gitspace_application::handoff::HandoffTier::Full
+        ) {
+            let state = self
+                .db
+                .load_handoff_state(entry.key, &req_id)
+                .ok()
+                .flatten();
+            resp["handoff_state"] = serde_json::to_value(state).unwrap_or(Value::Null);
+            resp["effective_spec"] = spec_ledger
+                .as_ref()
+                .map(|l| serde_json::to_value(l.effective_view()).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null);
+        }
+        if tier == gitspace_application::handoff::HandoffTier::Full {
+            let orig_excerpt = vault
+                .resolve_requirement_dir(&req_id)
+                .ok()
+                .and_then(|d| fs::read_to_string(d.join("原始需求.md")).ok())
+                .map(|s| truncate_utf8(&s, 8192).0);
+            let recent_versions: Vec<Value> = spec_ledger
+                .as_ref()
+                .map(|l| {
+                    l.versions
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .map(|v| {
+                            json!({
+                                "spec_version": v.spec_version,
+                                "created_at": v.created_at,
+                                "summary": v.summary,
+                                "reason": v.reason,
+                                "changes": v.changes,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            resp["original_excerpt"] = orig_excerpt.map_or(Value::Null, Value::String);
+            resp["recent_spec_versions"] = Value::Array(recent_versions);
+            resp["recent_checkpoints"] = self
+                .db
+                .list_checkpoints(entry.key, Some(&req_id), None, 10)
+                .map(|list| serde_json::to_value(list).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null);
+        }
+        Ok(resp)
     }
 
     pub(super) fn tool_requirement_handoff_compact(
@@ -1276,7 +1381,6 @@ impl WorkspaceMcpHandler<'_> {
         let goal = req_str(args, "goal")?;
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
-            let (vault, _) = self.open_vault_and_library(&entry)?;
             let digest = crate::HandoffDigest {
                 req_id: req_id.to_owned(),
                 updated_at: String::new(),
@@ -1287,8 +1391,20 @@ impl WorkspaceMcpHandler<'_> {
                 next_actions: opt_str_vec(args, "next_actions"),
                 evidence_refs: opt_str_vec(args, "evidence_refs"),
             };
-            let path = vault
-                .compact_requirement_handoff(req_id, &digest)
+            let req = crate::HandoffCompactV2Request {
+                digest,
+                effective_rules: opt_str_vec(args, "effective_rules"),
+                modified_scope: opt_str_vec(args, "modified_scope"),
+                confirmed_conclusions: opt_str_vec(args, "confirmed_conclusions"),
+                rejected_options: opt_str_vec(args, "rejected_options"),
+                verified_results: opt_str_vec(args, "verified_results"),
+                unverified_items: opt_str_vec(args, "unverified_items"),
+                human_decisions_needed: opt_str_vec(args, "human_decisions_needed"),
+                expected_version: opt_str(args, "expected_version").map(str::to_owned),
+            };
+            let (path, state) = self
+                .db
+                .compact_requirement_handoff_v2(&entry, req_id, &req)
                 .map_err(|e| format!("写入 handoff.md 失败 · {e}"))?;
             let line_count = fs::read_to_string(&path)
                 .map(|s| s.lines().count())
@@ -1297,18 +1413,23 @@ impl WorkspaceMcpHandler<'_> {
                 "workspace": entry.key.0.to_string(),
                 "req_id": &req_id,
                 "path": path.display().to_string(),
+                "handoff_version": state.handoff_md_digest,
                 "handoff_lines": line_count,
                 "max_lines": crate::registry::documents::MAX_HANDOFF_LINES,
+                "spec_version": state.spec_version,
+                "delivery_round": state.delivery_round,
+                "repo_anchors": state.repos.len(),
             }))
         })();
-        let _ = record_workspace_event(
+        record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_handoff_compact",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .map_err(|e| format!("记录交接审计失败 · {e}"))?;
         res
     }
 

@@ -1,8 +1,10 @@
 //! 工作区预览、登记和切换命令。依赖只读扫描和原子发布端口，界面不实现业务决策。
 
+pub mod checkpoints;
 pub mod delivery;
 pub mod documents;
 pub mod editor;
+pub mod handoff;
 pub mod history;
 pub mod jobs;
 pub mod mcp;
@@ -11,6 +13,7 @@ pub mod remote;
 pub mod review;
 pub mod rounds;
 pub mod services;
+pub mod spec_versions;
 pub mod trees;
 pub mod validation;
 pub mod work;

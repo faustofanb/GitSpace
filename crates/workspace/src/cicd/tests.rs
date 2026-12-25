@@ -1314,7 +1314,8 @@ fn native_cd_password_mode_uses_expect_env_and_scrubs_secrets() -> io::Result<()
     let ssh_secret = "test-ssh-secret-99";
     let sudo_secret = "test-sudo-secret-77";
     let conf_path = temp.path().join("deploy.conf");
-    let (srv, tools) = isolated_cd_transport(temp.path(), "exit 0", Some((ssh_secret, sudo_secret)))?;
+    let (srv, tools) =
+        isolated_cd_transport(temp.path(), "exit 0", Some((ssh_secret, sudo_secret)))?;
     sync_env_to_conf(
         &conf_path,
         "TEST",
@@ -3208,7 +3209,11 @@ fn native_cd_stage5b_failure_marks_remaining_uploaded_targets_skipped_and_record
 
     let mut ctx = test_ctx(temp.path());
     let mut env = test_env(None);
-    let (server, tools) = isolated_cd_transport(temp.path(), "echo '[ERROR] 未知模块: deploy'\necho './deploy.sh -y jar deploy'\nexit 1", None)?;
+    let (server, tools) = isolated_cd_transport(
+        temp.path(),
+        "echo '[ERROR] 未知模块: deploy'\necho './deploy.sh -y jar deploy'\nexit 1",
+        None,
+    )?;
     ctx.cd_tools = tools;
     env.server = Some(server);
 

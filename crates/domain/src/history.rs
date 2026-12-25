@@ -185,6 +185,11 @@ pub enum Side {
         /// 右侧完整对象名。
         oid: Oid,
     },
+    /// 检查点对象树到当前工作树实时状态。
+    TreeToWorking {
+        /// 左侧检查点提交完整对象名。
+        base: Oid,
+    },
 }
 
 impl Side {
@@ -196,6 +201,7 @@ impl Side {
             Self::New => "未跟踪",
             Self::Conflict => "冲突",
             Self::Commit { .. } => "提交差异",
+            Self::TreeToWorking { .. } => "检查点到工作区",
         }
     }
 }

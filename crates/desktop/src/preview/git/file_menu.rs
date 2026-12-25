@@ -193,11 +193,7 @@ pub(super) fn append_copy_path_items(
         .icon(shell::menu_icon("copy"))
         .on_click(move |_, _, cx| {
             let _ = o_rel.update(cx, |v, cx| {
-                v.copy_with_receipt(
-                    rel_copy.clone(),
-                    format!("已复制相对路径 · {rel_copy}"),
-                    cx,
-                );
+                v.copy_with_receipt(rel_copy.clone(), format!("已复制相对路径 · {rel_copy}"), cx);
             });
         }),
     );
@@ -235,11 +231,7 @@ pub(super) fn append_copy_path_items(
                     .icon(shell::menu_icon("file-text"))
                     .on_click(move |_, _, cx| {
                         let _ = o_name.update(cx, |v, cx| {
-                            v.copy_with_receipt(
-                                name.clone(),
-                                format!("已复制文件名 · {name}"),
-                                cx,
-                            );
+                            v.copy_with_receipt(name.clone(), format!("已复制文件名 · {name}"), cx);
                         });
                     }),
             );

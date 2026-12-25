@@ -698,8 +698,11 @@ impl LocalWorkspace {
             status.latest_commit_short = Some(short);
             status.latest_commit_subject = Some(latest.subject);
         }
-        status.is_idle_zero_diff =
-            ahead_known && ahead == 0 && dirty_count == 0 && untracked_count == 0 && status.error.is_none();
+        status.is_idle_zero_diff = ahead_known
+            && ahead == 0
+            && dirty_count == 0
+            && untracked_count == 0
+            && status.error.is_none();
         status
     }
 }

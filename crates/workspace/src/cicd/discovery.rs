@@ -2,7 +2,9 @@
 
 use super::{
     DeployStage, bash_parser,
-    config::{CicdResources, CicdTargetConfig, CicdWorkspaceConfig, default_environments, default_origin},
+    config::{
+        CicdResources, CicdTargetConfig, CicdWorkspaceConfig, default_environments, default_origin,
+    },
 };
 use gitspace_domain::{discovery::Override, policy::Policy};
 use std::path::{Path, PathBuf};
@@ -229,4 +231,3 @@ fn infer_repo_target(rel: &str, root: &Path) -> CicdTargetConfig {
     }
     cfg
 }
-

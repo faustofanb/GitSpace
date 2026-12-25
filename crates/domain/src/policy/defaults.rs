@@ -96,7 +96,10 @@ pub(super) fn patch(pack: Pack) -> Layer {
         ]
         .into(),
         Pack::GitFlow => [
-            ("role.upstream".into(), Override::Set(vec!["develop".into()])),
+            (
+                "role.upstream".into(),
+                Override::Set(vec!["develop".into()]),
+            ),
             ("role.release".into(), Override::Set(vec!["main".into()])),
             ("role.hotfix".into(), Override::Set(vec!["main".into()])),
             (
