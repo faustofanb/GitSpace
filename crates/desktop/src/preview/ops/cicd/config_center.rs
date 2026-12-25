@@ -2028,7 +2028,7 @@ impl WorkspacePreview {
                 0 => (
                     "ssh-default",
                     "SSH 主机",
-                    ConnectionKind::SshHost(cicd_v2::SshConnectionSpec::default()),
+                    ConnectionKind::SshHost(Box::default()),
                 ),
                 1 => (
                     "api-default",
@@ -2388,7 +2388,7 @@ impl WorkspacePreview {
                                             } else {
                                                 None
                                             };
-                                            (ConnectionKind::SshHost(ssh_spec), pw_sync)
+                                            (ConnectionKind::SshHost(Box::new(ssh_spec)), pw_sync)
                                         }
                                         "http" => (
                                             ConnectionKind::HttpApi(cicd_v2::HttpApiConnectionSpec {

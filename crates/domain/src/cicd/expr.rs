@@ -67,8 +67,6 @@ pub struct ExprContext {
     pub job_outputs: BTreeMap<String, BTreeMap<String, String>>,
     /// 全部上游已完成节点产物（`job_id -> artifact_name -> value`）。
     pub job_artifacts: BTreeMap<String, BTreeMap<String, ArtifactExprValue>>,
-    /// 兼容旧占位符的快捷映射（如 `target`、`artifact`、`remote_staged`、`remote_app_dir`）。
-    pub legacy_vars: BTreeMap<String, String>,
 }
 
 /// 模板求值结果，携带本次展开命中的全部敏感字面量。
@@ -238,7 +236,7 @@ fn extract_artifact_field(
     }
 }
 
-/// 展开字符串中的全部 `${{ ... }}` 模板表达式及遗留 `{placeholder}` 兼容占位符。
+/// 展开字符串中的全部 `${{ ... }}` 模板表达式（已移除旧版单括号 `{placeholder}` 替换）。
 pub fn eval_template(raw: &str, ctx: &ExprContext) -> Result<EvaluatedValue, String> {
     let mut out = String::with_capacity(raw.len());
     let mut secrets = Vec::new();
@@ -259,26 +257,6 @@ pub fn eval_template(raw: &str, ctx: &ExprContext) -> Result<EvaluatedValue, Str
         rest = &after_open[end + 2..];
     }
     out.push_str(rest);
-
-    // 兼容旧版单大括号占位符
-    let legacy_pairs = [
-        ("{env}", ctx.env_id.as_str()),
-        ("{branch}", ctx.git.branch.as_str()),
-        ("{commit}", ctx.git.commit.as_str()),
-        ("{worktree}", ctx.git.worktree.as_str()),
-        ("{dry_run_flag}", if ctx.dry_run { "--dry-run" } else { "" }),
-    ];
-    for (pat, val) in legacy_pairs {
-        if out.contains(pat) {
-            out = out.replace(pat, val);
-        }
-    }
-    for (k, v) in &ctx.legacy_vars {
-        let pat = format!("{{{k}}}");
-        if out.contains(&pat) {
-            out = out.replace(&pat, v);
-        }
-    }
 
     Ok(EvaluatedValue {
         text: out,

@@ -112,7 +112,11 @@ impl WorkspacePreview {
                 && let Ok(VaultStatus::Ready(vault)) = db.inspect_vault(entry_ref)
                 && let Ok(shelf) = vault.refresh(None, false)
             {
-                shelf.library.find(&page.document.key).cloned().unwrap_or(page)
+                shelf
+                    .library
+                    .find(&page.document.key)
+                    .cloned()
+                    .unwrap_or(page)
             } else {
                 page
             };

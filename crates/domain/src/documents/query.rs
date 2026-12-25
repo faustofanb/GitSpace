@@ -343,6 +343,11 @@ pub fn classify_work_item(item: &WorkItemMeta) -> WorkBucket {
     }
 }
 
+/// 判断单条需求是否虽归入 `Ready` 桶但存在阻断或收据不一致，供界面叠加 `Blocked` 徽标。
+pub fn is_ready_blocked(item: &WorkItemMeta) -> bool {
+    classify_work_item(item) == WorkBucket::Ready && item.is_blocked
+}
+
 /// 统一的需求与草案统计口径（主记录与关联草案严格分离，避免重复累加）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequirementCounts {
@@ -529,7 +534,10 @@ mod tests {
             ..WorkItemMeta::default()
         };
         assert_eq!(classify_work_item(&done_stale), WorkBucket::Done);
-        assert_eq!(classify_requirement_bucket(true, "done", true, 0), WorkBucket::Done);
+        assert_eq!(
+            classify_requirement_bucket(true, "done", true, 0),
+            WorkBucket::Done
+        );
 
         let unknown_gov = WorkItemMeta {
             id: "REQ-6".into(),
@@ -539,7 +547,10 @@ mod tests {
             ..WorkItemMeta::default()
         };
         assert_eq!(classify_work_item(&unknown_gov), WorkBucket::Triage);
-        assert_eq!(classify_requirement_bucket(false, "new", false, 0), WorkBucket::Triage);
+        assert_eq!(
+            classify_requirement_bucket(false, "new", false, 0),
+            WorkBucket::Triage
+        );
     }
 
     fn sample() -> WorkItemMeta {
@@ -585,5 +596,23 @@ mod tests {
         assert!(!matches_query(&item, &q));
         q.tag_match_all = false;
         assert!(matches_query(&item, &q));
+    }
+
+    #[test]
+    fn is_ready_blocked_flags_inconsistent_ready_items_only() {
+        let mut ready = WorkItemMeta {
+            state: "new".into(),
+            governance: Some(GovernanceMode::ManagedDelivery),
+            is_blocked: true,
+            ..WorkItemMeta::default()
+        };
+        assert_eq!(classify_work_item(&ready), WorkBucket::Ready);
+        assert!(is_ready_blocked(&ready));
+        ready.is_blocked = false;
+        assert!(!is_ready_blocked(&ready));
+        let mut active = ready;
+        active.state = "active".into();
+        active.is_blocked = true;
+        assert!(!is_ready_blocked(&active));
     }
 }

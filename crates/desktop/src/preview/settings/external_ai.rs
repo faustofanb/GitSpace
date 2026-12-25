@@ -410,73 +410,282 @@ impl WorkspacePreview {
             .child(self.policy_footer(cx))
     }
 
-    /// 快捷键分组卡片速查表。
+    /// 快捷键分组卡片编辑器（支持自定义重绑、语法/冲突校验与恢复默认，实时写入 `custom_shortcuts`）。
     pub(super) fn settings_shortcuts(&self, cx: &Context<Self>) -> Div {
-        let groups: &[(&str, &[(&str, &str)])] = &[
-            (
-                "工作区与窗口",
-                &[
-                    ("⌘K", "打开全局悬浮命令中心"),
-                    ("⌘0", "切换多仓空间总览卡片墙"),
-                    ("⌘B", "收起或展开当前侧栏 / CI/CD 战情态"),
-                    ("⌘T", "快速切换或打开工作区"),
-                    ("⌘O", "选择目录登记新工作区"),
-                    ("⌘W", "关闭当前工作区标签"),
-                    ("⌘1–9", "按顺序切换工作区标签"),
-                    ("⌃Tab / ⌘⌥→", "切换至下一个工作区"),
-                    ("⌃⇧Tab / ⌘⌥←", "切换至上一个工作区"),
-                    ("⌘,", "打开设置页面"),
-                    ("⌘⇧L", "切换浅色 / 深色主题"),
-                ],
-            ),
-            (
-                "Git 视图",
-                &[
-                    ("⌘⇧K", "查找 Git 命令"),
-                    ("⌘P", "定位当前变更文件"),
-                    ("⌘F", "搜索提交、作者、分支或提交号"),
-                    ("⌘R", "刷新当前视图与 Git 状态"),
-                    ("⌘⇧D", "显示或收起详情面板"),
-                    ("[ / ]", "切换上一处 / 下一处变更块"),
-                    ("Space", "预览暂存或取消暂存当前文件"),
-                ],
-            ),
-            (
-                "文档与知识库",
-                &[
-                    ("⌘P", "打开文档快速切换器（支持 @ 标题 / # 标签）"),
-                    ("⌘B", "显示或收起文档侧栏目录"),
-                    ("⌘⇧D", "显示或收起右侧信息面板（大纲/属性/关联/体检）"),
-                    ("⌘E", "切换阅读与分屏模式"),
-                    ("⌘⇧E", "循环切换阅读 / 分屏 / 源码三态"),
-                    ("⌘S", "显式保存当前文档到磁盘"),
-                    ("⌘N", "新建知识文档"),
-                    ("⌘[ / ⌘]", "文档阅读历史后退 / 前进"),
-                ],
-            ),
-        ];
+        let overrides = &self.ui_state.custom_shortcuts;
+        let groups = ["工作区与窗口", "Git 视图", "文档与知识库"];
         let mut cards = Vec::new();
-        for &(group, rows) in groups {
+        if !overrides.is_empty() {
+            cards.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("已自定义 {} 项快捷键", overrides.len())),
+                    )
+                    .child(
+                        Button::new("sc-reset-all")
+                            .xsmall()
+                            .outline()
+                            .label("恢复全部默认")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.custom_shortcuts.clear();
+                                super::super::shortcuts::apply_workspace_shortcuts(
+                                    &v.ui_state.custom_shortcuts,
+                                    cx,
+                                );
+                                v.persist_ui_state(cx);
+                                v.receipt = Some("已恢复全部默认快捷键".into());
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for group in groups {
+            let rows: Vec<_> = super::super::shortcuts::SHORTCUT_SPECS
+                .iter()
+                .filter(|s| s.group == group)
+                .collect();
             let mut c = card(group, None, None, cx);
             let len = rows.len();
-            for (i, &(keys, desc)) in rows.iter().enumerate() {
+            for (i, spec) in rows.into_iter().enumerate() {
+                let eff_key = super::super::shortcuts::effective_shortcut_key(spec, overrides);
+                let is_custom = overrides.contains_key(spec.id);
+                let display = super::super::shortcuts::format_shortcut_display(eff_key);
+                let spec_copy = *spec;
+                let cur_key = eff_key.to_owned();
+                let reset_id = spec.id;
                 c = c.child(
                     h_flex()
                         .w_full()
                         .py_2p5()
                         .px_4()
+                        .gap_2()
                         .items_center()
                         .justify_between()
                         .when(i + 1 < len, |r| {
                             r.border_b_1().border_color(cx.theme().border.opacity(0.55))
                         })
-                        .child(div().text_sm().child(desc))
-                        .child(shell::kbd_hint(keys, "", cx)),
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(div().text_sm().truncate().child(spec.label))
+                                .when(is_custom, |row| {
+                                    row.child(shell::badge("自定义", shell::Tone::Primary, cx))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(shell::kbd_hint(display, "", cx))
+                                .child(
+                                    Button::new(SharedString::from(format!("sc-edit-{}", spec.id)))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("修改")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.open_shortcut_edit_dialog(
+                                                spec_copy,
+                                                cur_key.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(is_custom, |bar| {
+                                    bar.child(
+                                        Button::new(SharedString::from(format!(
+                                            "sc-reset-{}",
+                                            spec.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("恢复默认")
+                                        .on_click(
+                                            cx.listener(move |v, _, _, cx| {
+                                                v.ui_state.custom_shortcuts.remove(reset_id);
+                                                super::super::shortcuts::apply_workspace_shortcuts(
+                                                    &v.ui_state.custom_shortcuts,
+                                                    cx,
+                                                );
+                                                v.persist_ui_state(cx);
+                                                v.receipt = Some("已恢复该快捷键默认值".into());
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
                 );
             }
             cards.push(c.into_any_element());
         }
+        let fixed: &[(&str, &str)] = &[
+            ("⌘1–9", "按顺序切换工作区标签"),
+            ("⌃Tab / ⌘⌥→", "切换至下一个工作区"),
+            ("⌃⇧Tab / ⌘⌥←", "切换至上一个工作区"),
+            ("[ / ]", "Git 视图切换上一处 / 下一处变更块"),
+            ("Space", "Git 视图预览暂存或取消暂存当前文件"),
+        ];
+        let mut fixed_card = card("固定导航键（不可重绑）", None, None, cx);
+        for (i, &(keys, desc)) in fixed.iter().enumerate() {
+            fixed_card = fixed_card.child(
+                h_flex()
+                    .w_full()
+                    .py_2()
+                    .px_4()
+                    .items_center()
+                    .justify_between()
+                    .when(i + 1 < fixed.len(), |r| {
+                        r.border_b_1().border_color(cx.theme().border.opacity(0.55))
+                    })
+                    .child(div().text_sm().child(desc))
+                    .child(shell::kbd_hint(keys, "", cx)),
+            );
+        }
+        cards.push(fixed_card.into_any_element());
         scroll_column("settings-shortcuts", cards, cx)
+    }
+
+    /// 弹出单个快捷键修改对话框（实时预览按键符号，保存前校验修饰键语法与同区冲突）。
+    fn open_shortcut_edit_dialog(
+        &mut self,
+        spec: super::super::shortcuts::ShortcutSpec,
+        current_key: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("例如 cmd-shift-k / ctrl-alt-p")
+                .default_value(current_key)
+        });
+        let err_state = cx.new(|_| Option::<String>::None);
+        let owner = cx.weak_entity();
+        let existing_overrides = self.ui_state.custom_shortcuts.clone();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let t = cx.theme();
+            let raw = input.read(cx).value().to_string();
+            let preview_hint = match super::super::shortcuts::validate_shortcut_spec(&raw) {
+                Ok(norm) => match super::super::shortcuts::check_shortcut_conflict(
+                    spec.id,
+                    &norm,
+                    &existing_overrides,
+                ) {
+                    Some(conflict) => (
+                        format!("与「{conflict}」冲突"),
+                        t.danger,
+                    ),
+                    None => (
+                        format!(
+                            "有效键位：{}（{norm}）",
+                            super::super::shortcuts::format_shortcut_display(&norm)
+                        ),
+                        t.success,
+                    ),
+                },
+                Err(msg) => (msg, t.muted_foreground),
+            };
+            let err_text = err_state.read(cx).clone();
+            let input_ok = input.clone();
+            let err_ok = err_state.clone();
+            let owner_ok = owner.clone();
+            dialog
+                .w(px(460.))
+                .title(format!("修改快捷键 · {}", spec.label))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child("输入连字符分隔的键位（如 cmd-shift-k、ctrl-alt-p），至少含 cmd/ctrl/alt。"),
+                        )
+                        .child(Input::new(&input))
+                        .child(div().text_xs().text_color(preview_hint.1).child(preview_hint.0))
+                        .when_some(err_text, |el, msg| {
+                            el.child(div().text_xs().text_color(t.danger).child(msg))
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("sc-dlg-cancel")
+                                .outline()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("sc-dlg-save")
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, w, cx| {
+                                    let val = input_ok.read(cx).value().to_string();
+                                    let norm = match super::super::shortcuts::validate_shortcut_spec(&val) {
+                                        Ok(n) => n,
+                                        Err(e) => {
+                                            err_ok.update(cx, |s, cx| {
+                                                *s = Some(e);
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                    };
+                                    let conflict = owner_ok
+                                        .read_with(cx, |v, _| {
+                                            super::super::shortcuts::check_shortcut_conflict(
+                                                spec.id,
+                                                &norm,
+                                                &v.ui_state.custom_shortcuts,
+                                            )
+                                        })
+                                        .ok()
+                                        .flatten();
+                                    if let Some(other) = conflict {
+                                        err_ok.update(cx, |s, cx| {
+                                            *s = Some(format!("与「{other}」冲突，请更换键位"));
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let _ = owner_ok.update(cx, |v, cx| {
+                                        if norm == spec.default_key {
+                                            v.ui_state.custom_shortcuts.remove(spec.id);
+                                        } else {
+                                            v.ui_state
+                                                .custom_shortcuts
+                                                .insert(spec.id.to_owned(), norm.clone());
+                                        }
+                                        super::super::shortcuts::apply_workspace_shortcuts(
+                                            &v.ui_state.custom_shortcuts,
+                                            cx,
+                                        );
+                                        v.persist_ui_state(cx);
+                                        v.receipt = Some(format!(
+                                            "已更新「{}」为 {}",
+                                            spec.label,
+                                            super::super::shortcuts::format_shortcut_display(&norm)
+                                        ));
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     /// 弹出原生目录选择器绑定已有文档库目录（如 `<工作区>/knowledge`）。

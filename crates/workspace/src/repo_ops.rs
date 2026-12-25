@@ -2487,6 +2487,7 @@ mod tests {
         let live = LiveLogBuffer::new(32);
         let cfg = toolchain::CicdToolchainConfig {
             inherit_login_shell_env: false,
+            mise_bin_override: None,
             use_mise: false,
             extra_path_dirs: vec![],
             env_overrides: BTreeMap::new(),
@@ -2522,6 +2523,7 @@ mod tests {
         let live = LiveLogBuffer::new(64);
         let cfg = toolchain::CicdToolchainConfig {
             inherit_login_shell_env: false,
+            mise_bin_override: None,
             use_mise: false,
             extra_path_dirs: vec![],
             env_overrides: BTreeMap::new(),
@@ -2554,6 +2556,7 @@ mod tests {
         let cancel_bg = cancel.clone();
         let cfg = toolchain::CicdToolchainConfig {
             inherit_login_shell_env: false,
+            mise_bin_override: None,
             use_mise: false,
             extra_path_dirs: vec![],
             env_overrides: BTreeMap::new(),
@@ -2587,6 +2590,7 @@ mod tests {
         let stdin_writer = stdin.clone();
         let cfg = toolchain::CicdToolchainConfig {
             inherit_login_shell_env: false,
+            mise_bin_override: None,
             use_mise: false,
             extra_path_dirs: vec![],
             env_overrides: BTreeMap::new(),

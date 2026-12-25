@@ -59,33 +59,10 @@ pub(super) struct DeployMetaLine {
     pub passed: bool,
 }
 
-/// 线程安全的运行总日志与分目标日志写入器。
+/// 线程安全的运行总日志写入器。
 pub(super) struct RunLogWriter {
-    pub run_dir: PathBuf,
     pub run_log_path: PathBuf,
-    pub build_logs_dir: PathBuf,
-    pub upload_logs_dir: PathBuf,
-    pub cd_logs_dir: PathBuf,
     run_file: Mutex<File>,
-}
-
-/// 将目标 ID 清洗为安全的文件名片段。
-fn safe_target_name(target_id: &str) -> String {
-    let safe: String = target_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        "target".into()
-    } else {
-        safe
-    }
 }
 
 impl RunLogWriter {
@@ -104,11 +81,7 @@ impl RunLogWriter {
             .append(true)
             .open(&run_log_path)?;
         Ok(Self {
-            run_dir,
             run_log_path,
-            build_logs_dir,
-            upload_logs_dir,
-            cd_logs_dir,
             run_file: Mutex::new(file),
         })
     }
@@ -118,42 +91,6 @@ impl RunLogWriter {
         if let Ok(mut f) = self.run_file.lock() {
             let _ = writeln!(f, "{line}");
             let _ = f.flush();
-        }
-    }
-
-    /// 返回某目标的独立构建日志文件路径。
-    pub fn target_log_path(&self, target_id: &str) -> PathBuf {
-        self.build_logs_dir
-            .join(format!("{}.log", safe_target_name(target_id)))
-    }
-
-    /// 返回某目标的独立上传日志文件路径。
-    pub fn upload_log_path(&self, target_id: &str) -> PathBuf {
-        self.upload_logs_dir
-            .join(format!("{}.log", safe_target_name(target_id)))
-    }
-
-    /// 返回某目标的独立远端 CD 日志文件路径。
-    pub fn cd_log_path(&self, target_id: &str) -> PathBuf {
-        self.cd_logs_dir
-            .join(format!("{}.log", safe_target_name(target_id)))
-    }
-
-    /// 写入一条结构化部署元数据记录。
-    pub fn write_meta(&self, meta: &DeployMetaLine) {
-        if let Ok(json) = serde_json::to_string(meta) {
-            self.append_run(&format!("{DEPLOY_META_PREFIX}{json}"));
-        }
-    }
-
-    /// 将最终运行记录持久化为 `<run_dir>/manifest.json`。
-    pub fn write_manifest(&self, record: &CicdRunRecord) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(record) {
-            let tmp = self.run_dir.join("manifest.json.tmp");
-            let dst = self.run_dir.join("manifest.json");
-            if fs::write(&tmp, bytes).is_ok() {
-                let _ = fs::rename(&tmp, &dst);
-            }
         }
     }
 }

@@ -785,10 +785,6 @@ pub(in crate::preview) fn render_notification_popover(
                     let sw_dismiss = shell_weak.clone();
                     let sw_action = shell_weak.clone();
                     let copy_text = format!("{}：{}\n{}", item.title, item.message, item.timestamp);
-                    let copy_action_text = match &item.action {
-                        NotifyAction::CopyText(s) => Some(s.clone()),
-                        _ => None,
-                    };
                     let owner_jump = owner.clone();
                     let action_kind = item.action.clone();
                     let is_err = item.level == NotifyLevel::Error;
@@ -966,33 +962,13 @@ pub(in crate::preview) fn render_notification_popover(
                                                 ));
                                             }),
                                     )
-                                    .when_some(copy_action_text, |row, val| {
-                                        row.child(
-                                            Button::new(("notify-copy-val", item.id))
-                                                .xsmall()
-                                                .outline()
-                                                .label("复制内容")
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(val.clone()),
-                                                    );
-                                                }),
-                                        )
-                                    })
                                     .when(
-                                        matches!(
-                                            action_kind,
-                                            NotifyAction::OpenCicd | NotifyAction::OpenMcp
-                                        ) && owner_jump.is_some(),
+                                        matches!(action_kind, NotifyAction::OpenCicd)
+                                            && owner_jump.is_some(),
                                         |row| {
-                                            let lbl = match action_kind {
-                                                NotifyAction::OpenCicd => "打开流水线",
-                                                NotifyAction::OpenMcp => "去审批",
-                                                _ => "查看",
-                                            };
+                                            let lbl = "打开流水线";
                                             let o_j = owner_jump.clone();
                                             let sw_j = sw_action.clone();
-                                            let ak = action_kind.clone();
                                             let item_ws = item.workspace;
                                             row.child(
                                                 Button::new(("notify-jump", item.id))
@@ -1017,16 +993,9 @@ pub(in crate::preview) fn render_notification_popover(
                                                             .map(|e| e.downgrade())
                                                             .or_else(|| o_j.clone());
                                                         if let Some(o) = target_entity {
-                                                            let _ =
-                                                                o.update(cx, |v, cx| match ak {
-                                                                    NotifyAction::OpenCicd => {
-                                                                        v.open_ops_cicd(w, cx)
-                                                                    }
-                                                                    NotifyAction::OpenMcp => {
-                                                                        v.open_mcp_view(w, cx)
-                                                                    }
-                                                                    _ => {}
-                                                                });
+                                                            let _ = o.update(cx, |v, cx| {
+                                                                v.open_ops_cicd(w, cx);
+                                                            });
                                                         }
                                                     }),
                                             )

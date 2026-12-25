@@ -529,13 +529,6 @@ fn execute_with_env(
     Ok(())
 }
 
-/// 单仓只提交当前索引。消息走标准输入，不拼到命令行，也不暂存工作文件。
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn commit_index(root: &Path, message: &str) -> io::Result<()> {
-    commit_index_with_path(root, message, None)
-}
-
 /// 单仓提交当前索引（带用户全局配置与安全工具链 `PATH`，兼容 `.husky` / `lint-staged` / `commitlint`）。
 pub(crate) fn commit_index_with_path(
     root: &Path,
@@ -551,13 +544,6 @@ pub(crate) fn commit_index_with_path(
         true,
         extra_path,
     )
-}
-
-/// 修补尚未推送的末次提交。留空则沿用原说明，非空则经标准输入更新说明并一并合入已暂存内容。
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn amend_commit(root: &Path, message: &str) -> io::Result<()> {
-    amend_commit_with_path(root, message, None)
 }
 
 /// 修补尚未推送的末次提交（带用户全局配置与安全工具链 `PATH`）。

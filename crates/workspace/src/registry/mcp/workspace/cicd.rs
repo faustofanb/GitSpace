@@ -617,17 +617,18 @@ impl WorkspaceMcpHandler<'_> {
             .load_cicd_runs_v2(entry.key)
             .map_err(|e| e.to_string())?;
         let (scrubber, allowed_roots) = self.collect_cicd_scrubber_and_roots(entry.key, &cfg_v2);
+        let run_id_arg = params
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tail = params.tail.unwrap_or(200).clamp(1, 1000) as usize;
         if let Some(jid) = params
             .job_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let run_id_arg = params
-                .run_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let run_v2 = if let Some(rid) = run_id_arg {
                 runs_v2
                     .iter()
@@ -654,7 +655,6 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 job.log_path.as_deref()
             };
-            let tail = params.tail.unwrap_or(200).clamp(1, 1000) as usize;
             let lines: Vec<String> = if let Some(lp) = lp_opt {
                 let canon = Path::new(lp)
                     .canonicalize()
@@ -681,6 +681,67 @@ impl WorkspaceMcpHandler<'_> {
                 "line_count": lines.len(),
             }));
         }
+        // 优先查询 `runs_v2`（包括默认省略 `run_id` 时取最新 v2 运行），仅未命中时回退历史 v1 `runs`。
+        let v2_match = if let Some(rid) = run_id_arg {
+            runs_v2.iter().find(|r| r.run_id == rid)
+        } else {
+            runs_v2.first()
+        };
+        if let Some(run_v2) = v2_match {
+            let target_id_arg = params
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kind = params
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("summary");
+            let lp_opt: Option<&str> = match (kind, target_id_arg) {
+                ("summary", _) => run_v2.run_log_path.as_deref(),
+                (k, Some(tid)) => run_v2
+                    .jobs
+                    .iter()
+                    .find(|j| {
+                        j.id == tid
+                            || j.id == format!("{tid}-{k}")
+                            || (k == "cd" && j.id == format!("{tid}-deploy"))
+                    })
+                    .and_then(|j| j.log_path.as_deref()),
+                _ => None,
+            };
+            let raw_lines: Vec<String> = if let Some(lp) = lp_opt {
+                let canon = Path::new(lp)
+                    .canonicalize()
+                    .map_err(|e| format!("日志文件不可访问 · {e}"))?;
+                if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                    return Err("日志文件路径超出工作区 CI/CD 日志根目录，已拒绝读取".into());
+                }
+                crate::cicd::read_log_tail_lines(&canon, tail)
+                    .map_err(|e| format!("读取日志文件失败 · {e}"))?
+            } else {
+                let start = run_v2.log_tail.len().saturating_sub(tail);
+                run_v2.log_tail[start..].to_vec()
+            };
+            let lines: Vec<String> = raw_lines
+                .into_iter()
+                .map(|l| scrubber.scrub(&gitspace_domain::strip_ansi_and_control(&l)))
+                .collect();
+            return Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "found": true,
+                "run_id": run_v2.run_id,
+                "env_name": run_v2.env_name,
+                "passed": run_v2.passed,
+                "cancelled": run_v2.cancelled,
+                "kind": kind,
+                "target_id": target_id_arg,
+                "lines": lines,
+                "line_count": lines.len(),
+            }));
+        }
         if runs.is_empty() {
             return Ok(json!({
                 "workspace": entry.key.0.to_string(),
@@ -688,11 +749,6 @@ impl WorkspaceMcpHandler<'_> {
                 "lines": [],
             }));
         }
-        let run_id_arg = params
-            .run_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let target_id_arg = params
             .target_id
             .as_deref()
@@ -704,7 +760,6 @@ impl WorkspaceMcpHandler<'_> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("summary");
-        let tail = params.tail.unwrap_or(200).clamp(1, 1000) as usize;
         let run = if let Some(rid) = run_id_arg {
             runs.iter()
                 .find(|r| r.run_id == rid)

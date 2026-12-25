@@ -14,7 +14,6 @@ mod discovery;
 pub mod logs;
 pub mod pipeline;
 mod process;
-mod runner;
 pub mod toolchain;
 pub mod v2;
 
@@ -57,11 +56,9 @@ pub use pipeline::{
 };
 pub use process::format_bytes;
 pub(crate) use process::{
-    CombinedCancelGuard, DirLockGuard, PreparedTarget, TempWorktreeGuard, check_config_0600,
-    cleanup_prepared, configure_child_process_group, ensure_safe_reusable_dir, expand_deploy_args,
-    is_aborted, now_stamp, terminate_child_process_group,
+    CombinedCancelGuard, DirLockGuard, check_config_0600, configure_child_process_group,
+    ensure_safe_reusable_dir, is_aborted, now_stamp, terminate_child_process_group,
 };
-pub use runner::{execute_cicd_run, execute_cicd_run_with_context};
 pub use toolchain::{
     CicdToolchainConfig, DetectedTool, MiseTaskInfo, MiseTasksSnapshot, ToolchainStatus,
     build_effective_toolchain_env, build_effective_toolchain_env_for_dir, detect_toolchains,

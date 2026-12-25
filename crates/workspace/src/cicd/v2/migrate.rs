@@ -97,9 +97,10 @@ pub fn dirty_v2_to_v1(d: DirtyPolicyV2) -> DirtyBranchPolicy {
 fn toolchain_v1_to_v2(t: &CicdToolchainConfig) -> ToolchainConfigV2 {
     ToolchainConfigV2 {
         inherit_login_shell: t.inherit_login_shell_env,
-        mise_bin_override: None,
+        mise_bin_override: t.mise_bin_override.clone(),
         use_mise_exec: t.use_mise,
         extra_paths: t.extra_path_dirs.clone(),
+        env_overrides: t.env_overrides.clone(),
     }
 }
 
@@ -107,9 +108,10 @@ fn toolchain_v1_to_v2(t: &CicdToolchainConfig) -> ToolchainConfigV2 {
 pub fn toolchain_v2_to_v1(t: &ToolchainConfigV2) -> CicdToolchainConfig {
     CicdToolchainConfig {
         inherit_login_shell_env: t.inherit_login_shell,
+        mise_bin_override: t.mise_bin_override.clone(),
         use_mise: t.use_mise_exec,
         extra_path_dirs: t.extra_paths.clone(),
-        env_overrides: BTreeMap::new(),
+        env_overrides: t.env_overrides.clone(),
     }
 }
 
@@ -129,7 +131,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
             connections.push(ConnectionProfile {
                 id: "ssh-default".into(),
                 name: "默认 SSH 主机".into(),
-                kind: ConnectionKind::SshHost(ssh_v1_to_v2(srv)),
+                kind: ConnectionKind::SshHost(Box::new(ssh_v1_to_v2(srv))),
             });
         }
         if let Some(ref script) = env.deploy_script
@@ -1296,7 +1298,7 @@ impl LocalRegistry {
         Ok(v2_runs)
     }
 
-    /// 追加一条 v2 运行记录并保留最近 30 条（同时向旧 `cicd-runs.json` 写入兼容摘要）。
+    /// 追加一条 v2 运行记录并保留最近 30 条（仅写入 `cicd-runs-v2.json`，保留历史 `cicd-runs.json` 只读兼容读取）。
     pub fn append_cicd_run_v2(&self, key: WorkspaceKey, mut rec: RunRecordV2) -> io::Result<()> {
         self.check_scope(key)?;
         let dir = self.folder(key);
@@ -1311,10 +1313,9 @@ impl LocalRegistry {
         } else {
             Vec::new()
         };
-        runs.insert(0, rec.clone());
+        runs.insert(0, rec);
         runs.truncate(30);
         write_json(&dir.join("cicd-runs-v2.json"), &runs, true)?;
-        let _ = self.append_cicd_run(key, project_run_v2_to_v1(&rec));
         Ok(())
     }
 

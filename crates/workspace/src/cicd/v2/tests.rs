@@ -1,15 +1,14 @@
 //! `gitspace-workspace::cicd::v2` 离线全链路单元测试：
 //! 覆盖 v1→v2 无损迁移、并发调度与 resource_group 互斥锁、快速失败中止、断点续跑、
-//! WGT 完整 9 步闭环（正常通过 / 业务码非 0 失败拦截 / manifest 未清洗失败拦截 / 推送未授权拦截 / Token 脱敏）
-//! 以及旧版 `runner.rs` 勾选附属产物不再假成功。
+//! WGT 完整 9 步闭环（正常通过 / 业务码非 0 失败拦截 / manifest 未清洗失败拦截 / 推送未授权拦截 / Token 脱敏）。
 
 use super::{
     CicdRunContextV2, JobSourceBinding, JobTemplateKind, build_job_from_template,
     execute_pipeline_run, migrate_v1_to_v2,
 };
 use crate::cicd::{
-    CdToolOverrides, CicdResources, CicdRunMode, CicdSource, CicdTargetConfig, CicdTargetRequest,
-    CicdWorkspaceConfig, DeployEnv, ServerSshConfig, TargetStage, execute_cicd_run_with_context,
+    CdToolOverrides, CicdRunMode, CicdSource, CicdTargetConfig, CicdWorkspaceConfig,
+    ServerSshConfig,
 };
 use gitspace_domain::cicd::*;
 use std::{
@@ -772,115 +771,37 @@ printf '200'
 }
 
 #[test]
-fn legacy_runner_refuses_silent_success_when_extra_artifact_enabled_with_native_ssh()
--> io::Result<()> {
+fn toolchain_v1_v2_roundtrip_and_mise_bin_override() -> io::Result<()> {
     let dir = tempdir()?;
-    let repo_dir = dir.path().join("app");
-    fs::create_dir_all(repo_dir.join("dist/build"))?;
-    fs::write(repo_dir.join("dist/build/ok.txt"), "ok")?;
-    let status = std::process::Command::new("git")
-        .current_dir(&repo_dir)
-        .args(["init", "-b", "main"])
-        .status()?;
-    assert!(status.success());
-
-    let env = DeployEnv {
-        id: "test".into(),
-        name: "测试".into(),
-        production: false,
-        config_path: None,
-        require_0600: false,
-        deploy_script: None,
-        deploy_args: Vec::new(),
-        server: Some(ServerSshConfig {
-            host: "example.invalid".into(),
-            user: "deployer".into(),
-            remote_upload_dir: "/tmp".into(),
-            remote_script: "/opt/deploy.sh".into(),
-            remote_script_args: vec!["{target}".into()],
-            ..Default::default()
-        }),
+    let fake_mise = dir.path().join("custom-mise");
+    write_exec_script(&fake_mise, "#!/bin/sh\necho '{\"PATH\":\"/custom/bin\"}'\n")?;
+    let mut env_ov = BTreeMap::new();
+    env_ov.insert("JAVA_HOME".into(), "/custom/jdk".into());
+    let v1_tc = crate::cicd::CicdToolchainConfig {
+        inherit_login_shell_env: false,
+        mise_bin_override: Some(fake_mise.display().to_string()),
+        use_mise: true,
+        extra_path_dirs: vec!["/extra/bin".into()],
+        env_overrides: env_ov.clone(),
     };
-    let req = CicdTargetRequest {
-        config: CicdTargetConfig {
-            id: "mobile".into(),
-            label: "移动端".into(),
-            repo_rel: "app".into(),
-            enabled: true,
-            build_cmd: Vec::new(),
-            artifact_path: "dist/build/ok.txt".into(),
-            verify_archive: false,
-            extra_label: Some("更新包 (WGT)".into()),
-            extra_enabled: true,
-            extra_requires_primary: true,
-            extra_build_cmd: Vec::new(),
-            extra_artifact_path: String::new(),
-            deploy_target_key: "mobile".into(),
-            deploy_cmd_override: Vec::new(),
-            dev_branch: None,
-            remote_name: "origin".into(),
-            reusable_deploy_dir: None,
-            package_as_zip: false,
-            verify_required_entry: None,
-            verify_entry_pattern: None,
-            forbid_symlinks: false,
-            use_build_cache: false,
-            workers_override: None,
-            node_heap_override_mb: None,
-            background_io_override: None,
-            remote_dest_path: None,
-            remote_script_override: None,
-            remote_script_args_override: Vec::new(),
-            post_deploy_health_url: None,
-            pull_before_primary_build: None,
-            pre_build_cmd: Vec::new(),
-            dirty_branch_policy: None,
-            deploy_stage: crate::cicd::DeployStage::Frontend,
-            deploy_order: 0,
-            deploy_depends_on: Vec::new(),
-            build_depends_on: Vec::new(),
-        },
-        repo_root: repo_dir.clone(),
-        source: CicdSource::CurrentCheckout {
-            path: repo_dir,
-            label: "fixture".into(),
-        },
-        include_extra: true,
-        explicit_artifact: None,
+    let v1_cfg = CicdWorkspaceConfig {
+        toolchain: v1_tc.clone(),
+        ..Default::default()
     };
-    let ctx = crate::cicd::CicdRunContext {
-        lock_path: dir.path().join("cicd.lock"),
-        tmp_root: dir.path().join("tmp"),
-        log_root: dir.path().join("logs"),
-        artifact_root: dir.path().join("artifacts"),
-        cache_root: dir.path().join("cache"),
-        keep_logs: 5,
-        keep_runs: 5,
-        manual_protected: false,
-        cd_tools: CdToolOverrides::default(),
-        toolchain: crate::cicd::CicdToolchainConfig::default(),
-        pull_before_primary_build: false,
-        fail_fast: true,
-        dirty_branch_policy: crate::cicd::DirtyBranchPolicy::KeepAndBuild,
-        enforce_backend_before_frontend: false,
-        generated_files_by_repo: BTreeMap::new(),
-    };
-    let rec = execute_cicd_run_with_context(
-        ctx,
-        env,
-        CicdRunMode::BuildAndDeploy,
-        CicdResources::default(),
-        vec![req],
-        Arc::new(AtomicBool::new(false)),
-        &|_| {},
+    let v2_cfg = migrate_v1_to_v2(&v1_cfg);
+    assert_eq!(
+        v2_cfg.runner.toolchain.mise_bin_override,
+        v1_tc.mise_bin_override
     );
-    assert!(!rec.passed);
-    assert_eq!(rec.targets[0].stage, TargetStage::Failed);
-    assert!(
-        rec.targets[0]
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("WGT") || e.contains("附属产物"))
+    assert_eq!(v2_cfg.runner.toolchain.env_overrides, env_ov);
+    let back = super::migrate::toolchain_v2_to_v1(&v2_cfg.runner.toolchain);
+    assert_eq!(back, v1_tc);
+    let status = crate::cicd::detect_toolchains(&back, dir.path());
+    assert_eq!(status.mise_path, Some(fake_mise));
+    let (_, env_map) = crate::cicd::build_effective_toolchain_env_for_dir(&back, &[], None);
+    assert_eq!(
+        env_map.get("JAVA_HOME").map(String::as_str),
+        Some("/custom/jdk")
     );
     Ok(())
 }
@@ -2259,7 +2180,7 @@ exec /bin/sh -c "$cmd"
         connections: vec![ConnectionProfile {
             id: "ssh-default".into(),
             name: "测试主机".into(),
-            kind: ConnectionKind::SshHost(SshConnectionSpec {
+            kind: ConnectionKind::SshHost(Box::new(SshConnectionSpec {
                 host: "example.invalid".into(),
                 user: "deployer".into(),
                 auth_mode: SshAuthModeV2::Key,
@@ -2268,7 +2189,7 @@ exec /bin/sh -c "$cmd"
                 remote_script: install.display().to_string(),
                 remote_script_args: vec!["{target}".into(), "{remote_staged}".into()],
                 ..Default::default()
-            }),
+            })),
         }],
     };
     let pipe = PipelineSpec {

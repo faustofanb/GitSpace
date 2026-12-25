@@ -946,16 +946,7 @@ impl WorkspacePreview {
                     if let Ok(brs) = reader.repo_local_branches(co) {
                         branches_map.insert(rel.clone(), brs);
                     }
-                    let tpl_path = match pol
-                        .repositories
-                        .get(&rel)
-                        .and_then(|l| l.get("template.path"))
-                        .or_else(|| pol.workspace.get("template.path"))
-                    {
-                        Some(Override::Set(v)) => v.first().map(|s| s.replace("{repo}", &rel)),
-                        Some(Override::Use(s)) => Some(s.replace("{repo}", &rel)),
-                        _ => None,
-                    };
+                    let tpl_path = gitspace_domain::policy::resolved_template_path(&pol, &rel);
                     if let Ok(opts) =
                         reader.repo_checkout_options_with_template(co, tpl_path.as_deref())
                     {
@@ -1723,7 +1714,8 @@ impl WorkspacePreview {
         }
         let next_bg = next.clone();
         let task = cx.background_spawn(async move {
-            let new_fp = global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
+            let new_fp =
+                global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
             let eff = match global_db.effective_manual_project_approval(key) {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),

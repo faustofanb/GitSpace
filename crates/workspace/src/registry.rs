@@ -1,6 +1,7 @@
 //! 本机新版登记。独立快照先落盘，只有成功替换索引才改变活动工作区。
 
 pub(crate) mod actions;
+mod annotations;
 pub(crate) mod checkpoints;
 mod delivery;
 pub(crate) mod documents;
@@ -9,13 +10,19 @@ pub(crate) mod handoff;
 mod jobs;
 pub mod mcp;
 mod policy;
+mod refresh_signal;
 pub(crate) mod remote;
 pub(crate) mod review;
 mod rounds;
 mod services;
 pub(crate) mod spec_versions;
 pub(crate) mod trees;
+mod ui_state;
 mod validation;
+
+pub use annotations::GitLineAnnotation;
+pub use refresh_signal::WorkspaceRefreshSignal;
+pub use ui_state::WorkspaceUiState;
 
 use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
 use gitspace_domain::{WorkspaceKey, discovery::DiscoveryConfig};
@@ -74,56 +81,6 @@ impl Default for DocSettingsDraft {
     }
 }
 
-/// 单工作区可持久化的 Git 差异行级批注，存储于 `<workspace_uid>/git-annotations.json`。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GitLineAnnotation {
-    /// 批注唯一标识。
-    pub id: uuid::Uuid,
-    /// 所属检出相对工作区的路径。
-    pub checkout_rel: String,
-    /// 文件相对检出根的路径。
-    pub file_path: String,
-    /// 变更侧键（`working` / `index` / `new` / `conflict` / `commit:<short>`）。
-    pub side_key: String,
-    /// 是否锚定在左侧（旧版本/删除行）。
-    pub left: bool,
-    /// 目标源码行号（1-based）。
-    pub line_no: usize,
-    /// 创建时的代码行摘要。
-    pub snippet: String,
-    /// 锚定行原始全文（去换行，用于防漂移定位）。
-    #[serde(default)]
-    pub line_text: String,
-    /// 锚定行上一行原始文本（用于行内容改写后的上下文重定位）。
-    #[serde(default)]
-    pub context_before: Option<String>,
-    /// 锚定行下一行原始文本（用于行内容改写后的上下文重定位）。
-    #[serde(default)]
-    pub context_after: Option<String>,
-    /// 批注正文。
-    pub body: String,
-    /// 是否已标记解决。
-    #[serde(default)]
-    pub resolved: bool,
-    /// 可选关联需求编号（需求工作树内自动绑定）。
-    #[serde(default)]
-    pub linked_req_id: Option<String>,
-    /// 可选关联的需求审阅文档 `review-notes.md` 批注唯一标识。
-    #[serde(default)]
-    pub linked_note_id: Option<uuid::Uuid>,
-    /// 创建时间（可读本地时间戳）。
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GitAnnotationsFile {
-    schema_version: u32,
-    #[serde(default)]
-    items: Vec<GitLineAnnotation>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommandOriginsFile {
@@ -138,44 +95,6 @@ struct CommandMetasFile {
     schema_version: u32,
     #[serde(default)]
     scopes: crate::repo_ops::CommandMetas,
-}
-
-/// 单条带单调序号的外部刷新路径记录（有界环形缓冲，防止连续写覆盖路径）。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefreshPathEvent {
-    /// 发出该路径变更的刷新序号。
-    pub seq: u64,
-    /// 文档相对路径。
-    pub path: String,
-}
-
-/// 外部工具（如 MCP 客户端）向桌面端发送的轻量工作区刷新信号（存储于 `<workspace_uid>/refresh-signal.json`）。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceRefreshSignal {
-    /// 信号结构版本（当前固定为 `1`）。
-    pub schema_version: u32,
-    /// 工作区内单调递增的信号序号。
-    pub seq: u64,
-    /// 写入时间戳（Unix 毫秒）。
-    pub updated_at_ms: u64,
-    /// 建议刷新的视图范围（`git` / `work` / `documents` / `ops` / `all`）。
-    #[serde(default)]
-    pub scopes: Vec<String>,
-    /// 各刷新范围最近一次被触达的单调序号（合并写入时保留其他范围历史序号不丢失）。
-    #[serde(default)]
-    pub scope_seqs: BTreeMap<String, u64>,
-    /// 最近变更路径的有界环形记录（最多保留 64 条）。
-    #[serde(default)]
-    pub recent_paths: Vec<RefreshPathEvent>,
-    /// 可选目标仓库相对路径或工作树路径提示。
-    #[serde(default)]
-    pub repo: Option<String>,
-    /// 可选简短触发原因。
-    #[serde(default)]
-    pub reason: Option<String>,
-    /// 可选发生变更的文档相对路径列表（供桌面端精准增量刷新）。
-    #[serde(default)]
-    pub paths: Vec<String>,
 }
 
 /// 全局页面与代码字体偏好配置（持久化于 `appearance.json`，不绑定单一工作区）。
@@ -394,237 +313,9 @@ impl AppearanceConfig {
     }
 }
 
-/// 单工作区可持久化的界面布局与视图偏好，严格隔离存储于 `<workspace_uid>/ui-state.json`，不含审批或正文。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceUiState {
-    /// 结构版本。
-    pub schema_version: u32,
-    /// 最后访问的一级视图：work | git | ops | documents | mcp。
-    pub view: String,
-    /// 详情栏停靠覆盖。
-    pub pinned: Option<bool>,
-    /// Git 页打开的检出相对路径顺序。
-    pub git_tabs: Vec<String>,
-    /// Git 页最后聚焦的检出相对路径。
-    pub git_active: Option<String>,
-    /// Git 引用树显隐覆盖。
-    pub git_refs_visible: Option<bool>,
-    /// Git 差异并排/统一覆盖。
-    pub git_split: Option<bool>,
-    /// Git 差异自动换行。
-    pub git_wrap: Option<bool>,
-    /// Git 差异完整上下文。
-    pub git_full: Option<bool>,
-    /// Git 文件面板是否采用树形展示。
-    pub git_file_tree: bool,
-    /// Git 变动详情是否停靠在下方（默认停靠右侧）。
-    #[serde(default)]
-    pub git_detail_bottom: bool,
-    /// Git 左侧引用分栏分组顺序。
-    #[serde(default)]
-    pub git_ref_order: Vec<String>,
-    /// Git 左侧引用分栏隐藏的分组键。
-    #[serde(default)]
-    pub git_ref_hidden: Vec<String>,
-    /// 各仓库左侧引用分组排序方式：current_first | name | name_desc。
-    #[serde(default)]
-    pub git_ref_sort: String,
-    /// 各仓库左侧分支显隐筛选持久化（仓库相对路径 → 选中的引用全名列表，空表示全部引用）。
-    #[serde(default)]
-    pub git_ref_anchors: std::collections::BTreeMap<String, Vec<String>>,
-    /// 各仓库左侧分支隐藏黑名单持久化（仓库相对路径 → 被隐藏的引用全名列表，与白名单互斥）。
-    #[serde(default)]
-    pub git_ref_hidden_refs: std::collections::BTreeMap<String, Vec<String>>,
-    /// 各规范仓库左侧隐藏的引用目录前缀（如 `refs/heads/feature/`），由该仓全部工作树继承并自动隐藏新分支。
-    #[serde(default)]
-    pub git_ref_hidden_prefixes: std::collections::BTreeMap<String, Vec<String>>,
-    /// 工作区级全局隐藏引用规则（精确引用全名或以 `/` 结尾的目录前缀），由工作区全部仓库与工作树继承。
-    #[serde(default)]
-    pub git_workspace_hidden_ref_rules: Vec<String>,
-    /// Git 左侧工作树名称是否允许自动换行显示。
-    #[serde(default = "default_true")]
-    pub git_worktree_wrap: bool,
-    /// Git 工作树与主仓切换时是否复用已打开的同检出页签（关闭则新开页签）。
-    #[serde(default = "default_true")]
-    pub git_reuse_tab: bool,
-    /// Git 提交历史是否显示作者列。
-    #[serde(default = "default_true")]
-    pub git_show_author: bool,
-    /// Git 提交历史是否显示日期列。
-    #[serde(default = "default_true")]
-    pub git_show_date: bool,
-    /// Git 提交历史是否显示提交号列。
-    #[serde(default = "default_true")]
-    pub git_show_sha: bool,
-    /// Git 差异与文件预览是否启用语法高亮。
-    #[serde(default = "default_true")]
-    pub git_syntax_highlight: bool,
-    /// 启动工作区时默认打开的一级视图。
-    #[serde(default = "default_view_name")]
-    pub default_view: String,
-    /// Git 提交历史每页加载条数（50..=1000）。
-    #[serde(default = "default_page_size")]
-    pub git_page_size: usize,
-    /// Git 提交时间是否使用相对时间格式（如「3 小时前」）。
-    #[serde(default)]
-    pub git_relative_time: bool,
-    /// 差异视图中 Tab 展开宽度（2/4/8）。
-    #[serde(default = "default_tab_width")]
-    pub git_tab_width: u8,
-    /// Git 差异变更行标记方式：both（行颜色 + +- 号）| color（仅行颜色）| sign（仅 +- 号）。
-    #[serde(default = "default_diff_marker")]
-    pub git_diff_marker_style: String,
-    /// 只读补丁缓存字节预算（MiB）。
-    #[serde(default = "default_cache_mb")]
-    pub cache_budget_mb: usize,
-    /// 后台并发读取槽位上限（2..=6）。
-    #[serde(default = "default_concurrency")]
-    pub read_concurrency: usize,
-    /// 用户自定义快捷键显示映射（动作键 → 组合键）。
-    #[serde(default)]
-    pub custom_shortcuts: std::collections::BTreeMap<String, String>,
-    /// 各仓库命令自定义显示顺序（仓库相对路径 → 按先后排列的命令策略键，如 `job.build`、`service.dev`）。
-    #[serde(default)]
-    pub repo_command_order: std::collections::BTreeMap<String, Vec<String>>,
-    /// Git 提交历史作者列宽（px）。
-    #[serde(default = "default_git_col_author")]
-    pub git_col_author_w: u16,
-    /// Git 提交历史日期列宽（px）。
-    #[serde(default = "default_git_col_date")]
-    pub git_col_date_w: u16,
-    /// Git 提交历史提交号列宽（px）。
-    #[serde(default = "default_git_col_sha")]
-    pub git_col_sha_w: u16,
-    /// Git 拉取与获取时是否同步所选远端的全部远程分支（`false` 仅当前检出分支，`true` 全部远端分支）。
-    #[serde(default)]
-    pub git_pull_all_branches: bool,
-    /// Git 拉取时的整合策略（默认 `PullStrategy::Rebase`，可选 `PullStrategy::Merge`）。
-    #[serde(default)]
-    pub git_pull_strategy: gitspace_domain::history::PullStrategy,
-    /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
-    #[serde(default)]
-    pub cicd_dismissed_run_id: Option<String>,
-    /// 文档目录树已折叠的节点键集合。
-    #[serde(default)]
-    pub doc_folded_dirs: Vec<String>,
-    /// 文档目录树分组模式：`semantic` | `physical` | `flat`。
-    #[serde(default = "default_doc_tree_grouping")]
-    pub doc_tree_grouping: String,
-    /// 文档右侧抽屉当前页签：`outline` | `properties` | `links` | `health`。
-    #[serde(default = "default_doc_right_tab")]
-    pub doc_right_tab: String,
-    /// 文档左侧导航栏显隐覆盖。
-    #[serde(default)]
-    pub doc_sidebar_visible: Option<bool>,
-    /// 文档默认视图模式：`reading` | `split` | `source`。
-    #[serde(default = "default_doc_view_mode")]
-    pub doc_view_mode: String,
-}
-
-fn default_doc_tree_grouping() -> String {
-    "semantic".into()
-}
-
-fn default_doc_right_tab() -> String {
-    "outline".into()
-}
-
-fn default_doc_view_mode() -> String {
-    "reading".into()
-}
-
-fn default_git_col_author() -> u16 {
-    96
-}
-
-fn default_git_col_date() -> u16 {
-    82
-}
-
-fn default_git_col_sha() -> u16 {
-    64
-}
-
-/// 供 `WorkspaceUiState` 默认启用的布尔开关复用。
+/// 供 `AppearanceConfig` 与 `WorkspaceUiState` 默认启用的布尔开关复用。
 fn default_true() -> bool {
     true
-}
-
-fn default_view_name() -> String {
-    "work".into()
-}
-
-fn default_page_size() -> usize {
-    200
-}
-
-fn default_tab_width() -> u8 {
-    4
-}
-
-fn default_diff_marker() -> String {
-    "both".into()
-}
-
-fn default_cache_mb() -> usize {
-    12
-}
-
-fn default_concurrency() -> usize {
-    3
-}
-
-impl Default for WorkspaceUiState {
-    /// 新建工作区默认进入需求首页并开启差异自动换行。
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            view: "work".into(),
-            pinned: None,
-            git_tabs: vec![],
-            git_active: None,
-            git_refs_visible: None,
-            git_split: None,
-            git_wrap: Some(true),
-            git_full: None,
-            git_file_tree: false,
-            git_detail_bottom: false,
-            git_ref_order: vec![],
-            git_ref_hidden: vec![],
-            git_ref_sort: String::new(),
-            git_ref_anchors: std::collections::BTreeMap::new(),
-            git_ref_hidden_refs: std::collections::BTreeMap::new(),
-            git_ref_hidden_prefixes: std::collections::BTreeMap::new(),
-            git_workspace_hidden_ref_rules: vec![],
-            git_worktree_wrap: true,
-            git_reuse_tab: true,
-            git_show_author: true,
-            git_show_date: true,
-            git_show_sha: true,
-            git_syntax_highlight: true,
-            default_view: default_view_name(),
-            git_page_size: default_page_size(),
-            git_relative_time: false,
-            git_tab_width: default_tab_width(),
-            git_diff_marker_style: default_diff_marker(),
-            cache_budget_mb: default_cache_mb(),
-            read_concurrency: default_concurrency(),
-            custom_shortcuts: std::collections::BTreeMap::new(),
-            repo_command_order: std::collections::BTreeMap::new(),
-            git_col_author_w: default_git_col_author(),
-            git_col_date_w: default_git_col_date(),
-            git_col_sha_w: default_git_col_sha(),
-            git_pull_all_branches: false,
-            git_pull_strategy: gitspace_domain::history::PullStrategy::Rebase,
-            cicd_dismissed_run_id: None,
-            doc_folded_dirs: Vec::new(),
-            doc_tree_grouping: default_doc_tree_grouping(),
-            doc_right_tab: default_doc_right_tab(),
-            doc_sidebar_visible: None,
-            doc_view_mode: default_doc_view_mode(),
-        }
-    }
 }
 
 /// 入口文件的格式标识，意外重名、未知字段及未来版本均不得覆写。
@@ -808,34 +499,6 @@ impl LocalRegistry {
         write_json(&self.directory.join("tabs.json"), &clean, true)
     }
 
-    /// 读取单工作区界面布局状态；缺失或损坏时回退默认值，不阻断工作区打开。
-    pub fn load_ui_state(&self, key: WorkspaceKey) -> io::Result<WorkspaceUiState> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        let dir = self.folder(key);
-        if require_directory(&dir).is_err() {
-            return Ok(WorkspaceUiState::default());
-        }
-        match read_json::<WorkspaceUiState>(&dir.join("ui-state.json")) {
-            Ok(state) if state.schema_version == 1 => Ok(state),
-            Ok(_) | Err(_) => Ok(WorkspaceUiState::default()),
-        }
-    }
-
-    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录。
-    pub fn save_ui_state(&self, key: WorkspaceKey, state: &WorkspaceUiState) -> io::Result<()> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        if state.schema_version != 1 {
-            return Err(io::Error::other("不支持的界面状态版本"));
-        }
-        let dir = self.folder(key);
-        require_directory(&dir)?;
-        write_json(&dir.join("ui-state.json"), state, true)
-    }
-
     /// 返回指定授权工作区在应用数据目录下的独立状态目录路径。
     pub fn workspace_data_dir(&self, key: WorkspaceKey) -> io::Result<PathBuf> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
@@ -844,189 +507,6 @@ impl LocalRegistry {
         let dir = self.checked_folder(key)?;
         require_directory(&dir)?;
         Ok(dir)
-    }
-
-    /// 读取指定工作区最新的外部刷新信号；目录或文件缺失、版本不兼容时返回 `Ok(None)`。
-    pub fn load_refresh_signal(
-        &self,
-        key: WorkspaceKey,
-    ) -> io::Result<Option<WorkspaceRefreshSignal>> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        let dir = self.folder(key);
-        if require_directory(&dir).is_err() {
-            return Ok(None);
-        }
-        match read_json::<WorkspaceRefreshSignal>(&dir.join("refresh-signal.json")) {
-            Ok(sig) if sig.schema_version == 1 => Ok(Some(sig)),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// 原子递增并写入指定工作区的外部刷新信号（写入应用数据目录，不污染业务仓库）。
-    pub fn emit_refresh_signal(
-        &self,
-        key: WorkspaceKey,
-        scopes: &[&str],
-        repo: Option<&str>,
-        reason: Option<&str>,
-    ) -> io::Result<WorkspaceRefreshSignal> {
-        self.emit_refresh_signal_with_paths(key, scopes, repo, reason, &[])
-    }
-
-    /// 原子递增并写入带变更文档相对路径清单的外部刷新信号，供桌面端增量刷新或触发编辑态警示。
-    pub fn emit_refresh_signal_with_paths(
-        &self,
-        key: WorkspaceKey,
-        scopes: &[&str],
-        repo: Option<&str>,
-        reason: Option<&str>,
-        paths: &[&str],
-    ) -> io::Result<WorkspaceRefreshSignal> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        let _guard = self.lock_refresh_signal(key)?;
-        let dir = self.folder(key);
-        require_directory(&dir)?;
-        let prev = match read_json::<WorkspaceRefreshSignal>(&dir.join("refresh-signal.json")) {
-            Ok(sig) if sig.schema_version == 1 => Some(sig),
-            _ => None,
-        };
-        let prev_seq = prev.as_ref().map_or(0, |s| s.seq);
-        let new_seq = prev_seq.saturating_add(1);
-        let mut normalized_scopes: Vec<String> = Vec::new();
-        for s in scopes {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() && !normalized_scopes.iter().any(|x| x == trimmed) {
-                normalized_scopes.push(trimmed.to_owned());
-            }
-        }
-        if normalized_scopes.is_empty() {
-            normalized_scopes.push("git".to_owned());
-        }
-        let mut scope_seqs = prev
-            .as_ref()
-            .map(|s| s.scope_seqs.clone())
-            .unwrap_or_default();
-        for s in &normalized_scopes {
-            if s == "all" {
-                for target in ["git", "work", "documents", "ops", "all"] {
-                    scope_seqs.insert(target.to_owned(), new_seq);
-                }
-            } else {
-                scope_seqs.insert(s.clone(), new_seq);
-            }
-        }
-        let normalized_paths: Vec<String> = paths
-            .iter()
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty() && p.len() <= 240)
-            .take(64)
-            .map(ToOwned::to_owned)
-            .collect();
-        let mut recent_paths = prev
-            .map(|s| s.recent_paths)
-            .unwrap_or_default();
-        for p in &normalized_paths {
-            recent_paths.push(RefreshPathEvent {
-                seq: new_seq,
-                path: p.clone(),
-            });
-        }
-        if recent_paths.len() > 64 {
-            let drop_n = recent_paths.len() - 64;
-            recent_paths.drain(0..drop_n);
-        }
-        let updated_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let sig = WorkspaceRefreshSignal {
-            schema_version: 1,
-            seq: new_seq,
-            updated_at_ms,
-            scopes: normalized_scopes,
-            scope_seqs,
-            recent_paths,
-            repo: repo
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            reason: reason
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            paths: normalized_paths,
-        };
-        write_json(&dir.join("refresh-signal.json"), &sig, true)?;
-        Ok(sig)
-    }
-
-    /// 读取指定工作区的 Git 行级批注列表；文件不存在时返回空列表。
-    pub fn load_git_annotations(&self, key: WorkspaceKey) -> io::Result<Vec<GitLineAnnotation>> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        let dir = self.folder(key);
-        require_directory(&dir)?;
-        match read_json::<GitAnnotationsFile>(&dir.join("git-annotations.json")) {
-            Ok(file) if file.schema_version == 1 || file.schema_version == 2 => Ok(file.items),
-            Ok(_) => Err(io::Error::other("不支持的批注文件版本")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// 原子保存指定工作区的 Git 行级批注列表（仅限授权工作区）。
-    pub fn save_git_annotations(
-        &self,
-        key: WorkspaceKey,
-        items: &[GitLineAnnotation],
-    ) -> io::Result<()> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        let _guard = self.lock_workspace(key)?;
-        let dir = self.folder(key);
-        require_directory(&dir)?;
-        let file = GitAnnotationsFile {
-            schema_version: 2,
-            items: items.to_vec(),
-        };
-        write_json(&dir.join("git-annotations.json"), &file, true)
-    }
-
-    /// 在工作区锁中比对当前检出的打开版。其他仓与其他工作树的较新批注原样保留。
-    pub fn save_checkout_annotations(
-        &self,
-        key: WorkspaceKey,
-        checkout: &str,
-        expected: &[GitLineAnnotation],
-        items: &[GitLineAnnotation],
-    ) -> io::Result<()> {
-        self.check_scope(key)?;
-        let _guard = self.lock_workspace(key)?;
-        let mut current = self.load_git_annotations(key)?;
-        let here = |n: &&GitLineAnnotation| n.checkout_rel == checkout;
-        if !current.iter().filter(here).eq(expected.iter().filter(here)) {
-            return Err(io::Error::other(
-                "此检出的批注已在其他窗口更新，请保留输入并刷新",
-            ));
-        }
-        current.retain(|n| n.checkout_rel != checkout);
-        current.extend(items.iter().filter(here).cloned());
-        write_json(
-            &self.folder(key).join("git-annotations.json"),
-            &GitAnnotationsFile {
-                schema_version: 2,
-                items: current,
-            },
-            true,
-        )
     }
 
     /// 读取指定工作区的仓库命令来源标记（独立文件 `command-origins.json`）。
@@ -1640,7 +1120,7 @@ impl LocalRegistry {
     }
 
     /// 独立轻量刷新信号锁（仅保护 `refresh-signal.json` 原子递增，不与扫描或 Git 争用）。
-    fn lock_refresh_signal(&self, key: WorkspaceKey) -> io::Result<File> {
+    pub(super) fn lock_refresh_signal(&self, key: WorkspaceKey) -> io::Result<File> {
         let dir = self.folder(key);
         require_directory(&dir)?;
         Self::exclusive_with_budget(
@@ -1708,7 +1188,10 @@ impl LocalRegistry {
                 Ok(()) => return Ok(lock),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if cancel.is_some_and(crate::CancelToken::is_cancelled) {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "等待文件锁已取消"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "等待文件锁已取消",
+                        ));
                     }
                     let elapsed = started.elapsed();
                     if elapsed >= max_wait {

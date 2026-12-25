@@ -5,7 +5,6 @@ use gitspace_application::restore;
 use gitspace_workspace::WindowTabs;
 use gpui_kit::component::{
     TitleBar,
-    command::{Command, CommandItem, CommandState},
     hover_card::HoverCard,
     menu::{ContextMenuExt, PopupMenuItem},
     spinner::Spinner,
@@ -472,9 +471,6 @@ impl AppShell {
                         cx,
                     );
                 }
-                WorkspaceEvent::OpenNotificationCenter { expand_latest } => {
-                    this.open_notifications(*expand_latest, window, cx);
-                }
                 WorkspaceEvent::GlobalPolicyChanged => {
                     let source_id = emitter.entity_id();
                     let targets: Vec<_> = this
@@ -635,11 +631,20 @@ impl AppShell {
             });
         }
         // 将其他活跃标签切至后台以暂停其轮询并降低后台读取优先级。
+        let mut active_shortcuts: Option<BTreeMap<String, String>> = None;
         for tab in &self.tabs {
             if let TabState::Active(entity) = &tab.state {
                 let is_target = tab.entry.key == key;
-                entity.update(cx, |v, cx| v.set_tab_active(is_target, window, cx));
+                entity.update(cx, |v, cx| {
+                    v.set_tab_active(is_target, window, cx);
+                    if is_target {
+                        active_shortcuts = Some(v.ui_state.custom_shortcuts.clone());
+                    }
+                });
             }
+        }
+        if let Some(sc) = active_shortcuts {
+            shortcuts::apply_workspace_shortcuts(&sc, cx);
         }
         if let Some((entity, _, _)) = &self.onboarding {
             entity.update(cx, |v, cx| v.set_tab_active(false, window, cx));
@@ -1246,24 +1251,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 打开通知中心浮层（自动互斥关闭命令中心/右抽屉）。
-    pub(super) fn open_notifications(
-        &mut self,
-        expand_latest: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.capture_focus_before_overlay(window, cx);
-        self.active_overlay = ActiveOverlay::Notifications;
-        self.notifications.active_tab = spatial::NotificationTab::Messages;
-        if expand_latest && let Some(first) = self.notifications.items.front_mut() {
-            first.read = true;
-            self.notifications.expanded_item_id = Some(first.id);
-        }
-        self.notifications.active_banner_id = None;
-        cx.notify();
-    }
-
     /// 切换右上角通知中心浮层开关（点击灵动岛时调用）。
     pub(super) fn toggle_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_notifications_open() {
@@ -1683,78 +1670,6 @@ impl AppShell {
     /// `Cmd+T` 打开快速切换/新建工作区标签面板。
     fn open_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_command_center(true, window, cx);
-    }
-
-    /// 备用旧版弹窗切换器保留用于兼容编译检查（不再由快捷键默认触发）。
-    #[allow(dead_code)]
-    fn open_legacy_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
-            return;
-        }
-        #[derive(Clone)]
-        enum Launch {
-            Workspace(WorkspaceKey),
-            ChooseDir,
-            Reload,
-        }
-        let mut items: Vec<(Launch, String, &'static str, String)> = vec![];
-        for ws in &self.catalog.workspaces {
-            let opened = self.tabs.iter().any(|t| t.entry.key == ws.key);
-            let name = short_name(&ws.root.path);
-            let suffix = if opened { " · 已打开" } else { "" };
-            items.push((
-                Launch::Workspace(ws.key),
-                format!("{name}{suffix}   {}", ws.root.path.display()),
-                if opened { "layers" } else { "folder-git-2" },
-                format!("{name} {}", ws.root.path.display()),
-            ));
-        }
-        items.push((
-            Launch::ChooseDir,
-            "打开或登记目录…   ⌘O".into(),
-            "folder-plus",
-            "open register new workspace".into(),
-        ));
-        items.push((
-            Launch::Reload,
-            "重新加载工作区列表".into(),
-            "refresh-cw",
-            "reload refresh catalog".into(),
-        ));
-        let choices = Rc::new(items);
-        let owner = cx.weak_entity();
-        let state = cx.new(|cx| CommandState::new(window, cx));
-        let focus_state = state.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let owner = owner.clone();
-            let list = choices.clone();
-            let palette = Command::new(&state)
-                .placeholder("按工作区名称或路径搜索")
-                .highlight_matches(true)
-                .items(choices.iter().map(|(_, label, icon, kw)| {
-                    CommandItem::new()
-                        .label(label.clone())
-                        .icon(shell::icon(icon))
-                        .keywords([kw.clone()])
-                }))
-                .on_confirm(move |index, window, cx| {
-                    let Some((action, ..)) = list.get(index.row).cloned() else {
-                        return;
-                    };
-                    window.close_dialog(cx);
-                    let _ = owner.update(cx, |this, cx| match action {
-                        Launch::Workspace(key) => this.activate_workspace(key, window, cx),
-                        Launch::ChooseDir => this.choose_root(window, cx),
-                        Launch::Reload => this.reload_catalog(window, cx),
-                    });
-                });
-            dialog.w(px(560.)).title("切换或打开工作区").child(palette)
-        });
-        window.on_next_frame(move |window, cx| {
-            if window.has_active_dialog(cx) {
-                focus_state.read(cx).focus_handle(cx).focus(window, cx);
-            }
-        });
     }
 
     /// 渲染统一顶栏：窗口控制区预留 + 工作区标签页 + 新建 `+` 菜单 + 灵动状态胶囊 + 右侧工具按钮。
@@ -2875,6 +2790,7 @@ impl Render for AppShell {
                 }
             }))
             .on_action(|_: &ChangeTheme, window, cx| WorkspacePreview::theme(window, cx))
+            .on_action(|_: &UnboundShortcut, _, _| {})
             .child(self.header(window, cx))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.body(cx)))
             .when_some(drawer_el, |root, dr| root.child(dr))

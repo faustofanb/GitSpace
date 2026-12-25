@@ -108,6 +108,9 @@ pub struct ToolchainConfigV2 {
     /// 用户显式追加的 `PATH` 目录列表。
     #[serde(default)]
     pub extra_paths: Vec<String>,
+    /// 用户显式覆写的非密构建环境变量（如 `JAVA_HOME`、`MAVEN_HOME`）。
+    #[serde(default)]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 impl Default for ToolchainConfigV2 {
@@ -118,6 +121,7 @@ impl Default for ToolchainConfigV2 {
             mise_bin_override: None,
             use_mise_exec: true,
             extra_paths: Vec::new(),
+            env_overrides: BTreeMap::new(),
         }
     }
 }
@@ -396,12 +400,11 @@ pub struct LocalScriptConnectionSpec {
 }
 
 /// 多协议连接具体类型。
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConnectionKind {
     /// SSH/SCP 服务器主机连接。
-    SshHost(SshConnectionSpec),
+    SshHost(Box<SshConnectionSpec>),
     /// HTTP API 接口连接。
     HttpApi(HttpApiConnectionSpec),
     /// Webhook 通知连接。
@@ -501,7 +504,7 @@ impl EnvironmentProfile {
     /// 查找本环境下首个 SSH 主机连接。
     pub fn first_ssh(&self) -> Option<(&ConnectionProfile, &SshConnectionSpec)> {
         self.connections.iter().find_map(|c| match &c.kind {
-            ConnectionKind::SshHost(s) => Some((c, s)),
+            ConnectionKind::SshHost(s) => Some((c, s.as_ref())),
             _ => None,
         })
     }

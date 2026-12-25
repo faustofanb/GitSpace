@@ -351,15 +351,28 @@ pub fn detect_lock_info(root: &Path, git_dir: &Path) -> io::Result<Option<GitLoc
     }))
 }
 
-/// 尽力采集当前运行中的 `git` 进程摘要（仅用于锁占用诊断，失败时返回空列表）。
+/// 判断字节前缀是否包含 NUL（用于快速跳过二进制文件的逐行 Blame 查询）。
+fn looks_binary_prefix(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+/// 尽力采集当前运行中的 `git` 进程摘要（仅用于锁占用诊断，带 2 秒超时并通过 `lsof` 辅助匹配 cwd，失败时返回空列表）。
 fn find_active_git_processes(root: &Path, git_dir: &Path) -> Vec<String> {
     #[cfg(unix)]
     {
-        let Ok(out) = std::process::Command::new("/bin/ps")
+        let mut ps_cmd = std::process::Command::new("/bin/ps");
+        ps_cmd
             .args(["-eo", "pid=,comm=,args="])
             .env("LC_ALL", "C")
-            .output()
-        else {
+            .stdin(Stdio::null());
+        let Ok(out) = crate::run_child_captured(
+            ps_cmd,
+            "ps",
+            2 * 1024 * 1024,
+            std::time::Duration::from_secs(2),
+            None,
+            None,
+        ) else {
             return Vec::new();
         };
         if !out.status.success() {
@@ -368,14 +381,17 @@ fn find_active_git_processes(root: &Path, git_dir: &Path) -> Vec<String> {
         let self_pid = std::process::id().to_string();
         let root_s = root.to_string_lossy();
         let git_s = git_dir.to_string_lossy();
-        let mut items = Vec::new();
+        let root_canon = root.canonicalize().ok();
+        let git_canon = git_dir.canonicalize().ok();
+        let mut items: Vec<(String, bool)> = Vec::new();
+        let mut unmatched_pids: Vec<String> = Vec::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let trimmed = line.trim();
             let mut parts = trimmed.split_whitespace();
             let (Some(pid), Some(comm)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            if pid == self_pid {
+            if pid == self_pid || !pid.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
             let base = comm.rsplit('/').next().unwrap_or(comm);
@@ -386,13 +402,68 @@ fn find_active_git_processes(root: &Path, git_dir: &Path) -> Vec<String> {
             let is_related = (!root_s.is_empty() && trimmed.contains(root_s.as_ref()))
                 || (!git_s.is_empty() && trimmed.contains(git_s.as_ref()));
             if is_related {
-                items.insert(0, format!("PID {pid} · git [当前仓库]"));
-                items.truncate(6);
-            } else if items.len() < 6 {
-                items.push(format!("PID {pid} · git"));
+                items.insert(0, (pid.to_owned(), true));
+            } else if items.len() < 12 {
+                unmatched_pids.push(pid.to_owned());
+                items.push((pid.to_owned(), false));
             }
         }
+        if !unmatched_pids.is_empty() {
+            let pid_list = unmatched_pids.join(",");
+            let mut lsof_cmd = std::process::Command::new("lsof");
+            lsof_cmd
+                .args(["-a", "-p", &pid_list, "-d", "cwd", "-Fn"])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null());
+            if let Ok(lsof_out) = crate::run_child_captured(
+                lsof_cmd,
+                "lsof",
+                512 * 1024,
+                std::time::Duration::from_secs(2),
+                None,
+                None,
+            ) && lsof_out.status.success()
+            {
+                let mut cur_pid: Option<String> = None;
+                let mut matched_by_cwd = std::collections::BTreeSet::new();
+                for l in String::from_utf8_lossy(&lsof_out.stdout).lines() {
+                    if let Some(p) = l.strip_prefix('p') {
+                        cur_pid = Some(p.trim().to_owned());
+                    } else if let Some(cwd_raw) = l.strip_prefix('n')
+                        && let Some(ref pid) = cur_pid
+                    {
+                        let cwd_p = Path::new(cwd_raw);
+                        let cwd_canon = cwd_p.canonicalize().ok();
+                        let hit = cwd_p.starts_with(root)
+                            || cwd_p.starts_with(git_dir)
+                            || cwd_canon.as_ref().is_some_and(|c| {
+                                root_canon.as_ref().is_some_and(|r| c.starts_with(r))
+                                    || git_canon.as_ref().is_some_and(|g| c.starts_with(g))
+                            });
+                        if hit {
+                            matched_by_cwd.insert(pid.clone());
+                        }
+                    }
+                }
+                for (pid, rel) in &mut items {
+                    if matched_by_cwd.contains(pid) {
+                        *rel = true;
+                    }
+                }
+            }
+        }
+        items.sort_by_key(|(_, rel)| !*rel);
         items
+            .into_iter()
+            .take(6)
+            .map(|(pid, rel)| {
+                if rel {
+                    format!("PID {pid} · git [当前仓库]")
+                } else {
+                    format!("PID {pid} · git")
+                }
+            })
+            .collect()
     }
     #[cfg(not(unix))]
     {
@@ -1255,7 +1326,7 @@ pub fn search_full_cancellable(
             return Ok((vec![], false));
         }
         let ordered: Vec<Oid> = matched.into_iter().collect();
-        let mut found = Vec::new();
+        let mut found: Vec<(i64, Commit)> = Vec::new();
         for batch in ordered.chunks(200) {
             let mut fetch_args = vec![
                 "log",
@@ -1263,17 +1334,41 @@ pub fn search_full_cancellable(
                 "--no-color",
                 "--no-notes",
                 "-z",
-                "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%B",
+                "--pretty=tformat:%at%x00%H%x00%P%x00%an%x00%aI%x00%B",
             ];
             fetch_args.extend(batch.iter().map(Oid::as_str));
             fetch_args.push("--");
             let raw = run_cancellable(root, &fetch_args, &[], false, cancel)?;
-            found.extend(commits(&raw)?);
+            let rows = records(&raw)?;
+            let (chunks, tail) = rows.as_chunks::<6>();
+            if !tail.is_empty() {
+                return Err(malformed());
+            }
+            for f in chunks {
+                let epoch = text(f[0])?.trim().parse::<i64>().unwrap_or(0);
+                let raw_msg = String::from_utf8_lossy(f[5]);
+                let (subject, body) = split_commit_message(&raw_msg);
+                found.push((
+                    epoch,
+                    Commit {
+                        oid: oid(f[1])?,
+                        parents: f[2]
+                            .split(|b| *b == b' ')
+                            .filter(|p| !p.is_empty())
+                            .map(oid)
+                            .collect::<io::Result<_>>()?,
+                        author: String::from_utf8_lossy(f[3]).into_owned(),
+                        time: text(f[4])?.into(),
+                        subject,
+                        body,
+                    },
+                ));
+            }
         }
-        found.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.oid.cmp(&b.oid)));
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.oid.cmp(&b.1.oid)));
         let truncated = found.len() > effective_limit;
         found.truncate(effective_limit);
-        return Ok((found, truncated));
+        return Ok((found.into_iter().map(|(_, c)| c).collect(), truncated));
     }
     let max_arg = format!("--max-count={}", effective_limit + 1);
     let mut args = vec![
@@ -1356,7 +1451,7 @@ pub fn origins_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    check_filters(root)?;
+    check_filters_cancellable(root, cancel)?;
     let data = run_cancellable(
         root,
         &[
@@ -1371,6 +1466,9 @@ pub fn origins_cancellable(
         false,
         cancel,
     )?;
+    if looks_binary_prefix(&data) {
+        return Ok(Vec::new());
+    }
     parse_origins(&data)
 }
 
@@ -1473,7 +1571,15 @@ pub fn origins_working_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    check_filters(root)?;
+    if let Ok(mut f) = std::fs::File::open(root.join(path)) {
+        let mut buf = [0u8; 8192];
+        if let Ok(n) = f.read(&mut buf)
+            && buf[..n].contains(&0)
+        {
+            return Ok(Vec::new());
+        }
+    }
+    check_filters_cancellable(root, cancel)?;
     let data = run_cancellable(
         root,
         &[
@@ -1487,6 +1593,9 @@ pub fn origins_working_cancellable(
         false,
         cancel,
     )?;
+    if looks_binary_prefix(&data) {
+        return Ok(Vec::new());
+    }
     parse_origins(&data)
 }
 
@@ -1502,10 +1611,13 @@ pub fn origins_index_cancellable(
     if !work_path(path) {
         return Err(io::Error::other("Git 文件路径越界"));
     }
-    check_filters(root)?;
+    check_filters_cancellable(root, cancel)?;
     let rel = path.to_str().ok_or_else(malformed)?;
     let spec = format!(":{rel}");
     let staged = run_cancellable(root, &["show", "--no-textconv", &spec], &[], false, cancel)?;
+    if looks_binary_prefix(&staged) {
+        return Ok(Vec::new());
+    }
     let in_head = run_cancellable(
         root,
         &["cat-file", "-e", &format!("HEAD:{rel}")],
@@ -1555,7 +1667,7 @@ pub fn file_history_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    check_filters(root)?;
+    check_filters_cancellable(root, cancel)?;
     let limit = limit.clamp(1, 200);
     let count = format!("--max-count={limit}");
     let data = run_cancellable(
@@ -1735,7 +1847,7 @@ pub fn diff_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    check_filters(root)?;
+    check_filters_cancellable(root, cancel)?;
     let mut args = vec!["diff"];
     match &change.side {
         Side::Index => args.push("--cached"),

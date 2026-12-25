@@ -304,9 +304,12 @@ impl WorkspacePreview {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            let raw_res = cx
+                .background_spawn(async move { std::fs::read_to_string(&path) })
+                .await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    let raw = match std::fs::read_to_string(&path) {
+                    let raw = match raw_res {
                         Ok(s) => s,
                         Err(e) => {
                             v.error = Some(format!("读取 YAML 失败 · {e}"));

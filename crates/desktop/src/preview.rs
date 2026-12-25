@@ -11,6 +11,7 @@ mod ops;
 mod policy;
 mod runtime;
 mod settings;
+mod shortcuts;
 mod spatial;
 mod tasks;
 mod terminal;
@@ -115,7 +116,9 @@ gpui_kit::actions!(
         /// 文档视图：阅读历史后退（`⌘[`）。
         DocNavBack,
         /// 文档视图：阅读历史前进（`⌘]`）。
-        DocNavForward
+        DocNavForward,
+        /// 已解绑或被覆写的快捷键占位动作（无副作用）。
+        UnboundShortcut
     ]
 );
 
@@ -250,12 +253,6 @@ pub(super) enum WorkspaceEvent {
         /// 可选跳转或复制动作。
         action: spatial::NotifyAction,
     },
-    /// 打开右上角下拉通知中心浮层。
-    #[allow(dead_code)]
-    OpenNotificationCenter {
-        /// 是否自动展开最新一条通知正文。
-        expand_latest: bool,
-    },
     /// 全局策略文件（`global-policy.json`）已变更，通知其余打开的工作区标签即时同步。
     GlobalPolicyChanged,
 }
@@ -312,12 +309,9 @@ impl CloseGuards {
 
 /// 从 Git 受管工作树跳往需求工作流的动作类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum WorkJumpKind {
     /// 打开对应需求详情。
     View,
-    /// 打开对应需求审阅与暂存。
-    Changes,
     /// 打开对应需求验收与分轨提交。
     Delivery,
 }
@@ -462,10 +456,7 @@ impl WorkspaceWatchState {
 
     /// 仅推进至本次读取启动时实际覆盖的序号，避免在途期间新到的 `N+1` 被吞掉。
     fn mark_applied_up_to(&mut self, scope: &str, target_seq: u64) {
-        let entry = self
-            .applied_scope_seqs
-            .entry(scope.to_owned())
-            .or_insert(0);
+        let entry = self.applied_scope_seqs.entry(scope.to_owned()).or_insert(0);
         if target_seq > *entry {
             *entry = target_seq;
         }
@@ -725,6 +716,7 @@ impl WorkspacePreview {
         let mcp_panes = cx.new(|_| ResizableState::default());
         let git_term_split = cx.new(|_| ResizableState::default());
         limiter.set_max_concurrent(ui_state.read_concurrency);
+        shortcuts::apply_workspace_shortcuts(&ui_state.custom_shortcuts, cx);
         let mut git_cache = GitCache::default();
         git_cache.set_budget_mb(ui_state.cache_budget_mb);
         let mut view = Self {
@@ -962,7 +954,11 @@ impl WorkspacePreview {
         self.desk
             .as_ref()
             .map(documents::Desk::vault_root)
-            .or_else(|| self.board.as_ref().map(|b| b.vault_root_path().to_path_buf()))
+            .or_else(|| {
+                self.board
+                    .as_ref()
+                    .map(|b| b.vault_root_path().to_path_buf())
+            })
             .or_else(|| {
                 let k = ws_root.join("knowledge");
                 k.is_dir().then_some(k)
@@ -1181,11 +1177,7 @@ impl WorkspacePreview {
 
     /// 补偿调度尚未应用的刷新范围；繁忙、弹窗或处于对应编辑态时保留待处理状态，失败按退避节奏重试。
     pub(super) fn flush_pending_refreshes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tab_active
-            || self.onboarding
-            || self.busy()
-            || window.has_active_dialog(cx)
-        {
+        if !self.tab_active || self.onboarding || self.busy() || window.has_active_dialog(cx) {
             return;
         }
         let doc_watch = self.watch.pending_doc_watch;
@@ -3055,75 +3047,6 @@ impl WorkspacePreview {
             )
             .child(div().min_w_0().truncate().child(summary))
             .into_any_element()
-    }
-
-    /// 读取中、出错和零结果都保持各自独立的状态。
-    #[allow(dead_code)]
-    fn status(&self) -> String {
-        if let Some(label) = self.tasks.write_label() {
-            return format!("{label}…");
-        }
-        if let Some(label) = self.tasks.loading_label_for(&[
-            Lane::GitRepo,
-            Lane::GitPageMore,
-            Lane::GitCommit,
-            Lane::GitDiff,
-            Lane::GitBlame,
-            Lane::GitSearch,
-            Lane::GitTree,
-            Lane::GitFile,
-            Lane::Work,
-            Lane::Documents,
-            Lane::Ops,
-            Lane::Mcp,
-            Lane::Policy,
-            Lane::Scan,
-        ]) {
-            return format!("{label}…");
-        }
-        if let Some(error) = &self.error {
-            return error.clone();
-        }
-        if let Some(receipt) = &self.receipt {
-            return receipt.clone();
-        }
-        if let Some(selection) = &self.selection {
-            return selection.status();
-        }
-        if let Some(page) = &self.policy {
-            return page.status();
-        }
-        match self.active_view {
-            PrimaryView::Overview => "空间总览 · 多仓状态与快捷入口".into(),
-            PrimaryView::Mcp => "仅本区 · 本机连接 · 配置含短期凭据，请勿转发".into(),
-            PrimaryView::Settings => "设置 · 外观、布局、发现、策略与文档库配置".into(),
-            PrimaryView::Git => self
-                .git
-                .as_ref()
-                .map_or_else(|| "Git · 选择仓库或工作树".into(), git::GitPage::status),
-            PrimaryView::Ops => self
-                .ops
-                .as_ref()
-                .map_or_else(|| "运维 · 正在核对".into(), ops::Ops::status),
-            PrimaryView::Documents => self
-                .desk
-                .as_ref()
-                .map_or_else(|| "文档 · 正在核对".into(), documents::Desk::status),
-            PrimaryView::Work => self
-                .board
-                .as_ref()
-                .map(work::Board::status)
-                .or_else(|| {
-                    self.session.profile.as_ref().map(|p| {
-                        format!(
-                            "{}   ·   已登记 {} 仓   ·   Git 实况待核对",
-                            p.workspace.root.path.display(),
-                            p.repositories.len()
-                        )
-                    })
-                })
-                .unwrap_or_else(|| "工作区未选择   ·   ⌘O 选择目录".into()),
-        }
     }
 }
 

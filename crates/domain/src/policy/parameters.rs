@@ -219,6 +219,32 @@ pub fn matches_generated_file(rel_path: &str, patterns: &[String]) -> bool {
     })
 }
 
+/// 读取指定仓库在当前策略下生效的 `template.path` 覆写路径并展开 `{repo}` 占位符。
+pub fn resolved_template_path(policy: &super::Policy, repo: &str) -> Option<String> {
+    let mut raw: Option<&str> = None;
+    for item in [
+        policy.preset.get("template.path"),
+        policy.workspace.get("template.path"),
+        policy
+            .repositories
+            .get(repo)
+            .and_then(|l| l.get("template.path")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match item {
+            crate::discovery::Override::Inherit => {}
+            crate::discovery::Override::Disable | crate::discovery::Override::Clear => {
+                raw = None;
+            }
+            crate::discovery::Override::Use(v) => raw = Some(v.as_str()),
+            crate::discovery::Override::Set(vs) => raw = vs.first().map(String::as_str),
+        }
+    }
+    raw.map(|p| p.replace("{repo}", repo))
+}
+
 /// 读取指定仓库在当前策略下生效的 `checkout.default`（禁用、冲突或未配置返回 `None`）。
 pub fn resolved_default_checkout(policy: &super::Policy, repo: &str) -> Option<String> {
     let layers = [
@@ -590,8 +616,11 @@ pub fn require_manual_project_approval(effective: &Effective) -> Result<(bool, S
         .rev()
         .find_map(|line| {
             let prefix = line.split(" · ").next()?.trim();
-            matches!(prefix, "工作区" | "预设" | "全局" | "预设包" | "需求" | "仓库")
-                .then_some(prefix.to_owned())
+            matches!(
+                prefix,
+                "工作区" | "预设" | "全局" | "预设包" | "需求" | "仓库"
+            )
+            .then_some(prefix.to_owned())
         })
         .unwrap_or_else(|| "默认".into());
     Ok((enabled, origin))

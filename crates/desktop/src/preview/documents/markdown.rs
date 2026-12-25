@@ -170,6 +170,22 @@ fn collect_image_refs(
                     out.push(raw_path.clone());
                 }
             }
+            MarkdownBlock::Paragraph { inline, .. } | MarkdownBlock::Heading { inline, .. } => {
+                for img in &inline.images {
+                    if seen.insert(img.raw_path.clone()) {
+                        out.push(img.raw_path.clone());
+                    }
+                }
+            }
+            MarkdownBlock::Table { headers, rows, .. } => {
+                for cell in headers.iter().chain(rows.iter().flatten()) {
+                    for img in &cell.images {
+                        if seen.insert(img.raw_path.clone()) {
+                            out.push(img.raw_path.clone());
+                        }
+                    }
+                }
+            }
             MarkdownBlock::Callout { blocks: inner, .. }
             | MarkdownBlock::Quote { blocks: inner, .. } => {
                 collect_image_refs(inner, seen, out);
@@ -693,14 +709,23 @@ fn render_block(block: &MarkdownBlock, rctx: &mut RenderCtx<'_>, cx: &App) -> An
                 .child(render_inline(inline, rctx, cx))
                 .into_any_element()
         }
-        MarkdownBlock::Paragraph { inline, .. } => div()
-            .w_full()
-            .my_0p5()
-            .text_sm()
-            .line_height(px(23.))
-            .whitespace_normal()
-            .child(render_inline(inline, rctx, cx))
-            .into_any_element(),
+        MarkdownBlock::Paragraph { inline, .. } => {
+            let text_el = div()
+                .w_full()
+                .text_sm()
+                .line_height(px(23.))
+                .whitespace_normal()
+                .child(render_inline(inline, rctx, cx));
+            if inline.images.is_empty() {
+                text_el.my_0p5().into_any_element()
+            } else {
+                let mut col = v_flex().w_full().my_0p5().gap_1p5().child(text_el);
+                for img in &inline.images {
+                    col = col.child(render_image_block(&img.raw_path, &img.alt, rctx, cx));
+                }
+                col.into_any_element()
+            }
+        }
         MarkdownBlock::Code { lang, line, code } => render_code_block(lang, *line, code, rctx, cx),
         MarkdownBlock::Table {
             headers,

@@ -265,13 +265,20 @@ fn classify_event_path(
             }
             AnchorTarget::DocsRoot(dir) => {
                 if let Ok(rel) = path.strip_prefix(dir)
-                    && rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+                    && rel.extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown")
+                    })
                     && rel.components().all(|c| {
                         let s = c.as_os_str().to_string_lossy();
                         !s.starts_with('.')
                             && !matches!(
                                 s.as_ref(),
-                                "node_modules" | "target" | ".git" | ".obsidian" | ".worktree" | ".worktrees"
+                                "node_modules"
+                                    | "target"
+                                    | ".git"
+                                    | ".obsidian"
+                                    | ".worktree"
+                                    | ".worktrees"
                             )
                     })
                 {

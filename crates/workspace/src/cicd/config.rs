@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
 
 /// 部署环境定义（不含任何凭据，仅引用外部配置文件路径）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployEnv {
     /// 稳定标识（如 `test`、`prod`）。
     pub id: String,
@@ -251,7 +251,7 @@ impl DirtyBranchPolicy {
 }
 
 /// 单个已登记仓库的 CI/CD 目标配置。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CicdTargetConfig {
     /// 目标标识。
     pub id: String,

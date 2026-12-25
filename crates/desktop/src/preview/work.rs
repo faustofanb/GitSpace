@@ -1231,10 +1231,7 @@ impl Board {
 
     /// 根据需求编号查询预计算的 `WorkBucket`（供命令中心等跨视图复用）。
     pub(super) fn bucket_for_id(&self, id: &str) -> Option<WorkBucket> {
-        self.entries
-            .iter()
-            .find(|e| e.id == id)
-            .map(Entry::bucket)
+        self.entries.iter().find(|e| e.id == id).map(Entry::bucket)
     }
 
     /// 返回当前筛选结果下所有可批量修改状态的已建档需求 ID（按展示顺序）。
@@ -1395,7 +1392,12 @@ impl Board {
             .values()
             .map(|s| s.idle_worktree_count)
             .sum();
-        (counts.triage, counts.total_drafts(), idle_wts, counts.active())
+        (
+            counts.triage,
+            counts.total_drafts(),
+            idle_wts,
+            counts.active(),
+        )
     }
 
     /// 返回当前生效的多选标签筛选个数。
@@ -1600,7 +1602,8 @@ impl Board {
             let drift_count = summary.map_or(0, |s| s.drift_warnings.len());
             let is_blocked = summary.is_some_and(|s| s.block_drift_count > 0)
                 || (d.project.is_some() && !self.data.approved.contains(id));
-            let has_pending_draft = d.project.is_none() && summary.is_some_and(|s| s.plan_draft.is_some());
+            let has_pending_draft =
+                d.project.is_none() && summary.is_some_and(|s| s.plan_draft.is_some());
             let governance = summary.map(|s| s.governance);
             let bucket = classify_work_item(&WorkItemMeta {
                 id: id.clone(),
@@ -2005,11 +2008,6 @@ impl WorkspacePreview {
             return;
         };
         match (jump.kind, repo_opt) {
-            (WorkJumpKind::Changes, Some(repo)) => {
-                if self.switch_work_tab_only(WorkTab::Execution, cx) {
-                    self.open_changes(repo, None, None, window, cx);
-                }
-            }
             (WorkJumpKind::Delivery, Some(repo)) => {
                 if self.switch_work_tab_only(WorkTab::Delivery, cx) {
                     self.open_delivery_tab(repo, delivery::DeliveryViewTab::Targets, window, cx);
@@ -4050,10 +4048,10 @@ pub(super) fn compute_requirement_counts(
 #[cfg(test)]
 mod tests {
     use super::{compute_requirement_counts, parse_handoff_section};
+    use gitspace_application::review::Uuid;
     use gitspace_application::work::{Action, Proposal};
     use gitspace_domain::{WorkspaceKey, documents::Layout};
     use std::{collections::BTreeMap, sync::Arc};
-    use gitspace_application::review::Uuid;
 
     fn make_req_page(
         ws: WorkspaceKey,
@@ -4120,7 +4118,8 @@ mod tests {
         drafts.insert(conclude.token, conclude);
 
         // 54 已完成 + 1 新建（附着 1 份 Adopt + 1 份 Conclude）：需求总数必须为 55，绝不出现 56/57。
-        let before = compute_requirement_counts(&pages, &drafts, &BTreeMap::new(), &BTreeMap::new());
+        let before =
+            compute_requirement_counts(&pages, &drafts, &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(before.total_requirements, 55);
         assert_eq!(before.triage, 1);
         assert_eq!(before.attached_plan_drafts, 2);

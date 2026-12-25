@@ -757,6 +757,29 @@ fn perform_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::
     Ok(())
 }
 
+/// 单仓受控动作执行的汇总选项，替代多层递增的 `execute_with_*` 包装函数。
+#[derive(Clone, Debug, Default)]
+pub struct ExecuteOptions<'a> {
+    /// 已核对的远端传输地址（仅 `Fetch` / `Pull` / `Push` 使用）。
+    pub address: Option<&'a str>,
+    /// 拣选或变基提交顺序。
+    pub order: &'a [Oid],
+    /// 安全工具链 `PATH` 覆盖。
+    pub extra_path: Option<&'a str>,
+    /// 用户确认后允许强制移除脏工作树。
+    pub force_worktree: bool,
+    /// 远端获取/拉取分支同步范围。
+    pub fetch_scope: FetchScope,
+    /// 拉取整合策略。
+    pub pull_strategy: PullStrategy,
+    /// 推送扩展选项。
+    pub push_options: PushOptions,
+    /// 储藏选项。
+    pub stash_options: Option<&'a StashOptions>,
+    /// 交互式变基逐笔说明覆盖。
+    pub rebase_messages: Option<&'a BTreeMap<Oid, String>>,
+}
+
 /// 分派从预览得到的单一意图（兼容性包装，不注入额外工具链 `PATH`）。
 pub fn execute(
     root: &Path,
@@ -765,114 +788,36 @@ pub fn execute(
     address: Option<&str>,
     order: &[Oid],
 ) -> io::Result<()> {
-    execute_with_path(root, h, i, address, order, None)
-}
-
-/// 分派从预览得到的单一意图，并在用户确认的写操作/钩子/远端操作中注入安全工具链 `PATH`。
-pub fn execute_with_path(
-    root: &Path,
-    h: &History,
-    i: &Intent,
-    address: Option<&str>,
-    order: &[Oid],
-    extra_path: Option<&str>,
-) -> io::Result<()> {
-    execute_with_options(root, h, i, address, order, extra_path, false)
-}
-
-/// 分派从预览得到的单一意图；`force_worktree` 仅在用户确认丢弃脏工作树变更后为 `true`。
-pub fn execute_with_options(
-    root: &Path,
-    h: &History,
-    i: &Intent,
-    address: Option<&str>,
-    order: &[Oid],
-    extra_path: Option<&str>,
-    force_worktree: bool,
-) -> io::Result<()> {
-    execute_with_fetch_scope(
+    execute_with(
         root,
         h,
         i,
-        address,
-        order,
-        extra_path,
-        force_worktree,
-        FetchScope::CurrentBranch,
+        ExecuteOptions {
+            address,
+            order,
+            ..ExecuteOptions::default()
+        },
     )
 }
 
-/// 分派从预览得到的单一意图，并显式指定远端获取/拉取的分支同步范围（拉取默认使用变基）。
-#[allow(clippy::too_many_arguments)]
-pub fn execute_with_fetch_scope(
+/// 分派从预览得到的单一意图，通过 `ExecuteOptions` 传递同步、推送、储藏及变基说明覆盖选项。
+pub fn execute_with(
     root: &Path,
     h: &History,
     i: &Intent,
-    address: Option<&str>,
-    order: &[Oid],
-    extra_path: Option<&str>,
-    force_worktree: bool,
-    fetch_scope: FetchScope,
+    opts: ExecuteOptions<'_>,
 ) -> io::Result<()> {
-    execute_with_pull_options(
-        root,
-        h,
-        i,
-        address,
-        order,
-        extra_path,
-        force_worktree,
-        fetch_scope,
-        PullStrategy::default(),
-    )
-}
-
-/// 分派从预览得到的单一意图，并显式指定分支同步范围与拉取整合策略。
-#[allow(clippy::too_many_arguments)]
-pub fn execute_with_pull_options(
-    root: &Path,
-    h: &History,
-    i: &Intent,
-    address: Option<&str>,
-    order: &[Oid],
-    extra_path: Option<&str>,
-    force_worktree: bool,
-    fetch_scope: FetchScope,
-    pull_strategy: PullStrategy,
-) -> io::Result<()> {
+    let address = opts.address;
+    let order = opts.order;
+    let extra_path = opts.extra_path;
+    let force_worktree = opts.force_worktree;
+    let fetch_scope = opts.fetch_scope;
+    let pull_strategy = opts.pull_strategy;
+    let push_options = opts.push_options;
+    let default_stash = StashOptions::default();
+    let stash_options = opts.stash_options.unwrap_or(&default_stash);
     let empty_msgs = BTreeMap::new();
-    execute_with_all_options(
-        root,
-        h,
-        i,
-        address,
-        order,
-        extra_path,
-        force_worktree,
-        fetch_scope,
-        pull_strategy,
-        PushOptions::default(),
-        &StashOptions::default(),
-        &empty_msgs,
-    )
-}
-
-/// 分派从预览得到的单一意图，支持完整的同步、推送、储藏及变基说明覆盖选项。
-#[allow(clippy::too_many_arguments)]
-pub fn execute_with_all_options(
-    root: &Path,
-    h: &History,
-    i: &Intent,
-    address: Option<&str>,
-    order: &[Oid],
-    extra_path: Option<&str>,
-    force_worktree: bool,
-    fetch_scope: FetchScope,
-    pull_strategy: PullStrategy,
-    push_options: PushOptions,
-    stash_options: &StashOptions,
-    rebase_messages: &BTreeMap<Oid, String>,
-) -> io::Result<()> {
+    let rebase_messages = opts.rebase_messages.unwrap_or(&empty_msgs);
     use GitAction::*;
     let dot_git = root.join(".git");
     let valid_checkout =
@@ -1405,7 +1350,8 @@ pub fn control_operation(
             let lower = raw.to_ascii_lowercase();
             if lower.contains("previous cherry-pick is now empty")
                 || lower.contains("nothing to commit")
-                || lower.contains("empty") && caps.can_allow_empty
+                || lower.contains("allow-empty")
+                || lower.contains("would result in an empty commit")
             {
                 return Err(action_err(format!(
                     "当前{op}提交没有新增变更（结果为空），可选择「跳过当前提交」或「保留空提交」。原始信息：{raw}"
@@ -2320,7 +2266,7 @@ mod tests {
 
             // 1. 删除中间提交 c2，保留 c3 的改动
             let h1 = super::super::history::read(&canon, &co, None, 10)?;
-            execute_with_options(
+            execute_with(
                 &canon,
                 &h1,
                 &Intent {
@@ -2328,10 +2274,7 @@ mod tests {
                     parameter: String::new(),
                     commit: Some(c2.clone()),
                 },
-                None,
-                &[],
-                None,
-                false,
+                ExecuteOptions::default(),
             )?;
             assert!(canon.join("c1.txt").exists());
             assert!(!canon.join("c2.txt").exists());
@@ -2340,7 +2283,7 @@ mod tests {
             // 2. 删除当前 HEAD（重放后的 c3），回退至 c1
             let h2 = super::super::history::read(&canon, &co, None, 10)?;
             let new_head = h2.oid.clone().ok_or_else(|| io::Error::other("no head"))?;
-            execute_with_options(
+            execute_with(
                 &canon,
                 &h2,
                 &Intent {
@@ -2348,10 +2291,7 @@ mod tests {
                     parameter: String::new(),
                     commit: Some(new_head),
                 },
-                None,
-                &[],
-                None,
-                false,
+                ExecuteOptions::default(),
             )?;
             let h3 = super::super::history::read(&canon, &co, None, 10)?;
             assert_eq!(h3.oid, Some(c1));
@@ -2801,7 +2741,7 @@ mod tests {
                 relative_path: PathBuf::from("."),
             };
             let h1 = super::super::history::read(&canon, &co, None, 10)?;
-            execute_with_fetch_scope(
+            execute_with(
                 &canon,
                 &h1,
                 &Intent {
@@ -2809,11 +2749,7 @@ mod tests {
                     parameter: String::new(),
                     commit: Some(pick_1),
                 },
-                None,
-                &[],
-                None,
-                false,
-                FetchScope::CurrentBranch,
+                ExecuteOptions::default(),
             )?;
             assert_eq!(
                 std::fs::read_to_string(canon.join("picked.txt"))?,
@@ -2831,7 +2767,7 @@ mod tests {
             // 修改与 pick_2 重叠的文件，必须拒绝且不覆盖本地修改
             std::fs::write(canon.join("shared.txt"), "local-dirty\n")?;
             let h2 = super::super::history::read(&canon, &co, None, 10)?;
-            let err = execute_with_fetch_scope(
+            let err = execute_with(
                 &canon,
                 &h2,
                 &Intent {
@@ -2839,11 +2775,7 @@ mod tests {
                     parameter: String::new(),
                     commit: Some(pick_2),
                 },
-                None,
-                &[],
-                None,
-                false,
-                FetchScope::CurrentBranch,
+                ExecuteOptions::default(),
             );
             assert!(err.is_err());
             assert_eq!(

@@ -115,7 +115,10 @@ impl LocalRegistry {
 
     /// 读取指定工作区严格基于生效指针（及全局默认层）的「需求立项必须人工审核」配置与来源。
     /// 绝不回退至未激活的 `policy.json` 草稿，确保与 `confirm_work` / `record_decision` 严格一致。
-    pub fn effective_manual_project_approval(&self, key: WorkspaceKey) -> io::Result<(bool, String)> {
+    pub fn effective_manual_project_approval(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<(bool, String)> {
         let inputs = self.inputs(key, Source::Active)?;
         inputs
             .active

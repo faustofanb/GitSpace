@@ -167,18 +167,37 @@ pub(super) fn record_workspace_event(
         r => r?,
     };
     events.retain(Event::retain);
-    let days = db
-        .load_effective_policy(key)
-        .workspace
-        .get("mcp.audit_days")
-        .and_then(|ov| match ov {
-            gitspace_domain::discovery::Override::Set(list) => {
-                list.first().and_then(|s| s.parse::<u64>().ok())
+    let policy = db.load_effective_policy(key);
+    let mut days = 30u64;
+    for ov in [
+        policy.preset.get("mcp.audit_days"),
+        policy.workspace.get("mcp.audit_days"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match ov {
+            gitspace_domain::discovery::Override::Inherit => {}
+            gitspace_domain::discovery::Override::Disable
+            | gitspace_domain::discovery::Override::Clear => {
+                days = 30;
             }
-            _ => None,
-        })
-        .filter(|n| (1..=365).contains(n))
-        .unwrap_or(30);
+            gitspace_domain::discovery::Override::Use(s) => {
+                if let Ok(n) = s.parse::<u64>()
+                    && (1..=365).contains(&n)
+                {
+                    days = n;
+                }
+            }
+            gitspace_domain::discovery::Override::Set(list) => {
+                if let Some(n) = list.first().and_then(|s| s.parse::<u64>().ok())
+                    && (1..=365).contains(&n)
+                {
+                    days = n;
+                }
+            }
+        }
+    }
     events.insert(
         0,
         Event {

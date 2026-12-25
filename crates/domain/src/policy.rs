@@ -12,7 +12,7 @@ use crate::discovery::{
 pub use parameters::{
     Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
     require_manual_project_approval, resolved_default_checkout, resolved_generated_files,
-    safe_default_checkout, safe_generated_pattern,
+    resolved_template_path, safe_default_checkout, safe_generated_pattern,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -354,9 +354,7 @@ impl Policy {
         if requirement.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
             return Err("未知需求策略字段".into());
         }
-        if requirement
-            .is_some_and(|l| l.contains_key("workflow.require_manual_project_approval"))
-        {
+        if requirement.is_some_and(|l| l.contains_key("workflow.require_manual_project_approval")) {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
         }
         let defaults = defaults::providers();

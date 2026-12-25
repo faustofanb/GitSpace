@@ -1114,7 +1114,10 @@ impl WorkspacePreview {
         // 上半区卡片 1：文档与需求动态（严格取最新 `shelf_seq` 数据源与统一领域统计口径）。
         let board_is_fresher = self.board.is_some()
             && (self.desk.is_none() || self.board_shelf_seq >= self.desk_shelf_seq);
-        let board_counts = self.board.as_ref().map(super::work::Board::requirement_counts);
+        let board_counts = self
+            .board
+            .as_ref()
+            .map(super::work::Board::requirement_counts);
         let desk_unified_counts = self.desk.as_ref().map(|d| {
             let empty_drafts = std::collections::BTreeMap::new();
             let empty_wts = std::collections::BTreeMap::new();
