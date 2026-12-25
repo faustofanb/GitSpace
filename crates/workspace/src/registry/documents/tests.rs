@@ -874,7 +874,7 @@ fn sqlite_v2_bm25_section_search_and_index_stats() -> io::Result<()> {
     assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
     let stats = vault.index_stats();
     assert!(stats.exists);
-    assert_eq!(stats.schema_version, 3);
+    assert_eq!(stats.schema_version, 4);
     assert_eq!(stats.doc_count, 2);
 
     // 标题命中必须排在仅正文命中之前（BM25 权重 10.0 > 1.0）。
@@ -1008,7 +1008,7 @@ fn pasted_image_saves_into_assets_and_blocks_traversal() -> io::Result<()> {
     fs::write(vault.cache_path(), b"not-a-valid-sqlite-database")?;
     let healed = vault.refresh(None, false)?;
     assert!(healed.warning.is_none(), "{:?}", healed.warning);
-    assert_eq!(vault.index_stats().schema_version, 3);
+    assert_eq!(vault.index_stats().schema_version, 4);
 
     // 1–2 字中文 `section_mode` 正常返回匹配章节与行号。
     let (short_hits, fb) = vault.search_ranked(
@@ -1190,5 +1190,32 @@ fn batch_set_requirement_state_updates_lightweight_and_skips_managed() -> io::Re
             .and_then(|p| p.document.state.as_deref()),
         Some("active")
     );
+    Ok(())
+}
+
+/// 回归：工作区含 `@project/README.md` 时，`publish_locked` 的 `FileStamp` 快路径仍可保存并拦截重复 ID。
+#[test]
+fn publish_locked_fast_path_works_with_project_docs() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let ws_root = vault.workspace_root().to_path_buf();
+    fs::write(ws_root.join("README.md"), "# 项目说明\n")?;
+    let p1 = create_document(&vault, &draft("FP1", Kind::Knowledge, "初稿")).map_err(failed)?;
+    let _shelf = vault.refresh(None, false)?;
+    // 修改 p1 正文（触发 publish_locked 快路径校验，含 @project/README.md）。
+    let p1_updated = save_document(
+        &vault,
+        p1,
+        &Changes {
+            body: Some("# 示例FP1\n\n更新正文\n".into()),
+            title: None,
+        },
+    )
+    .map_err(failed)?;
+    assert!(p1_updated.body().contains("更新正文"));
+    // 尝试创建重复 ID 仍必须被拒绝。
+    let mut dup = draft("FP1", Kind::Knowledge, "重复");
+    dup.title = "冲突文档".into();
+    assert!(create_document(&vault, &dup).is_err());
     Ok(())
 }

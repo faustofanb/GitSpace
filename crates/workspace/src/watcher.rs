@@ -17,8 +17,10 @@ const MAX_DEBOUNCE_WAIT: Duration = Duration::from_millis(1500);
 /// 防抖合并后的工作区脏信号集合。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirtySignals {
-    /// 发生变化且需轻量复核的仓库相对路径集合。
+    /// HEAD/引用/操作状态发生变化且需完整复核的仓库相对路径集合。
     pub git_repos: BTreeSet<String>,
+    /// 仅 `.git/index`（含 `worktrees/*/index`）发生变化的仓库相对路径集合（仅需轻刷变更状态）。
+    pub git_index_repos: BTreeSet<String>,
     /// 文档库目录是否发生变化。
     pub docs_changed: bool,
     /// 工作区级配置目录是否发生变化。
@@ -35,6 +37,7 @@ impl DirtySignals {
     /// 是否不包含任何脏标记。
     pub fn is_empty(&self) -> bool {
         self.git_repos.is_empty()
+            && self.git_index_repos.is_empty()
             && !self.docs_changed
             && !self.config_changed
             && !self.refresh_signaled
@@ -54,6 +57,11 @@ struct PendingState {
 impl PendingState {
     fn mark_git(&mut self, repo_rel: &str, now: Instant) {
         self.signals.git_repos.insert(repo_rel.to_owned());
+        self.touch(now);
+    }
+
+    fn mark_git_index(&mut self, repo_rel: &str, now: Instant) {
+        self.signals.git_index_repos.insert(repo_rel.to_owned());
         self.touch(now);
     }
 
@@ -257,10 +265,12 @@ fn classify_event_path(
     for anchor in anchors {
         match anchor {
             AnchorTarget::GitRepo { repo_rel, git_dir } => {
-                if let Ok(rel) = path.strip_prefix(git_dir)
-                    && is_high_signal_git_path(rel)
-                {
-                    state.mark_git(repo_rel, now);
+                if let Ok(rel) = path.strip_prefix(git_dir) {
+                    if is_git_index_only_path(rel) {
+                        state.mark_git_index(repo_rel, now);
+                    } else if is_high_signal_git_path(rel) {
+                        state.mark_git(repo_rel, now);
+                    }
                 }
             }
             AnchorTarget::DocsRoot(dir) => {
@@ -304,6 +314,20 @@ fn classify_event_path(
             }
         }
     }
+}
+
+/// 判断相对 `.git` 路径是否仅为索引文件（`index` 或 `worktrees/<name>/index`）。
+fn is_git_index_only_path(rel: &Path) -> bool {
+    let s = rel.to_string_lossy();
+    if s == "index" {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("worktrees/")
+        && let Some((_, leaf)) = rest.split_once('/')
+    {
+        return leaf == "index";
+    }
+    false
 }
 
 /// 仅响应高信号 Git 状态文件（含进行中操作标记与关联工作树 `worktrees/<name>/*` 锚点），过滤临时锁与无关对象写入。

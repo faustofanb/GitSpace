@@ -66,7 +66,56 @@ fn collect_local_configs(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+/// 采集 `HEAD^{tree}` OID 与脏/未跟踪文件列表（非 Git 仓或无 `HEAD` 时返回 `None`）。
+fn git_tree_and_dirty_files(work_dir: &Path) -> Option<(String, BTreeSet<String>)> {
+    let tree_out = std::process::Command::new("git")
+        .current_dir(work_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
+        .output()
+        .ok()?;
+    if !tree_out.status.success() {
+        return None;
+    }
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    if tree_oid.is_empty() {
+        return None;
+    }
+    let st_out = std::process::Command::new("git")
+        .current_dir(work_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .ok()?;
+    if !st_out.status.success() {
+        return None;
+    }
+    let mut dirty = BTreeSet::new();
+    let mut parts = st_out.stdout.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        if !path.is_empty() {
+            dirty.insert(path);
+        }
+        if (x == b'R' || x == b'C')
+            && let Some(orig) = parts.next()
+            && !orig.is_empty()
+        {
+            dirty.insert(String::from_utf8_lossy(orig).into_owned());
+        }
+    }
+    Some((tree_oid, dirty))
+}
+
+/// 超过 16 MiB 的脏/未跟踪文件按 `(size, mtime_ns)` 生成元数据指纹，避免整文件哈希拖慢构建。
+const LARGE_FILE_META_THRESHOLD: u64 = 16 * 1024 * 1024;
+
 /// 计算指定工作目录与构建命令的内容指纹（64 位小写十六进制）。
+/// 优先使用 `HEAD^{tree}` OID + 脏/未跟踪文件与本地配置增量指纹；非 Git 仓时回退全量文件遍历。
 pub(super) fn compute_build_cache_key(
     work_dir: &Path,
     target_id: &str,
@@ -74,17 +123,22 @@ pub(super) fn compute_build_cache_key(
     build_cmd: &[String],
     artifact_path: &str,
 ) -> io::Result<String> {
-    let mut files: BTreeSet<String> =
-        gitspace_git::cicd::list_tracked_and_untracked_files(work_dir)?
-            .into_iter()
-            .collect();
-    collect_local_configs(work_dir, work_dir, &mut files);
-
     let mut hasher = Sha256Hasher::new();
     feed(&mut hasher, "target", target_id.as_bytes());
     feed(&mut hasher, "pre_cmd", pre_build_cmd.join("\0").as_bytes());
     feed(&mut hasher, "cmd", build_cmd.join("\0").as_bytes());
     feed(&mut hasher, "artifact", artifact_path.as_bytes());
+
+    let mut files: BTreeSet<String> =
+        if let Some((tree_oid, dirty)) = git_tree_and_dirty_files(work_dir) {
+            feed(&mut hasher, "head_tree", tree_oid.as_bytes());
+            dirty
+        } else {
+            gitspace_git::cicd::list_tracked_and_untracked_files(work_dir)?
+                .into_iter()
+                .collect()
+        };
+    collect_local_configs(work_dir, work_dir, &mut files);
 
     for rel in &files {
         let abs = work_dir.join(rel);
@@ -97,9 +151,18 @@ pub(super) fn compute_build_cache_key(
                 feed(&mut hasher, &format!("{rel}:symlink"), target.as_bytes());
             }
             Ok(meta) if meta.is_file() => {
-                // 单文件超过 16 MiB 时仅按大小和内容摘要指纹化，避免大资源占满内存。
-                let digest = file_sha256(&abs)?;
-                feed(&mut hasher, rel, digest.as_bytes());
+                if meta.len() > LARGE_FILE_META_THRESHOLD {
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    let fp = format!("meta:{}:{mtime_ns}", meta.len());
+                    feed(&mut hasher, rel, fp.as_bytes());
+                } else {
+                    let digest = file_sha256(&abs)?;
+                    feed(&mut hasher, rel, digest.as_bytes());
+                }
             }
             Ok(_) => {}
         }

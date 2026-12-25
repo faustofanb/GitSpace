@@ -641,14 +641,15 @@ impl WorkspacePreview {
                 .into_any_element();
         }
         let tree_mode = p.file_tree_mode;
-        let entries: Vec<FileEntry> = if tree_mode {
-            build_file_tree(&p.detail.files, &p.folded_dirs)
+        let entries: Rc<Vec<FileEntry>> = if tree_mode {
+            p.detail.cached_file_tree(&p.folded_dirs)
         } else {
-            (0..p.detail.files.len())
-                .map(|index| FileEntry::File { index, depth: 0 })
-                .collect()
+            Rc::new(
+                (0..p.detail.files.len())
+                    .map(|index| FileEntry::File { index, depth: 0 })
+                    .collect(),
+            )
         };
-        let entries = Rc::new(entries);
         let row_count = entries.len();
         uniform_list(
             "git-files",

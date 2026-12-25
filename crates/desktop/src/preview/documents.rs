@@ -11,8 +11,8 @@ pub(in crate::preview) mod view;
 use inspector::DocRightTab;
 pub(in crate::preview) use markdown::{
     CalloutToggleHandler, CompiledMarkdown, ImageResolver, LinkHandler, LinkPreviewInfo,
-    LinkPreviewResolver, MarkdownLink, MarkdownRenderHooks, render_compiled_blocks,
-    render_compiled_markdown_interactive,
+    LinkPreviewResolver, LinkResolvedChecker, MarkdownLink, MarkdownRenderHooks,
+    render_compiled_blocks, render_compiled_markdown_interactive,
 };
 
 use super::*;
@@ -936,6 +936,14 @@ impl<V: Clone> DocLru<V> {
     }
 }
 
+type LocalGraphCache = std::cell::RefCell<
+    Option<(
+        (u64, String, usize),
+        gitspace_application::documents::LocalGraph,
+    )>,
+>;
+type BrokenLinkCache = std::cell::RefCell<(u64, bool, BTreeMap<String, Option<String>>)>;
+
 /// 每个文档视图独占搜索、目录树折叠状态、预编译缓存、多文档草稿缓冲与后台任务。
 pub(super) struct Desk {
     code: Option<code::Pane>,
@@ -967,8 +975,13 @@ pub(super) struct Desk {
     toggled_callouts: BTreeSet<String>,
     highlight_slug: Option<String>,
     compiled_cache: DocLru<Arc<CompiledMarkdown>>,
+    /// 单槽当前活跃文档缓存（即使原文 > 512 KiB 也复用，避免每帧重编译 AST）。
+    active_compiled: Option<((String, String, bool), Arc<CompiledMarkdown>)>,
     script_lines_cache: DocLru<CachedScriptLines>,
-    broken_link_candidates: BTreeMap<String, Option<String>>,
+    /// 单槽当前活跃脚本高亮缓存（即使原文 > 512 KiB 也复用，避免每帧重高亮）。
+    active_script_lines: Option<((String, String, bool), CachedScriptLines)>,
+    broken_link_candidates: BrokenLinkCache,
+    local_graph_cache: LocalGraphCache,
     req_artifacts: BTreeMap<String, RequirementArtifacts>,
     req_artifacts_loading: BTreeSet<String>,
     draft_buffers: BTreeMap<String, Editor>,
@@ -1001,28 +1014,69 @@ impl Desk {
         self.opened.shelf.library.pages.get(self.selected.as_ref()?)
     }
 
-    /// 预计算断链修复首条候选建议，避免体检面板逐帧遍历全库。
-    fn rebuild_broken_link_candidates(&mut self) {
-        let mut next = BTreeMap::new();
-        let lib = &self.opened.shelf.library;
-        for brk in lib.health_report().broken_links.values().flatten() {
-            if !brk.candidates.is_empty() || next.contains_key(&brk.target) {
-                continue;
+    /// 懒计算断链修复首条候选建议（仅在打开体检面板且文档代数变化时执行）。
+    pub(super) fn broken_link_candidate(&self, target: &str) -> Option<String> {
+        let mut cache = self.broken_link_candidates.borrow_mut();
+        if !cache.1 || cache.0 != self.desk_generation {
+            let mut next = BTreeMap::new();
+            let lib = &self.opened.shelf.library;
+            for brk in lib.health_report().broken_links.values().flatten() {
+                if !brk.candidates.is_empty() || next.contains_key(&brk.target) {
+                    continue;
+                }
+                let first =
+                    gitspace_application::documents::suggest_link_candidates_for(lib, &brk.target)
+                        .into_iter()
+                        .next();
+                next.insert(brk.target.clone(), first);
             }
-            let first =
-                gitspace_application::documents::suggest_link_candidates_for(lib, &brk.target)
-                    .into_iter()
-                    .next();
-            next.insert(brk.target.clone(), first);
+            *cache = (self.desk_generation, true, next);
         }
-        self.broken_link_candidates = next;
+        cache.2.get(target).and_then(|c| c.clone())
     }
 
-    /// 懒加载并缓存预编译 Markdown AST（真 LRU + 16 MiB 字节预算，原文 > 512 KiB 不常驻）。
+    /// 懒计算并按 `(desk_generation, center_id, hops)` 缓存局部图谱。
+    pub(super) fn local_graph_cached(
+        &self,
+        center_id: &str,
+        hops: usize,
+    ) -> gitspace_application::documents::LocalGraph {
+        let mut cache = self.local_graph_cache.borrow_mut();
+        if let Some(((desk_gen, id, h), graph)) = cache.as_ref()
+            && *desk_gen == self.desk_generation
+            && id == center_id
+            && *h == hops
+        {
+            return graph.clone();
+        }
+        let built = self.opened.shelf.library.local_graph(center_id, hops);
+        *cache = Some((
+            (self.desk_generation, center_id.to_owned(), hops),
+            built.clone(),
+        ));
+        built
+    }
+
+    /// 释放可重建的文档渲染与图谱缓存（后台标签闲置回收）。
+    pub(super) fn trim_render_caches(&mut self) {
+        self.compiled_cache.clear();
+        self.active_compiled = None;
+        self.script_lines_cache.clear();
+        self.active_script_lines = None;
+        *self.local_graph_cache.borrow_mut() = None;
+        *self.broken_link_candidates.borrow_mut() = (0, false, BTreeMap::new());
+    }
+
+    /// 懒加载并缓存预编译 Markdown AST（真 LRU + 16 MiB 字节预算；> 512 KiB 写入单槽活跃缓存避免每帧重编）。
     pub(super) fn compiled_for_page(&mut self, page: &Page, dark: bool) -> Arc<CompiledMarkdown> {
         let key = (page.document.key.id.clone(), page.version.0.clone(), dark);
         if let Some(hit) = self.compiled_cache.get(&key) {
             return hit;
+        }
+        if let Some((active_key, active)) = &self.active_compiled
+            && *active_key == key
+        {
+            return Arc::clone(active);
         }
         let line_offset = page
             .raw
@@ -1034,15 +1088,36 @@ impl Desk {
             let est_bytes = page.body().len().saturating_mul(4).max(1024);
             self.compiled_cache
                 .insert(key, Arc::clone(&compiled), est_bytes);
+        } else {
+            self.active_compiled = Some((key, Arc::clone(&compiled)));
         }
         compiled
     }
 
-    /// 懒加载并缓存脚本词法高亮行（真 LRU + 8 MiB 字节预算，原文 > 512 KiB 不常驻）。
+    /// 只读查询文档预编译缓存（先查 LRU 再查单槽活跃缓存，零克隆）。
+    pub(super) fn peek_compiled(
+        &self,
+        key: &(String, String, bool),
+    ) -> Option<Arc<CompiledMarkdown>> {
+        if let Some(hit) = self.compiled_cache.peek(key) {
+            return Some(Arc::clone(hit));
+        }
+        self.active_compiled
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    /// 懒加载并缓存脚本词法高亮行（真 LRU + 8 MiB 字节预算；> 512 KiB 写入单槽活跃缓存避免每帧重高亮）。
     pub(super) fn script_lines_for_page(&mut self, page: &Page, dark: bool) -> CachedScriptLines {
         let key = (page.document.key.id.clone(), page.version.0.clone(), dark);
         if let Some(hit) = self.script_lines_cache.get(&key) {
             return hit;
+        }
+        if let Some((active_key, active)) = &self.active_script_lines
+            && *active_key == key
+        {
+            return Arc::clone(active);
         }
         let lang = Lang::from_path(&page.path);
         let lines: Vec<HighlightedLine> = page
@@ -1062,8 +1137,24 @@ impl Desk {
             let est_bytes = page.raw.len().saturating_mul(4).max(1024);
             self.script_lines_cache
                 .insert(key, Arc::clone(&cached), est_bytes);
+        } else {
+            self.active_script_lines = Some((key, Arc::clone(&cached)));
         }
         cached
+    }
+
+    /// 只读查询脚本高亮缓存（先查 LRU 再查单槽活跃缓存，零克隆）。
+    pub(super) fn peek_script_lines(
+        &self,
+        key: &(String, String, bool),
+    ) -> Option<CachedScriptLines> {
+        if let Some(hit) = self.script_lines_cache.peek(key) {
+            return Some(Arc::clone(hit));
+        }
+        self.active_script_lines
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| Arc::clone(v))
     }
 
     /// 安排 150ms 防抖的分屏实时预览编译，同时后台解析本地图片路径（零渲染线程 I/O）。
@@ -1212,6 +1303,29 @@ impl Desk {
                 selected: 0,
             });
         }
+    }
+
+    /// 构造轻量链接可达性判定器（零正文读取与摘要分配，仅用于渲染断链波浪下划线）。
+    pub(super) fn link_resolved_checker(&self, from_path: Option<PathBuf>) -> LinkResolvedChecker {
+        let lib = self.opened.shelf.library.clone();
+        Rc::new(move |link: &MarkdownLink| {
+            let target = match link {
+                MarkdownLink::Wiki { target, .. } => target.as_str(),
+                MarkdownLink::Href(url) => {
+                    if url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with('#')
+                    {
+                        return true;
+                    }
+                    url.split('#').next().unwrap_or("")
+                }
+            };
+            if target.trim().is_empty() {
+                return true;
+            }
+            lib.resolve_link(from_path.as_deref(), target).is_some()
+        })
     }
 
     /// 构造给阅读器/分屏预览使用的双链悬停预览卡片解析器。
@@ -2175,6 +2289,7 @@ impl WorkspacePreview {
         }
         if let Some(profile) = &self.session.profile {
             let entry = profile.workspace.clone();
+            self.watch.in_flight_doc_seq = self.watch.received("documents");
             let prev_shelf = self
                 .cached_shelf
                 .as_ref()
@@ -2862,7 +2977,7 @@ impl WorkspacePreview {
                 type StampProbe = (PathBuf, FileStamp, String);
                 let stamp_probes: Option<(LocalVault, Vec<StampProbe>)> = owner
                     .read_with(cx, |view, _| {
-                        if !view.is_active_view(PrimaryView::Documents) {
+                        if !view.tab_active || !view.is_active_view(PrimaryView::Documents) {
                             return None;
                         }
                         if last_stamp_check.elapsed() < Duration::from_secs(1) {
@@ -3025,8 +3140,11 @@ impl WorkspacePreview {
                     toggled_callouts: BTreeSet::new(),
                     highlight_slug: None,
                     compiled_cache: DocLru::new(16, 16 * 1024 * 1024),
+                    active_compiled: None,
                     script_lines_cache: DocLru::new(8, 8 * 1024 * 1024),
-                    broken_link_candidates: BTreeMap::new(),
+                    active_script_lines: None,
+                    broken_link_candidates: std::cell::RefCell::new((0, false, BTreeMap::new())),
+                    local_graph_cache: std::cell::RefCell::new(None),
                     req_artifacts: BTreeMap::new(),
                     req_artifacts_loading: BTreeSet::new(),
                     draft_buffers: BTreeMap::new(),
@@ -3052,7 +3170,6 @@ impl WorkspacePreview {
                     _timer: Self::monitor(window, cx),
                     query: None,
                 };
-                desk.rebuild_broken_link_candidates();
                 desk.filter(cx);
                 self.watch.last_doc_watch_seq =
                     desk.opened.watcher.as_ref().map_or(0, |w| w.event_seq());
@@ -3103,6 +3220,9 @@ impl WorkspacePreview {
             }
             Response::Updated(result, saved) => {
                 let had_saved = saved.is_some();
+                if had_saved {
+                    self.watch.note_self_doc_write();
+                }
                 let (req_prefetch, stats_ctx) = {
                     let Some(desk) = &mut self.desk else { return };
                     if let Some(id) = saved {
@@ -3196,7 +3316,6 @@ impl WorkspacePreview {
                                 desk.selected_images.clear();
                             }
                             desk.desk_generation = desk.desk_generation.wrapping_add(1);
-                            desk.rebuild_broken_link_candidates();
                             if let Some(code) = &mut desk.code
                                 && let Some(page) = desk
                                     .opened
@@ -3302,7 +3421,6 @@ impl WorkspacePreview {
         desk.selected_disk_path = None;
         desk.selected_images.clear();
         desk.desk_generation = desk.desk_generation.wrapping_add(1);
-        desk.rebuild_broken_link_candidates();
         desk.frozen = None;
         if let Some(ed) = &mut desk.editor {
             ed.disk_changed = true;

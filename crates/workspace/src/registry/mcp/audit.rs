@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Instant, SystemTime};
 
 /// 审计仅保存服务端分配的身份、摘要与状态，不接收自由文本字段。
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     /// 关联同一次前后记录。

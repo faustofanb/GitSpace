@@ -72,7 +72,6 @@ impl Render for RemoteOpsConsoleView {
                 cx,
             )
         });
-        let copy_out = self.output.join("\n");
         let mut out_inner = v_flex()
             .w_full()
             .min_w_0()
@@ -163,9 +162,11 @@ impl Render for RemoteOpsConsoleView {
                             .ghost()
                             .icon(shell::icon("copy").size(px(11.)))
                             .tooltip("复制全部输出")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_out.clone()));
-                            }),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    this.output.join("\n"),
+                                ));
+                            })),
                     )
                     .child(
                         Button::new("rops-clear-out")

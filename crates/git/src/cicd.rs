@@ -158,6 +158,13 @@ fn is_valid_rev(rev: &str) -> bool {
     branch_name(rev)
 }
 
+/// 构造 CI/CD 只读 Git 命令（显式禁用可选索引锁，避免与 Git 视图并发争用 `index.lock`）。
+fn cicd_git_ro(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = cicd_git(dir, args);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
 /// 构造 CI/CD 专用的安全 Git 命令，兼容主仓、关联工作树与独立部署目录。
 fn cicd_git(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
@@ -709,7 +716,7 @@ pub fn list_recent_commits(
 ) -> io::Result<Vec<CommitBrief>> {
     let oid = resolve_commit_oid(repo_dir, rev)?;
     let count = format!("--max-count={}", limit.clamp(1, 200));
-    let out = cicd_git(
+    let out = cicd_git_ro(
         repo_dir,
         &[
             "log",
@@ -839,7 +846,7 @@ pub fn compare_branch_with_deployed(
 
 /// 校验目录工作树是否干净（忽略 `.gitignore` 内的依赖与缓存）。
 fn is_worktree_clean(dir: &Path) -> io::Result<bool> {
-    let out = cicd_git(dir, &["status", "--porcelain", "--untracked-files=normal"]).output()?;
+    let out = cicd_git_ro(dir, &["status", "--porcelain", "--untracked-files=normal"]).output()?;
     if !out.status.success() {
         return Err(git_err("检查工作区状态失败", &out));
     }
@@ -936,7 +943,7 @@ fn list_conflict_files(work_dir: &Path) -> Vec<String> {
 
 /// 读取当前分支短名（若为游离 HEAD 则返回 `None`）。
 fn current_branch_short(dir: &Path) -> Option<String> {
-    let out = cicd_git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let out = cicd_git_ro(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1212,7 +1219,7 @@ pub fn delete_local_branch(repo_dir: &Path, branch: &str) -> io::Result<()> {
         ));
     }
     let full = format!("refs/heads/{branch}");
-    let list = cicd_git(repo_dir, &["worktree", "list", "--porcelain", "-z"]).output()?;
+    let list = cicd_git_ro(repo_dir, &["worktree", "list", "--porcelain", "-z"]).output()?;
     if list.status.success() {
         let target_marker = format!("branch {full}");
         let checked_out = list
@@ -1349,7 +1356,7 @@ pub fn commit_and_push_single_file(
 
 /// 列出仓库中所有已跟踪及未忽略的未跟踪文件（NUL 分隔），供内容指纹构建缓存使用。
 pub fn list_tracked_and_untracked_files(repo_dir: &Path) -> io::Result<Vec<String>> {
-    let out = cicd_git(
+    let out = cicd_git_ro(
         repo_dir,
         &[
             "ls-files",
@@ -1431,7 +1438,7 @@ fn parse_porcelain_z(bytes: &[u8]) -> Vec<DirtyEntry> {
 
 /// 枚举指定工作区目录的当前脏文件明细（精确区分暂存、未暂存与未跟踪）。
 pub fn list_dirty_entries(dir: &Path) -> io::Result<Vec<DirtyEntry>> {
-    let out = cicd_git(dir, &["status", "--porcelain=v1", "-z", "-uall"]).output()?;
+    let out = cicd_git_ro(dir, &["status", "--porcelain=v1", "-z", "-uall"]).output()?;
     if !out.status.success() {
         return Err(git_err("枚举工作区变更失败", &out));
     }

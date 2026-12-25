@@ -815,7 +815,7 @@ impl WorkspacePreview {
                 .map(|g| {
                     (
                         crate::repositories::head(&g.snapshot.head),
-                        g.snapshot.status.changes.len(),
+                        g.status.changes.len(),
                     )
                 })
                 .or_else(|| proj_repo.map(|p| (p.branch.clone(), p.dirty_count)));

@@ -295,6 +295,15 @@ pub fn task_for(
     scoped_task(port, page, repo, false)
 }
 
+/// 在调用方已核验 `page` 与当前文档库快照一致时构造需求上下文，避免循环内重复全库扫描。
+pub fn task_for_verified(
+    port: &impl TreePort,
+    page: &Page,
+    repo: &str,
+) -> io::Result<(Task, crate::policy::PolicyPlan)> {
+    scoped_task_inner(port, page, repo, false, false)
+}
+
 /// 只允许明确的重开预览读取已冻结的分工，普通审阅和交付不得改写旧轮。
 fn scoped_task(
     port: &impl TreePort,
@@ -302,8 +311,20 @@ fn scoped_task(
     repo: &str,
     reopen: bool,
 ) -> io::Result<(Task, crate::policy::PolicyPlan)> {
+    scoped_task_inner(port, page, repo, reopen, true)
+}
+
+fn scoped_task_inner(
+    port: &impl TreePort,
+    page: &Page,
+    repo: &str,
+    reopen: bool,
+    verify: bool,
+) -> io::Result<(Task, crate::policy::PolicyPlan)> {
     use gitspace_domain::documents::Workflow;
-    port.verify_page(page)?;
+    if verify {
+        port.verify_page(page)?;
+    }
     let doc = &page.document;
     if (doc.state.as_deref() == Some("done")) != reopen {
         return Err(invalid("已完成的轮次已冻结，请先重开"));

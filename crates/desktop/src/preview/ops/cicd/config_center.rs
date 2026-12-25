@@ -260,11 +260,14 @@ impl WorkspacePreview {
                         transparent_black()
                     })
                     .when(!sel, |el| el.hover(|s| s.bg(t.list_hover)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, w, cx| {
                         if let Some(o) = &mut v.ops {
                             o.cicd.config_section = sec;
-                            cx.notify();
                         }
+                        if sec == CicdConfigSection::Toolchain {
+                            v.refresh_cicd_toolchains_async(false, w, cx);
+                        }
+                        cx.notify();
                     }))
                     .child(shell::icon(icon_name).size(px(13.)).text_color(if sel {
                         t.primary
@@ -1275,16 +1278,44 @@ impl WorkspacePreview {
             .child(storage_card)
     }
 
+    /// 后台异步探测工具链状态并回填快照（避免 `render()` 内阻塞执行 `stat` 或登录 Shell）。
+    pub(in crate::preview) fn refresh_cicd_toolchains_async(
+        &mut self,
+        force: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(o) = &mut self.ops else { return };
+        if o.cicd.probing_toolchains || (!force && o.cicd.cached_toolchains.is_some()) {
+            return;
+        }
+        let tc = o.cicd.config.toolchain.clone();
+        o.cicd.probing_toolchains = true;
+        let task = cx.background_spawn(async move { detect_toolchains(&tc, &ws_root) });
+        cx.spawn_in(w, async move |owner, cx| {
+            let status = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if let Some(o) = &mut v.ops {
+                        o.cicd.probing_toolchains = false;
+                        o.cicd.cached_toolchains = Some(status);
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     /// 分类 3：Login Shell 与 `mise` 工具链探测与一键安装。
     fn render_cfg_toolchain(&self, state: &CicdState, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         let busy = state.running;
         let tc = &state.config_v2.runner.toolchain;
-        let ws_root = self
-            .workspace_root_path()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let status = detect_toolchains(&state.config.toolchain, &ws_root);
+        let status_opt = state.cached_toolchains.as_ref();
 
         let opts_card = section_card(
             "工具链继承策略",
@@ -1365,29 +1396,58 @@ impl WorkspacePreview {
         let mut detected_card = section_card(
             "当前生效工具链探测结果",
             Some("与实际流水线运行时保持同一解析环境。"),
-            None,
+            Some(
+                Button::new("cfg-tc-rescan")
+                    .xsmall()
+                    .outline()
+                    .disabled(state.probing_toolchains)
+                    .label(if state.probing_toolchains {
+                        "探测中…"
+                    } else {
+                        "重新探测"
+                    })
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.refresh_cicd_toolchains_async(true, w, cx);
+                    }))
+                    .into_any_element(),
+            ),
             cx,
         );
-        let t_len = status.tools.len();
-        for (i, tool) in status.tools.iter().enumerate() {
-            let ok = tool.path.is_some();
-            detected_card = detected_card.child(setting_row(
-                tool.name.clone(),
-                tool.path
-                    .clone()
-                    .unwrap_or_else(|| "未在生效 PATH 中找到".into()),
-                shell::badge(
-                    tool.source.clone(),
-                    if ok {
-                        shell::Tone::Success
-                    } else {
-                        shell::Tone::Warning
-                    },
+        if let Some(status) = status_opt {
+            let t_len = status.tools.len();
+            for (i, tool) in status.tools.iter().enumerate() {
+                let ok = tool.path.is_some();
+                detected_card = detected_card.child(setting_row(
+                    tool.name.clone(),
+                    tool.path
+                        .clone()
+                        .unwrap_or_else(|| "未在生效 PATH 中找到".into()),
+                    shell::badge(
+                        tool.source.clone(),
+                        if ok {
+                            shell::Tone::Success
+                        } else {
+                            shell::Tone::Warning
+                        },
+                        cx,
+                    ),
+                    i + 1 == t_len,
                     cx,
-                ),
-                i + 1 == t_len,
-                cx,
-            ));
+                ));
+            }
+        } else {
+            detected_card = detected_card.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child(if state.probing_toolchains {
+                        "正在后台探测 Login Shell 与 mise 工具链…"
+                    } else {
+                        "尚未探测，点击右上角「重新探测」。"
+                    }),
+            );
         }
 
         let install_card = section_card(
@@ -1598,19 +1658,40 @@ impl WorkspacePreview {
                 Button::new("cfg-mise-scan")
                     .xsmall()
                     .outline()
-                    .label("扫描 mise 任务")
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(ws_root) = v.workspace_root_path().map(Path::to_path_buf)
-                            && let Some(o) = &mut v.ops
-                        {
-                            o.cicd.mise_tasks =
-                                discover_mise_tasks(&ws_root, &o.cicd.config.toolchain);
-                            v.receipt = Some(format!(
-                                "已扫描到 {} 个 mise 任务",
-                                o.cicd.mise_tasks.tasks.len()
-                            ));
-                            cx.notify();
+                    .disabled(state.probing_mise_tasks)
+                    .label(if state.probing_mise_tasks {
+                        "扫描中…"
+                    } else {
+                        "扫描 mise 任务"
+                    })
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        let Some(ws_root) = v.workspace_root_path().map(Path::to_path_buf) else {
+                            return;
+                        };
+                        let Some(o) = &mut v.ops else { return };
+                        if o.cicd.probing_mise_tasks {
+                            return;
                         }
+                        let tc = o.cicd.config.toolchain.clone();
+                        o.cicd.probing_mise_tasks = true;
+                        cx.notify();
+                        let task =
+                            cx.background_spawn(async move { discover_mise_tasks(&ws_root, &tc) });
+                        cx.spawn_in(w, async move |owner, cx| {
+                            let snap = task.await;
+                            let _ = cx.update(|_, cx| {
+                                let _ = owner.update(cx, |v, cx| {
+                                    if let Some(o) = &mut v.ops {
+                                        let count = snap.tasks.len();
+                                        o.cicd.probing_mise_tasks = false;
+                                        o.cicd.mise_tasks = snap;
+                                        v.receipt = Some(format!("已扫描到 {count} 个 mise 任务"));
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        })
+                        .detach();
                     }))
                     .into_any_element(),
             ),

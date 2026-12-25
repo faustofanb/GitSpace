@@ -430,12 +430,16 @@ impl Query {
 }
 
 /// 关联选择，切换提交或父对象时一次更换路径和补丁。
+type FileTreeCache = RefCell<Option<(u64, BTreeSet<String>, Rc<Vec<FileEntry>>)>>;
+
 #[derive(Default)]
 pub(super) struct Details {
     commit: Option<usize>,
     parent: usize,
     files: Vec<Change>,
     files_version: u64,
+    /// 提交变更目录树缓存（键：`(files_version, folded_dirs)`），避免每帧重建树。
+    file_tree_cache: FileTreeCache,
     row: Option<usize>,
     patch: Patch,
     compare: Option<(Oid, Oid)>,
@@ -446,6 +450,7 @@ impl Details {
     pub(super) fn set_files(&mut self, files: Vec<Change>) {
         self.files = files;
         self.files_version = self.files_version.wrapping_add(1);
+        *self.file_tree_cache.borrow_mut() = None;
     }
 
     /// 清空文件列表并推进缓存版本号。
@@ -453,7 +458,25 @@ impl Details {
         if !self.files.is_empty() {
             self.files.clear();
             self.files_version = self.files_version.wrapping_add(1);
+            *self.file_tree_cache.borrow_mut() = None;
         }
+    }
+
+    /// 获取或缓存当前提交的折叠目录树列表。
+    pub(in crate::preview::git) fn cached_file_tree(
+        &self,
+        folded_dirs: &BTreeSet<String>,
+    ) -> Rc<Vec<view::FileEntry>> {
+        if let Some((ver, folded, entries)) = self.file_tree_cache.borrow().as_ref()
+            && *ver == self.files_version
+            && folded == folded_dirs
+        {
+            return Rc::clone(entries);
+        }
+        let entries = Rc::new(view::build_file_tree(&self.files, folded_dirs));
+        *self.file_tree_cache.borrow_mut() =
+            Some((self.files_version, folded_dirs.clone(), Rc::clone(&entries)));
+        entries
     }
 }
 
@@ -478,6 +501,7 @@ pub(super) struct Location {
 /// 后台页签保留的轻量已加载快照，切回时可零延迟显示并异步复核实况。
 struct CachedRepo {
     snapshot: Arc<History>,
+    status: gitspace_domain::history::Status,
     graph: Vec<GraphLane>,
     graph_state: GraphState,
     tree: Vec<TreeRow>,
@@ -1044,7 +1068,7 @@ pub(super) struct RepoFilesState {
     pub(in crate::preview::git) selection: diff_selection::PlainSelectionState,
     pub(super) loaded_oid: Option<Oid>,
     pub(super) loaded: bool,
-    pub(super) origins: Vec<LineOrigin>,
+    pub(super) origins: Arc<Vec<LineOrigin>>,
     pub(super) annotate: bool,
 }
 
@@ -1069,7 +1093,7 @@ impl RepoFilesState {
             selection: diff_selection::PlainSelectionState::default(),
             loaded_oid: None,
             loaded: false,
-            origins: vec![],
+            origins: Arc::new(vec![]),
             annotate: false,
         }
     }
@@ -1331,6 +1355,7 @@ struct GitPageInit {
     inactive: Vec<SavedTab>,
     collapsed_tab_groups: BTreeSet<String>,
     snapshot: Arc<History>,
+    status: gitspace_domain::history::Status,
     tree: Vec<TreeRow>,
     action_records: Vec<gitspace_workspace::ActionRecord>,
     nav: Navigator,
@@ -1390,6 +1415,8 @@ pub(super) struct GitPage {
     /// 当前被折叠的同需求页签组集合（以需求编号为键）。
     pub(super) collapsed_tab_groups: BTreeSet<String>,
     pub(super) snapshot: Arc<History>,
+    /// 与不可变历史快照解耦的可变工作区/暂存区状态，避免 `StatusRefreshed` 触发 `Arc::make_mut` 深拷贝万条提交。
+    pub(super) status: gitspace_domain::history::Status,
     tree: Vec<TreeRow>,
     pub(super) tree_version: u64,
     action_records: Vec<gitspace_workspace::ActionRecord>,
@@ -1444,6 +1471,13 @@ pub(super) struct GitPage {
 }
 
 impl GitPage {
+    /// 清空全部后台非激活 Git 页签缓存快照（闲置标签回收时调用）。
+    pub(super) fn trim_inactive_tabs(&mut self) {
+        for slot in &mut self.inactive {
+            slot.cached = None;
+        }
+    }
+
     /// 判断当前是否处于「工作区变更」模式。
     pub(super) fn is_changes_mode(&self) -> bool {
         self.mode == GitMode::Changes
@@ -1562,6 +1596,7 @@ impl GitPage {
         let location = self.location();
         let cached = Some(CachedRepo {
             snapshot: self.snapshot,
+            status: self.status,
             graph: self.graph,
             graph_state: self.graph_state,
             tree: self.tree,
@@ -1647,19 +1682,19 @@ impl GitPage {
     /// 领先数只代表本地跟踪引用。
     pub(super) fn status(&self) -> String {
         let h = &self.snapshot;
-        let up = h.status.upstream.as_deref().unwrap_or("无上游");
-        let diff = h
+        let up = self.status.upstream.as_deref().unwrap_or("无上游");
+        let diff = self
             .status
             .ahead_behind
             .map_or(String::new(), |(a, b)| format!(" · 领先 {a}   落后 {b}"));
-        let operation = h
+        let operation = self
             .status
             .operation
             .as_ref()
             .map_or(String::new(), |op| format!(" · {op}中"));
         format!(
             "本地跟踪 {up}{diff}{operation} · {} 条变更 · 已载入 {} 个提交 · {}",
-            h.status.changes.len(),
+            self.status.changes.len(),
             h.commits.len(),
             if self.primary() {
                 "主检出"
@@ -1873,6 +1908,7 @@ pub(super) enum Response {
         checkout: CheckoutIdentity,
         path: PathBuf,
         preview: gitspace_workspace::RepoFilePreview,
+        syntax_cache: Option<(syntax::Lang, u8, Arc<Vec<syntax::LineTokens>>)>,
     },
     WorktreeResolved(CheckoutIdentity),
     /// 主检出未提交变更迁移至新工作树完成后，弹出提示并自动切至新工作树页签的「工作区变更」视图。
@@ -1886,6 +1922,7 @@ pub(super) enum Response {
         row: usize,
         patch: Box<Patch>,
         cacheable: bool,
+        working_stamp: Option<(u64, i128)>,
     },
     Origins {
         checkout: CheckoutIdentity,
@@ -2928,6 +2965,7 @@ impl WorkspacePreview {
             inactive: init.inactive,
             collapsed_tab_groups: init.collapsed_tab_groups,
             snapshot: init.snapshot,
+            status: init.status,
             tree: init.tree,
             tree_version: 1,
             action_records: init.action_records,
@@ -3209,6 +3247,7 @@ impl WorkspacePreview {
                         inactive,
                         collapsed_tab_groups,
                         snapshot: cached.snapshot,
+                        status: cached.status,
                         tree: cached.tree,
                         action_records: cached.action_records,
                         nav: target.nav,
@@ -3276,8 +3315,9 @@ impl WorkspacePreview {
                 );
                 next.filter(cx);
                 let snap_for_bus = next.snapshot.clone();
+                let status_for_bus = next.status.clone();
                 self.git = Some(next);
-                self.publish_git_projection(&snap_for_bus);
+                self.publish_git_projection(&snap_for_bus, &status_for_bus);
                 self.persist_ui_state(cx);
                 self.set_active_view(PrimaryView::Git, cx);
                 let pending_mode = if self
@@ -3447,8 +3487,8 @@ impl WorkspacePreview {
             GitMode::Changes => {
                 self.refresh_changes_context(w, cx);
                 self.git_detail(None, 0, w, cx);
-                // 切入「工作区变更」后立即静默重扫磁盘，避免展示外部修改前的陈旧快照。
-                self.refresh_active_git_background(w, cx);
+                // 切入「工作区变更」后仅轻量重扫工作区状态，避免重扫全仓历史提交与引用树。
+                self.refresh_active_status_background(w, cx);
             }
             GitMode::History => {
                 if let Some(i) = self.git.as_ref().and_then(|p| p.visible.first().copied()) {
@@ -3461,6 +3501,42 @@ impl WorkspacePreview {
             }
             GitMode::Files => self.load_repo_files(w, cx),
         }
+    }
+
+    /// 轻量后台刷新当前激活检出的工作区与暂存区状态（不重扫提交历史）。
+    pub(super) fn refresh_active_status_background(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tab_active || self.git_busy() || w.has_active_dialog(cx) {
+            return;
+        }
+        let Some(checkout) = self.git.as_ref().map(|p| p.query.checkout.clone()) else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let dedup = Some(format!("status:{}", checkout.git_dir.display()));
+        self.watch.last_git_auto_refresh = Some(std::time::Instant::now());
+        self.run_read(
+            Lane::GitStatus,
+            "刷新变更状态",
+            dedup,
+            w,
+            cx,
+            move |db, cancel| {
+                let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
+                let status = reader.checkout_status(&checkout)?;
+                Ok(Response::StatusRefreshed {
+                    checkout,
+                    status,
+                    message: String::new(),
+                    affected_path: None,
+                    was_staged: None,
+                }
+                .outcome())
+            },
+        );
     }
 
     /// 静默刷新当前激活 Git 检出，保留未提交草稿、筛选条件与当前所处模式。
@@ -3787,7 +3863,7 @@ impl WorkspacePreview {
                         Self::same_checkout(&p.query.checkout, &query.checkout)
                             && p.snapshot.oid == snapshot.oid
                             && p.snapshot.refs == snapshot.refs
-                            && p.snapshot.status == snapshot.status
+                            && p.status == snapshot.status
                             && p.snapshot.commits.len() <= snapshot.commits.len()
                     });
                 if unchanged_silent {
@@ -3820,7 +3896,8 @@ impl WorkspacePreview {
                             p.filter(cx);
                         }
                         let snap_for_bus = p.snapshot.clone();
-                        self.publish_git_projection(&snap_for_bus);
+                        let status_for_bus = p.status.clone();
+                        self.publish_git_projection(&snap_for_bus, &status_for_bus);
                     }
                     if self
                         .git
@@ -4234,6 +4311,7 @@ impl WorkspacePreview {
                         tabs,
                         inactive,
                         collapsed_tab_groups,
+                        status: snapshot.status.clone(),
                         snapshot,
                         tree,
                         action_records,
@@ -4336,8 +4414,9 @@ impl WorkspacePreview {
                     page.filter(cx);
                 }
                 let snap_for_bus = page.snapshot.clone();
+                let status_for_bus = page.status.clone();
                 self.git = Some(page);
-                self.publish_git_projection(&snap_for_bus);
+                self.publish_git_projection(&snap_for_bus, &status_for_bus);
                 if !silent {
                     self.set_active_view(PrimaryView::Git, cx);
                     self.focus_if_active(w, cx);
@@ -4413,8 +4492,9 @@ impl WorkspacePreview {
                     }
                     p.page_error = None;
                     let snap_for_bus = p.snapshot.clone();
+                    let status_for_bus = p.status.clone();
                     p.filter(cx);
-                    self.publish_git_projection(&snap_for_bus);
+                    self.publish_git_projection(&snap_for_bus, &status_for_bus);
                 }
             }
             Response::MoreError {
@@ -4506,6 +4586,7 @@ impl WorkspacePreview {
                 row,
                 patch,
                 cacheable,
+                working_stamp,
             } => {
                 let ignore_ws = patch.ignore_ws;
                 if cacheable {
@@ -4513,6 +4594,14 @@ impl WorkspacePreview {
                         &checkout,
                         &change,
                         ignore_ws,
+                        (*patch).to_cached(),
+                    );
+                } else if let Some(stamp) = working_stamp {
+                    self.git_cache.insert_working_patch(
+                        &checkout,
+                        &change,
+                        ignore_ws,
+                        stamp,
                         (*patch).to_cached(),
                     );
                 }
@@ -4615,7 +4704,7 @@ impl WorkspacePreview {
                     && p.query.checkout == checkout
                     && p.repo_files.selected.as_ref() == Some(&path)
                 {
-                    p.repo_files.origins = (*origins).clone();
+                    p.repo_files.origins = origins;
                     p.repo_files.annotate = true;
                 }
             }
@@ -4691,12 +4780,14 @@ impl WorkspacePreview {
                 checkout,
                 path,
                 preview,
+                syntax_cache,
             } => {
                 if let Some(p) = &mut self.git
                     && p.query.checkout == checkout
                     && p.repo_files.selected.as_ref() == Some(&path)
                 {
                     p.repo_files.set_preview(Some(preview));
+                    p.repo_files.preview_syntax = syntax_cache;
                     p.repo_files.selection.clear();
                     let row = p
                         .annotations
@@ -4738,18 +4829,23 @@ impl WorkspacePreview {
                 affected_path,
                 was_staged,
             } => {
-                self.receipt = Some(message);
+                if !message.is_empty() {
+                    self.receipt = Some(message);
+                }
                 let mut reload_row = None;
                 let mut snap_for_bus = None;
+                let mut status_for_bus = None;
                 if let Some(p) = &mut self.git
                     && p.query.checkout == checkout
                 {
-                    Arc::make_mut(&mut p.snapshot).status = status;
+                    let status_changed = p.status != status;
+                    p.status = status;
                     snap_for_bus = Some(p.snapshot.clone());
-                    if p.mode == GitMode::Changes {
+                    status_for_bus = Some(p.status.clone());
+                    if p.mode == GitMode::Changes && (status_changed || affected_path.is_some()) {
                         let prev_row = p.detail.row;
                         let prev_change = prev_row.and_then(|i| p.detail.files.get(i)).cloned();
-                        let next_files = p.snapshot.status.changes.clone();
+                        let next_files = p.status.changes.clone();
                         p.detail.patch.gutter_selected.clear();
                         p.detail.patch.gutter_last_line = None;
                         p.detail.set_files(next_files);
@@ -4800,14 +4896,34 @@ impl WorkspacePreview {
                     }
                     cx.notify();
                 }
-                if let Some(snap) = snap_for_bus {
-                    self.publish_git_projection(&snap);
+                if let (Some(snap), Some(st)) = (snap_for_bus, status_for_bus) {
+                    let co_rel = checkout.relative_path.display().to_string();
+                    self.watch.note_self_git_write(&co_rel);
+                    if let Some(prof) = &self.session.profile {
+                        for repo in &prof.repositories {
+                            if repo.repo.common.path == checkout.repo.common.path {
+                                self.watch
+                                    .note_self_git_write(&repo.relative_path.display().to_string());
+                            }
+                        }
+                    }
+                    self.publish_git_projection(&snap, &st);
                 }
                 if let Some(row) = reload_row {
                     self.load_patch(row, ConflictView::default(), w, cx);
                 }
             }
             Response::Executed { checkout, result } => {
+                let co_rel = checkout.relative_path.display().to_string();
+                self.watch.note_self_git_write(&co_rel);
+                if let Some(prof) = &self.session.profile {
+                    for repo in &prof.repositories {
+                        if repo.repo.common.path == checkout.repo.common.path {
+                            self.watch
+                                .note_self_git_write(&repo.relative_path.display().to_string());
+                        }
+                    }
+                }
                 if let Some(page) = &mut self.git {
                     if Self::same_checkout(&page.query.checkout, &checkout) {
                         let query = page.query.for_refresh();
@@ -5181,7 +5297,7 @@ impl WorkspacePreview {
         let Some(idx) = commit else {
             // 变更模式直接复用状态快照，零 Git 调用，并取消陈旧的提交文件读取。
             self.tasks.cancel_lane(Lane::GitCommit);
-            let files = h.status.changes.clone();
+            let files = p.status.changes.clone();
             let row = restore_file
                 .as_ref()
                 .and_then(|f| files.iter().position(|x| x == f))
@@ -5279,13 +5395,50 @@ impl WorkspacePreview {
         let checkout = p.query.checkout.clone();
         let ignore_ws = p.layout.ignore_ws;
         let tab_width = self.ui_state.git_tab_width;
+        let syntax_on = self.ui_state.git_syntax_highlight;
         p.detail.row = Some(row);
         p.files_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         self.tasks.cancel_lane(Lane::GitBlame);
-        if p.checkpoints.active_diff.is_none()
-            && matches!(change.side, Side::Commit { .. })
-            && let Some(cached) = self.git_cache.get_patch(&checkout, &change, ignore_ws)
+        let working_stamp = if p.checkpoints.active_diff.is_none()
+            && matches!(change.side, Side::Working | Side::Index | Side::New)
         {
+            let target_path = if matches!(change.side, Side::Index) {
+                Some(checkout.git_dir.join("index"))
+            } else {
+                self.session.profile.as_ref().map(|pr| {
+                    pr.workspace
+                        .root
+                        .path
+                        .join(&checkout.relative_path)
+                        .join(&change.path)
+                })
+            };
+            target_path.and_then(|fp| {
+                let m = fp.symlink_metadata().ok()?;
+                let ns = m
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos() as i128;
+                Some((m.len(), ns))
+            })
+        } else {
+            None
+        };
+        let cached_opt = if p.checkpoints.active_diff.is_none() {
+            if matches!(change.side, Side::Commit { .. }) {
+                self.git_cache.get_patch(&checkout, &change, ignore_ws)
+            } else if let Some(stamp) = working_stamp {
+                self.git_cache
+                    .get_working_patch(&checkout, &change, ignore_ws, stamp)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = cached_opt {
             self.tasks.cancel_lane(Lane::GitDiff);
             let mut next = Patch::from_cached(cached);
             next.apply_tab_width(tab_width);
@@ -5299,7 +5452,6 @@ impl WorkspacePreview {
                 let show_sign =
                     diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
                         .show_sign();
-                let syntax_on = self.ui_state.git_syntax_highlight;
                 p.reflow(show_sign, syntax_on, tab_width, w, cx);
                 if let Some(row_idx) = p.detail.patch.reveal_and_row_for_side_line(left, line_no) {
                     p.patch_scroll
@@ -5331,7 +5483,7 @@ impl WorkspacePreview {
             w,
             cx,
             move |db, cancel| {
-                let patch = if let (Some(cp_diff), Some(entry)) = (active_cp, entry_opt) {
+                let mut patch = if let (Some(cp_diff), Some(entry)) = (active_cp, entry_opt) {
                     let sides = db.read_checkpoint_sides(
                         &entry,
                         &cp_diff.repo,
@@ -5343,12 +5495,16 @@ impl WorkspacePreview {
                     let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
                     Patch::read_pair(&reader, &snapshot, &change, conflict, ignore_ws, tab_width)
                 };
+                if syntax_on {
+                    patch.ensure_syntax_cache(syntax::Lang::from_path(&change.path));
+                }
                 Ok(Response::Patch {
                     checkout,
                     change,
                     row,
                     patch: Box::new(patch),
                     cacheable,
+                    working_stamp,
                 }
                 .outcome())
             },
@@ -5498,11 +5654,13 @@ impl WorkspacePreview {
         p.repo_files.selected = Some(path.clone());
         p.repo_files.preview = None;
         p.repo_files.selection.clear();
-        p.repo_files.origins.clear();
+        p.repo_files.origins = Arc::new(vec![]);
         p.repo_files.annotate = false;
         let checkout = p.query.checkout.clone();
         let oid = p.repo_files.loaded_oid.clone();
         let catalog = self.session.catalog.clone();
+        let syntax_on = self.ui_state.git_syntax_highlight;
+        let tab_width = self.ui_state.git_tab_width.clamp(2, 8);
         let dedup = Some(format!(
             "file:{}:{}:{}",
             checkout.git_dir.display(),
@@ -5519,10 +5677,31 @@ impl WorkspacePreview {
             move |db, cancel| {
                 let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
                 let preview = reader.read_repo_file(&checkout, oid.as_ref(), &path)?;
+                let syntax_cache = if syntax_on {
+                    let lang = syntax::Lang::from_path(&path);
+                    if lang != syntax::Lang::Plain
+                        && let Some(text) = preview.text.as_deref()
+                    {
+                        let expanded: Vec<String> = text
+                            .lines()
+                            .map(|raw| diff_selection::expand_tabs(raw, tab_width as usize))
+                            .collect();
+                        Some((
+                            lang,
+                            tab_width,
+                            Arc::new(syntax::lex_lines(lang, &expanded)),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 Ok(Response::RepoFilePreview {
                     checkout,
                     path,
                     preview,
+                    syntax_cache,
                 }
                 .outcome())
             },
@@ -5993,7 +6172,7 @@ impl WorkspacePreview {
         if let Some(id) = &oid
             && let Some(cached) = self.git_cache.get_origins(&checkout, id, &path)
         {
-            p.repo_files.origins = (*cached).clone();
+            p.repo_files.origins = cached;
             p.repo_files.annotate = true;
             cx.notify();
             return;
@@ -6758,7 +6937,7 @@ impl WorkspacePreview {
     pub(super) fn open_migrate_worktree_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
         let co = p.query.checkout.clone();
-        let total = p.snapshot.status.changes.len();
+        let total = p.status.changes.len();
         let branch_input = cx.new(|cx| {
             InputState::new(w, cx)
                 .placeholder("例如 feat/migrate-wip")
@@ -6962,7 +7141,7 @@ impl WorkspacePreview {
     ) {
         let Some(p) = &self.git else { return };
         let co = p.snapshot.checkout.clone();
-        let op_external = p.snapshot.status.operation_external;
+        let op_external = p.status.operation_external;
         let catalog = self.session.catalog.clone();
         let dedup = Some(format!(
             "conflict-editor:{}:{}",

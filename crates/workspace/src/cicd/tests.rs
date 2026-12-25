@@ -2171,3 +2171,23 @@ esac
     );
     Ok(())
 }
+
+/// 验证逆向 64 KiB 分块读取在超过单块且含中文多字节字符时精确返回最后 N 行。
+#[test]
+fn read_log_tail_lines_handles_multibyte_across_64k_chunks() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let log_path = temp.path().join("build.log");
+    let mut content = String::new();
+    for i in 0..2500 {
+        content.push_str(&format!(
+            "第 {i:04} 行：构建步骤正在输出中文日志内容 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+        ));
+    }
+    assert!(content.len() > 150 * 1024);
+    fs::write(&log_path, &content)?;
+    let tail = super::logs::read_log_tail_lines(&log_path, 15)?;
+    assert_eq!(tail.len(), 15);
+    assert!(tail[0].starts_with("第 2485 行："));
+    assert!(tail[14].starts_with("第 2499 行："));
+    Ok(())
+}

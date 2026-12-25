@@ -40,7 +40,7 @@ impl Panel {
                     .await;
                 let keep = cx.update(|_, cx| {
                     owner.update(cx, |v, cx| {
-                        if !v.is_active_view(PrimaryView::Work) {
+                        if !v.tab_active || !v.is_active_view(PrimaryView::Work) {
                             return true;
                         }
                         if let Some(p) = v.change_panel()
@@ -49,15 +49,13 @@ impl Panel {
                             if let Some(s) = v.servers.iter().find(|s| {
                                 s.scope().workspace == p.data.review.task.key.workspace
                                     && s.scope().checkout == p.data.review.tree.receipt
-                            }) {
-                                if s.take_reply() {
-                                    v.receipt = Some("本仓批注已有外部回应 · ⌘R 复查".into())
-                                }
+                            }) && s.take_reply()
+                            {
+                                v.receipt = Some("本仓批注已有外部回应 · ⌘R 复查".into());
                                 cx.notify();
                             }
                             return true;
                         }
-                        cx.notify();
                         false
                     })
                 });

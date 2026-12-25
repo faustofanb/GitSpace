@@ -6,8 +6,8 @@ use gitspace_application::documents::{Library, SearchHit, SearchQuery};
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 当前 SQLite 索引结构版本（v1/v2 旧库会自动经临时新库平滑重建为 v3）。
-pub(super) const SCOPE_VERSION: i64 = 3;
+/// 当前 SQLite 索引结构版本（v1/v2/v3 旧库会自动经临时新库平滑重建为 v4）。
+pub(super) const SCOPE_VERSION: i64 = 4;
 
 /// SQLite 派生索引的只读状态摘要（供设置页与 MCP `doc_config_get` 独立展示）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,18 +28,60 @@ pub struct IndexStats {
     pub edge_count: usize,
 }
 
-/// 索引故障只影响投影。禁止把正文或 SQL 参数写入诊断。
+/// 索引故障只影响投影。禁止把正文或 SQL 参数写入诊断；严格区分 `SQLITE_BUSY`/`LOCKED` 为 `WouldBlock`。
 fn sql<T>(value: rusqlite::Result<T>) -> io::Result<T> {
-    value.map_err(|e| io::Error::other(format!("SQLite 索引异常 · {:?}", e.sqlite_error_code())))
+    value.map_err(|e| {
+        let code = e.sqlite_error_code();
+        if matches!(
+            code,
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("SQLite 索引正忙 · {code:?}"),
+            )
+        } else {
+            io::Error::other(format!("SQLite 索引异常 · {code:?}"))
+        }
+    })
 }
 
-/// 绝不连接用户配置指定的库，拒绝 URI、链接和未知身份。
-fn open(path: &Path, read: bool) -> io::Result<Connection> {
-    let mode = if read {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    };
+/// 进程内有界连接缓存项，按 `(dev, ino)` 与最小长度核验物理文件未被替换或原地截断损坏。
+struct CachedConn {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    read_only: bool,
+    conn: Connection,
+}
+
+fn conn_pool() -> &'static std::sync::Mutex<Vec<CachedConn>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<CachedConn>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// 逐出指定路径的全部缓存连接（重建或替换库文件前调用）。
+fn evict_cached_conns(path: &Path) {
+    if let Ok(mut pool) = conn_pool().lock() {
+        pool.retain(|c| c.path != path);
+    }
+}
+
+fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        (0, meta.len())
+    }
+}
+
+/// 绝不连接用户配置指定的库，拒绝 URI、链接和未知身份；支持启用 WAL + mmap + 8 MiB 页缓存。
+fn open_raw(path: &Path, read: bool, enable_wal: bool) -> io::Result<(Connection, u64, u64)> {
     let meta = path.symlink_metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("索引必须是普通文件"));
@@ -51,14 +93,87 @@ fn open(path: &Path, read: bool) -> io::Result<Connection> {
             return Err(io::Error::other("索引有其他硬链接，已停用缓存"));
         }
     }
-    let conn = sql(Connection::open_with_flags(
-        path,
-        mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ))?;
-    sql(conn.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4000;",
-    ))?;
-    Ok(conn)
+    let (dev, ino) = file_dev_ino(&meta);
+    // WAL 并发读优先使用 READ_WRITE + query_only=ON，失败或无 WAL 时回退 READ_ONLY。
+    let flags = if read && !enable_wal {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW
+    };
+    let conn = match Connection::open_with_flags(path, flags) {
+        Ok(c) => c,
+        Err(_) if read => sql(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ))?,
+        Err(e) => return sql(Err(e)),
+    };
+    let pragmas = if read {
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864; PRAGMA query_only=ON;"
+    } else if enable_wal {
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864; PRAGMA journal_mode=WAL;"
+    } else {
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000;"
+    };
+    sql(conn.execute_batch(pragmas))?;
+    Ok((conn, dev, ino))
+}
+
+/// 从连接池借用或打开带 WAL、`(dev, ino)` 与最小 SQLite 头长度（≥100 字节）校验的连接。
+/// 仅在回调返回 `Ok` 且未检测到损坏时归还连接；出错时直接丢弃连接避免污染池。
+fn with_conn<T>(
+    path: &Path,
+    read: bool,
+    f: impl FnOnce(&mut Connection) -> io::Result<T>,
+) -> io::Result<T> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("索引必须是普通文件"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(io::Error::other("索引有其他硬链接，已停用缓存"));
+        }
+    }
+    let (dev, ino) = file_dev_ino(&meta);
+    let can_reuse = meta.len() >= 100;
+    let cached = if can_reuse {
+        conn_pool().lock().ok().and_then(|mut pool| {
+            let pos = pool.iter().position(|c| {
+                c.path == path && c.dev == dev && c.ino == ino && c.read_only == read
+            })?;
+            Some(pool.swap_remove(pos))
+        })
+    } else {
+        evict_cached_conns(path);
+        None
+    };
+    let (mut conn, dev, ino) = match cached {
+        Some(c) => (c.conn, c.dev, c.ino),
+        None => open_raw(path, read, true)?,
+    };
+    let result = f(&mut conn);
+    if result.is_ok()
+        && let Ok(post_meta) = path.symlink_metadata()
+        && post_meta.is_file()
+        && post_meta.len() >= 100
+        && file_dev_ino(&post_meta) == (dev, ino)
+        && let Ok(mut pool) = conn_pool().lock()
+    {
+        if pool.len() >= 8 {
+            pool.remove(0);
+        }
+        pool.push(CachedConn {
+            path: path.to_path_buf(),
+            dev,
+            ino,
+            read_only: read,
+            conn,
+        });
+    }
+    result
 }
 
 /// 在空临时库中创建全部 v2 派生表，FTS5 的 trigram 分词适用于没有空格的中文。
@@ -143,8 +258,8 @@ fn records(db: &Connection) -> io::Result<BTreeMap<String, (String, String)>> {
     sql(rows.collect())
 }
 
-/// 提交前核对每个 ID、路径、摘要、边集和 FTS 行数。出错放弃整次事务。
-fn verify(db: &Connection, library: &Library) -> io::Result<()> {
+/// 提交前核对每个 ID、路径、摘要、边集和 FTS 行数。出错放弃整次事务；仅在显式重建时执行耗时的 FTS5 `integrity-check`。
+fn verify(db: &Connection, library: &Library, run_integrity_check: bool) -> io::Result<()> {
     let actual = records(db)?;
     if actual.len() != library.pages.len()
         || library.pages.iter().any(|(id, p)| {
@@ -182,10 +297,12 @@ fn verify(db: &Connection, library: &Library) -> io::Result<()> {
     if usize::try_from(sec_count).ok() != Some(expected_sections) {
         return Err(io::Error::other("章节索引数量不一致"));
     }
-    sql(db.execute(
-        "INSERT INTO sections_fts(sections_fts) VALUES('integrity-check')",
-        [],
-    ))?;
+    if run_integrity_check {
+        sql(db.execute(
+            "INSERT INTO sections_fts(sections_fts) VALUES('integrity-check')",
+            [],
+        ))?;
+    }
     Ok(())
 }
 
@@ -267,7 +384,34 @@ impl LocalVault {
                 edge_count: 0,
             };
         }
-        let Ok(db) = open(&path, true) else {
+        let Ok(stats) = with_conn(&path, true, |db| {
+            let key = self.workspace().0.to_string();
+            let schema_version: u32 = db
+                .query_row(
+                    "SELECT version FROM scope WHERE workspace=?1",
+                    [&key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let doc_count: usize = db
+                .query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let section_count: usize = db
+                .query_row("SELECT count(*) FROM sections", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let edge_count: usize = db
+                .query_row("SELECT count(*) FROM edges", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            Ok((schema_version, doc_count, section_count, edge_count))
+        }) else {
             return IndexStats {
                 path,
                 exists: true,
@@ -278,39 +422,14 @@ impl LocalVault {
                 edge_count: 0,
             };
         };
-        let key = self.workspace().0.to_string();
-        let schema_version: u32 = db
-            .query_row(
-                "SELECT version FROM scope WHERE workspace=?1",
-                [&key],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let doc_count: usize = db
-            .query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0))
-            .ok()
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        let section_count: usize = db
-            .query_row("SELECT count(*) FROM sections", [], |r| r.get::<_, i64>(0))
-            .ok()
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        let edge_count: usize = db
-            .query_row("SELECT count(*) FROM edges", [], |r| r.get::<_, i64>(0))
-            .ok()
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
         IndexStats {
             path,
             exists: true,
             bytes: meta.len(),
-            schema_version,
-            doc_count,
-            section_count,
-            edge_count,
+            schema_version: stats.0,
+            doc_count: stats.1,
+            section_count: stats.2,
+            edge_count: stats.3,
         }
     }
 
@@ -318,13 +437,11 @@ impl LocalVault {
     pub(crate) fn load_index_entries(
         &self,
     ) -> Option<BTreeMap<PathBuf, (String, String, FileStamp)>> {
-        let db = open(&self.cache_path(), true).ok()?;
-        let _ = revision(&db, &self.workspace().0.to_string()).ok()?;
-        let mut stmt = db
-            .prepare("SELECT path, id, digest, size, mtime_ns, inode FROM docs")
-            .ok()?;
-        let rows = stmt
-            .query_map([], |r| {
+        with_conn(&self.cache_path(), true, |db| {
+            let _ = revision(db, &self.workspace().0.to_string())?;
+            let mut stmt =
+                sql(db.prepare("SELECT path, id, digest, size, mtime_ns, inode FROM docs"))?;
+            let rows = sql(stmt.query_map([], |r| {
                 let path: String = r.get(0)?;
                 let id: String = r.get(1)?;
                 let digest: String = r.get(2)?;
@@ -332,28 +449,27 @@ impl LocalVault {
                 let mtime_s: String = r.get(4)?;
                 let inode: i64 = r.get(5)?;
                 Ok((path, id, digest, size, mtime_s, inode))
-            })
-            .ok()?;
-        let mut map = BTreeMap::new();
-        for row in rows {
-            let Ok((path, id, digest, size, mtime_s, inode)) = row else {
-                return None;
-            };
-            let modified_ns = mtime_s.parse::<i128>().unwrap_or(0);
-            map.insert(
-                PathBuf::from(path),
-                (
-                    id,
-                    digest,
-                    FileStamp {
-                        size: size.max(0) as u64,
-                        modified_ns,
-                        inode: inode.max(0) as u64,
-                    },
-                ),
-            );
-        }
-        Some(map)
+            }))?;
+            let mut map = BTreeMap::new();
+            for row in rows {
+                let (path, id, digest, size, mtime_s, inode) = sql(row)?;
+                let modified_ns = mtime_s.parse::<i128>().unwrap_or(0);
+                map.insert(
+                    PathBuf::from(path),
+                    (
+                        id,
+                        digest,
+                        FileStamp {
+                            size: size.max(0) as u64,
+                            modified_ns,
+                            inode: inode.max(0) as u64,
+                        },
+                    ),
+                );
+            }
+            Ok(map)
+        })
+        .ok()
     }
 
     /// 增量对账先删除旧路径与对应切片，再插入新记录与段落切片。
@@ -361,9 +477,46 @@ impl LocalVault {
         &self,
         db: &mut Connection,
         shelf: &Shelf,
+        run_integrity_check: bool,
         cancel: &CancelToken,
     ) -> io::Result<()> {
         let key = self.workspace().0.to_string();
+        // 快速路径：摘要一致且全部文档 `FileStamp` 一致时零写事务直接返回。
+        if !run_integrity_check && revision(db, &key)? == shelf.revision.0 {
+            let mut stamps_match = true;
+            let mut count = 0usize;
+            {
+                let mut stmt =
+                    sql(db.prepare_cached("SELECT id, size, mtime_ns, inode FROM docs"))?;
+                let rows = sql(stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                }))?;
+                for row in rows {
+                    let (id, size, mtime_ns, inode) = sql(row)?;
+                    count += 1;
+                    let Some(page) = shelf.library.pages.get(&id) else {
+                        stamps_match = false;
+                        break;
+                    };
+                    if let Some(st) = shelf.stamps.get(&page.path)
+                        && (size != st.size.min(i64::MAX as u64) as i64
+                            || mtime_ns != st.modified_ns.to_string()
+                            || inode != st.inode.min(i64::MAX as u64) as i64)
+                    {
+                        stamps_match = false;
+                        break;
+                    }
+                }
+            }
+            if stamps_match && count == shelf.library.pages.len() {
+                return Ok(());
+            }
+        }
         let tx = sql(db.transaction())?;
         let current = revision(&tx, &key)?;
         if current == shelf.revision.0 {
@@ -382,14 +535,18 @@ impl LocalVault {
                 }
             }
             drop(upd_stamp);
-            verify(&tx, &shelf.library)?;
+            if run_integrity_check {
+                verify(&tx, &shelf.library, true)?;
+            }
             return sql(tx.commit());
         }
         let old = records(&tx)?;
         let pages = &shelf.library.pages;
         let mut unchanged = BTreeSet::new();
         {
-            let mut del_docs_fts = sql(tx.prepare_cached("DELETE FROM docs_fts WHERE id=?1"))?;
+            let mut del_docs_fts = sql(tx.prepare_cached(
+                "DELETE FROM docs_fts WHERE rowid=(SELECT rowid FROM docs WHERE id=?1)",
+            ))?;
             let mut del_sec_fts = sql(tx.prepare_cached(
                 "INSERT INTO sections_fts(sections_fts, rowid, heading_path, body_text) \
                  SELECT 'delete', section_id, heading_path, body_text FROM sections WHERE doc_id=?1",
@@ -418,7 +575,7 @@ impl LocalVault {
                 "INSERT INTO docs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             ))?;
             let mut ins_docs_fts = sql(tx.prepare_cached(
-                "INSERT INTO docs_fts(id, title, aliases_text, tags_text, headings_text, body_text) VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO docs_fts(rowid, id, title, aliases_text, tags_text, headings_text, body_text) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             ))?;
             let mut ins_sec = sql(tx.prepare_cached(
                 "INSERT INTO sections(doc_id, heading_path, anchor, start_line, end_line, body_text) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -468,7 +625,9 @@ impl LocalVault {
                     stamp.inode.min(i64::MAX as u64) as i64,
                     has_warn,
                 ]))?;
+                let doc_rowid = tx.last_insert_rowid();
                 sql(ins_docs_fts.execute(params![
+                    doc_rowid,
                     id,
                     page.document.title.to_lowercase(),
                     aliases_text.to_lowercase(),
@@ -544,12 +703,12 @@ impl LocalVault {
             "UPDATE scope SET digest=?1 WHERE workspace=?2 AND version=?3",
             params![shelf.revision.0, key, SCOPE_VERSION],
         ))?;
-        verify(&tx, &shelf.library)?;
+        verify(&tx, &shelf.library, run_integrity_check)?;
         self.check()?;
         sql(tx.commit())
     }
 
-    /// 全量重建使用同目录临时新库；若磁盘存在旧版 v1 索引则自动平滑升级至 v2。
+    /// 全量重建使用同目录临时新库；若磁盘存在旧版 v1/v2/v3 索引则自动平滑升级至 v4（WAL）。
     pub(super) fn project_cancellable(
         &self,
         shelf: &Shelf,
@@ -562,16 +721,21 @@ impl LocalVault {
                 return Err(io::Error::other("请核对索引路径，不能替换链接或目录"));
             }
             Ok(_) if !rebuild => {
-                // 损坏/截断库或旧版 v1 索引自动落入临时新库重建自愈；仍保持拒绝软链/硬链与取消信号传播。
-                match open(&path, false) {
-                    Ok(mut existing) => {
-                        if revision(&existing, &self.workspace().0.to_string()).is_ok() {
-                            match self.sync_index_cancellable(&mut existing, shelf, cancel) {
-                                Ok(()) => return Ok(()),
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
-                                Err(_) => {}
-                            }
-                        }
+                // 损坏/截断库或旧版索引自动落入临时新库重建自愈；SQLITE_BUSY/LOCKED 与取消信号严格向上传播。
+                match with_conn(&path, false, |existing| {
+                    match revision(existing, &self.workspace().0.to_string()) {
+                        Ok(_) => self.sync_index_cancellable(existing, shelf, false, cancel),
+                        Err(e) => Err(e),
+                    }
+                }) {
+                    Ok(()) => return Ok(()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        return Err(e);
                     }
                     Err(e)
                         if e.to_string().contains("普通文件")
@@ -589,17 +753,14 @@ impl LocalVault {
         if !needs_fresh {
             return Ok(());
         }
+        evict_cached_conns(&path);
         let pending = tempfile::NamedTempFile::new_in(self.data())?;
         {
-            let mut db = open(pending.path(), false)?;
+            let (mut db, _, _) = open_raw(pending.path(), false, false)?;
             initialize(&db, &self.workspace().0.to_string())?;
-            self.sync_index_cancellable(&mut db, shelf, cancel)?;
+            self.sync_index_cancellable(&mut db, shelf, true, cancel)?;
             sql(db.execute(
                 "INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')",
-                [],
-            ))?;
-            sql(db.execute(
-                "INSERT INTO sections_fts(sections_fts) VALUES('integrity-check')",
                 [],
             ))?;
         }
@@ -608,7 +769,14 @@ impl LocalVault {
         }
         pending.as_file().sync_all()?;
         self.check()?;
-        pending.persist(path).map_err(|e| e.error)?;
+        // 清理可能残留的旧 WAL 伴生文件，防止新 DELETE 模式库被旧 WAL 污染。
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
+            let _ = std::fs::remove_file(&sidecar);
+        }
+        pending.persist(&path).map_err(|e| e.error)?;
+        // 替换完成后以 WAL 模式初始化，支持后续 Desktop/MCP 并发读。
+        let _ = with_conn(&path, false, |_| Ok(()));
         #[cfg(unix)]
         File::open(self.data())?.sync_all()?;
         Ok(())
@@ -616,8 +784,18 @@ impl LocalVault {
 
     /// 执行 SQLite FTS5 v2 加权检索（BM25 多字段权重 + 章节切片 + 1–2 字短词元数据优先）。
     fn query_ranked(&self, shelf: &Shelf, query: &SearchQuery) -> io::Result<Vec<SearchHit>> {
-        let db = open(&self.cache_path(), true)?;
-        if revision(&db, &self.workspace().0.to_string())? != shelf.revision.0 {
+        with_conn(&self.cache_path(), true, |db| {
+            self.query_ranked_on_conn(db, shelf, query)
+        })
+    }
+
+    fn query_ranked_on_conn(
+        &self,
+        db: &Connection,
+        shelf: &Shelf,
+        query: &SearchQuery,
+    ) -> io::Result<Vec<SearchHit>> {
+        if revision(db, &self.workspace().0.to_string())? != shelf.revision.0 {
             return Err(io::Error::other("索引版本已变化"));
         }
         let needle = query.text.trim().replace('\0', "").to_lowercase();
@@ -643,6 +821,7 @@ impl LocalVault {
             .filter(|s| !s.is_empty());
         let ro_sql = i64::from(query.writable_only);
         let mut hits: Vec<SearchHit> = Vec::new();
+        let sql_limit = (limit.saturating_mul(4)).clamp(64, 512) as i64;
         if query.section_mode && char_len >= 3 {
             let mut stmt = sql(db.prepare(
                 "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
@@ -655,7 +834,8 @@ impl LocalVault {
                    AND (?3 IS NULL OR d.kind = ?3)
                    AND (?4 IS NULL OR d.format = ?4)
                    AND (?5 = 0 OR d.readonly = 0)
-                 ORDER BY score DESC, s.doc_id, s.start_line",
+                 ORDER BY score DESC, s.doc_id, s.start_line
+                 LIMIT ?6",
             ))?;
             let rows = sql(stmt.query_map(
                 params![
@@ -663,7 +843,8 @@ impl LocalVault {
                     origin_sql,
                     kind_sql,
                     format_sql,
-                    ro_sql
+                    ro_sql,
+                    sql_limit
                 ],
                 |r| {
                     Ok((
@@ -845,13 +1026,14 @@ impl LocalVault {
             let mut stmt = sql(db.prepare(
                 "SELECT d.id, -bm25(docs_fts, 0.0, 10.0, 6.0, 5.0, 4.0, 1.0) AS score
                  FROM docs_fts
-                 JOIN docs d ON d.id = docs_fts.id
+                 JOIN docs d ON d.rowid = docs_fts.rowid
                  WHERE docs_fts MATCH ?1
                    AND (?2 IS NULL OR d.origin = ?2)
                    AND (?3 IS NULL OR d.kind = ?3)
                    AND (?4 IS NULL OR d.format = ?4)
                    AND (?5 = 0 OR d.readonly = 0)
-                 ORDER BY score DESC, d.id",
+                 ORDER BY score DESC, d.id
+                 LIMIT ?6",
             ))?;
             let rows = sql(stmt.query_map(
                 params![
@@ -859,7 +1041,8 @@ impl LocalVault {
                     origin_sql,
                     kind_sql,
                     format_sql,
-                    ro_sql
+                    ro_sql,
+                    sql_limit
                 ],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
             ))?;

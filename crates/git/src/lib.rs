@@ -51,13 +51,22 @@ pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
 pub fn inspect_checkout_brief(
     root: &Path,
 ) -> io::Result<(Option<gitspace_domain::history::Oid>, Option<String>)> {
-    let snap = inspect_checkout(root, false)?;
-    let oid = snap
-        .oid
-        .and_then(|s| gitspace_domain::history::Oid::parse(&s));
-    let branch = match snap.head {
-        Head::Branch(name) => Some(name),
-        Head::Detached(_) => None,
+    let mut cmd = command(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    let head_out = run_child_captured(cmd, "rev-parse HEAD", 1024, READ_TIMEOUT, None, None)?;
+    let oid = if head_out.status.success() {
+        let s = String::from_utf8_lossy(&head_out.stdout);
+        gitspace_domain::history::Oid::parse(s.trim())
+    } else {
+        None
+    };
+    cmd = command(root, &["symbolic-ref", "--quiet", "HEAD"]);
+    let sym_out = run_child_captured(cmd, "symbolic-ref HEAD", 1024, READ_TIMEOUT, None, None)?;
+    let branch = match sym_out.status.code() {
+        Some(0) => match parse_branch(&sym_out.stdout)? {
+            Head::Branch(name) => Some(name),
+            Head::Detached(_) => None,
+        },
+        _ => None,
     };
     Ok((oid, branch))
 }
@@ -842,7 +851,14 @@ pub(crate) fn run_child_captured(
                 let guard = eof.0.lock().unwrap_or_else(|p| p.into_inner());
                 if *guard {
                     drop(guard);
-                    std::thread::sleep(Duration::from_millis(1).min(remaining));
+                    // stdout 已 EOF 仅待内核回收退出状态：先主动让出调度避免固定 1ms 睡眠拖慢串行调用。
+                    if polls <= 3 {
+                        std::thread::yield_now();
+                    } else if polls <= 8 {
+                        std::thread::sleep(Duration::from_micros(200).min(remaining));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2).min(remaining));
+                    }
                 } else {
                     let _ = eof.1.wait_timeout(guard, wait_dur);
                 }

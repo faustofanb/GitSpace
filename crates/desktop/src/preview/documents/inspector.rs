@@ -358,7 +358,7 @@ impl WorkspacePreview {
             );
         };
         let key = &page.document.key;
-        let graph = library.local_graph(&key.id, desk.graph_hops);
+        let graph = desk.local_graph_cached(&key.id, desk.graph_hops);
         out = out.child(graph::render_local_graph(&graph, desk.graph_hops, cx));
 
         if let Some(req_id) = page.document.owner_requirement.clone() {
@@ -709,11 +709,11 @@ impl WorkspacePreview {
                     card_seq += 1;
                     let target_name = brk.target.clone();
                     let target_create = brk.target.clone();
-                    let cand_opt = brk.candidates.first().cloned().or_else(|| {
-                        desk.broken_link_candidates
-                            .get(&brk.target)
-                            .and_then(|c| c.clone())
-                    });
+                    let cand_opt = brk
+                        .candidates
+                        .first()
+                        .cloned()
+                        .or_else(|| desk.broken_link_candidate(&brk.target));
                     let p_fix = page.clone();
                     let v_fix = desk.opened.vault.clone();
                     let old_t = brk.target.clone();

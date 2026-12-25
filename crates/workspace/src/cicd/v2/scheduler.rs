@@ -30,11 +30,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 轻量级 RAII 取消与超时看门狗（支持节点/步骤级超时并将父级取消信号透传给子取消标志）。
+/// 轻量级 RAII 取消与超时看门狗（支持节点/步骤级超时，基于 `Condvar` 零延迟退出）。
 struct TimeoutCancelGuard {
     child_cancel: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -49,36 +49,46 @@ impl TimeoutCancelGuard {
             return Self {
                 child_cancel: Arc::clone(parent_cancel),
                 timed_out: Arc::new(AtomicBool::new(false)),
-                done: Arc::new(AtomicBool::new(true)),
+                done: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
                 handle: None,
             };
         };
         let child_cancel = Arc::new(AtomicBool::new(parent_cancel.load(Ordering::Acquire)));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let p_c = Arc::clone(parent_cancel);
         let f_c = fail_abort.map(Arc::clone);
         let c_c = Arc::clone(&child_cancel);
         let t_c = Arc::clone(&timed_out);
-        let d_c = Arc::clone(&done);
+        let d_pair = Arc::clone(&done);
         let deadline = Instant::now() + limit;
         let handle = std::thread::spawn(move || {
-            loop {
-                if d_c.load(Ordering::Acquire) {
-                    break;
-                }
+            let (lock, cvar) = &*d_pair;
+            let mut finished = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            while !*finished {
                 if p_c.load(Ordering::Acquire)
                     || f_c.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
                 {
                     c_c.store(true, Ordering::SeqCst);
                     break;
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     t_c.store(true, Ordering::SeqCst);
                     c_c.store(true, Ordering::SeqCst);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(100));
+                let res = cvar.wait_timeout(finished, wait);
+                finished = match res {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
             }
         });
         Self {
@@ -96,7 +106,11 @@ impl TimeoutCancelGuard {
 
 impl Drop for TimeoutCancelGuard {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -233,17 +247,16 @@ pub fn execute_pipeline_run(
 
     let secret_bag = Arc::new(Mutex::new(Vec::<String>::new()));
     let scrubber = Arc::new(Mutex::new(SecretScrubber::default()));
-    let logs_tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_tail = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
 
     let emit_log = |raw: String| {
         let line = scrubber.lock().map(|s| s.scrub(&raw)).unwrap_or(raw);
         append_line(&run_log_path, &line);
         if let Ok(mut buf) = logs_tail.lock() {
-            if buf.len() >= 1000 {
-                let drop_n = buf.len() - 999;
-                buf.drain(..drop_n);
+            while buf.len() >= 1000 {
+                buf.pop_front();
             }
-            buf.push(line.clone());
+            buf.push_back(line.clone());
         }
         on_event(CicdRunEventV2::Log(line));
     };
@@ -338,7 +351,10 @@ pub fn execute_pipeline_run(
 
     let finish = |passed: bool, cancelled: bool| -> RunRecordV2 {
         let jobs = job_records.lock().map(|g| g.clone()).unwrap_or_default();
-        let tail = logs_tail.lock().map(|g| g.clone()).unwrap_or_default();
+        let tail: Vec<String> = logs_tail
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
         let mut lineage = origin.clone();
         if let Some(prior) = &ctx.prior_run {
             // 核验或预检中断时，不能让下一轮用空步骤记录绕过上轮的防重放判断。
@@ -720,8 +736,9 @@ pub fn execute_pipeline_run(
         }
     }
 
-    // 只在非预演且存在真实交付或副作用 SSH 步骤时进行远端只读预检。
+    // 只在非预演且存在真实交付或副作用 SSH 步骤时进行远端只读预检（按 `(连接, 脚本, 目标路径)` 去重）。
     if mode != CicdRunMode::DryRun && (is_real_deploy || has_side_effect_steps) {
+        let mut seen_preflights: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
         for job in &active_jobs {
             if ctx
                 .prior_run
@@ -774,6 +791,14 @@ pub fn execute_pipeline_run(
                     .remote_dest_path
                     .as_deref()
                     .filter(|d| !d.trim().is_empty() && !d.contains("${{"));
+                let pf_key = (
+                    id.clone(),
+                    server.remote_script.clone(),
+                    dest.map(str::to_owned),
+                );
+                if !seen_preflights.insert(pf_key) {
+                    continue;
+                }
                 if let Err(e) = crate::cicd::cd::preflight_delivery(
                     &server,
                     &creds,
@@ -2032,5 +2057,6 @@ pub fn execute_pipeline_run(
             "存在失败节点"
         }
     ));
+    super::steps::flush_log_dir(&run_log_dir);
     finish(passed, cancelled)
 }

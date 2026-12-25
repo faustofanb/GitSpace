@@ -1144,7 +1144,7 @@ impl WorkspacePreview {
             p.action_modal.rebase_messages.clear();
         }
         p.action_modal.push_options = gitspace_domain::history::PushOptions::default();
-        if action == Push && param.is_none() && p.snapshot.status.upstream.is_none() {
+        if action == Push && param.is_none() && p.status.upstream.is_none() {
             p.action_modal.push_options.set_upstream = true;
         }
         if action != SaveStash {
@@ -1185,11 +1185,11 @@ impl WorkspacePreview {
     /// 按作用域分组，远端常用动作在同一条工具栏呈现。数量来自本机跟踪引用。
     pub(super) fn git_toolbar(&self, p: &GitPage, w: &Window, cx: &Context<Self>) -> Div {
         let busy = self.git_busy();
-        let (ahead, behind) = p.snapshot.status.ahead_behind.unwrap_or_default();
+        let (ahead, behind) = p.status.ahead_behind.unwrap_or_default();
         let owner = cx.weak_entity();
         let ticket = self.ticket;
         let show_refs = p.layout.show_refs(w, self.docked(w));
-        let changes_count = p.snapshot.status.changes.len();
+        let changes_count = p.status.changes.len();
         let mode_switch = shell::segmented_wrap(cx)
             .child(
                 shell::segmented_item("mode-history", p.mode == GitMode::History, cx)
@@ -1751,14 +1751,14 @@ impl WorkspacePreview {
                     ),
             );
         }
-        let active_op_menu = p.snapshot.status.operation.clone().map(|op| {
+        let active_op_menu = p.status.operation.clone().map(|op| {
             let has_conflict = p
                 .snapshot
                 .status
                 .changes
                 .iter()
                 .any(|c| c.side == Side::Conflict);
-            (op, has_conflict, p.snapshot.status.operation_external)
+            (op, has_conflict, p.status.operation_external)
         });
         git_group = git_group.child(
             Button::new("git-actions")

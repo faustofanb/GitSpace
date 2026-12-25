@@ -469,7 +469,6 @@ impl LocalWorkspace {
             }
             out.push(receipt.display());
         }
-        self.checkout_root(co)?;
         Ok(out)
     }
     /// 仅独立主目录可走单仓动作。模板、任务分工和未完成操作保留各自入口。
@@ -2070,9 +2069,7 @@ impl LocalWorkspace {
                 selection,
                 evidence,
             } => {
-                let head_oid = gitspace_git::head_status(&root)?
-                    .1
-                    .and_then(|s| Oid::parse(&s));
+                let head_oid = gitspace_git::inspect_checkout_brief(&root)?.0;
                 let sides = self.checkout_sides(co, head_oid.as_ref(), change)?;
                 if !gitspace_domain::review::can_unstage_parts(change, sides.ordinary) {
                     return Err(io::Error::other("此变更仅允许整文件取消暂存"));
@@ -2092,9 +2089,7 @@ impl LocalWorkspace {
                     {
                         return Err(io::Error::other("索引锁已失效或存在未结束的 Git 操作"));
                     }
-                    let cur_head = gitspace_git::head_status(&root)?
-                        .1
-                        .and_then(|s| Oid::parse(&s));
+                    let cur_head = gitspace_git::inspect_checkout_brief(&root)?.0;
                     if cur_head != head_oid {
                         return Err(io::Error::other(
                             "锁内核对发现 HEAD 已变化，原索引保留，请刷新后再试",
@@ -2726,6 +2721,8 @@ impl LocalWorkspace {
         let discarded_count = {
             let _lock = self.registry.lock_workspace(co.repo.workspace)?;
             let _repo = self.repo_lock(co)?;
+            // 仅需物理仓锁保护后续仓内丢弃操作，提前释放工作区锁。
+            drop(_lock);
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
             if let Some(op) = &status_before.operation {
                 return Err(io::Error::other(format!(
@@ -2845,6 +2842,8 @@ impl LocalWorkspace {
         let stash_oid = {
             let _lock = self.registry.lock_workspace(co.repo.workspace)?;
             let _repo = self.repo_lock(co)?;
+            // 仅需物理仓锁保护后续储藏操作，提前释放工作区锁。
+            drop(_lock);
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
             if let Some(op) = &status_before.operation {
                 return Err(io::Error::other(format!(
@@ -3102,6 +3101,8 @@ impl LocalWorkspace {
             )));
         }
         self.ensure_path_vacant(co.repo.workspace, &target_clean)?;
+        // 路径占用核验完成后释放工作区锁，避免后续 Git 建树与迁移阻塞其他操作；物理仓锁 `_repo` 仍独占。
+        drop(_lock);
         let ws_canon = ws_root.canonicalize()?;
         let mut cur = Some(parent);
         while let Some(dir) = cur {

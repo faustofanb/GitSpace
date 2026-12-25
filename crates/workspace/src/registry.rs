@@ -339,24 +339,34 @@ impl Index {
 }
 
 impl LocalRegistry {
-    /// 桌面与独立 MCP 按同一可执行文件定位项目，客户端的工作目录不参与选择。
+    /// 桌面与独立 MCP 按同一可执行文件定位项目，客户端的工作目录不参与选择（结果进程内缓存）。
     pub fn for_user() -> io::Result<Self> {
-        let exe = std::env::current_exe()?;
+        static CACHED_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let explicit = std::env::var_os("GITSPACE_PROJECT_ROOT").map(PathBuf::from);
-        let root = explicit
-            .as_deref()
-            .or_else(|| {
-                exe.ancestors().skip(1).find(|p| {
+        if let Some(ref root) = explicit {
+            return Self::in_project(root, dirs::home_dir().as_deref());
+        }
+        let root = if let Some(cached) = CACHED_ROOT.get() {
+            cached.clone()
+        } else {
+            let exe = std::env::current_exe()?;
+            let found = exe
+                .ancestors()
+                .skip(1)
+                .find(|p| {
                     p.join("Cargo.toml").is_file()
                         && p.join("crates/workspace/Cargo.toml").is_file()
                 })
-            })
-            .ok_or_else(|| {
-                io::Error::other(
-                    "无法定位 GitSpace 项目根，请设置 GITSPACE_PROJECT_ROOT 为项目绝对路径",
-                )
-            })?;
-        Self::in_project(root, dirs::home_dir().as_deref())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "无法定位 GitSpace 项目根，请设置 GITSPACE_PROJECT_ROOT 为项目绝对路径",
+                    )
+                })?;
+            let _ = CACHED_ROOT.set(found.clone());
+            found
+        };
+        Self::in_project(&root, dirs::home_dir().as_deref())
     }
 
     /// 只接受已存在的根。解析真实位置后拒绝用户目录、卷根和指向其他位置的缓存目录。
@@ -1148,11 +1158,35 @@ impl LocalRegistry {
         )
     }
 
-    /// 物理仓和资源门禁保留短超时快速失败锁（不掩盖真实系统/权限错误）。
+    /// 独立工作区界面布局状态锁（避免折叠/切换页签与 Git 或文档写入争用 `workspace.lock`）。
+    pub(crate) fn lock_ui_state(&self, key: WorkspaceKey) -> io::Result<File> {
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Self::exclusive_with_budget(
+            &dir.join("ui-state.lock"),
+            Duration::from_millis(2500),
+            None,
+            "界面状态正在写入，请稍后重试",
+        )
+    }
+
+    /// 独立编辑器草稿锁（避免草稿自动保存阻塞主工作区文档与 Git 操作）。
+    pub(crate) fn lock_editor_drafts(&self, key: WorkspaceKey) -> io::Result<File> {
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Self::exclusive_with_budget(
+            &dir.join("editor-drafts.lock"),
+            Duration::from_millis(2500),
+            None,
+            "编辑草稿正在写入，请稍后重试",
+        )
+    }
+
+    /// 物理仓和资源门禁保留短超时快速失败锁（不掩盖真实系统/权限错误，兼顾外置盘 APFS 双 fsync 延迟）。
     fn exclusive(lock_path: &Path) -> io::Result<File> {
         Self::exclusive_with_budget(
             lock_path,
-            Duration::from_millis(45),
+            Duration::from_millis(250),
             None,
             "目标资源正在使用中，请稍后重试",
         )

@@ -246,7 +246,7 @@ impl LocalRegistry {
         }
     }
 
-    /// 内部无锁写入单工作区界面布局状态（调用方必须已持有 `lock_workspace(key)`）。
+    /// 内部无锁写入单工作区界面布局状态（调用方须已持有 `lock_ui_state(key)` 或 `lock_workspace(key)`）。
     pub(super) fn save_ui_state_unlocked(
         &self,
         key: WorkspaceKey,
@@ -260,12 +260,12 @@ impl LocalRegistry {
         write_json(&dir.join("ui-state.json"), state, true)
     }
 
-    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录并持有工作区短锁防并发覆写。
+    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录并持有独立 `ui-state.lock` 防并发覆写。
     pub fn save_ui_state(&self, key: WorkspaceKey, state: &WorkspaceUiState) -> io::Result<()> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        let _lock = self.lock_workspace(key)?;
+        let _lock = self.lock_ui_state(key)?;
         self.save_ui_state_unlocked(key, state)
     }
 }

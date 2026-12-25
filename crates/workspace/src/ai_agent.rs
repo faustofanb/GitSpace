@@ -475,8 +475,38 @@ fn summarize_cli_failure(stderr: &str, stdout: &str) -> String {
     }
 }
 
-/// 只读探测本机已安装的常见第三方 AI Agent CLI。
+/// 本机 CLI Agent 探测缓存有效期（60 秒）。
+const DETECT_CLI_AGENTS_TTL: Duration = Duration::from_secs(60);
+
+type CliAgentsCache = Mutex<Option<(Instant, Vec<AiAgentProfile>)>>;
+
+fn detected_cli_agents_cache() -> &'static CliAgentsCache {
+    static CACHE: OnceLock<CliAgentsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 主动失效本机 AI Agent CLI 探测缓存（保存配置或用户手动刷新时调用）。
+pub fn invalidate_cli_agents_cache() {
+    if let Ok(mut guard) = detected_cli_agents_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// 复用预装配的工具链 `PATH` 查找可执行文件（避免循环内重复调用登录 Shell 与 `mise`）。
+fn find_cli_binary_in_path(name: &str, effective_path: &str) -> Option<PathBuf> {
+    let resolved = resolve_executable_in_path(name, effective_path);
+    let path = PathBuf::from(&resolved);
+    if path.is_file() { Some(path) } else { None }
+}
+
+/// 只读探测本机已安装的常见第三方 AI Agent CLI（进程内缓存 60 秒，单次装配工具链环境）。
 pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
+    if let Ok(guard) = detected_cli_agents_cache().lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < DETECT_CLI_AGENTS_TTL
+    {
+        return cached.clone();
+    }
     let specs: &[(&str, &str, &str, &[&str], bool)] = &[
         (
             "claude",
@@ -523,12 +553,19 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
             false,
         ),
     ];
+    // 单次装配工具链环境并复用于全部 CLI 探测，消除 4× 重复 `mise_config_stamp` 与 PATH 拼装。
+    let mut cfg = CicdToolchainConfig::default();
+    if let Some(home) = dirs::home_dir() {
+        cfg.extra_path_dirs
+            .push(home.join(".npm-global/bin").display().to_string());
+    }
+    let (effective_path, _) = build_effective_toolchain_env(&cfg, &[]);
     let mut found = Vec::new();
     for (id, name, bin, args, stdin) in specs {
         let resolved = if *id == "codex" {
             find_newest_codex_binary()
         } else {
-            find_cli_binary(bin)
+            find_cli_binary_in_path(bin, &effective_path)
         };
         if let Some(path) = resolved {
             found.push(AiAgentProfile {
@@ -547,6 +584,9 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
                 custom: false,
             });
         }
+    }
+    if let Ok(mut guard) = detected_cli_agents_cache().lock() {
+        *guard = Some((Instant::now(), found.clone()));
     }
     found
 }
@@ -2260,7 +2300,7 @@ fn invoke_http_api(
     let body = serde_json::to_vec(&payload)
         .map_err(|e| io::Error::other(format!("请求序列化失败 · {e}")))?;
 
-    let (_, env_map) = build_effective_toolchain_env(&CicdToolchainConfig::default(), &[]);
+    let env_map = crate::cicd::toolchain::probe_login_shell_env_cached();
     let mut header_guard = None;
     let mut cmd = Command::new("curl");
     for (k, v) in env_map {

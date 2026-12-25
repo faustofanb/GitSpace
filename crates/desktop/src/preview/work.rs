@@ -244,42 +244,58 @@ type WorktreeScanResult = (
     Vec<WorktreeLiveStatus>,
 );
 
-/// 完整只读扫描：同时返回聚合需求工作树、模板工作树与全量实况状态列表。
+/// 完整只读扫描：按仓库有界并行（≤3 线程，匹配 16GB 预算），同时返回聚合需求工作树、模板工作树与全量实况状态列表。
 fn scan_worktrees_full(
     db: &LocalRegistry,
     catalog: &gitspace_application::Catalog,
     profile: &gitspace_application::Registration,
 ) -> WorktreeScanResult {
-    let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut map: BTreeMap<String, DiscoveredReq> = BTreeMap::new();
     let mut templates: Vec<WorktreeLink> = Vec::new();
     let mut live_all: Vec<WorktreeLiveStatus> = Vec::new();
-    for primary in &profile.repositories {
+
+    type RepoScanTuple = (
+        Vec<WorktreeLink>,
+        Vec<WorktreeLiveStatus>,
+        Vec<(String, String, WorktreeLink)>,
+    );
+    let scan_one = |primary: &CheckoutIdentity| -> RepoScanTuple {
+        let port = LocalWorkspace::new(db.clone(), catalog.clone());
         let repo_rel = primary.relative_path.display().to_string();
+        let mut r_templates = Vec::new();
+        let mut r_live = Vec::new();
+        let mut r_discovered = Vec::new();
         let Ok(options) = port.repo_checkout_options(primary) else {
-            continue;
+            return (r_templates, r_live, r_discovered);
         };
+        let primary_branch = options
+            .iter()
+            .find(|o| o.is_primary)
+            .map(|o| o.branch.as_str());
         let journal = port.journal(primary).unwrap_or_default();
-        for opt in options {
+        for opt in &options {
             if opt.is_primary {
                 continue;
             }
             if crate::preview::git::commands::is_template_worktree_path(&opt.path) {
-                if !templates.iter().any(|w| w.path == opt.path)
-                    && let Ok(checkout) = port.resolve_worktree(primary, &opt.path)
-                {
-                    templates.push(WorktreeLink {
+                if let Ok(checkout) = port.resolve_worktree(primary, &opt.path) {
+                    r_templates.push(WorktreeLink {
                         repo: repo_rel.clone(),
-                        branch: opt.branch,
-                        path: opt.path,
+                        branch: opt.branch.clone(),
+                        path: opt.path.clone(),
                         checkout,
                     });
                 }
                 continue;
             }
-            let live = port.inspect_worktree_live_status(primary, &opt, &journal);
+            let live = port.inspect_worktree_live_status_with_branch(
+                primary,
+                opt,
+                &journal,
+                primary_branch,
+            );
             let owner_id = live.owner_req_id.clone();
-            live_all.push(live);
+            r_live.push(live);
             let Some((id, title)) = owner_id
                 .map(|oid| (oid.clone(), oid))
                 .or_else(|| extract_req_from_worktree(&opt.branch, &opt.path))
@@ -289,18 +305,55 @@ fn scan_worktrees_full(
             let Ok(checkout) = port.resolve_worktree(primary, &opt.path) else {
                 continue;
             };
+            r_discovered.push((
+                id,
+                title,
+                WorktreeLink {
+                    repo: repo_rel.clone(),
+                    branch: opt.branch.clone(),
+                    path: opt.path.clone(),
+                    checkout,
+                },
+            ));
+        }
+        (r_templates, r_live, r_discovered)
+    };
+
+    let per_repo: Vec<_> = if profile.repositories.len() <= 1 {
+        profile.repositories.iter().map(scan_one).collect()
+    } else {
+        let mut results = Vec::with_capacity(profile.repositories.len());
+        for chunk in profile.repositories.chunks(3) {
+            let chunk_res = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|primary| scope.spawn(move || scan_one(primary)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect::<Vec<_>>()
+            });
+            results.extend(chunk_res);
+        }
+        results
+    };
+
+    for (r_templates, r_live, r_discovered) in per_repo {
+        for t in r_templates {
+            if !templates.iter().any(|w| w.path == t.path) {
+                templates.push(t);
+            }
+        }
+        live_all.extend(r_live);
+        for (id, title, link) in r_discovered {
             let entry = map.entry(id.clone()).or_insert_with(|| DiscoveredReq {
                 id,
-                title: title.clone(),
+                title,
                 worktrees: Vec::new(),
             });
-            if !entry.worktrees.iter().any(|w| w.path == opt.path) {
-                entry.worktrees.push(WorktreeLink {
-                    repo: repo_rel.clone(),
-                    branch: opt.branch,
-                    path: opt.path,
-                    checkout,
-                });
+            if !entry.worktrees.iter().any(|w| w.path == link.path) {
+                entry.worktrees.push(link);
             }
         }
     }
@@ -481,6 +534,11 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
         .and_then(|reg| reg.load_cicd_runs(ws_key).ok())
         .unwrap_or_default();
     let mut wt_probe_cache = std::collections::HashMap::new();
+    // 预采集主仓分支一次，供全部活跃需求恢复诊断复用，避免每个需求×每仓重复执行 gitspace_git::inspect。
+    let primary_branches: BTreeMap<String, Option<String>> = recovery_port
+        .as_ref()
+        .map(|port| port.collect_primary_branches(ws_key))
+        .unwrap_or_default();
 
     let validation_policy = db
         .map(|reg| gitspace_workspace::validation_policy_for_workspace(reg, ws_key))
@@ -543,13 +601,26 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
             && st != "done"
             && let Some(port) = recovery_port.as_ref()
         {
-            let info = port.inspect_requirement_recovery(page);
+            let info = port.inspect_requirement_recovery_fast(
+                page,
+                &data.shelf.library,
+                &data.vault,
+                &primary_branches,
+            );
             if !info.is_empty() {
                 recovery_cache.insert(id.clone(), info);
             }
         }
 
-        let artifacts_raw = data.vault.inspect_requirement_artifacts(id).ok();
+        let is_done = st == "done";
+        let req_dir_rel = page.path.parent();
+        let artifacts_raw = if let Some(dir_rel) = req_dir_rel {
+            data.vault
+                .inspect_requirement_dir_artifacts_at(id, dir_rel)
+                .ok()
+        } else {
+            data.vault.inspect_requirement_artifacts(id).ok()
+        };
         let artifacts_summary = artifacts_raw
             .as_ref()
             .map(|a| ArtifactsSummary {
@@ -562,17 +633,27 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
             .unwrap_or_default();
         let mut orig_digest = None;
         if let Some(a) = artifacts_raw {
-            if a.has_original {
-                let (preview, digest) = match read_original_capped_with_digest(&a.req_dir) {
-                    Some((p, d)) => (p, Some(d)),
-                    None => (None, None),
-                };
-                original_cache.insert(id.clone(), preview);
-                orig_digest = digest;
-            }
-            if a.has_handoff {
-                let text = data.vault.read_requirement_handoff(id).ok().flatten();
-                handoff_cache.insert(id.clone(), text);
+            // 历史 done 需求跳过最高 4 MiB 的 `原始需求.md` 全量 SHA-256 与 `handoff.md` 预读，点选时按需懒加载。
+            if !is_done {
+                if a.has_original {
+                    let (preview, digest) = match read_original_capped_with_digest(&a.req_dir) {
+                        Some((p, d)) => (p, Some(d)),
+                        None => (None, None),
+                    };
+                    original_cache.insert(id.clone(), preview);
+                    orig_digest = digest;
+                }
+                if a.has_handoff {
+                    let text = if let Some(dir_rel) = req_dir_rel {
+                        data.vault
+                            .read_requirement_handoff_at(id, dir_rel)
+                            .ok()
+                            .flatten()
+                    } else {
+                        data.vault.read_requirement_handoff(id).ok().flatten()
+                    };
+                    handoff_cache.insert(id.clone(), text);
+                }
             }
             artifacts_cache.insert(id.clone(), a);
         }
@@ -580,12 +661,16 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
             if let Ok(Some(sv)) = reg.load_spec_version_ledger(ws_key, id) {
                 spec_versions_cache.insert(id.clone(), sv);
             }
-            let stored_state = reg.load_handoff_state(ws_key, id).ok().flatten();
+            let stored_state = if !is_done {
+                reg.load_handoff_state(ws_key, id).ok().flatten()
+            } else {
+                None
+            };
             if let Some(ref st_val) = stored_state {
                 handoff_state_cache.insert(id.clone(), st_val.clone());
             }
             let has_handoff_md = artifacts_cache.get(id).is_some_and(|a| a.has_handoff);
-            if stored_state.is_some() || has_handoff_md {
+            if !is_done && (stored_state.is_some() || has_handoff_md) {
                 let doc_digest = gitspace_application::sha256_hex(page.body().as_bytes());
                 let spec_ver = spec_versions_cache.get(id).map(|l| l.current_version);
                 let wt_tuples: Vec<(String, String, PathBuf)> = linked_wts
@@ -647,7 +732,7 @@ fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>
             &validation_policy,
             is_managed,
         );
-        let open_notes = if is_managed {
+        let open_notes = if is_managed && !is_done {
             data.vault.count_open_notes(page)
         } else {
             0
@@ -1211,6 +1296,13 @@ fn build_work_rows(
     }
 }
 
+type ActiveMdCache = std::cell::RefCell<
+    Option<(
+        (String, String, bool),
+        Arc<super::documents::CompiledMarkdown>,
+    )>,
+>;
+
 /// 内嵌需求工作台状态。仅对所属工作区和本次快照有效。
 pub(super) struct Board {
     data: Snapshot,
@@ -1252,6 +1344,8 @@ pub(super) struct Board {
     pub(super) delivery_error: Option<(String, String)>,
     /// 需求正文、交接摘要与原始需求的预编译 Markdown LRU 缓存（避免逐帧重新解析）。
     md_cache: std::cell::RefCell<super::documents::DocLru<Arc<super::documents::CompiledMarkdown>>>,
+    /// 单槽活跃 Markdown 缓存（原文 > 512 KiB 时也复用，避免详情页每帧重编译）。
+    active_md: ActiveMdCache,
     repo: usize,
     pick_seq: u64,
     _pick_save: Option<Task<()>>,
@@ -1370,7 +1464,7 @@ impl Board {
         &self.available_tags
     }
 
-    /// 读取或预编译需求详情页 Markdown 缓存（16 条 / 4 MiB，原文 > 512 KiB 不常驻）。
+    /// 读取或预编译需求详情页 Markdown 缓存（16 条 / 4 MiB；> 512 KiB 写入单槽活跃缓存）。
     pub(super) fn compiled_markdown(
         &self,
         slot: &str,
@@ -1378,8 +1472,22 @@ impl Board {
         dark: bool,
     ) -> Arc<super::documents::CompiledMarkdown> {
         use std::hash::{Hash, Hasher};
+        // 对超长文本使用长度+首尾采样指纹避免每帧对全文做 Hasher 扫描。
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
+        if text.len() <= 32 * 1024 {
+            text.hash(&mut hasher);
+        } else {
+            let head_end = (0..=4096.min(text.len()))
+                .rev()
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap_or(0);
+            let tail_start = (text.len().saturating_sub(4096)..=text.len())
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap_or(text.len());
+            text.len().hash(&mut hasher);
+            text[..head_end].hash(&mut hasher);
+            text[tail_start..].hash(&mut hasher);
+        }
         let ver = format!("{}:{:016x}", text.len(), hasher.finish());
         let key = (slot.to_owned(), ver, dark);
         if let Ok(mut cache) = self.md_cache.try_borrow_mut()
@@ -1387,12 +1495,20 @@ impl Board {
         {
             return hit;
         }
-        let compiled = Arc::new(super::documents::CompiledMarkdown::compile(text, 0, dark));
-        if text.len() <= 512 * 1024
-            && let Ok(mut cache) = self.md_cache.try_borrow_mut()
+        if let Ok(active) = self.active_md.try_borrow()
+            && let Some((active_key, val)) = active.as_ref()
+            && *active_key == key
         {
-            let est_bytes = text.len().saturating_mul(4).max(1024);
-            cache.insert(key, Arc::clone(&compiled), est_bytes);
+            return Arc::clone(val);
+        }
+        let compiled = Arc::new(super::documents::CompiledMarkdown::compile(text, 0, dark));
+        if text.len() <= 512 * 1024 {
+            if let Ok(mut cache) = self.md_cache.try_borrow_mut() {
+                let est_bytes = text.len().saturating_mul(4).max(1024);
+                cache.insert(key, Arc::clone(&compiled), est_bytes);
+            }
+        } else if let Ok(mut active) = self.active_md.try_borrow_mut() {
+            *active = Some((key, Arc::clone(&compiled)));
         }
         compiled
     }
@@ -2600,6 +2716,7 @@ impl WorkspacePreview {
                             16,
                             4 * 1024 * 1024,
                         )),
+                        active_md: std::cell::RefCell::new(None),
                         repo: 0,
                         pick_seq: 0,
                         _pick_save: None,
@@ -3088,14 +3205,17 @@ impl WorkspacePreview {
         cx.notify();
         let task = cx.background_spawn(async move {
             let saved = registry.compact_requirement_handoff_v2(&ws_ref, &req_id, &req_v2)?;
-            let _ = registry.emit_refresh_signal_with_paths(
-                ws_ref.key,
-                &["work", "documents"],
-                None,
-                Some("desktop_handoff"),
-                &[],
-            );
-            Ok::<_, io::Error>(saved)
+            let sig_seq = registry
+                .emit_refresh_signal_with_paths(
+                    ws_ref.key,
+                    &["work", "documents"],
+                    None,
+                    Some("desktop_handoff"),
+                    &[],
+                )
+                .ok()
+                .map(|s| s.seq);
+            Ok::<_, io::Error>((saved, sig_seq))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -3108,7 +3228,10 @@ impl WorkspacePreview {
                         b.inline_saving = false;
                     }
                     match res {
-                        Ok(_) => {
+                        Ok((_, sig_seq)) => {
+                            if let Some(seq) = sig_seq {
+                                v.watch.note_self_signal_seq(seq, &["work", "documents"]);
+                            }
                             if let Some(b) = &mut v.board {
                                 b.inline_editor = None;
                             }
@@ -3326,14 +3449,17 @@ impl WorkspacePreview {
         let op_seq = self.inline_op_seq;
         let task = cx.background_spawn(async move {
             let rec = registry.record_spec_version(&ws_ref, &req)?;
-            let _ = registry.emit_refresh_signal_with_paths(
-                ws_ref.key,
-                &["work", "documents"],
-                None,
-                Some("desktop_spec_version"),
-                &[],
-            );
-            Ok::<_, io::Error>(rec)
+            let sig_seq = registry
+                .emit_refresh_signal_with_paths(
+                    ws_ref.key,
+                    &["work", "documents"],
+                    None,
+                    Some("desktop_spec_version"),
+                    &[],
+                )
+                .ok()
+                .map(|s| s.seq);
+            Ok::<_, io::Error>((rec, sig_seq))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -3343,7 +3469,10 @@ impl WorkspacePreview {
                         return;
                     }
                     match res {
-                        Ok(rec) => {
+                        Ok((rec, sig_seq)) => {
+                            if let Some(seq) = sig_seq {
+                                v.watch.note_self_signal_seq(seq, &["work", "documents"]);
+                            }
                             if let Some(b) = &mut v.board {
                                 b.spec_ver_editor = None;
                             }
@@ -3480,6 +3609,11 @@ impl WorkspacePreview {
                     let Some(book) = book_opt else {
                         return;
                     };
+                    let _ = cx.update(|_, cx| {
+                        let _ = owner.update(cx, |v, _| {
+                            v.watch.note_self_work_draft_write();
+                        });
+                    });
                     let bg = cx.background_spawn(async move { vault.save_notebook(book) });
                     let saved = bg.await;
                     let _ = cx.update(|_, cx| {
@@ -3496,6 +3630,67 @@ impl WorkspacePreview {
                     });
                 });
                 b._pick_save = Some(task);
+                // 若点选了此前跳过预读的历史 `done` 需求，后台按需懒加载原始需求与交接摘要。
+                if let Focus::Page(req_id, _) = &focus
+                    && let Some(art) = b.data.artifacts_cache.get(req_id).cloned()
+                {
+                    let need_orig = art.has_original && !b.data.original_cache.contains_key(req_id);
+                    let need_handoff =
+                        art.has_handoff && !b.data.handoff_cache.contains_key(req_id);
+                    if need_orig || need_handoff {
+                        let req_id_bg = req_id.clone();
+                        let req_dir_bg = art.req_dir.clone();
+                        let req_dir_rel = b
+                            .data
+                            .shelf
+                            .library
+                            .pages
+                            .get(req_id)
+                            .and_then(|p| p.path.parent().map(Path::to_path_buf));
+                        let vault_bg = b.data.vault.clone();
+                        let bg_load = cx.background_spawn(async move {
+                            let orig = if need_orig {
+                                Some(
+                                    read_original_capped_with_digest(&req_dir_bg)
+                                        .and_then(|(p, _)| p),
+                                )
+                            } else {
+                                None
+                            };
+                            let handoff = if need_handoff {
+                                let text = if let Some(rel) = req_dir_rel.as_deref() {
+                                    vault_bg
+                                        .read_requirement_handoff_at(&req_id_bg, rel)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    vault_bg.read_requirement_handoff(&req_id_bg).ok().flatten()
+                                };
+                                Some(text)
+                            } else {
+                                None
+                            };
+                            (req_id_bg, orig, handoff)
+                        });
+                        cx.spawn(async move |owner, cx| {
+                            let (rid, orig, handoff) = bg_load.await;
+                            let _ = owner.update(cx, |v, cx| {
+                                if v.ticket == ticket
+                                    && let Some(b) = &mut v.board
+                                {
+                                    if let Some(o) = orig {
+                                        b.data.original_cache.insert(rid.clone(), o);
+                                    }
+                                    if let Some(h) = handoff {
+                                        b.data.handoff_cache.insert(rid, h);
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
                 b.locate();
                 cx.notify();
             }
@@ -3659,14 +3854,16 @@ impl WorkspacePreview {
                 })
                 .err()
                 .map(|e| e.to_string());
-            let _ = db.emit_refresh_signal_with_paths(
+            let sig = db.emit_refresh_signal_with_paths(
                 ws_key,
                 &["work", "documents"],
                 None,
                 Some("confirm_work"),
                 &[],
             );
-            Ok(Response::Published(id, warning).outcome())
+            Ok(Response::Published(id, warning)
+                .outcome()
+                .with_signal(sig, &["work", "documents"]))
         });
     }
 
@@ -3764,14 +3961,16 @@ impl WorkspacePreview {
                 })
                 .err()
                 .map(|e| e.to_string());
-            let _ = db.emit_refresh_signal_with_paths(
+            let sig = db.emit_refresh_signal_with_paths(
                 ws_key,
                 &["work", "documents"],
                 None,
                 Some("auto_approve_draft"),
                 &[],
             );
-            Ok(Response::Published(id, warning).outcome())
+            Ok(Response::Published(id, warning)
+                .outcome()
+                .with_signal(sig, &["work", "documents"]))
         });
     }
 
@@ -3938,7 +4137,7 @@ impl WorkspacePreview {
                                                                         .start_managed_implementation(
                                                                             k.clone(),
                                                                         )?;
-                                                                    let _ = db
+                                                                    let sig = db
                                                                         .emit_refresh_signal_with_paths(
                                                                             k.workspace,
                                                                             &["work", "documents"],
@@ -3947,7 +4146,11 @@ impl WorkspacePreview {
                                                                             &[],
                                                                         );
                                                                     Ok(Response::Published(rid, None)
-                                                                        .outcome())
+                                                                        .outcome()
+                                                                        .with_signal(
+                                                                            sig,
+                                                                            &["work", "documents"],
+                                                                        ))
                                                                 },
                                                             );
                                                         });

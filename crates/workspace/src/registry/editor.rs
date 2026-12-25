@@ -141,9 +141,9 @@ impl LocalVault {
         Ok(drafts)
     }
 
-    /// 同一窗口保留修订号，其他窗口写入后不允许静默替换。
+    /// 同一窗口保留修订号，其他窗口写入后不允许静默替换（使用独立 `editor-drafts.lock`）。
     pub fn keep_editor(&self, mut drafts: Drafts) -> io::Result<Drafts> {
-        let _guard = self.registry.lock_workspace(self.workspace())?;
+        let _guard = self.registry.lock_editor_drafts(self.workspace())?;
         drafts.check(self.workspace())?;
         if self.editor_drafts()?.revision != drafts.revision {
             return Err(io::Error::other(

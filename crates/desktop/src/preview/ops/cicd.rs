@@ -196,8 +196,18 @@ pub(in crate::preview) struct CicdState {
     pub(in crate::preview) config_env_idx: usize,
     /// 静态发现的外部独立 Bash CI/CD 脚本列表。
     pub(in crate::preview) bash_scripts: Vec<ParsedBashScript>,
-    /// 本地 `mise` 任务扫描快照（打开「配置 → 模板与脚本」时按需刷新）。
+    /// 本地 `mise` 任务扫描快照（打开「配置 → 模板与脚本」时按需异步刷新）。
     pub(in crate::preview) mise_tasks: MiseTasksSnapshot,
+    /// 是否正在后台扫描 `mise` 任务。
+    pub(in crate::preview) probing_mise_tasks: bool,
+    /// 后台异步探测的工具链状态快照（避免 `render()` 内执行 `stat()` / 登录 Shell）。
+    pub(in crate::preview) cached_toolchains: Option<gitspace_workspace::ToolchainStatus>,
+    /// 是否正在后台探测工具链。
+    pub(in crate::preview) probing_toolchains: bool,
+    /// `persist_cicd_config_v2` 串行 CAS 保存队列状态（防止连续开关点击引发修订号冲突）。
+    pub(in crate::preview) persist_in_flight: bool,
+    /// 排队等待在当前保存完成后合并写入的最新回执消息。
+    pub(in crate::preview) persist_pending_msg: Option<String>,
     /// 各环境对应的非敏感服务器部署目标预览缓存（与 `config.environments` 等长）。
     pub(in crate::preview) env_previews: Vec<Option<EnvServerPreview>>,
     /// 独立流式执行日志面板实体（高频日志更新仅重绘本实体）。
@@ -394,6 +404,11 @@ impl CicdState {
             config_env_idx: 0,
             bash_scripts,
             mise_tasks: MiseTasksSnapshot::default(),
+            probing_mise_tasks: false,
+            cached_toolchains: None,
+            probing_toolchains: false,
+            persist_in_flight: false,
+            persist_pending_msg: None,
             env_previews,
             log_view,
             _log_sub,

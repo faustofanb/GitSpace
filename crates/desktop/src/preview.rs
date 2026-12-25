@@ -342,6 +342,22 @@ enum Outcome {
     Preview(Preview, BTreeSet<PathBuf>),
     Review(Box<RegistrationPlan>),
     Rule(usize, PathBuf, String),
+    /// 附带桌面自身发出的刷新信号序号，防止自发自收二次刷新。
+    WithSignal(Box<Outcome>, u64, &'static [&'static str]),
+}
+
+impl Outcome {
+    /// 若后台写入已发出刷新信号，则将序号附加到返回值以便应用结果时推进水位。
+    pub(super) fn with_signal(
+        self,
+        sig: io::Result<gitspace_workspace::WorkspaceRefreshSignal>,
+        scopes: &'static [&'static str],
+    ) -> Self {
+        match sig {
+            Ok(s) => Outcome::WithSignal(Box::new(self), s.seq, scopes),
+            Err(_) => self,
+        }
+    }
 }
 
 /// 外部文件监听、刷新信号序号（按范围区分已收到与已应用）与窗口激活节流状态聚合。
@@ -370,8 +386,18 @@ struct WorkspaceWatchState {
     in_flight_doc_seq: u64,
     /// 失败重试退避状态 `(连续失败次数, 最早可重试时间)`，防止 500ms 无限重刷。
     retry_backoff: BTreeMap<String, (u32, std::time::Instant)>,
-    /// 繁忙或弹窗期间暂存的 Git 仓库变更事件。
+    /// 繁忙或弹窗期间暂存的 Git 仓库 HEAD/引用变更事件。
     pending_git_repos: BTreeSet<String>,
+    /// 繁忙或弹窗期间暂存的仅 `.git/index` 变更仓库集合。
+    pending_git_index_repos: BTreeSet<String>,
+    /// 最近一次外部 Git 刷新信号携带的仓库提示（避免单仓信号清空全部非激活页签）。
+    pending_git_repo_hint: Option<String>,
+    /// 桌面自身发起 Git 写操作后的短暂自激抑制窗口。
+    self_git_write_until: BTreeMap<String, std::time::Instant>,
+    /// 桌面自身写入 `work-drafts.json` 后的短暂自激抑制窗口。
+    self_work_draft_until: Option<std::time::Instant>,
+    /// 桌面自身保存文档后的短暂自激抑制窗口。
+    self_doc_write_until: Option<std::time::Instant>,
     /// 繁忙或弹窗期间暂存的配置变更标记。
     pending_config: bool,
     /// 繁忙、弹窗或编辑期间暂存的 `.md` 文档监听变更标记。
@@ -413,6 +439,11 @@ impl WorkspaceWatchState {
             in_flight_doc_seq: 0,
             retry_backoff: BTreeMap::new(),
             pending_git_repos: BTreeSet::new(),
+            pending_git_index_repos: BTreeSet::new(),
+            pending_git_repo_hint: None,
+            self_git_write_until: BTreeMap::new(),
+            self_work_draft_until: None,
+            self_doc_write_until: None,
             pending_config: false,
             pending_doc_watch: false,
             last_git_auto_refresh: None,
@@ -450,6 +481,73 @@ impl WorkspaceWatchState {
     fn mark_local_work_dirty(&mut self) {
         self.pending_local_work_gen = self.pending_local_work_gen.saturating_add(1);
         self.retry_backoff.remove("work");
+    }
+
+    /// 登记桌面自身发起的 Git 写操作，抑制 1.5s 内同一仓 Watcher 自写回声。
+    pub(super) fn note_self_git_write(&mut self, repo_rel: &str) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        self.self_git_write_until.insert(repo_rel.to_owned(), until);
+    }
+
+    fn is_self_git_write(&mut self, repo_rel: &str) -> bool {
+        let now = std::time::Instant::now();
+        self.self_git_write_until.retain(|_, until| *until > now);
+        self.self_git_write_until.contains_key(repo_rel)
+    }
+
+    /// 登记桌面自身写入 `work-drafts.json`，抑制 1.5s 内自身触发的全量 `read_work()`。
+    pub(super) fn note_self_work_draft_write(&mut self) {
+        self.self_work_draft_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+    }
+
+    fn is_self_work_draft_write(&mut self) -> bool {
+        if let Some(until) = self.self_work_draft_until {
+            if std::time::Instant::now() < until {
+                return true;
+            }
+            self.self_work_draft_until = None;
+        }
+        false
+    }
+
+    /// 登记桌面自身保存文档，抑制 1.5s 内重复触发二次全量刷新。
+    pub(super) fn note_self_doc_write(&mut self) {
+        self.self_doc_write_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+    }
+
+    fn is_self_doc_write(&mut self) -> bool {
+        if let Some(until) = self.self_doc_write_until {
+            if std::time::Instant::now() < until {
+                return true;
+            }
+            self.self_doc_write_until = None;
+        }
+        false
+    }
+
+    /// 推进桌面自身发出信号后的序号水位，防止自发自收二次刷新。
+    pub(super) fn note_self_signal_seq(&mut self, seq: u64, scopes: &[&str]) {
+        if seq > self.last_signal_seq {
+            self.last_signal_seq = seq;
+        }
+        for scope in scopes {
+            let entry = self
+                .received_scope_seqs
+                .entry((*scope).to_owned())
+                .or_insert(0);
+            if seq > *entry {
+                *entry = seq;
+            }
+            let app = self
+                .applied_scope_seqs
+                .entry((*scope).to_owned())
+                .or_insert(0);
+            if seq > *app {
+                *app = seq;
+            }
+        }
     }
 
     fn pending_work(&self) -> bool {
@@ -553,6 +651,7 @@ pub(super) struct WorkspacePreview {
     session: Session,
     active_view: PrimaryView,
     tab_active: bool,
+    inactive_since: Option<std::time::Instant>,
     onboarding: bool,
     pending_close_window: bool,
     limiter: Arc<ReadLimiter>,
@@ -745,6 +844,7 @@ impl WorkspacePreview {
             },
             active_view,
             tab_active: true,
+            inactive_since: None,
             onboarding: false,
             pending_close_window: false,
             limiter,
@@ -844,6 +944,7 @@ impl WorkspacePreview {
             },
             active_view: PrimaryView::Work,
             tab_active: true,
+            inactive_since: None,
             onboarding: true,
             pending_close_window: false,
             limiter,
@@ -940,6 +1041,28 @@ impl WorkspacePreview {
         }
     }
 
+    /// 若本标签处于后台超过 `max_idle`，回收可重建的重缓存（保留草稿、页签与滚动位置）。
+    pub(super) fn trim_inactive_caches_if_stale(&mut self, max_idle: std::time::Duration) {
+        if self.tab_active {
+            return;
+        }
+        let stale = self
+            .inactive_since
+            .is_some_and(|since| since.elapsed() >= max_idle);
+        if !stale {
+            return;
+        }
+        self.git_cache.clear_all();
+        if let Some(p) = &mut self.git {
+            p.trim_inactive_tabs();
+        }
+        if let Some(d) = &mut self.desk {
+            d.trim_render_caches();
+        }
+        // 避免重复回收；下次重新切回并再次切出时重新计时。
+        self.inactive_since = None;
+    }
+
     /// 更新本标签是否当前可见；恢复可见时还原焦点并刷新壳层状态。
     pub(super) fn set_tab_active(
         &mut self,
@@ -955,7 +1078,36 @@ impl WorkspacePreview {
         }
         self.tab_active = active;
         if active {
+            self.inactive_since = None;
             window.focus(&self.focus, cx);
+            // 若此前休眠释放了 DocumentWatch，恢复标签时在后台重新挂载并复位事件水位。
+            if let Some(vault) = self
+                .desk
+                .as_ref()
+                .filter(|d| d.opened.watcher.is_none())
+                .map(|d| d.opened.vault.clone())
+            {
+                let ticket = self.ticket;
+                let task = cx.background_spawn(async move { vault.watch().ok() });
+                cx.spawn_in(window, async move |owner, cx| {
+                    let watcher = task.await;
+                    let _ = cx.update(|w, cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            if v.ticket == ticket
+                                && v.tab_active
+                                && let Some(d) = &mut v.desk
+                                && d.opened.watcher.is_none()
+                            {
+                                d.opened.watcher = watcher.map(Arc::new);
+                                v.watch.last_doc_watch_seq =
+                                    d.opened.watcher.as_ref().map_or(0, |wt| wt.event_seq());
+                                v.rebind_anchor_watcher_if_docs_changed(w, cx);
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
             self.ensure_anchor_watcher(window, cx);
             let _ = self.ingest_external_refresh_signal(cx);
             self.flush_pending_refreshes(window, cx);
@@ -970,11 +1122,15 @@ impl WorkspacePreview {
                 page.reflow(show_sign, syntax_on, tab_width, window, cx);
             }
         } else {
-            // 休眠标签页释放文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
+            self.inactive_since = Some(std::time::Instant::now());
+            // 休眠标签页释放全部文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
             self.watch.watcher = None;
             self.watch.task = None;
             self.watch.starting = false;
             self.watch.start_gen = self.watch.start_gen.wrapping_add(1);
+            if let Some(d) = &mut self.desk {
+                d.opened.watcher = None;
+            }
         }
         cx.notify();
     }
@@ -1150,17 +1306,25 @@ impl WorkspacePreview {
                                 if signals.refresh_signaled {
                                     let _ = v.ingest_external_refresh_signal(cx);
                                 }
-                                if signals.work_meta_changed {
+                                if signals.work_meta_changed && !v.watch.is_self_work_draft_write()
+                                {
                                     v.watch.mark_local_work_dirty();
                                 }
                                 if signals.policy_changed {
                                     v.watch.pending_config = true;
                                     v.sync_global_policy_from_disk(window, cx);
                                 }
-                                if !signals.git_repos.is_empty() {
-                                    v.watch.pending_git_repos.extend(signals.git_repos);
+                                for rel in signals.git_repos {
+                                    if !v.watch.is_self_git_write(&rel) {
+                                        v.watch.pending_git_repos.insert(rel);
+                                    }
                                 }
-                                if signals.docs_changed {
+                                for rel in signals.git_index_repos {
+                                    if !v.watch.is_self_git_write(&rel) {
+                                        v.watch.pending_git_index_repos.insert(rel);
+                                    }
+                                }
+                                if signals.docs_changed && !v.watch.is_self_doc_write() {
                                     v.watch.pending_doc_watch = true;
                                 }
                                 if signals.config_changed {
@@ -1232,6 +1396,9 @@ impl WorkspacePreview {
                     if scope == "documents" {
                         touches_docs = true;
                     }
+                    if scope == "git" {
+                        self.watch.pending_git_repo_hint = sig.repo.clone();
+                    }
                 }
             }
         } else {
@@ -1245,6 +1412,9 @@ impl WorkspacePreview {
                     self.watch.bump_received(scope, sig.seq);
                     if scope == "documents" {
                         touches_docs = true;
+                    }
+                    if scope == "git" {
+                        self.watch.pending_git_repo_hint = sig.repo.clone();
                     }
                 }
             }
@@ -1269,14 +1439,12 @@ impl WorkspacePreview {
         let mut doc_watch_handled_work = true;
         let mut doc_watch_handled_docs = true;
 
-        if self.watch.pending_work() || doc_watch {
+        if self.watch.pending_work() {
             if self.editing_work() || !self.watch.can_retry_now("work") {
                 doc_watch_handled_work = false;
-            } else if self.board.is_some()
-                || (self.watch.pending_work() && self.active_view == PrimaryView::Overview)
-            {
+            } else if self.board.is_some() || self.active_view == PrimaryView::Overview {
                 self.read_work(false, window, cx);
-            } else if self.watch.pending_work() {
+            } else {
                 doc_watch_handled_work = false;
             }
         }
@@ -1287,11 +1455,12 @@ impl WorkspacePreview {
             } else if self.desk.is_some() {
                 let doc_gen = self.gen_guard.next("docs");
                 if self.gen_guard.is_current("docs", doc_gen) {
-                    let full = self.watch.pending("documents")
-                        || self
-                            .desk
-                            .as_ref()
-                            .is_none_or(|d| d.opened.watcher.is_none());
+                    let has_incremental_watcher = self
+                        .desk
+                        .as_ref()
+                        .is_some_and(|d| d.opened.watcher.is_some());
+                    // 有增量监听时优先增量刷新，仅无监听器时才退回全量扫库。
+                    let full = !has_incremental_watcher;
                     self.refresh_documents(full, false, window, cx);
                 }
             }
@@ -1299,6 +1468,24 @@ impl WorkspacePreview {
 
         if doc_watch && doc_watch_handled_work && doc_watch_handled_docs {
             self.watch.pending_doc_watch = false;
+        }
+
+        if !self.watch.pending_git_index_repos.is_empty() {
+            let idx_repos = std::mem::take(&mut self.watch.pending_git_index_repos);
+            let active_matches = self.git.as_ref().is_some_and(|page| {
+                idx_repos.iter().any(|hint| {
+                    git::checkout_matches_hint(&page.snapshot.checkout, hint)
+                        || self.session.profile.as_ref().is_some_and(|prof| {
+                            prof.repositories.iter().any(|repo| {
+                                repo.repo.common.path == page.snapshot.checkout.repo.common.path
+                                    && repo.relative_path.display().to_string() == *hint
+                            })
+                        })
+                })
+            });
+            if active_matches {
+                self.refresh_active_git_background(window, cx);
+            }
         }
 
         if self.watch.pending("git") || !self.watch.pending_git_repos.is_empty() {
@@ -1312,11 +1499,12 @@ impl WorkspacePreview {
                 );
             }
             if self.watch.pending("git") {
+                let repo_hint = self.watch.pending_git_repo_hint.take();
                 self.dispatch_domain_event(
                     runtime::DomainEvent::ExternalRefreshSignaled {
                         seq: git_target_seq,
                         scopes: vec!["git".into()],
-                        repo_hint: None,
+                        repo_hint,
                     },
                     window,
                     cx,
@@ -1436,10 +1624,14 @@ impl WorkspacePreview {
     }
 
     /// 将最新 Git 快照同步至事件总线与读投影。
-    pub(super) fn publish_git_projection(&mut self, snapshot: &gitspace_domain::history::History) {
+    pub(super) fn publish_git_projection(
+        &mut self,
+        snapshot: &gitspace_domain::history::History,
+        status: &gitspace_domain::history::Status,
+    ) {
         let repo_rel = snapshot.checkout.relative_path.display().to_string();
         let branch = crate::repositories::head(&snapshot.head);
-        let dirty_count = snapshot.status.changes.len();
+        let dirty_count = status.changes.len();
         let (last_short, last_subject) = snapshot
             .commits
             .first()
@@ -1451,8 +1643,7 @@ impl WorkspacePreview {
             .and_then(|o| o.cicd.choices.get(&repo_rel).map(|c| c.checkouts.len()))
             .unwrap_or(1);
         let wt_count = snapshot.occupied.len().saturating_add(1).max(ops_wt_count);
-        let (ahead, behind) = snapshot
-            .status
+        let (ahead, behind) = status
             .ahead_behind
             .map(|(a, b)| {
                 (
@@ -1878,6 +2069,13 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let result = match result {
+            Ok(Outcome::WithSignal(inner, seq, scopes)) => {
+                self.watch.note_self_signal_seq(seq, scopes);
+                Ok(*inner)
+            }
+            other => other,
+        };
         match result {
             Ok(Outcome::Mcp(reply)) => self.show_mcp(*reply, window, cx),
             Ok(Outcome::Ops(response)) => self.show_ops(*response, window, cx),
@@ -2004,6 +2202,7 @@ impl WorkspacePreview {
                     });
                 }
             }
+            Ok(Outcome::WithSignal(..)) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => self.error = Some(format!("{message}失败 · {e}")),
         }

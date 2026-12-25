@@ -44,6 +44,7 @@ impl WorkspacePreview {
                                 s.inputs.app_args.update(cx, |i, cx| i.set_value("", w, cx));
                                 v.save_external_apps_cfg(
                                     &format!("已添加第三方软件 · {added_name}"),
+                                    Some(w),
                                     cx,
                                 );
                             }
@@ -64,7 +65,12 @@ impl WorkspacePreview {
     }
 
     /// 保存全局第三方软件与终端偏好，立即生效并提示状态。
-    fn save_external_apps_cfg(&mut self, msg: &str, cx: &mut Context<Self>) {
+    fn save_external_apps_cfg(
+        &mut self,
+        msg: &str,
+        w: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let db = self.workspace_db();
         let Some(page) = &mut self.settings else {
             return;
@@ -72,7 +78,25 @@ impl WorkspacePreview {
         let cfg = page.external_apps.clone();
         match db.and_then(|d| d.save_external_apps(&cfg).map_err(|e| e.to_string())) {
             Ok(()) => {
+                // 同步就地更新自定义列表缓存（复用已有探测结果，避免阻塞 UI 线程）。
+                let mut merged: Vec<_> = page
+                    .cached_available_apps
+                    .iter()
+                    .filter(|a| !a.custom)
+                    .cloned()
+                    .collect();
+                for custom in &cfg.apps {
+                    if let Some(pos) = merged.iter().position(|a| a.id == custom.id) {
+                        merged[pos] = custom.clone();
+                    } else {
+                        merged.push(custom.clone());
+                    }
+                }
+                page.cached_available_apps = merged;
                 page.notice = Some((msg.to_owned(), false));
+                if let Some(win) = w {
+                    self.refresh_settings_external_apps_cache(false, win, cx);
+                }
             }
             Err(e) => {
                 page.notice = Some((format!("保存外部软件配置失败 · {e}"), true));
@@ -83,10 +107,8 @@ impl WorkspacePreview {
 
     /// 外部软件与终端设置视图：全局默认、自动探测与自定义软件管理、以及按仓库覆写。
     pub(super) fn settings_external_apps(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
-        use gitspace_workspace::{
-            ExternalApp, ExternalAppKind, merge_available_apps, resolve_repo_openers,
-        };
-        let available = merge_available_apps(&page.external_apps);
+        use gitspace_workspace::{ExternalApp, ExternalAppKind};
+        let available = &page.cached_available_apps;
         let terminals: Vec<&ExternalApp> = available
             .iter()
             .filter(|a| a.kind == ExternalAppKind::Terminal)
@@ -109,11 +131,11 @@ impl WorkspacePreview {
                     .label(app.name.clone())
                     .when(active, |b| b.primary())
                     .when(!active, |b| b.outline())
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, w, cx| {
                         if let Some(s) = &mut v.settings {
                             s.external_apps.default_terminal = Some(aid.clone());
                         }
-                        v.save_external_apps_cfg("已更新全局默认终端", cx);
+                        v.save_external_apps_cfg("已更新全局默认终端", Some(w), cx);
                     })),
             );
         }
@@ -129,11 +151,11 @@ impl WorkspacePreview {
                     .label(app.name.clone())
                     .when(active, |b| b.primary())
                     .when(!active, |b| b.outline())
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, w, cx| {
                         if let Some(s) = &mut v.settings {
                             s.external_apps.default_editor = Some(aid.clone());
                         }
-                        v.save_external_apps_cfg("已更新全局默认编辑器", cx);
+                        v.save_external_apps_cfg("已更新全局默认编辑器", Some(w), cx);
                     })),
             );
         }
@@ -201,7 +223,7 @@ impl WorkspacePreview {
                         .ghost()
                         .icon(shell::icon("trash").size(px(12.)))
                         .tooltip("移除自定义软件")
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, w, cx| {
                             if let Some(s) = &mut v.settings {
                                 s.external_apps.apps.retain(|a| a.id != del_id);
                                 if s.external_apps.default_terminal.as_deref()
@@ -215,7 +237,7 @@ impl WorkspacePreview {
                                     s.external_apps.default_editor = None;
                                 }
                             }
-                            v.save_external_apps_cfg("已移除自定义软件", cx);
+                            v.save_external_apps_cfg("已移除自定义软件", Some(w), cx);
                         })),
                 );
             }
@@ -272,22 +294,26 @@ impl WorkspacePreview {
             let total = prof.repositories.len();
             for (idx, repo) in prof.repositories.iter().enumerate() {
                 let rel = repo.relative_path.display().to_string();
-                let features = self.detected_features_for(&rel);
-                let resolved =
-                    resolve_repo_openers(&page.external_apps, Some(&page.policy), &rel, &features);
-                let ed_name = resolved
-                    .editor
-                    .as_ref()
+                let cached = page.cached_repo_openers.get(&rel);
+                let ed_name = cached
+                    .and_then(|r| r.editor.as_ref())
                     .map(|a| a.name.as_str())
-                    .unwrap_or("未配置");
-                let tm_name = resolved
-                    .terminal
-                    .as_ref()
+                    .unwrap_or(if page.probing_apps {
+                        "探测中…"
+                    } else {
+                        "未配置"
+                    });
+                let tm_name = cached
+                    .and_then(|r| r.terminal.as_ref())
                     .map(|a| a.name.as_str())
-                    .unwrap_or("未配置");
+                    .unwrap_or(if page.probing_apps {
+                        "探测中…"
+                    } else {
+                        "未配置"
+                    });
                 let owner = cx.weak_entity();
                 let rel_ed = rel.clone();
-                let ed_list = available.clone();
+                let ed_list: Vec<_> = available.to_vec();
                 let ed_btn = Button::new(("ext-repo-ed", idx))
                     .xsmall()
                     .outline()
@@ -304,6 +330,7 @@ impl WorkspacePreview {
                                             layer.remove("open.editor");
                                         }
                                     });
+                                    v.refresh_settings_external_apps_cache(false, w, cx);
                                 });
                             },
                         ));
@@ -319,6 +346,7 @@ impl WorkspacePreview {
                                                 Override::Set(vec![aid.clone()]),
                                             );
                                         });
+                                        v.refresh_settings_external_apps_cache(false, w, cx);
                                     });
                                 },
                             ));
@@ -344,6 +372,7 @@ impl WorkspacePreview {
                                             layer.remove("open.terminal");
                                         }
                                     });
+                                    v.refresh_settings_external_apps_cache(false, w, cx);
                                 });
                             },
                         ));
@@ -359,6 +388,7 @@ impl WorkspacePreview {
                                                 Override::Set(vec![aid.clone()]),
                                             );
                                         });
+                                        v.refresh_settings_external_apps_cache(false, w, cx);
                                     });
                                 },
                             ));
@@ -369,12 +399,15 @@ impl WorkspacePreview {
                     Some(root) => super::format_repo_key_display(root, &rel),
                     None => rel.clone(),
                 };
+                let ed_src = cached
+                    .map(|r| r.editor_source.as_str())
+                    .unwrap_or("探测中…");
+                let tm_src = cached
+                    .map(|r| r.terminal_source.as_str())
+                    .unwrap_or("探测中…");
                 repos_card = repos_card.child(card_row(
                     repo_label,
-                    format!(
-                        "编辑器来源：{} · 终端来源：{}",
-                        resolved.editor_source, resolved.terminal_source
-                    ),
+                    format!("编辑器来源：{ed_src} · 终端来源：{tm_src}"),
                     h_flex()
                         .gap_1p5()
                         .items_center()
@@ -888,6 +921,21 @@ impl WorkspacePreview {
         let cfg = page.ai_agents.clone();
         match db.and_then(|d| d.save_ai_agents(&cfg).map_err(|e| e.to_string())) {
             Ok(()) => {
+                // 就地合并自定义档案至快照，避免 UI 线程重跑探测。
+                let mut merged: Vec<_> = page
+                    .cached_available_agents
+                    .iter()
+                    .filter(|a| !a.custom)
+                    .cloned()
+                    .collect();
+                for custom in &cfg.agents {
+                    if let Some(pos) = merged.iter().position(|a| a.id == custom.id) {
+                        merged[pos] = custom.clone();
+                    } else {
+                        merged.push(custom.clone());
+                    }
+                }
+                page.cached_available_agents = merged;
                 page.notice = Some((msg.to_owned(), false));
             }
             Err(e) => {
@@ -960,9 +1008,14 @@ impl WorkspacePreview {
         let Some(page) = &self.settings else {
             return;
         };
-        let Some(agent) = gitspace_workspace::resolve_default_agent(&page.ai_agents) else {
+        let def_id = page.ai_agents.default_agent.as_deref();
+        let agent = def_id
+            .and_then(|id| page.cached_available_agents.iter().find(|a| a.id == id))
+            .or_else(|| page.cached_available_agents.first())
+            .cloned();
+        let Some(agent) = agent else {
             if let Some(s) = &mut self.settings {
-                s.notice = Some(("暂无可用 AI Agent，请先添加或选择。".into(), true));
+                s.notice = Some(("暂无可用 AI Agent，请先添加或等待探测完成。".into(), true));
                 cx.notify();
             }
             return;
@@ -1031,44 +1084,60 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 只读导入本机 Codex / Claude 配置中的 API Agent 档案并安全落盘（`0600`）。
-    fn import_local_ai_agents(&mut self, cx: &mut Context<Self>) {
-        let imported = gitspace_workspace::import_agents_from_local_cli_configs();
-        if imported.is_empty() {
-            if let Some(s) = &mut self.settings {
-                s.notice = Some((
-                    "未在 ~/.codex/config.toml 或 ~/.claude/settings.json 中发现可导入的 API 配置。"
-                        .into(),
-                    false,
-                ));
-                cx.notify();
-            }
-            return;
-        }
-        let count = imported.len();
-        let names: Vec<String> = imported.iter().map(|a| a.name.clone()).collect();
+    /// 异步只读导入本机 Codex / Claude 配置中的 API Agent 档案并安全落盘（`0600`）。
+    fn import_local_ai_agents(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = &mut self.settings {
-            for entry in imported {
-                if let Some(pos) = s.ai_agents.agents.iter().position(|a| a.id == entry.id) {
-                    s.ai_agents.agents[pos] = entry;
-                } else {
-                    s.ai_agents.agents.push(entry);
-                }
-            }
+            s.notice = Some(("正在后台读取本机 Codex / Claude 配置…".into(), false));
+            cx.notify();
         }
-        self.save_ai_agents_cfg(
-            &format!(
-                "已导入 {count} 个本机配置（0600，未改动原文件）· {}",
-                names.join(" / ")
-            ),
-            cx,
-        );
+        let task = cx.background_spawn(async move {
+            gitspace_workspace::import_agents_from_local_cli_configs()
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let imported = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if imported.is_empty() {
+                        if let Some(s) = &mut v.settings {
+                            s.notice = Some((
+                                "未在 ~/.codex/config.toml 或 ~/.claude/settings.json 中发现可导入的 API 配置。"
+                                    .into(),
+                                false,
+                            ));
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    let count = imported.len();
+                    let names: Vec<String> = imported.iter().map(|a| a.name.clone()).collect();
+                    if let Some(s) = &mut v.settings {
+                        for entry in imported {
+                            if let Some(pos) =
+                                s.ai_agents.agents.iter().position(|a| a.id == entry.id)
+                            {
+                                s.ai_agents.agents[pos] = entry;
+                            } else {
+                                s.ai_agents.agents.push(entry);
+                            }
+                        }
+                    }
+                    v.save_ai_agents_cfg(
+                        &format!(
+                            "已导入 {count} 个本机配置（0600，未改动原文件）· {}",
+                            names.join(" / ")
+                        ),
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
     }
 
     /// 第三方 AI Agent 设置面板：默认 Agent、本机自动探测与自定义 CLI / OpenAI 兼容 API、提交说明提示词。
     pub(super) fn settings_ai_agents(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
-        use gitspace_workspace::{AiAgentKind, AiAgentProfile, merge_available_agents};
-        let available = merge_available_agents(&page.ai_agents);
+        use gitspace_workspace::{AiAgentKind, AiAgentProfile};
+        let available = &page.cached_available_agents;
         let def_id = page.ai_agents.default_agent.as_deref();
 
         // 1. 默认 Agent 卡片
@@ -1092,7 +1161,7 @@ impl WorkspacePreview {
                         .label(aname.clone())
                         .when(active, |b| b.primary())
                         .when(!active, |b| b.outline())
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, _w, cx| {
                             if let Some(s) = &mut v.settings {
                                 s.ai_agents.default_agent = Some(aid.clone());
                             }
@@ -1148,7 +1217,7 @@ impl WorkspacePreview {
                     .tooltip(
                         "只读识别 ~/.codex/config.toml 与 ~/.claude/settings.json，绝不修改原文件",
                     )
-                    .on_click(cx.listener(|v, _, _, cx| v.import_local_ai_agents(cx)))
+                    .on_click(cx.listener(|v, _, w, cx| v.import_local_ai_agents(w, cx)))
                     .into_any_element(),
             ),
             cx,
@@ -1215,7 +1284,7 @@ impl WorkspacePreview {
                         .ghost()
                         .icon(shell::icon("trash").size(px(12.)))
                         .tooltip("移除自定义 Agent")
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, _w, cx| {
                             if let Some(s) = &mut v.settings {
                                 s.ai_agents.agents.retain(|a| a.id != del_id);
                                 if s.ai_agents.default_agent.as_deref() == Some(del_id.as_str()) {

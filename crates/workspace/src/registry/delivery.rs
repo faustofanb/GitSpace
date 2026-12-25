@@ -394,6 +394,8 @@ impl DeliveryPort for LocalWorkspace {
                 true,
             )?;
         }
+        // 意图落盘后释放工作区锁，避免 Git 写入阻塞文档与其他仓库；物理仓锁 `_repo` 仍独占保护。
+        drop(_lock);
         let update = match self.perform_delivery(p) {
             Ok(result) => result,
             Err(DeliveryErr::BeforeOrGitFailed(e)) => {
@@ -409,6 +411,11 @@ impl DeliveryPort for LocalWorkspace {
             }
         };
         write_json(&file, &Receipt::Landed(Box::new(update.clone())), true)?;
+        // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁写入需求原文。
+        drop(_repo);
+        let _lock = self
+            .registry
+            .lock_workspace(p.row().tree.checkout.repo.workspace)?;
         self.publish_delivery(page, &update)
     }
 }

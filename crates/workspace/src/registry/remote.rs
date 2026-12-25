@@ -194,6 +194,8 @@ impl LocalWorkspace {
             .join(format!("remote-{}.json", record.operation));
         write_json(&history, &record, false)?;
         write_json(&latest, &record, true)?;
+        // 意图落盘后释放工作区锁，避免外部 CLI/网络调用阻塞其他操作；物理仓与重任务槽仍保持独占。
+        drop(_guard);
         let (value, ok) = invoke(cmd, &record).unwrap_or((None, false));
         record.observe(value, ok);
         write_json(&history, &record, true)?;

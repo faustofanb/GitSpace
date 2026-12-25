@@ -15,8 +15,8 @@ pub use ai_agent::{
     DiffRiskFinding, DiffRiskReport, RiskSeverity, build_commit_prompt,
     build_commit_prompt_with_options, build_risk_check_prompt, default_commit_prompt,
     detect_installed_cli_agents, import_agents_from_local_cli_configs, infer_cli_agent_from_path,
-    invoke_ai_agent, invoke_ai_agent_streaming, make_agent_id, merge_available_agents,
-    parse_risk_report, resolve_default_agent,
+    invalidate_cli_agents_cache, invoke_ai_agent, invoke_ai_agent_streaming, make_agent_id,
+    merge_available_agents, parse_risk_report, resolve_default_agent,
 };
 pub use cicd::{
     BashScriptConfigSuggestion, BashScriptFlag, BashScriptRole, BashScriptRunResult,
@@ -52,9 +52,9 @@ pub use cicd::{
 };
 pub use external::{
     ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
-    infer_app_from_path, launch_external_app, launch_external_file, make_custom_app_id,
-    merge_available_apps, open_file_in_text_editor, open_file_with_system_default,
-    resolve_repo_openers, reveal_in_file_manager,
+    infer_app_from_path, invalidate_installed_apps_cache, launch_external_app,
+    launch_external_file, make_custom_app_id, merge_available_apps, open_file_in_text_editor,
+    open_file_with_system_default, resolve_repo_openers, reveal_in_file_manager,
 };
 use gitspace_application::RuleReader;
 use gitspace_application::{Catalog, WorkspaceReader};
@@ -182,6 +182,7 @@ impl WorkspaceReader for LocalWorkspace {
         };
         let mut entries = vec![first];
         if inspect_children {
+            let mut dirs_to_probe: Vec<std::ffi::OsString> = Vec::new();
             for child in fs::read_dir(&root.path)? {
                 self.check_cancelled()?;
                 let child = child?;
@@ -195,14 +196,37 @@ impl WorkspaceReader for LocalWorkspace {
                     continue;
                 }
                 match child.file_type() {
-                    Ok(kind) if kind.is_dir() => {
-                        entries.push(observe(&root.path, Path::new(&name), &config))
-                    }
+                    Ok(kind) if kind.is_dir() => dirs_to_probe.push(name),
                     Ok(_) => {}
                     Err(e) => entries.push(Observation {
                         relative_path: name.into(),
                         state: RepositoryState::Unavailable(e.to_string()),
                     }),
+                }
+            }
+            // 按最多 3 线程有界并行探测直属子仓，匹配 16GB 内存预算并缩短多仓扫描延迟。
+            if dirs_to_probe.len() <= 1 {
+                for name in dirs_to_probe {
+                    entries.push(observe(&root.path, Path::new(&name), &config));
+                }
+            } else {
+                for chunk in dirs_to_probe.chunks(3) {
+                    self.check_cancelled()?;
+                    let probed = std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|name| {
+                                let root_p = &root.path;
+                                let cfg = &config;
+                                scope.spawn(move || observe(root_p, Path::new(name), cfg))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect::<Vec<_>>()
+                    });
+                    entries.extend(probed);
                 }
             }
         }

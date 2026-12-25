@@ -4,9 +4,8 @@ use super::{CicdRunMode, CicdRunRecord, TargetStage};
 use gitspace_git::cicd::{BranchCompareReport, compare_branch_with_deployed, is_valid_oid};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::UNIX_EPOCH,
@@ -308,8 +307,9 @@ pub fn infer_latest_deployed_version(
     None
 }
 
-/// 安全读取日志文件末尾最多 `max_lines` 行（使用环形缓冲避免大文件撑爆内存）。
+/// 安全读取日志文件末尾最多 `max_lines` 行（从 EOF 逆向 64 KiB 分块读取，避免全文件扫描）。
 pub fn read_log_tail_lines(path: &Path, max_lines: usize) -> io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
     if !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -317,15 +317,52 @@ pub fn read_log_tail_lines(path: &Path, max_lines: usize) -> io::Result<Vec<Stri
         ));
     }
     let limit = max_lines.max(1);
-    let file = File::open(path)?;
-    let mut ring: VecDeque<String> = VecDeque::with_capacity(limit.min(1024));
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if ring.len() >= limit {
-            ring.pop_front();
-        }
-        ring.push_back(line);
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(Vec::new());
     }
-    Ok(ring.into_iter().collect())
+    const CHUNK: u64 = 64 * 1024;
+    let mut pos = file_len;
+    let mut collected: Vec<u8> = Vec::new();
+    let mut newline_count = 0usize;
+    let mut trailing_nl_checked = false;
+    while pos > 0 && newline_count <= limit {
+        let read_len = pos.min(CHUNK);
+        pos -= read_len;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut buf = vec![0u8; read_len as usize];
+        file.read_exact(&mut buf)?;
+        if !trailing_nl_checked {
+            trailing_nl_checked = true;
+            let scan_end = if buf.last() == Some(&b'\n') {
+                buf.len() - 1
+            } else {
+                buf.len()
+            };
+            newline_count += buf[..scan_end].iter().filter(|&&b| b == b'\n').count();
+        } else {
+            newline_count += buf.iter().filter(|&&b| b == b'\n').count();
+        }
+        buf.append(&mut collected);
+        collected = buf;
+    }
+    let slice = if pos > 0 {
+        // 若未读到文件头，丢弃可能被截断的首行（确保完整 UTF-8 与行边界）。
+        collected
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(&collected[..], |idx| &collected[idx + 1..])
+    } else {
+        &collected[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.len() > limit {
+        let drop_n = lines.len() - limit;
+        lines.drain(..drop_n);
+    }
+    Ok(lines)
 }
 
 /// 联合识别指定环境的线上最新部署版本，并与目标开发分支进行提交对比。

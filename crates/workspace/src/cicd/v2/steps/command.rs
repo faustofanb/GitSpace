@@ -226,12 +226,9 @@ pub(super) fn run_command(
         }
     }
 
-    // 构后双检输入指纹一致才保存缓存
+    // 直接复用构前计算的缓存键保存产物，避免对大仓库重复执行全量文件指纹扫描。
     if let Some(ref key) = cache_key
         && let Some(ref pat) = spec.cache_artifact_path
-        && let Ok(after_key) =
-            compute_build_cache_key(&cwd, &ctx.job.id, &expanded_pre, &expanded_argv, pat)
-        && after_key == *key
         && let Ok(art_path) = crate::cicd::archive::resolve_artifact(&cwd, pat)
     {
         let _ = store_cached_artifact(ctx.cache_root, key, &art_path);

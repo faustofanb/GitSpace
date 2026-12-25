@@ -171,27 +171,51 @@ impl WorkspaceMcpHandler<'_> {
         Ok((policy, effective))
     }
 
-    pub(super) fn open_vault_shelf(
-        &self,
-        entry: &WorkspaceRef,
-    ) -> Result<(LocalVault, crate::Shelf), String> {
-        let vault = match self
+    pub(super) fn open_vault_only(&self, entry: &WorkspaceRef) -> Result<LocalVault, String> {
+        match self
             .db
             .scoped(entry.clone())
             .inspect_vault(entry)
             .map_err(|e| format!("检查文档库失败 · {e}"))?
         {
-            VaultStatus::Ready(v) => v,
-            VaultStatus::Proposed(plan) => {
-                return Err(format!(
-                    "工作区文档库尚未初始化（建议路径：{}），请先在 GitSpace 桌面端确认文档根",
-                    plan.path().display()
-                ));
-            }
-        };
+            VaultStatus::Ready(v) => Ok(v),
+            VaultStatus::Proposed(plan) => Err(format!(
+                "工作区文档库尚未初始化（建议路径：{}），请先在 GitSpace 桌面端确认文档根",
+                plan.path().display()
+            )),
+        }
+    }
+
+    /// 进程内 `Shelf` 与 `FileStamp`/目录时间戳快速缓存，命中时免除 `vault-index.lock` 与写事务。
+    pub(super) fn open_vault_shelf(
+        &self,
+        entry: &WorkspaceRef,
+    ) -> Result<(LocalVault, crate::Shelf), String> {
+        let vault = self.open_vault_only(entry)?;
+        let cache_key = (vault.data().to_path_buf(), entry.key);
+        let now = std::time::Instant::now();
+        if let Ok(guard) = mcp_shelf_cache().lock()
+            && let Some((cached_at, shelf, dir_stamps)) = guard.get(&cache_key)
+            && now.duration_since(*cached_at) < std::time::Duration::from_secs(2)
+            && dir_stamps_unchanged(dir_stamps)
+            && shelf_stamps_unchanged(shelf)
+        {
+            return Ok((vault, shelf.clone()));
+        }
+        let dir_stamps = collect_vault_dir_stamps(vault.root());
         let shelf = vault
             .refresh(None, false)
             .map_err(|e| format!("扫描文档库失败 · {e}"))?;
+        if let Some(stamps) = dir_stamps
+            && let Ok(mut guard) = mcp_shelf_cache().lock()
+        {
+            if guard.len() >= 16 {
+                guard.retain(|_, (t, _, _)| {
+                    now.duration_since(*t) < std::time::Duration::from_secs(10)
+                });
+            }
+            guard.insert(cache_key, (now, shelf.clone(), stamps));
+        }
         Ok((vault, shelf))
     }
 
@@ -413,6 +437,9 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "cicd_run_logs" => self.tool_cicd_run_logs(args),
             _ => Err(format!("未知工具：{name}")),
         };
+        if !is_readonly_tool_name(name) {
+            invalidate_mcp_shelf_cache();
+        }
         if let Ok(ref val) = result {
             let scopes: Option<&[&str]> = match name {
                 "worktree_create" => {
@@ -511,6 +538,7 @@ impl WorkspaceMcpHandler<'_> {
             .db
             .emit_refresh_signal(entry.key, &scopes, repo, reason)
             .map_err(|e| format!("写入刷新信号失败 · {e}"))?;
+        invalidate_mcp_shelf_cache();
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "seq": sig.seq,
@@ -523,54 +551,300 @@ impl WorkspaceMcpHandler<'_> {
     }
 }
 
-/// 启动工作区级 MCP JSON-RPC 服务循环（按行读写输入输出并隔离授权范围）。
+type McpShelfCacheKey = (std::path::PathBuf, WorkspaceKey);
+type McpShelfCacheEntry = (
+    std::time::Instant,
+    crate::Shelf,
+    Vec<(std::path::PathBuf, i128)>,
+);
+type McpShelfCacheMap = BTreeMap<McpShelfCacheKey, McpShelfCacheEntry>;
+
+fn mcp_shelf_cache() -> &'static std::sync::Mutex<McpShelfCacheMap> {
+    static SHELF_CACHE: std::sync::OnceLock<std::sync::Mutex<McpShelfCacheMap>> =
+        std::sync::OnceLock::new();
+    SHELF_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// 主动清空 MCP 进程内文档库 `Shelf` 缓存（写操作或显式刷新后调用）。
+pub(super) fn invalidate_mcp_shelf_cache() {
+    if let Ok(mut guard) = mcp_shelf_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// 递归采集文档库目录的 `mtime_ns` 快照（跳过 `.git`/`node_modules`/`target`，最多 256 个目录）。
+/// 用于探测缓存期间外部新增或删除文档文件。
+fn collect_vault_dir_stamps(root: &Path) -> Option<Vec<(std::path::PathBuf, i128)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= 256 {
+            return None;
+        }
+        let meta = dir.symlink_metadata().ok()?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128);
+        out.push((dir.clone(), mtime_ns));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            if matches!(
+                name.to_str(),
+                Some(".git" | "node_modules" | "target" | ".worktree" | ".worktrees")
+            ) {
+                continue;
+            }
+            if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(ent.path());
+            }
+        }
+    }
+    Some(out)
+}
+
+fn dir_stamps_unchanged(stamps: &[(std::path::PathBuf, i128)]) -> bool {
+    for (path, expected_ns) in stamps {
+        let Ok(meta) = path.symlink_metadata() else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128);
+        if mtime_ns != *expected_ns {
+            return false;
+        }
+    }
+    true
+}
+
+/// 判断工具名是否严格只读（可用于 `serve_workspace` 并发派发与写后缓存失效判断）。
+fn is_readonly_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "workspace_list"
+            | "workspace_overview"
+            | "doc_config_get"
+            | "doc_read"
+            | "doc_search"
+            | "requirement_list"
+            | "requirement_get"
+            | "requirement_doc_list"
+            | "requirement_handoff_get"
+            | "requirement_version_history"
+            | "repo_status"
+            | "git_sync_status"
+            | "git_diff_summary"
+            | "git_log_recent"
+            | "worktree_list"
+            | "checkpoint_list"
+            | "checkpoint_diff"
+            | "ops_command_list"
+            | "cicd_status"
+            | "cicd_run_get"
+            | "cicd_run_logs"
+            | "workflow_guide_get"
+    )
+}
+
+/// 判断 JSON-RPC 请求是否可安全与其他只读请求并发执行。
+fn is_readonly_mcp_request(msg: &Value) -> bool {
+    match msg.get("method").and_then(Value::as_str) {
+        Some("tools/list") | Some("resources/list") => true,
+        Some("tools/call") => msg
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(is_readonly_tool_name),
+        _ => false,
+    }
+}
+
+/// 有序响应写出缓冲区（并发只读请求按 `seq` 顺序立即刷新连续完成的响应）。
+struct OrderedMcpOut<W: Write> {
+    next_seq: u64,
+    pending: BTreeMap<u64, Option<Value>>,
+    out: W,
+}
+
+impl<W: Write> OrderedMcpOut<W> {
+    fn complete(&mut self, seq: u64, resp: Option<Value>) -> io::Result<()> {
+        self.pending.insert(seq, resp);
+        while let Some(item) = self.pending.remove(&self.next_seq) {
+            self.next_seq += 1;
+            if let Some(val) = item {
+                write_mcp_reply_unlocked(&mut self.out, &val)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 写出单条 JSON-RPC 响应并立即 flush（调用方须已持有输出互斥锁）。
+fn write_mcp_reply_unlocked(out: &mut impl Write, resp: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(resp)?;
+    if bytes.len() > MAX_OUTPUT_LINE {
+        bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": resp["id"],
+            "error": { "code": -32000, "message": "Response exceeds size limit" },
+        }))?;
+    }
+    bytes.push(b'\n');
+    out.write_all(&bytes)?;
+    out.flush()
+}
+
+/// 核验已缓存 `Shelf` 中全部文件的 `(size, mtime_ns)` 与磁盘一致（零正文读取）。
+fn shelf_stamps_unchanged(shelf: &crate::Shelf) -> bool {
+    for (path, stamp) in &shelf.stamps {
+        let Ok(meta) = path.symlink_metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != stamp.size {
+            return false;
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128);
+        if mtime_ns != stamp.modified_ns {
+            return false;
+        }
+    }
+    true
+}
+
+/// 启动工作区级 MCP JSON-RPC 服务循环（只读并发 ≤4、写与控制请求因果屏障、按序写出响应）。
 pub fn serve_workspace(
     db: &LocalRegistry,
     mut input: impl BufRead,
-    mut out: impl Write,
+    out: impl Write + Send,
 ) -> io::Result<()> {
+    const MAX_IN_FLIGHT: usize = 4;
     let mut session = WorkspaceSession::new();
     let handler = WorkspaceMcpHandler { db };
+    let out_state = std::sync::Mutex::new(OrderedMcpOut {
+        next_seq: 0,
+        pending: BTreeMap::new(),
+        out,
+    });
+    let slots = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
     let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let read = (&mut input)
-            .take(MAX_INPUT_LINE)
-            .read_until(b'\n', &mut buf)?;
-        if read == 0 {
-            break;
-        }
-        if !buf.ends_with(b"\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MCP 输入行超过上限或缺少换行符",
-            ));
-        }
-        let trimmed = buf.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_slice::<Value>(trimmed) {
-            Ok(msg) => session.handle(&msg, &handler),
-            Err(_) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32700, "message": "Parse error" },
-            })),
-        };
-        if let Some(resp) = reply {
-            let mut bytes = serde_json::to_vec(&resp)?;
-            if bytes.len() > MAX_OUTPUT_LINE {
-                bytes = serde_json::to_vec(&json!({
-                    "jsonrpc": "2.0",
-                    "id": resp["id"],
-                    "error": { "code": -32000, "message": "Response exceeds size limit" },
-                }))?;
+    let mut seq = 0u64;
+    let mut first_err: Option<io::Error> = None;
+    let err_slot = std::sync::Mutex::new(None::<io::Error>);
+    std::thread::scope(|scope| {
+        loop {
+            buf.clear();
+            let read = match (&mut input)
+                .take(MAX_INPUT_LINE)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+            };
+            if read == 0 {
+                break;
             }
-            bytes.push(b'\n');
-            out.write_all(&bytes)?;
-            out.flush()?;
+            if !buf.ends_with(b"\n") {
+                first_err = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP 输入行超过上限或缺少换行符",
+                ));
+                break;
+            }
+            let trimmed = buf.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let my_seq = seq;
+            seq += 1;
+            let msg = match serde_json::from_slice::<Value>(trimmed) {
+                Ok(msg) => msg,
+                Err(_) => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": "Parse error" },
+                    });
+                    let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = st.complete(my_seq, Some(err_resp)) {
+                        first_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if !is_readonly_mcp_request(&msg) {
+                // 因果屏障：等待此前全部在途只读请求完成后，再串行执行控制/写入请求并清空文档缓存。
+                let mut active = slots.0.lock().unwrap_or_else(|e| e.into_inner());
+                while *active > 0 {
+                    active = slots.1.wait(active).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(active);
+                let resp = session.handle(&msg, &handler);
+                invalidate_mcp_shelf_cache();
+                let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = st.complete(my_seq, resp) {
+                    first_err = Some(e);
+                    break;
+                }
+                continue;
+            }
+            // 只读请求有界并发派发（≤4），消除慢只读查询队头阻塞，响应按原始 `seq` 有序写出。
+            {
+                let mut active = slots.0.lock().unwrap_or_else(|e| e.into_inner());
+                while *active >= MAX_IN_FLIGHT {
+                    active = slots.1.wait(active).unwrap_or_else(|e| e.into_inner());
+                }
+                *active += 1;
+            }
+            let mut session_copy = session.clone();
+            let handler_ref = &handler;
+            let out_ref = &out_state;
+            let slots_ref = &slots;
+            let err_ref = &err_slot;
+            scope.spawn(move || {
+                let resp = session_copy.handle(&msg, handler_ref);
+                {
+                    let mut st = out_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = st.complete(my_seq, resp)
+                        && let Ok(mut slot) = err_ref.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(e);
+                    }
+                }
+                let mut active = slots_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                *active = active.saturating_sub(1);
+                slots_ref.1.notify_all();
+            });
         }
+    });
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if let Ok(mut slot) = err_slot.lock()
+        && let Some(e) = slot.take()
+    {
+        return Err(e);
     }
     Ok(())
 }
@@ -580,5 +854,5 @@ pub fn workspace_stdio() -> io::Result<()> {
     let db = LocalRegistry::for_user()?;
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_workspace(&db, BufReader::new(stdin.lock()), stdout.lock())
+    serve_workspace(&db, BufReader::new(stdin.lock()), stdout)
 }

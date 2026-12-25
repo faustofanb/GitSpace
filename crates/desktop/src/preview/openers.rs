@@ -371,7 +371,6 @@ impl WorkspacePreview {
         compact: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let resolved = self.resolved_openers_for(&repo_rel);
         let owner = cx.weak_entity();
         let btn = Button::new(id)
             .when(compact, |b| b.xsmall().ghost())
@@ -379,7 +378,11 @@ impl WorkspacePreview {
             .icon(shell::icon("external-link").size(px(13.)))
             .when(!compact, |b| b.label("打开方式"))
             .tooltip("用第三方软件或终端打开此目录");
-        btn.dropdown_menu(move |mut menu, _, _| {
+        btn.dropdown_menu(move |mut menu, _, cx| {
+            // 仅在真正展开菜单时按需解析，避免 Git/运维视图每次 render 执行磁盘 stat 与 JSON 读取。
+            let resolved = owner
+                .read_with(cx, |v, _| v.resolved_openers_for(&repo_rel))
+                .unwrap_or_default();
             if let Some(ed) = &resolved.editor {
                 let (owner, dir, rel, br, aid) = (
                     owner.clone(),

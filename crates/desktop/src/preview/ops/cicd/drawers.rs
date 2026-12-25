@@ -13,8 +13,8 @@ impl WorkspacePreview {
         let runs = self
             .ops
             .as_ref()
-            .map(|o| o.cicd.runs_v2.clone())
-            .unwrap_or_default();
+            .map(|o| o.cicd.runs_v2.as_slice())
+            .unwrap_or(&[]);
         let mut body = v_flex().w_full().gap_2();
         if runs.is_empty() {
             body = body.child(
@@ -27,7 +27,7 @@ impl WorkspacePreview {
             );
         } else {
             for rec in runs.iter() {
-                let rec_clone = rec.clone();
+                let target_run_id = rec.run_id.clone();
                 let o = owner.clone();
                 let failed_name = rec
                     .jobs
@@ -51,9 +51,12 @@ impl WorkspacePreview {
                         .cursor_pointer()
                         .hover(|s| s.border_color(t.primary.opacity(0.5)))
                         .on_click(move |_, w, cx| {
-                            let rc = rec_clone.clone();
+                            let rid = target_run_id.clone();
                             let _ = o.update(cx, |v, cx| {
-                                if let Some(o) = &mut v.ops {
+                                if let Some(o) = &mut v.ops
+                                    && let Some(rc) =
+                                        o.cicd.runs_v2.iter().find(|r| r.run_id == rid).cloned()
+                                {
                                     let v1 = gitspace_workspace::project_run_v2_to_v1(&rc);
                                     o.cicd.active_run_v2 = Some(rc.clone());
                                     o.cicd.live_jobs = rc.jobs.clone();

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -140,8 +140,84 @@ pub fn clear_shell_env_cache() {
     }
 }
 
-/// 按 TTL 缓存用户登录 Shell 白名单工具变量（非空 5 分钟，空/超时 30 秒退避，避免永久锁死）。
+/// 通用并发单飞协调器：避免冷启动多线程同时重复拉起登录 Shell / `mise` 子进程。
+struct SingleFlight<K: Eq + std::hash::Hash + Clone> {
+    state: Mutex<std::collections::HashSet<K>>,
+    cvar: Condvar,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> SingleFlight<K> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(std::collections::HashSet::new()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// 若当前线程获得执行权则返回 RAII 守卫；若其他线程正在探测则阻塞等待其完成后返回 `None`。
+    fn enter(&self, key: K) -> Option<SingleFlightGuard<'_, K>> {
+        let mut set = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if set.contains(&key) {
+            while set.contains(&key) {
+                set = self.cvar.wait(set).unwrap_or_else(|e| e.into_inner());
+            }
+            return None;
+        }
+        set.insert(key.clone());
+        Some(SingleFlightGuard { flight: self, key })
+    }
+}
+
+struct SingleFlightGuard<'a, K: Eq + std::hash::Hash + Clone> {
+    flight: &'a SingleFlight<K>,
+    key: K,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Drop for SingleFlightGuard<'_, K> {
+    fn drop(&mut self) {
+        let mut set = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
+        self.flight.cvar.notify_all();
+    }
+}
+
+fn shell_env_flight() -> &'static SingleFlight<()> {
+    static F: OnceLock<SingleFlight<()>> = OnceLock::new();
+    F.get_or_init(SingleFlight::new)
+}
+
+fn single_var_flight() -> &'static SingleFlight<String> {
+    static F: OnceLock<SingleFlight<String>> = OnceLock::new();
+    F.get_or_init(SingleFlight::new)
+}
+
+fn mise_env_flight() -> &'static SingleFlight<MiseCacheKey> {
+    static F: OnceLock<SingleFlight<MiseCacheKey>> = OnceLock::new();
+    F.get_or_init(SingleFlight::new)
+}
+
+/// 供 HTTP AI 调用等场景直接复用已缓存的登录 Shell 工具变量（不触发 `mise env --json`）。
+pub(crate) fn probe_login_shell_env_cached() -> BTreeMap<String, String> {
+    probe_login_shell_env()
+}
+
+/// 按 TTL 缓存用户登录 Shell 白名单工具变量（非空 5 分钟，空/超时 30 秒退避，单飞去重）。
 fn probe_login_shell_env() -> BTreeMap<String, String> {
+    let now = Instant::now();
+    if let Ok(g) = shell_env_cache().lock()
+        && let Some(entry) = g.as_ref()
+        && entry.expires_at > now
+    {
+        return entry.env.clone();
+    }
+    let Some(_flight) = shell_env_flight().enter(()) else {
+        if let Ok(g) = shell_env_cache().lock()
+            && let Some(entry) = g.as_ref()
+        {
+            return entry.env.clone();
+        }
+        return BTreeMap::new();
+    };
     let now = Instant::now();
     if let Ok(g) = shell_env_cache().lock()
         && let Some(entry) = g.as_ref()
@@ -303,19 +379,21 @@ fn parse_shell_single_var_output(raw: &[u8]) -> Option<String> {
     }
 }
 
-/// 按给定参数执行 Shell 并有界读取标准输出（用于单变量探测，超时杀进程组并脱离慢管道）。
-fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> Option<String> {
+/// 按给定参数执行 Shell 并有界读取标准输出（返回 `(是否正常退出 0, 变量值)`）。
+fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> (bool, Option<String>) {
     let mut cmd = Command::new(shell);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     super::configure_child_process_group(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take().or_else(|| {
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, None);
+    };
+    let Some(stdout) = child.stdout.take() else {
         super::terminate_child_process_group(&mut child);
-        None
-    })?;
+        return (false, None);
+    };
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let buf_t = Arc::clone(&buf);
     let reader = std::thread::spawn(move || {
@@ -348,14 +426,14 @@ fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> Option<String> {
         if !timed_out {
             let _ = reader.join();
         }
-        return None;
+        return (false, None);
     }
     let _ = reader.join();
     let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
-    parse_shell_single_var_output(&raw)
+    (true, parse_shell_single_var_output(&raw))
 }
 
-/// 解析指定环境变量值：优先读取当前进程环境，未命中时从交互式登录 Shell 按名读取（带正/负 TTL 缓存，绝不打印或写入日志）。
+/// 解析指定环境变量值：优先读取当前进程环境，未命中时从交互式登录 Shell 按名读取（单飞去重 + 正/负 300s TTL 缓存）。
 pub fn resolve_shell_env_var(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if !is_valid_env_var_name(trimmed) {
@@ -366,6 +444,21 @@ pub fn resolve_shell_env_var(name: &str) -> Option<String> {
     {
         return Some(val);
     }
+    let now = Instant::now();
+    if let Ok(cache) = single_var_cache().lock()
+        && let Some(entry) = cache.get(trimmed)
+        && entry.expires_at > now
+    {
+        return entry.value.clone();
+    }
+    let Some(_flight) = single_var_flight().enter(trimmed.to_owned()) else {
+        if let Ok(cache) = single_var_cache().lock()
+            && let Some(entry) = cache.get(trimmed)
+        {
+            return entry.value.clone();
+        }
+        return None;
+    };
     let now = Instant::now();
     if let Ok(cache) = single_var_cache().lock()
         && let Some(entry) = cache.get(trimmed)
@@ -391,17 +484,18 @@ pub fn resolve_shell_env_var(name: &str) -> Option<String> {
             &["-l", "-i", "-c", script.as_str()][..],
             &["-l", "-c", script.as_str()][..],
         ] {
-            if let Some(val) = probe_shell_single_var_args(&shell, args) {
-                found = Some(val);
+            let (ok, val) = probe_shell_single_var_args(&shell, args);
+            if let Some(v) = val {
+                found = Some(v);
+                break 'outer;
+            }
+            // 首个 Shell 正常退出 0 即说明变量未设置，不再继续拉起后续备选 Shell。
+            if ok {
                 break 'outer;
             }
         }
     }
-    let ttl = if found.is_some() {
-        Duration::from_secs(300)
-    } else {
-        Duration::from_secs(30)
-    };
+    let ttl = Duration::from_secs(300);
     if let Ok(mut cache) = single_var_cache().lock() {
         if cache.len() >= 64 {
             cache.retain(|_, e| e.expires_at > now);
@@ -478,7 +572,7 @@ fn mise_env_cache() -> &'static Mutex<HashMap<MiseCacheKey, MiseCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 按目录调用 `mise env --json` 抓取白名单工具链变量（带配置文件签名感知缓存，有界 256 KiB、2 秒超时）。
+/// 按目录调用 `mise env --json` 抓取白名单工具链变量（单飞去重 + 配置签名未变时 600s TTL 缓存）。
 fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String> {
     let key = MiseCacheKey {
         mise_bin: mise_bin.to_owned(),
@@ -492,11 +586,26 @@ fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String
     {
         return entry.env.clone();
     }
+    let Some(_flight) = mise_env_flight().enter(key.clone()) else {
+        if let Ok(cache) = mise_env_cache().lock()
+            && let Some(entry) = cache.get(&key)
+        {
+            return entry.env.clone();
+        }
+        return BTreeMap::new();
+    };
+    let now = Instant::now();
+    if let Ok(cache) = mise_env_cache().lock()
+        && let Some(entry) = cache.get(&key)
+        && entry.expires_at > now
+    {
+        return entry.env.clone();
+    }
     let out = probe_mise_env_uncached(mise_bin, cwd);
     let ttl = if out.is_empty() {
-        Duration::from_secs(10)
+        Duration::from_secs(30)
     } else {
-        Duration::from_secs(60)
+        Duration::from_secs(600)
     };
     if let Ok(mut cache) = mise_env_cache().lock() {
         if cache.len() >= 64 {

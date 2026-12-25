@@ -532,21 +532,25 @@ impl Render for CicdLogView {
         } else {
             &self.tab_log_lines
         };
-        let copy_logs = shown_logs.join("\n");
+        // 每行仅计算一次 severity，消除过滤与着色各算一遍 `to_ascii_lowercase` 的分配开销。
+        let tagged: Vec<(&str, usize)> = shown_logs
+            .iter()
+            .map(|s| (s.as_str(), severity(s)))
+            .collect();
         let focus = match self.severity_view {
-            4 => shown_logs.iter().position(|s| severity(s) == 1),
-            5 => shown_logs.iter().rposition(|s| severity(s) == 1),
+            4 => tagged.iter().position(|(_, sv)| *sv == 1),
+            5 => tagged.iter().rposition(|(_, sv)| *sv == 1),
             _ => None,
         };
-        let shown_logs: Vec<_> = shown_logs
-            .iter()
+        let shown_logs: Vec<(&str, usize)> = tagged
+            .into_iter()
             .enumerate()
-            .filter(|(idx, line)| match self.severity_view {
+            .filter(|(idx, (_, sv))| match self.severity_view {
                 0 => true,
                 4 | 5 => focus.is_some_and(|n| n.abs_diff(*idx) <= 4),
-                v => severity(line) == v,
+                v => *sv == v,
             })
-            .map(|(_, line)| line)
+            .map(|(_, pair)| pair)
             .collect();
         let has_summary_split =
             (!self.targets.is_empty() || self.override_file.is_some()) && !self.log_maximized;
@@ -619,22 +623,40 @@ impl Render for CicdLogView {
                     .label("最新")
                     .tooltip("跳转到最新一行并恢复自动跟随")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some((_, ref path)) = this.override_file {
-                            this.override_lines = read_log_tail_lines(Path::new(path), 1500)
-                                .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
-                        } else if let Some((_active_id, active_stage, path)) =
-                            this.resolved_active_log_source()
-                        {
-                            if let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500) {
-                                this.tab_log_lines = lines;
-                            } else {
-                                this.tab_log_lines =
-                                    vec![format!("读取{}日志失败", active_stage.label())];
-                            }
-                        }
                         this.log_follow = true;
                         this.log_just_jumped = true;
                         this.log_scroll.scroll_to_bottom();
+                        let target = if let Some((_, ref path)) = this.override_file {
+                            Some((true, None, path.clone()))
+                        } else {
+                            this.resolved_active_log_source()
+                                .map(|(_, stage, path)| (false, Some(stage), path))
+                        };
+                        if let Some((is_override, stage_opt, path)) = target {
+                            let bg = cx.background_spawn(async move {
+                                read_log_tail_lines(Path::new(&path), 1500)
+                            });
+                            cx.spawn(async move |owner, cx| {
+                                let res = bg.await;
+                                let _ = owner.update(cx, |this, cx| {
+                                    if is_override {
+                                        this.override_lines = res.unwrap_or_else(|e| {
+                                            vec![format!("读取日志失败 · {e}")]
+                                        });
+                                    } else {
+                                        this.tab_log_lines = res.unwrap_or_else(|_| {
+                                            vec![format!(
+                                                "读取{}日志失败",
+                                                stage_opt.map_or("目标", |s| s.label())
+                                            )]
+                                        });
+                                    }
+                                    this.log_scroll.scroll_to_bottom();
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
                         cx.notify();
                     })),
             )
@@ -689,9 +711,16 @@ impl Render for CicdLogView {
                     .ghost()
                     .icon(shell::icon("copy").size(px(12.)))
                     .tooltip("复制完整输出")
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_logs.clone()));
-                    }),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let lines = if this.override_file.is_some() {
+                            &this.override_lines
+                        } else if this.log_tab == LogViewTab::Summary {
+                            &this.live_logs
+                        } else {
+                            &this.tab_log_lines
+                        };
+                        cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+                    })),
             )
             .child(
                 Button::new("cicd-clear-log")
@@ -1145,13 +1174,13 @@ impl Render for CicdLogView {
                     }),
             );
         } else {
-            for line in shown_logs {
+            for (line, sv) in shown_logs {
                 log_inner = log_inner.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .flex_shrink_0()
-                        .text_color(match severity(line) {
+                        .text_color(match sv {
                             1 => cx.theme().danger,
                             2 => cx.theme().warning,
                             _ => cx.theme().foreground,

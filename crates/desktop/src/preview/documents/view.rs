@@ -1232,9 +1232,11 @@ impl WorkspacePreview {
             .map(|compiled| {
                 let from_path = editor.before.as_ref().map(|b| b.path.clone());
                 let preview_res = desk.link_preview_resolver(from_path.clone());
+                let resolved_chk = desk.link_resolved_checker(from_path.clone());
                 let img_res = from_path.map(|p| desk.image_resolver(p));
                 let hooks = MarkdownRenderHooks {
                     link_preview: Some(&preview_res),
+                    link_resolved: Some(&resolved_chk),
                     image_resolver: img_res.as_ref(),
                     toggled_callouts: Some(&desk.toggled_callouts),
                     on_toggle_callout: Some(&split_callout_cb),
@@ -2061,27 +2063,23 @@ impl WorkspacePreview {
                 page.version.0.clone(),
                 cx.theme().is_dark(),
             );
-            let lines = desk
-                .script_lines_cache
-                .peek(&key)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let lang = Lang::from_path(&page.path);
-                    let dark = cx.theme().is_dark();
-                    Arc::new(
-                        page.raw
-                            .lines()
-                            .map(|l| {
-                                let hl = if lang != Lang::Plain {
-                                    crate::preview::git::syntax::highlight_line(lang, l, dark)
-                                } else {
-                                    Vec::new()
-                                };
-                                (l.to_owned(), hl)
-                            })
-                            .collect(),
-                    )
-                });
+            let lines = desk.peek_script_lines(&key).unwrap_or_else(|| {
+                let lang = Lang::from_path(&page.path);
+                let dark = cx.theme().is_dark();
+                Arc::new(
+                    page.raw
+                        .lines()
+                        .map(|l| {
+                            let hl = if lang != Lang::Plain {
+                                crate::preview::git::syntax::highlight_line(lang, l, dark)
+                            } else {
+                                Vec::new()
+                            };
+                            (l.to_owned(), hl)
+                        })
+                        .collect(),
+                )
+            });
             return panel
                 .child(bar)
                 .when_some(draft_notice_bar, |p, b| p.child(b))
@@ -2100,22 +2098,18 @@ impl WorkspacePreview {
             page.version.0.clone(),
             cx.theme().is_dark(),
         );
-        let compiled = desk
-            .compiled_cache
-            .peek(&cache_key)
-            .cloned()
-            .unwrap_or_else(|| {
-                let offset = page
-                    .raw
-                    .get(..page.document.body_start)
-                    .map(|h| h.bytes().filter(|&b| b == b'\n').count())
-                    .unwrap_or(0);
-                Arc::new(CompiledMarkdown::compile(
-                    page.body(),
-                    offset,
-                    cx.theme().is_dark(),
-                ))
-            });
+        let compiled = desk.peek_compiled(&cache_key).unwrap_or_else(|| {
+            let offset = page
+                .raw
+                .get(..page.document.body_start)
+                .map(|h| h.bytes().filter(|&b| b == b'\n').count())
+                .unwrap_or(0);
+            Arc::new(CompiledMarkdown::compile(
+                page.body(),
+                offset,
+                cx.theme().is_dark(),
+            ))
+        });
         let owner_link = cx.weak_entity();
         let from_id = page.document.key.id.clone();
         let link_handler: LinkHandler = Rc::new(move |link, w, cx| {
@@ -2136,10 +2130,12 @@ impl WorkspacePreview {
             });
         });
         let preview_resolver = desk.link_preview_resolver(Some(page.path.clone()));
+        let resolved_checker = desk.link_resolved_checker(Some(page.path.clone()));
         let img_resolver = desk.image_resolver(page.path.clone());
         let hooks = MarkdownRenderHooks {
             on_link: Some(&link_handler),
             link_preview: Some(&preview_resolver),
+            link_resolved: Some(&resolved_checker),
             image_resolver: Some(&img_resolver),
             toggled_callouts: Some(&desk.toggled_callouts),
             on_toggle_callout: Some(&callout_handler),

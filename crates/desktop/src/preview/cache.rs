@@ -16,11 +16,14 @@ use std::{
 
 const MAX_FILES_ENTRIES: usize = 64;
 const MAX_PATCH_ENTRIES: usize = 32;
+const MAX_WORKING_PATCH_ENTRIES: usize = 16;
+const MAX_WORKING_PATCH_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_PATCH_BYTES: usize = 8 * 1024 * 1024;
-const GLOBAL_PATCH_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+const DEFAULT_GLOBAL_PATCH_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ORIGINS_ENTRIES: usize = 24;
 
 static GLOBAL_PATCH_BYTES: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_PATCH_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_GLOBAL_PATCH_BUDGET_BYTES);
 
 /// 变更文件列表缓存键，绑定物理仓库键与完整提交对象（主仓与工作树共享）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +97,11 @@ pub(super) struct CachedPatch {
     pub(super) tab_lines: Arc<std::collections::BTreeMap<usize, String>>,
     /// 当前差异文本已展开的 Tab 宽度。
     pub(super) tab_width: u8,
+    /// 与主题无关的逐行词法高亮缓存（命中缓存时免除 UI 线程重 lex）。
+    pub(super) syntax_cache: Option<(
+        super::git::syntax::Lang,
+        Arc<Vec<super::git::syntax::LineTokens>>,
+    )>,
     /// 新增行数。
     pub(super) added: usize,
     /// 删除行数。
@@ -141,10 +149,21 @@ impl<K: PartialEq, V: Clone> Lru<K, V> {
     }
 }
 
+/// 工作区/索引/未跟踪文件短期差异缓存键，绑定文件或索引物理指纹 `(len, mtime_ns)`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkingPatchKey {
+    checkout: CheckoutIdentity,
+    path: PathBuf,
+    side: Side,
+    ignore_ws: bool,
+    stamp: (u64, i128),
+}
+
 /// 单工作区独占的 Git 只读缓存。禁止跨工作区共享实例，同物理仓主检出与工作树共享不可变提交对象。
 pub(super) struct GitCache {
     files: Lru<FilesKey, Arc<Vec<Change>>>,
     patches: Lru<PatchKey, CachedPatch>,
+    working_patches: Lru<WorkingPatchKey, CachedPatch>,
     patch_bytes: usize,
     max_patch_bytes: usize,
     origins: Lru<(RepoKey, Oid, PathBuf), Arc<Vec<LineOrigin>>>,
@@ -155,6 +174,7 @@ impl Default for GitCache {
         Self {
             files: Lru::new(MAX_FILES_ENTRIES),
             patches: Lru::new(MAX_PATCH_ENTRIES),
+            working_patches: Lru::new(MAX_WORKING_PATCH_ENTRIES),
             patch_bytes: 0,
             max_patch_bytes: DEFAULT_PATCH_BYTES,
             origins: Lru::new(MAX_ORIGINS_ENTRIES),
@@ -163,16 +183,19 @@ impl Default for GitCache {
 }
 
 impl GitCache {
-    /// 动态调整差异补丁缓存字节上限（单位 MiB，钳制在 4..=128 MiB），并立即执行 LRU 淘汰。
+    /// 动态调整差异补丁缓存字节上限（单位 MiB，钳制在 4..=128 MiB），并同步抬高全局上限以免被硬编码 24 MiB 静默截断。
     pub(super) fn set_budget_mb(&mut self, mb: usize) {
-        self.max_patch_bytes = mb.clamp(4, 128) * 1024 * 1024;
+        let bytes = mb.clamp(4, 128) * 1024 * 1024;
+        self.max_patch_bytes = bytes;
+        let _ = GLOBAL_PATCH_LIMIT_BYTES.fetch_max(bytes, Ordering::Relaxed);
         self.evict_patches();
     }
 
     fn evict_patches(&mut self) {
+        let global_limit = GLOBAL_PATCH_LIMIT_BYTES.load(Ordering::Relaxed);
         while self.patches.entries.len() > MAX_PATCH_ENTRIES
             || self.patch_bytes > self.max_patch_bytes
-            || (GLOBAL_PATCH_BYTES.load(Ordering::Relaxed) > GLOBAL_PATCH_BUDGET_BYTES
+            || (GLOBAL_PATCH_BYTES.load(Ordering::Relaxed) > global_limit
                 && !self.patches.entries.is_empty())
         {
             if let Some((_, evicted)) = self.patches.entries.pop_front() {
@@ -259,10 +282,56 @@ impl GitCache {
             .insert((checkout.repo.clone(), oid, path), items);
     }
 
+    /// 读取工作区/索引/未跟踪文件的短期差异缓存（须传入当前物理指纹 `(len, mtime_ns)`）。
+    pub(super) fn get_working_patch(
+        &mut self,
+        checkout: &CheckoutIdentity,
+        change: &Change,
+        ignore_ws: bool,
+        stamp: (u64, i128),
+    ) -> Option<CachedPatch> {
+        if !matches!(change.side, Side::Working | Side::Index | Side::New) {
+            return None;
+        }
+        let key = WorkingPatchKey {
+            checkout: checkout.clone(),
+            path: change.path.clone(),
+            side: change.side.clone(),
+            ignore_ws,
+            stamp,
+        };
+        self.working_patches.get(&key)
+    }
+
+    /// 写入工作区/索引/未跟踪文件短期差异缓存（单条上限 2 MiB，容量上限 16）。
+    pub(super) fn insert_working_patch(
+        &mut self,
+        checkout: &CheckoutIdentity,
+        change: &Change,
+        ignore_ws: bool,
+        stamp: (u64, i128),
+        patch: CachedPatch,
+    ) {
+        if !matches!(change.side, Side::Working | Side::Index | Side::New)
+            || patch.bytes > MAX_WORKING_PATCH_ENTRY_BYTES
+        {
+            return;
+        }
+        let key = WorkingPatchKey {
+            checkout: checkout.clone(),
+            path: change.path.clone(),
+            side: change.side.clone(),
+            ignore_ws,
+            stamp,
+        };
+        self.working_patches.insert(key, patch);
+    }
+
     /// 清空本工作区全部缓存。
     pub(super) fn clear_all(&mut self) {
         self.files.clear();
         self.patches.clear();
+        self.working_patches.clear();
         let released = self.patch_bytes;
         self.patch_bytes = 0;
         if released > 0 {
@@ -329,6 +398,7 @@ mod tests {
             no_eof_newline: Arc::default(),
             tab_lines: Arc::default(),
             tab_width: 4,
+            syntax_cache: None,
             added: 1,
             removed: 0,
             widest: 10,
@@ -405,6 +475,88 @@ mod tests {
             cache
                 .get_origins(&wt, &oid, Path::new("src/lib.rs"))
                 .is_some()
+        );
+    }
+
+    /// 压力测试：高频写入 200 条工作区/暂存区短期差异验证容量上限 16 的 LRU 淘汰与动态全局预算抬升。
+    #[test]
+    fn working_patches_lru_cap_and_dynamic_global_budget_stress() {
+        let mut cache = GitCache::default();
+        let co = sample_checkout(WorkspaceKey::fresh(), "stress-repo");
+        cache.set_budget_mb(64);
+        assert_eq!(cache.max_patch_bytes, 64 * 1024 * 1024);
+
+        let started = std::time::Instant::now();
+        for i in 0..200u64 {
+            let change = Change {
+                side: Side::Working,
+                code: 'M',
+                path: format!("src/mod_{i}.rs").into(),
+                previous: None,
+            };
+            cache.insert_working_patch(
+                &co,
+                &change,
+                false,
+                (1024 + i, i as i128),
+                sample_patch(4096),
+            );
+        }
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            cache.working_patches.entries.len(),
+            MAX_WORKING_PATCH_ENTRIES
+        );
+        // 最近 16 条应命中，最早插入的条目应已被 LRU 淘汰。
+        let evicted = Change {
+            side: Side::Working,
+            code: 'M',
+            path: "src/mod_0.rs".into(),
+            previous: None,
+        };
+        assert!(
+            cache
+                .get_working_patch(&co, &evicted, false, (1024, 0))
+                .is_none()
+        );
+        let latest = Change {
+            side: Side::Working,
+            code: 'M',
+            path: "src/mod_199.rs".into(),
+            previous: None,
+        };
+        assert!(
+            cache
+                .get_working_patch(&co, &latest, false, (1024 + 199, 199))
+                .is_some()
+        );
+
+        // 超出单条 2 MiB 上限的工作区补丁应被直接拒绝缓存。
+        let oversized = Change {
+            side: Side::Working,
+            code: 'M',
+            path: "src/huge.rs".into(),
+            previous: None,
+        };
+        cache.insert_working_patch(
+            &co,
+            &oversized,
+            false,
+            (4 * 1024 * 1024, 1),
+            sample_patch(3 * 1024 * 1024),
+        );
+        assert!(
+            cache
+                .get_working_patch(&co, &oversized, false, (4 * 1024 * 1024, 1))
+                .is_none()
+        );
+        // 动态全局预算应高于默认 24 MiB。
+        assert!(GLOBAL_PATCH_LIMIT_BYTES.load(Ordering::Relaxed) >= 64 * 1024 * 1024);
+        eprintln!(
+            "[STRESS][desktop::cache] 200 working-patch inserts + LRU checks elapsed={:?}, retained={}",
+            elapsed,
+            cache.working_patches.entries.len()
         );
     }
 

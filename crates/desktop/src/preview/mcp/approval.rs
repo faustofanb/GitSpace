@@ -218,7 +218,7 @@ impl WorkspacePreview {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let Ok(db_opt) = owner.update(cx, |v, _| {
-                    if !v.is_active_view(PrimaryView::Mcp) {
+                    if !v.tab_active || !v.is_active_view(PrimaryView::Mcp) {
                         return None;
                     }
                     v.workspace_db()
@@ -238,16 +238,29 @@ impl WorkspacePreview {
                         if let Some(p) = &mut v.mcp
                             && p.key == key
                         {
+                            let mut changed = false;
                             match result {
                                 Ok(history) => {
-                                    p.selected_audit = p
+                                    let next_sel = p
                                         .selected_audit
                                         .filter(|id| history.iter().any(|e| e.operation == *id));
-                                    p.audit = history;
+                                    if p.audit != history || p.selected_audit != next_sel {
+                                        p.selected_audit = next_sel;
+                                        p.audit = history;
+                                        changed = true;
+                                    }
                                 }
-                                Err(e) => v.error = Some(e.to_string()),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    if v.error.as_deref() != Some(msg.as_str()) {
+                                        v.error = Some(msg);
+                                        changed = true;
+                                    }
+                                }
                             }
-                            cx.notify()
+                            if changed {
+                                cx.notify();
+                            }
                         }
                     })
                     .is_err()

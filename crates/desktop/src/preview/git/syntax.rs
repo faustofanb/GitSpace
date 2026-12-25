@@ -1208,4 +1208,53 @@ mod tests {
         assert_eq!(seg[0].0, 0..6);
         assert_eq!(seg[1].0, 7..9);
     }
+
+    /// 压力测试：5 种语言（Rust/TypeScript/Python/YAML/Shell）各 1,000 行共 5,000 行词法高亮与零重叠校验。
+    #[::core::prelude::v1::test]
+    fn multi_language_5000_lines_lexing_stress() {
+        let cases = [
+            (
+                Lang::Rust,
+                "pub fn compute(n: usize) -> &'static str { /* 注释 */ let x = n + 1; \"ok\" }",
+            ),
+            (
+                Lang::JsTs,
+                "export async function fetchData(id: string): Promise<number> { // note\n return id.length; }",
+            ),
+            (
+                Lang::Python,
+                "def process_items(items: list[str]) -> int: # 注释\n    return len([x for x in items if x != \"\"])",
+            ),
+            (
+                Lang::Yaml,
+                "service_name: \"gitspace-demo\" # 配置项\nretries: 3",
+            ),
+            (
+                Lang::Shell,
+                "if [ -n \"$HOME\" ]; then echo \"hello 中文\"; fi # end",
+            ),
+        ];
+        let t0 = std::time::Instant::now();
+        let mut total_lines = 0usize;
+        let mut total_tokens = 0usize;
+        for (lang, sample) in cases {
+            let lines: Vec<String> = (0..1_000).map(|i| format!("{sample} // {i}")).collect();
+            let toks = lex_lines(lang, &lines);
+            assert_eq!(toks.len(), 1_000);
+            for (line, row) in lines.iter().zip(&toks) {
+                let mut prev_end = 0usize;
+                for (range, _) in row {
+                    assert!(range.start >= prev_end, "词法区间重叠: {lang:?} {row:?}");
+                    assert!(range.end <= line.len(), "词法区间越界: {lang:?}");
+                    prev_end = range.end;
+                    total_tokens += 1;
+                }
+            }
+            total_lines += lines.len();
+        }
+        eprintln!(
+            "[STRESS][desktop::syntax] lines={total_lines} tokens={total_tokens} elapsed={:?}",
+            t0.elapsed()
+        );
+    }
 }
