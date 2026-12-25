@@ -7325,24 +7325,26 @@ impl WorkspacePreview {
         let ws_key = prof.workspace.key;
         let checkout_root = prof.workspace.root.path.join(&co.relative_path);
         let repo_rel = self.primary_repo_rel(co);
-        let (policy, origins) = match self.workspace_db().ok() {
-            Some(db) => (
-                db.read_policy_draft_text(ws_key)
-                    .ok()
-                    .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-                    .unwrap_or_default(),
-                db.load_command_origins(ws_key).unwrap_or_default(),
-            ),
-            None => (Default::default(), Default::default()),
+        let Ok(db) = self.workspace_db() else {
+            return vec![];
         };
-        let mut cmds =
-            super::ops::repo_ops::assemble_repo_commands(&checkout_root, &repo_rel, &policy).0;
-        gitspace_workspace::apply_command_origins(&mut cmds, &repo_rel, &origins);
+        let Ok(policy) = gitspace_workspace::repo_ops::read_ops_policy(&db, ws_key) else {
+            return vec![];
+        };
+        let (mut cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
+            &db,
+            ws_key,
+            &checkout_root,
+            &repo_rel,
+            &policy,
+        );
         if let Some(order) = self.ui_state.repo_command_order.get(&repo_rel) {
             gitspace_workspace::apply_repo_command_order(&mut cmds, order);
         }
         cmds.into_iter()
-            .filter(|cmd| !cmd.disabled && !cmd.args.is_empty())
+            .filter(|cmd| {
+                cmd.show_in_shortcuts && !cmd.hidden && !cmd.disabled && !cmd.args.is_empty()
+            })
             .collect()
     }
 

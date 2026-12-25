@@ -143,9 +143,12 @@ pub fn scan_repo_ops_workspace(
 ) -> io::Result<(Vec<RepoOpsSnapshotEntry>, usize)> {
     let entry = catalog.find(key)?;
     let profile = db.read(entry)?;
+    // 仅命令使用可编辑草稿。检出位置和模板仍由已审批策略决定。
+    let command_policy = crate::repo_ops::read_ops_policy(db, key)?;
     let policy = db.load_effective_policy(key);
     let ui_state = db.load_ui_state(key).unwrap_or_default();
-    let origins = db.load_command_origins(key).unwrap_or_default();
+    let origins = db.load_command_origins(key)?;
+    let metas = db.load_command_metas(key)?;
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let canon_want = preferred_checkout.and_then(|p| p.canonicalize().ok());
     let mut repos = Vec::with_capacity(profile.repositories.len());
@@ -187,8 +190,9 @@ pub fn scan_repo_ops_workspace(
                     configured_default.as_deref(),
                 )
             });
-        let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+        let (mut commands, detected) = assemble_repo_commands(&root, &rel, &command_policy);
         apply_command_origins(&mut commands, &rel, &origins);
+        crate::repo_ops::apply_command_metas(&mut commands, &rel, &metas);
         if let Some(order) = ui_state.repo_command_order.get(&rel) {
             apply_repo_command_order(&mut commands, order);
         }

@@ -5,11 +5,12 @@ use super::{
     helpers::{opt_str, pick_repo, repo_command_json, req_str, truncate_utf8},
 };
 use crate::{
-    LocalRegistry, LocalWorkspace,
+    LocalWorkspace,
     registry::mcp::audit::record_workspace_event,
     repo_ops::{
-        CommandOrigin, RepoCommand, apply_command_origins, assemble_repo_commands,
-        normalize_repo_command_spec, run_repo_command_blocking, upsert_repo_command_policy,
+        CommandOrigin, RepoCommand, RepoCommandMetaPatch, SaveRepoCommandRequest,
+        assemble_repo_commands, assemble_repo_commands_full, normalize_repo_command_spec,
+        read_ops_policy, run_repo_command_blocking, save_repo_command, upsert_repo_command_policy,
     },
 };
 use gitspace_application::{Registry, WorkspaceRef};
@@ -22,12 +23,9 @@ use std::{
 use uuid::Uuid;
 
 impl WorkspaceMcpHandler<'_> {
-    fn load_ops_policy(&self, entry: &WorkspaceRef) -> Policy {
-        self.db
-            .read_policy_draft_text(entry.key)
-            .ok()
-            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-            .unwrap_or_default()
+    /// 清单、写入回读及运行仅使用同一份命令配置，损坏时禁止回退并执行历史命令。
+    fn load_ops_policy(&self, entry: &WorkspaceRef) -> Result<Policy, String> {
+        read_ops_policy(self.db, entry.key).map_err(|e| e.to_string())
     }
 
     fn resolve_ops_checkout(
@@ -93,7 +91,7 @@ impl WorkspaceMcpHandler<'_> {
     pub(super) fn tool_ops_command_list(&self, args: &Value) -> Result<Value, String> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let profile = self.read_profile(&entry)?;
-        let policy = self.load_ops_policy(&entry);
+        let policy = self.load_ops_policy(&entry)?;
         let manual_protected = self.db.manual(entry.key).unwrap_or(false);
         let scoped = self.db.scoped(entry.clone());
         let catalog = scoped
@@ -125,9 +123,8 @@ impl WorkspaceMcpHandler<'_> {
                 })
                 .collect();
             let root = entry.root.path.join(&co.relative_path);
-            let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
-            let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
-            apply_command_origins(&mut commands, &rel, &origins);
+            let (commands, detected) =
+                assemble_repo_commands_full(self.db, entry.key, &root, &rel, &policy);
             let cmds_json: Vec<Value> = commands.iter().map(repo_command_json).collect();
             repos_out.push(json!({
                 "repo": rel,
@@ -143,7 +140,11 @@ impl WorkspaceMcpHandler<'_> {
         }))
     }
 
-    pub(super) fn tool_ops_command_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_ops_command_upsert(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let name = req_str(args, "name")?;
         let kind = req_str(args, "kind")?;
@@ -166,7 +167,7 @@ impl WorkspaceMcpHandler<'_> {
             .collect();
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
-            let (policy_key, values) = normalize_repo_command_spec(name, kind, &cmd_args)?;
+            let (policy_key, _) = normalize_repo_command_spec(name, kind, &cmd_args)?;
             let is_repo_scope = scope == "repo";
             let repo_rel = if is_repo_scope {
                 let profile = self.read_profile(&entry)?;
@@ -177,28 +178,72 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 String::new()
             };
-            let existed = upsert_repo_command_policy(
+            // 未声明用途的旧客户端只把全新命令视为临时，编辑现有命令不改变其归属。
+            let policy = self.load_ops_policy(&entry)?;
+            let layer = if is_repo_scope {
+                policy.repositories.get(&repo_rel)
+            } else {
+                Some(&policy.workspace)
+            };
+            let existed = layer.is_some_and(|l| l.contains_key(&policy_key));
+            let inherited = is_repo_scope
+                && !existed
+                && assemble_repo_commands(&entry.root.path.join(&repo_rel), &repo_rel, &policy)
+                    .0
+                    .iter()
+                    .any(|c| c.key == policy_key);
+            let temporary = args
+                .get("temporary")
+                .and_then(Value::as_bool)
+                .or_else(|| (!existed).then_some(!inherited));
+            let meta_patch = RepoCommandMetaPatch {
+                temporary,
+                requirement_id: opt_str(args, "requirement_id").map(|v| Some(v.to_owned())),
+                notes: opt_str(args, "purpose").map(|v| Some(v.to_owned())),
+                ..Default::default()
+            };
+            let saved = save_repo_command(
                 self.db,
                 entry.key,
-                &repo_rel,
-                is_repo_scope,
-                &policy_key,
-                Some(Override::Set(values)),
-            )
-            .map_err(|e| format!("写入策略草稿失败 · {e}"))?;
-            let scope_key = if is_repo_scope { &repo_rel } else { "" };
-            let _ = self.db.set_command_origin(
-                entry.key,
-                scope_key,
-                &policy_key,
-                Some(CommandOrigin::Ai),
-            );
+                SaveRepoCommandRequest {
+                    repo_rel: repo_rel.clone(),
+                    repo_scope: is_repo_scope,
+                    old_target: None,
+                    name: name.to_owned(),
+                    kind: kind.to_owned(),
+                    args: cmd_args,
+                    origin: (!existed).then_some(CommandOrigin::Ai),
+                    allow_overwrite: existed,
+                    meta_patch,
+                },
+            )?;
+            let scope_key = if is_repo_scope { repo_rel.as_str() } else { "" };
+            let origins = self
+                .db
+                .load_command_origins(entry.key)
+                .map_err(|e| e.to_string())?;
+            let origin = origins
+                .get(scope_key)
+                .and_then(|l| l.get(&policy_key))
+                .copied()
+                .unwrap_or(if is_repo_scope {
+                    CommandOrigin::Repo
+                } else {
+                    CommandOrigin::Workspace
+                });
+            let metas = self
+                .db
+                .load_command_metas(entry.key)
+                .map_err(|e| e.to_string())?;
+            let temporary = metas
+                .get(scope_key)
+                .and_then(|l| l.get(&policy_key))
+                .is_some_and(|m| m.temporary);
             let command = if is_repo_scope {
-                let policy = self.load_ops_policy(&entry);
+                let policy = self.load_ops_policy(&entry)?;
                 let root = entry.root.path.join(&repo_rel);
-                let (mut commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
-                let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
-                apply_command_origins(&mut commands, &repo_rel, &origins);
+                let (commands, _) =
+                    assemble_repo_commands_full(self.db, entry.key, &root, &repo_rel, &policy);
                 commands
                     .iter()
                     .find(|c| c.key == policy_key)
@@ -211,7 +256,8 @@ impl WorkspaceMcpHandler<'_> {
                 "scope": scope,
                 "repo": is_repo_scope.then_some(repo_rel),
                 "policy_key": policy_key,
-                "action": if existed { "updated" } else { "created" },
+                "action": if saved.updated { "updated" } else { "created" },
+                "origin":origin, "temporary":temporary,
                 "command": command,
             }))
         })();
@@ -226,7 +272,11 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
-    pub(super) fn tool_ops_command_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_ops_command_set_state(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let raw_key = req_str(args, "key")?.trim();
         let action = req_str(args, "action")?.trim();
@@ -267,7 +317,7 @@ impl WorkspaceMcpHandler<'_> {
                 }
                 raw_key.to_owned()
             } else if is_repo_scope {
-                let policy = self.load_ops_policy(&entry);
+                let policy = self.load_ops_policy(&entry)?;
                 let root = entry.root.path.join(&repo_rel);
                 let (commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
                 let matches: Vec<&RepoCommand> =
@@ -284,23 +334,38 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 format!("job.{raw_key}")
             };
-            let value = (action == "disable").then_some(Override::Disable);
-            let existed = upsert_repo_command_policy(
-                self.db,
-                entry.key,
-                &repo_rel,
-                is_repo_scope,
-                &policy_key,
-                value,
-            )
-            .map_err(|e| format!("更新策略草稿失败 · {e}"))?;
-            if action == "reset" {
-                let scope_key = if is_repo_scope { &repo_rel } else { "" };
-                let _ = self
-                    .db
-                    .set_command_origin(entry.key, scope_key, &policy_key, None);
-            }
-            let changed = if action == "reset" { existed } else { true };
+            let changed = if action == "reset" {
+                let policy = self.load_ops_policy(&entry)?;
+                let has = if is_repo_scope {
+                    policy.repositories.get(&repo_rel)
+                } else {
+                    Some(&policy.workspace)
+                }
+                .is_some_and(|l| l.contains_key(&policy_key));
+                if has {
+                    let root = entry.root.path.join(&repo_rel);
+                    crate::repo_ops::delete_repo_command(
+                        self.db,
+                        entry.key,
+                        &repo_rel,
+                        is_repo_scope,
+                        &policy_key,
+                        is_repo_scope.then_some(root.as_path()),
+                    )?;
+                }
+                has
+            } else {
+                upsert_repo_command_policy(
+                    self.db,
+                    entry.key,
+                    &repo_rel,
+                    is_repo_scope,
+                    &policy_key,
+                    Some(Override::Disable),
+                )
+                .map_err(|e| e.to_string())?;
+                true
+            };
             Ok(json!({
                 "workspace": entry.key.0.to_string(),
                 "scope": scope,
@@ -338,10 +403,9 @@ impl WorkspaceMcpHandler<'_> {
                 opt_str(args, "repo"),
                 opt_str(args, "worktree_path"),
             )?;
-            let policy = self.load_ops_policy(&entry);
-            let (mut commands, _) = assemble_repo_commands(&target_dir, &repo_rel, &policy);
-            let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
-            apply_command_origins(&mut commands, &repo_rel, &origins);
+            let policy = self.load_ops_policy(&entry)?;
+            let (commands, _) =
+                assemble_repo_commands_full(self.db, entry.key, &target_dir, &repo_rel, &policy);
             let cmd = if let Some(exact) = commands.iter().find(|c| c.key == raw_key) {
                 exact
             } else {
@@ -438,5 +502,4 @@ impl WorkspaceMcpHandler<'_> {
         );
         res
     }
-
 }

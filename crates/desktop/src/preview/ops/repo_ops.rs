@@ -4,11 +4,10 @@
 use super::*;
 use crate::preview::settings::SettingsSection;
 use gitspace_domain::{discovery::Override, jobs::command as valid_command};
-use gitspace_workspace::{
-    CommandOrigin, apply_command_origins, apply_repo_command_order, upsert_repo_command_policy,
-};
-pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
+pub(in crate::preview) use gitspace_workspace::RepoCommand;
+use gitspace_workspace::{CommandOrigin, apply_repo_command_order, upsert_repo_command_policy};
 use gpui_kit::component::{
+    checkbox::Checkbox,
     input::{Input, InputState},
     menu::ContextMenuExt,
     resizable::{ResizableState, h_resizable, resizable_panel},
@@ -96,6 +95,8 @@ pub(in crate::preview) struct RepoOpsState {
     pub(in crate::preview) repos: Vec<RepoOpsEntry>,
     pub(super) active_repo: usize,
     pub(super) selected_key: Option<String>,
+    /// 仅保存当前仓选中的单仓命令键，焦点与批量选择相互独立。
+    pub(super) checked: BTreeSet<String>,
     pub(super) origin_filter: Option<CommandOrigin>,
     pub(super) group_by_origin: bool,
     pub(super) collapsed_origins: BTreeSet<CommandOrigin>,
@@ -114,6 +115,13 @@ fn origin_style(origin: CommandOrigin) -> (&'static str, shell::Tone) {
         CommandOrigin::Auto => ("package", shell::Tone::Neutral),
         CommandOrigin::Ai => ("bot", shell::Tone::Warning),
     }
+}
+
+/// 命令编辑明确区分删除策略与改变保留用途。
+#[derive(Clone, Copy)]
+enum CommandEdit {
+    Remove,
+    Lifetime(bool),
 }
 
 impl RepoOpsState {
@@ -367,18 +375,15 @@ impl WorkspacePreview {
         };
         let ws_key = prof.workspace.key;
         let root = prof.workspace.root.path.join(repo_rel);
-        let (policy, origins) = match self.workspace_db().ok() {
-            Some(db) => (
-                db.read_policy_draft_text(ws_key)
-                    .ok()
-                    .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-                    .unwrap_or_default(),
-                db.load_command_origins(ws_key).unwrap_or_default(),
-            ),
-            None => (Default::default(), Default::default()),
+        let Ok(db) = self.workspace_db() else {
+            return vec![];
         };
-        let (mut cmds, _) = assemble_repo_commands(&root, repo_rel, &policy);
-        apply_command_origins(&mut cmds, repo_rel, &origins);
+        let Ok(policy) = gitspace_workspace::repo_ops::read_ops_policy(&db, ws_key) else {
+            return vec![];
+        };
+        let (mut cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
+            &db, ws_key, &root, repo_rel, &policy,
+        );
         if let Some(order) = self.ui_state.repo_command_order.get(repo_rel) {
             apply_repo_command_order(&mut cmds, order);
         }
@@ -563,154 +568,217 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 弹窗确认后批量清理指定仓库下所有标记为「AI 新增」的命令覆写。
-    fn confirm_clean_ai_commands(
+    /// 删除前展示确切作用域和全部命令，工作区级共享项只能单独确认。
+    fn confirm_remove_commands(
         &self,
-        repo_rel: String,
-        targets: Vec<(bool, String, String)>,
+        repo: String,
+        targets: Vec<RepoCommand>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if targets.is_empty() {
+        let Some(ws_key) = self.workspace_key() else {
             return;
-        }
-        let owner = cx.weak_entity();
+        };
+        let Some(first) = targets.first() else { return };
+        let shared = !first.repo_override;
         let count = targets.len();
-        let names_preview: String = targets
+        let scope = if shared {
+            "工作区共享配置，影响所有继承它的仓库".to_owned()
+        } else {
+            format!("仅当前仓库 · {repo}")
+        };
+        let labels = targets
             .iter()
-            .take(8)
-            .map(|(_, _, name)| name.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
-        let suffix = if count > 8 { " 等" } else { "" };
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let o_go = owner.clone();
-            let repo = repo_rel.clone();
-            let list = targets.clone();
+            .map(|c| {
+                let effect = if c.repo_override && c.ws_override {
+                    "恢复工作区配置"
+                } else if c.has_auto_default {
+                    "恢复自动识别"
+                } else {
+                    "删除命令"
+                };
+                format!("{}  ·  {effect}", c.key)
+            })
+            .collect::<Vec<_>>();
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let o = owner.clone();
+            let repo = repo.clone();
+            let targets = targets.clone();
             dialog
-                .title(format!("清理 {count} 条 AI 新增命令"))
+                .title(format!("确认移除 {count} 条命令配置"))
                 .child(
                     v_flex()
-                        .w_full()
                         .gap_2()
-                        .text_xs()
+                        .text_sm()
+                        .child(scope.clone())
                         .child(
-                            "将从策略草稿中移除以下由 AI 新增的命令覆写（不影响手动维护与自动装配命令）：",
+                            v_flex()
+                                .id("ops-remove-preview")
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .children(
+                                    labels
+                                        .iter()
+                                        .map(|line| div().text_xs().child(line.clone())),
+                                ),
                         )
                         .child(
-                            div()
-                                .p_2()
-                                .rounded(px(6.))
-                                .bg(cx.theme().muted.opacity(0.45))
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .whitespace_normal()
-                                .child(format!("{names_preview}{suffix}")),
+                            "保留代码、历史记录和运行中的进程。存在引用或配置已变化时整批取消。",
                         ),
                 )
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("cai-cancel")
+                            Button::new("ops-remove-cancel")
                                 .small()
                                 .outline()
                                 .label("取消")
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("cai-confirm")
+                            Button::new("ops-remove-ok")
                                 .small()
                                 .danger()
-                                .label(format!("确认清理 ({count})"))
+                                .label("确认移除")
                                 .on_click(move |_, w, cx| {
                                     w.close_dialog(cx);
-                                    let repo_in = repo.clone();
-                                    let list_in = list.clone();
-                                    let _ = o_go.update(cx, |v, cx| {
-                                        let Some(ws_key) = v.workspace_key() else {
-                                            return;
-                                        };
-                                        let Ok(db) = v.workspace_db() else { return };
-                                        let catalog = v.session.catalog.clone();
-                                        let task = cx.background_spawn(async move {
-                                            for (is_repo, key, _) in &list_in {
-                                                let scope_rel = if *is_repo {
-                                                    repo_in.as_str()
-                                                } else {
-                                                    ""
-                                                };
-                                                upsert_repo_command_policy(
-                                                    &db,
-                                                    ws_key,
-                                                    &repo_in,
-                                                    *is_repo,
-                                                    key,
-                                                    None,
-                                                )?;
-                                                let _ = db.set_command_origin(
-                                                    ws_key,
-                                                    scope_rel,
-                                                    key,
-                                                    None,
-                                                );
-                                            }
-                                            RepoOpsState::scan(
-                                                &db,
-                                                &catalog,
-                                                ws_key,
-                                                Some(&repo_in),
-                                                None,
-                                            )
-                                        });
-                                        cx.spawn_in(w, async move |owner, cx| {
-                                            let res = task.await;
-                                            let _ = cx.update(|w, cx| {
-                                                let _ = owner.update(cx, |v, cx| {
-                                                    match res {
-                                                        Ok((mut repos, active_repo)) => {
-                                                            for r in &mut repos {
-                                                                if let Some(order) = v
-                                                                    .ui_state
-                                                                    .repo_command_order
-                                                                    .get(&r.rel)
-                                                                {
-                                                                    apply_repo_command_order(
-                                                                        &mut r.commands,
-                                                                        order,
-                                                                    );
-                                                                }
-                                                            }
-                                                            if let Some(ops) = &mut v.ops {
-                                                                ops.repo_ops.repos = repos;
-                                                                ops.repo_ops.active_repo =
-                                                                    active_repo;
-                                                                if ops.repo_ops.origin_filter
-                                                                    == Some(CommandOrigin::Ai)
-                                                                {
-                                                                    ops.repo_ops.origin_filter =
-                                                                        None;
-                                                                }
-                                                            }
-                                                            v.refresh_changes_context(w, cx);
-                                                            v.receipt = Some(format!(
-                                                                "已清理 {count} 条 AI 新增命令"
-                                                            ));
-                                                        }
-                                                        Err(e) => {
-                                                            v.error = Some(format!(
-                                                                "清理 AI 命令失败 · {e}"
-                                                            ));
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            });
-                                        })
-                                        .detach();
+                                    let _ = o.update(cx, |v, cx| {
+                                        if v.workspace_key() == Some(ws_key) {
+                                            v.apply_selected_commands(
+                                                repo.clone(),
+                                                targets.clone(),
+                                                CommandEdit::Remove,
+                                                w,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 }),
                         ),
                 )
         });
+    }
+
+    /// 后台统一维护单条和多条命令。切区后丢弃旧回调，不切换用户当前检出。
+    fn apply_selected_commands(
+        &mut self,
+        repo: String,
+        targets: Vec<RepoCommand>,
+        action: CommandEdit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.workspace_key() else {
+            return;
+        };
+        let Some(current) = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.repo_ops.current_repo())
+            .filter(|r| r.rel == repo)
+        else {
+            return;
+        };
+        let selected_checkout = current
+            .checkouts
+            .get(current.active_co)
+            .map(|(_, p)| p.clone());
+        let Some(root) = self.workspace_root_path().map(|p| p.join(&repo)) else {
+            return;
+        };
+        let Ok(db) = self.workspace_db() else { return };
+        let catalog = self.session.catalog.clone();
+        let rel = repo.clone();
+        let task = cx.background_spawn(async move {
+            let count = targets.len();
+            let mut removed = BTreeSet::new();
+            let receipt = match action {
+                CommandEdit::Remove => {
+                    let outcomes = gitspace_workspace::repo_ops::delete_selected_commands(
+                        &db, key, &rel, &root, &targets,
+                    )
+                    .map_err(io::Error::other)?;
+                    removed.extend(
+                        outcomes
+                            .into_iter()
+                            .filter(|r| r.removed_completely)
+                            .map(|r| r.policy_key),
+                    );
+                    format!(
+                        "已删除 {} 条命令，恢复 {} 条继承配置",
+                        removed.len(),
+                        count - removed.len()
+                    )
+                }
+                CommandEdit::Lifetime(temporary) => {
+                    db.set_commands_temporary(key, &rel, &root, &targets, temporary)?;
+                    format!(
+                        "已将 {count} 条命令标为{}",
+                        if temporary { "临时" } else { "长期" }
+                    )
+                }
+            };
+            let (repos, active) =
+                RepoOpsState::scan(&db, &catalog, key, Some(&rel), selected_checkout.as_deref())?;
+            Ok::<_, io::Error>((repos, active, removed, receipt))
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let result = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(key) {
+                        return;
+                    }
+                    match result {
+                        Ok((mut repos, active, removed, receipt)) => {
+                            if let Some(order) = v.ui_state.repo_command_order.get_mut(&repo) {
+                                order.retain(|k| !removed.contains(k));
+                            }
+                            if let Some(ops) = &mut v.ops {
+                                let state = &mut ops.repo_ops;
+                                let Some(selected) = state.current_repo() else {
+                                    return;
+                                };
+                                let Some(idx) = repos.iter().position(|r| r.rel == selected.rel)
+                                else {
+                                    return;
+                                };
+                                if let Some((_, path)) = selected.checkouts.get(selected.active_co)
+                                    && let Some(ci) =
+                                        repos[idx].checkouts.iter().position(|(_, p)| p == path)
+                                {
+                                    repos[idx].active_co = ci;
+                                }
+                                state.repos = repos;
+                                state.active_repo = idx;
+                                if idx == active {
+                                    state.checked.clear();
+                                    if state
+                                        .selected_key
+                                        .as_ref()
+                                        .is_some_and(|k| removed.contains(k))
+                                    {
+                                        state.selected_key = None;
+                                    }
+                                    if state.origin_filter.is_some_and(|f| {
+                                        !state.repos[idx].commands.iter().any(|c| c.origin == f)
+                                    }) {
+                                        state.origin_filter = None;
+                                    }
+                                }
+                            }
+                            v.reload_git_quick_commands();
+                            v.refresh_changes_context(w, cx);
+                            v.receipt = Some(receipt);
+                        }
+                        Err(e) => v.error = Some(format!("命令维护失败 · {e}")),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// 异步写入单条命令覆写或恢复到本区 `policy.json` 草稿并即时重新装配命令清单。
@@ -1013,6 +1081,8 @@ impl WorkspacePreview {
                     .child(shell::count_badge(count, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(ops) = &mut v.ops {
+                            ops.repo_ops.checked.clear();
+                            ops.repo_ops.origin_filter = None;
                             ops.repo_ops.active_repo = i;
                             ops.repo_ops.selected_key = ops
                                 .repo_ops
@@ -1422,14 +1492,134 @@ impl WorkspacePreview {
 
             let mut origin_counts: std::collections::BTreeMap<CommandOrigin, usize> =
                 std::collections::BTreeMap::new();
-            let mut ai_targets: Vec<(bool, String, String)> = Vec::new();
+            let mut ai_targets = Vec::new();
             for cmd in &repo.commands {
                 *origin_counts.entry(cmd.origin).or_insert(0) += 1;
-                if cmd.origin == CommandOrigin::Ai && (cmd.repo_override || cmd.ws_override) {
-                    ai_targets.push((cmd.repo_override, cmd.key.clone(), cmd.name.clone()));
+                if cmd.origin == CommandOrigin::Ai
+                    && cmd.temporary
+                    && cmd.repo_override
+                    && !cmd.ws_override
+                    && !cmd.has_auto_default
+                {
+                    ai_targets.push(cmd.clone());
                 }
             }
-            let cur_filter = state.origin_filter;
+            let cur_filter = state
+                .origin_filter
+                .filter(|o| origin_counts.contains_key(o));
+            let selected_cmds: Vec<_> = repo
+                .commands
+                .iter()
+                .filter(|c| c.repo_override && state.checked.contains(&c.key))
+                .cloned()
+                .collect();
+            let eligible: BTreeSet<_> = repo
+                .commands
+                .iter()
+                .filter(|c| {
+                    c.repo_override
+                        && cur_filter.is_none_or(|f| c.origin == f)
+                        && !(cur_filter.is_none()
+                            && state.group_by_origin
+                            && state.collapsed_origins.contains(&c.origin))
+                })
+                .map(|c| c.key.clone())
+                .collect();
+            let selected_count = selected_cmds.len();
+            let checked_items = std::rc::Rc::new(selected_cmds.clone());
+            let all_checked = !eligible.is_empty() && eligible.is_subset(&state.checked);
+            let bulk_bar = {
+                let r_del = repo_rel.clone();
+                let r_tmp = repo_rel.clone();
+                let r_keep = repo_rel.clone();
+                let tmp_items = selected_cmds.clone();
+                let keep_items = selected_cmds.clone();
+                let del_items = selected_cmds.clone();
+                h_flex()
+                    .id("ops-bulk-actions")
+                    .min_h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .child(
+                        Button::new("ops-select-visible")
+                            .xsmall()
+                            .ghost()
+                            .disabled(eligible.is_empty())
+                            .label(if all_checked {
+                                "取消全选"
+                            } else {
+                                "全选当前列表"
+                            })
+                            .tooltip("只选择当前可见的单仓配置，跳过自动识别和工作区共享命令")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    if all_checked {
+                                        ops.repo_ops.checked.clear()
+                                    } else {
+                                        ops.repo_ops.checked = eligible.clone()
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(div().text_xs().child(format!("已选 {selected_count}")))
+                    .child(
+                        Button::new("ops-mark-tmp")
+                            .xsmall()
+                            .ghost()
+                            .label("标为临时")
+                            .disabled(selected_count == 0)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.apply_selected_commands(
+                                    r_tmp.clone(),
+                                    tmp_items.clone(),
+                                    CommandEdit::Lifetime(true),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new("ops-keep")
+                            .xsmall()
+                            .ghost()
+                            .label("转为长期")
+                            .disabled(selected_count == 0)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.apply_selected_commands(
+                                    r_keep.clone(),
+                                    keep_items.clone(),
+                                    CommandEdit::Lifetime(false),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new("ops-remove-selected")
+                            .xsmall()
+                            .danger()
+                            .label("删除选中")
+                            .disabled(selected_count == 0)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.confirm_remove_commands(r_del.clone(), del_items.clone(), w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("ops-unselect")
+                            .xsmall()
+                            .ghost()
+                            .label("取消选择")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.repo_ops.checked.clear();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            };
             let group_by_origin = state.group_by_origin;
             let total_all = repo.commands.len();
             let mut filter_pills = h_flex()
@@ -1447,6 +1637,7 @@ impl WorkspacePreview {
                         .label(format!("全部 {total_all}"))
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.checked.clear();
                                 ops.repo_ops.origin_filter = None;
                                 cx.notify();
                             }
@@ -1468,6 +1659,7 @@ impl WorkspacePreview {
                         .label(format!("{} {cnt}", origin.label()))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.checked.clear();
                                 ops.repo_ops.origin_filter =
                                     if ops.repo_ops.origin_filter == Some(origin) {
                                         None
@@ -1490,6 +1682,7 @@ impl WorkspacePreview {
                         let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
                                 ops.repo_ops.group_by_origin = grouped;
+                                ops.repo_ops.checked.clear();
                                 if !grouped {
                                     ops.repo_ops.origin_filter = None;
                                 }
@@ -1517,15 +1710,10 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .icon(shell::icon("trash").size(px(11.)))
-                            .label(format!("清理 AI ({})", t_clean.len()))
-                            .tooltip("批量移除本仓所有 AI 新增的命令覆写")
+                            .label(format!("清理 AI 临时 ({})", t_clean.len()))
+                            .tooltip("只清理本仓 AI 新增的独立临时命令，保留长期命令和共享配置")
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                v.confirm_clean_ai_commands(
-                                    r_clean.clone(),
-                                    t_clean.clone(),
-                                    w,
-                                    cx,
-                                );
+                                v.confirm_remove_commands(r_clean.clone(), t_clean.clone(), w, cx);
                             })),
                     )
                 })
@@ -1568,7 +1756,8 @@ impl WorkspacePreview {
                     std::collections::BTreeMap::new();
                 let mut enabled_seen = 0usize;
                 for cmd in &repo.commands {
-                    if !cmd.disabled && !cmd.args.is_empty() {
+                    if cmd.show_in_shortcuts && !cmd.hidden && !cmd.disabled && !cmd.args.is_empty()
+                    {
                         if enabled_seen < 4 {
                             quick_slots.insert(cmd.key.clone(), enabled_seen + 1);
                         }
@@ -1610,6 +1799,27 @@ impl WorkspacePreview {
                     let k_toggle = cmd.key.clone();
                     let r_toggle = repo_rel.clone();
                     let is_disabled = cmd.disabled;
+                    let checked = state.checked.contains(&cmd.key);
+                    let check_key = cmd.key.clone();
+                    let owner_check = cx.weak_entity();
+                    let remove_label = if !cmd.repo_override && cmd.ws_override {
+                        "删除共享配置"
+                    } else if cmd.has_auto_default || cmd.ws_override {
+                        "移除覆写"
+                    } else {
+                        "删除命令"
+                    };
+                    let ctx_label = if checked && selected_count > 1 {
+                        format!("删除选中（{selected_count}）")
+                    } else {
+                        remove_label.to_owned()
+                    };
+                    let ctx_items = if checked && selected_count > 1 {
+                        checked_items.clone()
+                    } else {
+                        std::rc::Rc::new(vec![cmd.clone()])
+                    };
+                    let toggle_cmd = cmd.clone();
                     let has_override = cmd.repo_override;
                     let is_repo_ov = cmd.repo_override;
                     let has_any_ov = cmd.repo_override || cmd.ws_override;
@@ -1766,6 +1976,18 @@ impl WorkspacePreview {
                                         }),
                                 );
                             if has_any_ov {
+                                let o_del = owner_ctx.clone();
+                                let r_del = ctx_repo.clone();
+                                let items = ctx_items.clone();
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(ctx_label.clone())
+                                        .icon(shell::icon("trash"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_del.update(cx, |v, cx| {
+                                                v.confirm_remove_commands(r_del.clone(), items.to_vec(), w, cx);
+                                            });
+                                        }),
+                                );
                                 let o_m = owner_ctx.clone();
                                 let o_a = owner_ctx.clone();
                                 let o_c = owner_ctx.clone();
@@ -1839,6 +2061,25 @@ impl WorkspacePreview {
                             }
                             menu
                         })
+                        .when(is_repo_ov, |row| {
+                            row.child(
+                                Checkbox::new(("ops-check", ci))
+                                    .checked(checked)
+                                    .on_click(move |value, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = owner_check.update(cx, |v, cx| {
+                                            if let Some(ops) = &mut v.ops {
+                                                if *value {
+                                                    ops.repo_ops.checked.insert(check_key.clone());
+                                                } else {
+                                                    ops.repo_ops.checked.remove(&check_key);
+                                                }
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            )
+                        })
                         .child(grip)
                         .child(shell::badge(cmd.kind_label(), repo_cmd_kind_tone(cmd), cx))
                         .child(
@@ -1866,7 +2107,13 @@ impl WorkspacePreview {
                                                 cx,
                                             ))
                                         })
-                                        .child(src_badge),
+                                        .child(src_badge)
+                                        .when(cmd.temporary, |row| {
+                                            row.child(shell::badge("临时", shell::Tone::Warning, cx))
+                                        })
+                                        .when(!cmd.temporary && cmd.origin == CommandOrigin::Ai, |row| {
+                                            row.child(shell::badge("长期", shell::Tone::Neutral, cx))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1904,30 +2151,26 @@ impl WorkspacePreview {
                                     Button::new(SharedString::from(format!("ops-dis-{ci}")))
                                         .xsmall()
                                         .ghost()
-                                        .label(if is_disabled || has_override {
-                                            "恢复"
+                                        .label(if has_override {
+                                            remove_label
+                                        } else if is_disabled {
+                                            "已禁用"
                                         } else {
                                             "禁用"
                                         })
+                                        .disabled(!has_override && is_disabled)
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             cx.stop_propagation();
-                                            let clearing = is_disabled || has_override;
-                                            let val = if clearing {
-                                                None
+                                            if has_override {
+                                                v.confirm_remove_commands(
+                                                    r_toggle.clone(), vec![toggle_cmd.clone()], w, cx,
+                                                );
                                             } else {
-                                                Some(Override::Disable)
-                                            };
-                                            let orig_mark =
-                                                if clearing { Some(None) } else { None };
-                                            v.update_repo_policy(
-                                                r_toggle.clone(),
-                                                true,
-                                                k_toggle.clone(),
-                                                val,
-                                                orig_mark,
-                                                w,
-                                                cx,
-                                            );
+                                                v.update_repo_policy(
+                                                    r_toggle.clone(), true, k_toggle.clone(),
+                                                    Some(Override::Disable), None, w, cx,
+                                                );
+                                            }
                                         })),
                                 )
                                 .child(if let Some(rid) = cmd_running_id {
@@ -2010,6 +2253,7 @@ impl WorkspacePreview {
                             .cursor_pointer()
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(ops) = &mut v.ops {
+                                    ops.repo_ops.checked.clear();
                                     if !ops.repo_ops.collapsed_origins.remove(&origin) {
                                         ops.repo_ops.collapsed_origins.insert(origin);
                                     }
@@ -2050,10 +2294,10 @@ impl WorkspacePreview {
                                         Button::new("ops-grp-clean-ai")
                                             .xsmall()
                                             .ghost()
-                                            .label("清理")
+                                            .label("清理 AI 临时")
                                             .on_click(cx.listener(move |v, _, w, cx| {
                                                 cx.stop_propagation();
-                                                v.confirm_clean_ai_commands(
+                                                v.confirm_remove_commands(
                                                     r_clean.clone(),
                                                     t_clean.clone(),
                                                     w,
@@ -2101,6 +2345,7 @@ impl WorkspacePreview {
                 .child(sub_bar)
                 .child(co_bar)
                 .child(filter_bar)
+                .when(selected_count > 0, |pane| pane.child(bulk_bar))
                 .child(cmd_list);
         } else {
             center_pane = center_pane.child(shell::empty(

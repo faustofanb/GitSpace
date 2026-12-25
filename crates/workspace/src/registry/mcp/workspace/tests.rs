@@ -416,11 +416,11 @@ use std::{
             &[
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
                 // 2. 新增 compile 命令
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v1"]}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v1"],"temporary":true,"requirement_id":"REQ-20261221-901","purpose":"仅验证本次需求"}}}),
                 // 3. 编辑同一命令
                 json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v2"]}}}),
                 // 4. 新增 check 命令（用于测试人工验收保护拦截）
-                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_check","kind":"check","args":["printf","chk"]}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_check","kind":"check","args":["printf","chk"],"temporary":false}}}),
                 // 5. 新增 service 命令（用于测试长驻进程拦截）
                 json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"dev_srv","kind":"service","args":["printf","srv"]}}}),
                 // 6. 拒绝禁用 shell 包装器
@@ -443,6 +443,13 @@ use std::{
         assert_eq!(created["policy_key"], "job.smoke_build");
         let updated = call_payload(&replies[2]).map_err(io::Error::other)?;
         assert_eq!(updated["action"], "updated");
+        assert_eq!(created["origin"], "ai");
+        assert_eq!(updated["command"]["origin"], "ai");
+        assert_eq!(updated["command"]["temporary"], true);
+        assert_eq!(updated["command"]["show_in_shortcuts"], false);
+        assert_eq!(updated["command"]["requirement_id"], "REQ-20261221-901");
+        assert_eq!(call_payload(&replies[3]).map_err(io::Error::other)?["temporary"], false);
+        assert_eq!(call_payload(&replies[4]).map_err(io::Error::other)?["temporary"], true);
         assert!(call_payload(&replies[3]).is_ok());
         assert!(call_payload(&replies[4]).is_ok());
         // 禁止 bash
