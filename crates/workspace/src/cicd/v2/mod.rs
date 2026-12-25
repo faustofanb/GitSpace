@@ -144,6 +144,8 @@ pub struct CicdRunContextV2 {
     pub runner: gitspace_domain::cicd::RunnerConfig,
     /// 按仓库相对路径映射的 `git.generated_files` 规则，用于构建前豁免与构建后洁净差集还原。
     pub generated_files_by_repo: BTreeMap<String, Vec<String>>,
+    /// 其他已配置环境的 `.conf` 前缀列表，用于在读取共享 `.conf` 时隔离跨环境凭据。
+    pub other_env_prefixes: Vec<String>,
 }
 
 pub use migrate::{migrate_v1_to_v2, project_run_v1_to_v2, project_run_v2_to_v1, project_v2_to_v1};

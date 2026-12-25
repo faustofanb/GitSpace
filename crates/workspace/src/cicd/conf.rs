@@ -4,8 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, OpenOptions},
+    fmt, fs,
     io::{self, Write},
     path::Path,
 };
@@ -364,6 +363,28 @@ pub fn validate_server_ssh_config(cfg: &ServerSshConfig) -> io::Result<()> {
             ));
         }
     }
+    let check_cmd_field = |val: Option<&str>, label: &str| -> io::Result<()> {
+        if let Some(s) = val
+            && (s.contains('\0') || s.contains('\n') || s.contains('\r'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} 包含非法换行或空字符"),
+            ));
+        }
+        Ok(())
+    };
+    check_cmd_field(cfg.preflight_cmd.as_deref(), "远端预检命令")?;
+    check_cmd_field(cfg.remote_ops.status_cmd.as_deref(), "远端状态命令")?;
+    check_cmd_field(
+        cfg.remote_ops.list_backups_cmd.as_deref(),
+        "远端备份列表命令",
+    )?;
+    check_cmd_field(cfg.remote_ops.rollback_cmd.as_deref(), "远端回滚命令")?;
+    check_cmd_field(
+        cfg.remote_ops.service_logs_cmd.as_deref(),
+        "远端服务日志命令",
+    )?;
     Ok(())
 }
 
@@ -561,6 +582,39 @@ fn split_args_simple(raw: &str) -> Vec<String> {
     out
 }
 
+/// 按需为含空白或引号的参数添加单引号（与 [`split_args_simple`] 互逆）。
+fn join_args_quoted(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && !arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+            {
+                arg.clone()
+            } else if !arg.contains('\'') {
+                format!("'{arg}'")
+            } else if !arg.contains('"') {
+                format!("\"{arg}\"")
+            } else {
+                // 同时含单双引号时分段拼接，确保 `split_args_simple` 无损还原。
+                let mut out = String::new();
+                for ch in arg.chars() {
+                    if ch == '\'' {
+                        out.push_str("\"'\"");
+                    } else {
+                        out.push('\'');
+                        out.push(ch);
+                        out.push('\'');
+                    }
+                }
+                out
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 从外部 `.conf` 读取指定前缀环境的服务器配置与内存凭据。
 pub fn load_env_from_conf(
     path: &Path,
@@ -711,7 +765,7 @@ pub fn sync_env_to_conf(
     if !server.remote_script_args.is_empty() {
         updates.insert(
             key("REMOTE_SCRIPT_ARGS"),
-            encode_conf_single_quoted(&server.remote_script_args.join(" "))?,
+            encode_conf_single_quoted(&join_args_quoted(&server.remote_script_args))?,
         );
     }
     if let Some(kp) = server
@@ -826,31 +880,17 @@ fn write_conf_updates(path: &Path, updates: &BTreeMap<String, String>) -> io::Re
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("deploy.conf");
-    let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.tmp-{pid}"));
-    let _ = fs::remove_file(&tmp_path);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{file_name}.tmp-"))
+        .tempfile_in(parent)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
     }
-    let mut file = opts.open(&tmp_path)?;
-    if let Err(e) = file
-        .write_all(final_text.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    temp.write_all(final_text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
     fix_conf_0600(path)?;
     Ok(())
 }
@@ -979,4 +1019,56 @@ pub fn read_conf_tool_bins(path: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+
+    #[test]
+    fn join_args_quoted_roundtrips_with_split_args_simple() {
+        let cases = vec![
+            vec!["deploy".into(), "prod".into()],
+            vec!["--msg".into(), "hello world".into(), "a'b".into()],
+            vec!["both 'single' and \"double\"".into(), "".into()],
+        ];
+        for args in cases {
+            let encoded = join_args_quoted(&args);
+            let decoded = split_args_simple(&encoded);
+            let expected: Vec<String> = args.into_iter().filter(|s| !s.is_empty()).collect();
+            assert_eq!(decoded, expected, "encoded={encoded}");
+        }
+    }
+
+    #[test]
+    fn validate_server_ssh_config_rejects_newlines_in_remote_cmds() {
+        let mut cfg = ServerSshConfig {
+            host: "example.invalid".into(),
+            user: "deploy".into(),
+            remote_upload_dir: "/tmp".into(),
+            preflight_cmd: Some("echo ok\nrm -rf /".into()),
+            ..ServerSshConfig::default()
+        };
+        assert!(validate_server_ssh_config(&cfg).is_err());
+        cfg.preflight_cmd = None;
+        cfg.remote_ops.status_cmd = Some("status\r\nevil".into());
+        assert!(validate_server_ssh_config(&cfg).is_err());
+        cfg.remote_ops.status_cmd = Some("systemctl status app".into());
+        assert!(validate_server_ssh_config(&cfg).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_conf_0600_rejects_symlink() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real.conf");
+        fs::write(&real, "KEY=val\n")?;
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600))?;
+        assert!(check_conf_0600(&real).is_ok());
+        let link = dir.path().join("link.conf");
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(check_conf_0600(&link).is_err());
+        Ok(())
+    }
 }

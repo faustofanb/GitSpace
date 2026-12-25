@@ -10,10 +10,34 @@ use gitspace_domain::cicd::{ArtifactExprValue, ArtifactRecord, ArtifactVerifySte
 use serde_json::Value;
 use std::{fs, io, process::Command};
 
+/// 校验归档/目录内相对 JSON 入口名（拒绝空值、选项注入 `-` 开头、绝对路径、控制字符与 `..`）。
+fn validate_json_entry(entry: &str) -> io::Result<&str> {
+    use std::path::{Component, Path};
+    let clean = entry.trim().trim_start_matches("./");
+    if clean.is_empty()
+        || clean.starts_with('-')
+        || clean.contains(['\0', '\n', '\r'])
+        || Path::new(clean).is_absolute()
+        || Path::new(clean).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("归档 JSON 入口路径不安全 · {entry}"),
+        ));
+    }
+    Ok(clean)
+}
+
 /// 读取归档或目录内的指定 JSON 文件。
 fn read_json_entry(path: &std::path::Path, entry: &str) -> io::Result<Value> {
-    let clean = entry.trim().trim_start_matches("./");
+    let clean = validate_json_entry(entry)?;
     let raw = if path.is_dir() {
+        let root_canon = fs::canonicalize(path)?;
         let p = path.join(clean);
         if !p.is_file() {
             return Err(io::Error::new(
@@ -21,8 +45,16 @@ fn read_json_entry(path: &std::path::Path, entry: &str) -> io::Result<Value> {
                 format!("产物目录缺少 JSON 入口 · {clean}"),
             ));
         }
-        fs::read_to_string(p)?
+        let p_canon = fs::canonicalize(&p)?;
+        if !p_canon.starts_with(&root_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("产物 JSON 入口越出产物目录边界 · {clean}"),
+            ));
+        }
+        fs::read_to_string(p_canon)?
     } else {
+        // 已在 `validate_json_entry` 严格拒绝 `-` 开头成员名，避免 Info-ZIP unzip 将其解析为选项。
         let out = Command::new("unzip")
             .args(["-p"])
             .arg(path)
@@ -136,4 +168,38 @@ pub(super) fn run_artifact_verify(
         exit_code: Some(0),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::{read_json_entry, validate_json_entry};
+    use std::{fs, io};
+
+    #[test]
+    fn validate_json_entry_rejects_traversal_and_flags() {
+        assert!(validate_json_entry("manifest.json").is_ok());
+        assert!(validate_json_entry("./sub/manifest.json").is_ok());
+        assert!(validate_json_entry("").is_err());
+        assert!(validate_json_entry("-x").is_err());
+        assert!(validate_json_entry("../secret.json").is_err());
+        assert!(validate_json_entry("/etc/passwd").is_err());
+        assert!(validate_json_entry("a/b/../c.json").is_err());
+        assert!(validate_json_entry("a\nb.json").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_json_entry_rejects_symlink_escape() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let art = dir.path().join("artifact");
+        fs::create_dir(&art)?;
+        let outside = dir.path().join("outside.json");
+        fs::write(&outside, r#"{"ok":true}"#)?;
+        std::os::unix::fs::symlink(&outside, art.join("escape.json"))?;
+        assert!(read_json_entry(&art, "escape.json").is_err());
+        fs::write(art.join("ok.json"), r#"{"ok":true}"#)?;
+        let v = read_json_entry(&art, "ok.json")?;
+        assert_eq!(v["ok"], true);
+        Ok(())
+    }
 }

@@ -75,6 +75,7 @@ pub(super) fn run_ssh_upload(
             ..Default::default()
         });
     }
+    super::ensure_deploy_authorized(ctx, "SSH/SCP 上传")?;
     if !local_path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -228,6 +229,7 @@ pub(super) fn run_ssh_exec(
             ..Default::default()
         });
     }
+    super::ensure_deploy_authorized(ctx, "远端部署执行")?;
 
     let scrubber = ctx.current_scrubber();
     let creds = ctx.ssh_creds_for(&resolved_conn_id);

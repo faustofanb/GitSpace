@@ -97,14 +97,155 @@ fn classify_watch_path(
     }
 }
 
+/// 在不持锁、不访问磁盘 `stat` 的前提下，根据 `notify` 事件类型粗略判定是否涉及目录创建/删除。
+fn event_is_dir_hint(kind: &notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Create(notify::event::CreateKind::Folder)
+            | notify::EventKind::Remove(notify::event::RemoveKind::Folder)
+    )
+}
+
+/// 将监听路径规范化以对齐 macOS `/var` ↔ `/private/var` 等软链前缀（失败时回退原路径）。
+fn normalize_watch_root(path: &std::path::Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 在不持 `events` 锁的前提下处理一批 `notify` 事件并分类决策，避免回调持锁阻塞或删文件误触发全量重扫。
+fn process_watch_event(
+    event: &Event,
+    root: &std::path::Path,
+    ws_root: &std::path::Path,
+    extra_roots: &[(String, PathBuf)],
+    layout: &gitspace_domain::documents::Layout,
+    tracked_count: usize,
+) -> (bool, Vec<PathBuf>) {
+    if event.kind.is_access() {
+        return (false, Vec::new());
+    }
+    if event.need_rescan() || event.paths.is_empty() {
+        return (true, Vec::new());
+    }
+    let is_dir_hint = event_is_dir_hint(&event.kind);
+    let mut tracked = Vec::new();
+    let mut rescan = false;
+    for path in &event.paths {
+        if rescan {
+            break;
+        }
+        let canon_opt = path.strip_prefix(root).ok().map(|r| (0u8, "", r));
+        let hit = canon_opt
+            .or_else(|| {
+                extra_roots.iter().find_map(|(id, abs)| {
+                    path.strip_prefix(abs).ok().map(|r| (1u8, id.as_str(), r))
+                })
+            })
+            .or_else(|| path.strip_prefix(ws_root).ok().map(|r| (2u8, "", r)));
+        let Some((bucket, extra_id, rel)) = hit else {
+            rescan = true;
+            break;
+        };
+        if bucket == 0 {
+            if rel
+                .components()
+                .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                || layout.is_excluded_path(rel)
+            {
+                continue;
+            }
+            // 粘贴图片落盘 `assets/` 不影响文档索引，跳过避免无谓全库重扫。
+            let is_asset_img = rel
+                .components()
+                .any(|c| c.as_os_str() == std::ffi::OsStr::new("assets"))
+                && rel.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"
+                    )
+                });
+            if is_asset_img {
+                continue;
+            }
+            match classify_watch_path(
+                layout,
+                rel,
+                rel,
+                is_dir_hint,
+                false,
+                tracked_count + tracked.len() >= 1024,
+            ) {
+                WatchDecision::Track => tracked.push(rel.to_owned()),
+                WatchDecision::Rescan => rescan = true,
+                WatchDecision::Ignore => {}
+            }
+        } else if bucket == 1 {
+            if rel
+                .components()
+                .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                || layout.is_excluded_path(rel)
+            {
+                continue;
+            }
+            let virt = PathBuf::from(gitspace_domain::documents::EXTRA_PREFIX)
+                .join(extra_id)
+                .join(rel);
+            match classify_watch_path(
+                layout,
+                rel,
+                &virt,
+                is_dir_hint,
+                false,
+                tracked_count + tracked.len() >= 1024,
+            ) {
+                WatchDecision::Track => tracked.push(virt),
+                WatchDecision::Rescan => rescan = true,
+                WatchDecision::Ignore => {}
+            }
+        } else {
+            if !layout.show_project_docs {
+                continue;
+            }
+            if rel
+                .components()
+                .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                || layout.is_excluded_path(rel)
+                || rel.components().any(|c| {
+                    c.as_os_str().to_str().is_some_and(|n| {
+                        super::PROJECT_SKIP_DIRS
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(n))
+                    })
+                })
+            {
+                continue;
+            }
+            let virt = PathBuf::from(PROJECT_PREFIX).join(rel);
+            // 仅显式目录创建/删除事件才触发目录级 Rescan；删除不存在普通文件返回 Ignore。
+            match classify_watch_path(
+                layout,
+                rel,
+                &virt,
+                is_dir_hint,
+                true,
+                tracked_count + tracked.len() >= 1024,
+            ) {
+                WatchDecision::Track => tracked.push(virt),
+                WatchDecision::Rescan => rescan = true,
+                WatchDecision::Ignore => {}
+            }
+        }
+    }
+    (rescan, tracked)
+}
+
 impl LocalVault {
     /// 监听已确认文档根，并尽力监听工作区项目文档目录与已启用的额外目录（失败不降级主监听）。
     pub fn watch(&self) -> io::Result<DocumentWatch> {
         self.check()?;
         let pending = Arc::new(Mutex::new(Changes::default()));
         let events = pending.clone();
-        let root = self.root().to_path_buf();
-        let ws_root = self.workspace_root().to_path_buf();
+        let root = normalize_watch_root(self.root());
+        let ws_root = normalize_watch_root(self.workspace_root());
         let ws_root_for_cb = ws_root.clone();
         let layout = self.layout().clone();
         let show_project_docs = layout.show_project_docs;
@@ -113,136 +254,35 @@ impl LocalVault {
             if extra.visible
                 && let Ok((abs, _)) = self.resolve_extra_dir(&extra.id)
             {
-                extra_roots.push((extra.id.clone(), abs));
+                extra_roots.push((extra.id.clone(), normalize_watch_root(&abs)));
             }
         }
         let extra_roots_for_cb = extra_roots.clone();
+        let root_for_cb = root.clone();
         let callback = move |event: notify::Result<Event>| {
-            let Ok(mut changes) = events.lock() else {
-                return;
-            };
             let Ok(event) = event else {
-                changes.rescan = true;
+                if let Ok(mut changes) = events.lock() {
+                    changes.rescan = true;
+                }
                 return;
             };
-            if event.kind.is_access() {
+            let tracked_hint = events.lock().map(|c| c.paths.len()).unwrap_or(0);
+            let (rescan, tracked) = process_watch_event(
+                &event,
+                &root_for_cb,
+                &ws_root_for_cb,
+                &extra_roots_for_cb,
+                &layout,
+                tracked_hint,
+            );
+            if !rescan && tracked.is_empty() {
                 return;
             }
-            if event.need_rescan() || event.paths.is_empty() {
-                changes.rescan = true;
-            }
-            for path in event.paths {
-                if changes.rescan {
-                    break;
-                }
-                if let Ok(relative) = path.strip_prefix(&root) {
-                    if relative
-                        .components()
-                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
-                        || layout.is_excluded_path(relative)
-                    {
-                        continue;
-                    }
-                    // 粘贴图片落盘 `assets/` 不影响文档索引，跳过避免无谓全库重扫。
-                    let is_asset_img = relative
-                        .components()
-                        .any(|c| c.as_os_str() == std::ffi::OsStr::new("assets"))
-                        && relative
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|e| {
-                                matches!(
-                                    e.to_ascii_lowercase().as_str(),
-                                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"
-                                )
-                            });
-                    if is_asset_img {
-                        continue;
-                    }
-                    match classify_watch_path(
-                        &layout,
-                        relative,
-                        relative,
-                        path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false),
-                        false,
-                        changes.paths.len() >= 1024,
-                    ) {
-                        WatchDecision::Track => {
-                            changes.paths.insert(relative.to_owned());
-                        }
-                        WatchDecision::Rescan => {
-                            changes.rescan = true;
-                        }
-                        WatchDecision::Ignore => {}
-                    }
-                } else if let Some((id, extra_rel)) = extra_roots_for_cb
-                    .iter()
-                    .find_map(|(id, abs)| path.strip_prefix(abs).ok().map(|r| (id, r)))
-                {
-                    if extra_rel
-                        .components()
-                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
-                        || layout.is_excluded_path(extra_rel)
-                    {
-                        continue;
-                    }
-                    let virt = PathBuf::from(gitspace_domain::documents::EXTRA_PREFIX)
-                        .join(id)
-                        .join(extra_rel);
-                    match classify_watch_path(
-                        &layout,
-                        extra_rel,
-                        &virt,
-                        path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false),
-                        false,
-                        changes.paths.len() >= 1024,
-                    ) {
-                        WatchDecision::Track => {
-                            changes.paths.insert(virt);
-                        }
-                        WatchDecision::Rescan => {
-                            changes.rescan = true;
-                        }
-                        WatchDecision::Ignore => {}
-                    }
-                } else if let Ok(ws_rel) = path.strip_prefix(&ws_root_for_cb) {
-                    if !layout.show_project_docs {
-                        continue;
-                    }
-                    if ws_rel
-                        .components()
-                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
-                        || layout.is_excluded_path(ws_rel)
-                        || ws_rel.components().any(|c| {
-                            c.as_os_str().to_str().is_some_and(|n| {
-                                super::PROJECT_SKIP_DIRS
-                                    .iter()
-                                    .any(|s| s.eq_ignore_ascii_case(n))
-                            })
-                        })
-                    {
-                        continue;
-                    }
-                    let virt = PathBuf::from(PROJECT_PREFIX).join(ws_rel);
-                    match classify_watch_path(
-                        &layout,
-                        ws_rel,
-                        &virt,
-                        path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(true),
-                        true,
-                        changes.paths.len() >= 1024,
-                    ) {
-                        WatchDecision::Track => {
-                            changes.paths.insert(virt);
-                        }
-                        WatchDecision::Rescan => {
-                            changes.rescan = true;
-                        }
-                        WatchDecision::Ignore => {}
-                    }
-                } else {
+            if let Ok(mut changes) = events.lock() {
+                if rescan {
                     changes.rescan = true;
-                    break;
+                } else {
+                    changes.paths.extend(tracked);
                 }
             }
         };
@@ -250,7 +290,7 @@ impl LocalVault {
             RecommendedWatcher::new(callback, Config::default().with_follow_symlinks(false))
                 .map_err(io::Error::other)?;
         watcher
-            .watch(self.root(), RecursiveMode::Recursive)
+            .watch(&root, RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         if show_project_docs {
             // 收集工作区根与已登记子仓根，补齐子仓 README.md / AGENTS.md 与子仓 docs/ 实时监听。
@@ -368,5 +408,37 @@ mod tests {
             ),
             WatchDecision::Rescan
         );
+    }
+
+    #[test]
+    fn process_watch_event_does_not_rescan_when_project_file_removed() {
+        use super::process_watch_event;
+        use notify::{
+            Event, EventKind,
+            event::{RemoveKind, RenameMode},
+        };
+        use std::path::PathBuf;
+
+        let layout = Layout::default();
+        let ws_root = PathBuf::from("/tmp/demo-ws");
+        let root = ws_root.join(".gitspace-vault");
+        let ev_rm_file =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(ws_root.join("Cargo.lock"));
+        let (rescan, tracked) = process_watch_event(&ev_rm_file, &root, &ws_root, &[], &layout, 0);
+        assert!(!rescan);
+        assert!(tracked.is_empty());
+
+        let ev_rm_any = Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            RenameMode::Any,
+        )))
+        .add_path(ws_root.join("temp.txt"));
+        let (rescan2, tracked2) = process_watch_event(&ev_rm_any, &root, &ws_root, &[], &layout, 0);
+        assert!(!rescan2);
+        assert!(tracked2.is_empty());
+
+        let ev_rm_dir =
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(ws_root.join("docs"));
+        let (rescan3, _) = process_watch_event(&ev_rm_dir, &root, &ws_root, &[], &layout, 0);
+        assert!(rescan3);
     }
 }

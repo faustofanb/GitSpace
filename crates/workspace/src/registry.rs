@@ -928,9 +928,7 @@ impl LocalRegistry {
             .take(64)
             .map(ToOwned::to_owned)
             .collect();
-        let mut recent_paths = prev
-            .map(|s| s.recent_paths)
-            .unwrap_or_default();
+        let mut recent_paths = prev.map(|s| s.recent_paths).unwrap_or_default();
         for p in &normalized_paths {
             recent_paths.push(RefreshPathEvent {
                 seq: new_seq,
@@ -1708,7 +1706,10 @@ impl LocalRegistry {
                 Ok(()) => return Ok(lock),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if cancel.is_some_and(crate::CancelToken::is_cancelled) {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "等待文件锁已取消"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "等待文件锁已取消",
+                        ));
                     }
                     let elapsed = started.elapsed();
                     if elapsed >= max_wait {

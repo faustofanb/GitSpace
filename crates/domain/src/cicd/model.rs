@@ -1209,6 +1209,26 @@ impl StepKind {
         }
     }
 
+    /// 判断该步骤是否可能产生远端变更、外部脚本执行或代码推送等交付副作用（用于审批与人工验收保护门禁）。
+    pub fn has_deploy_side_effect(&self) -> bool {
+        match self {
+            Self::SshUpload(_) | Self::SshExec(_) | Self::LocalScript(_) => true,
+            Self::VersionBump(vb) => vb.auto_commit_push,
+            Self::HttpRequest(h) => {
+                let method = h.method.trim().to_ascii_uppercase();
+                !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+                    || h.body_json.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || !h.multipart_fields.is_empty()
+                    || !h.multipart_files.is_empty()
+            }
+            Self::GitCheckout(_)
+            | Self::Command(_)
+            | Self::ArchivePack(_)
+            | Self::ArtifactVerify(_)
+            | Self::ApprovalGate(_) => false,
+        }
+    }
+
     /// 返回本步骤应受控的并发资源池类型。
     pub fn concurrency_pool(&self) -> StepConcurrencyPool {
         match self {

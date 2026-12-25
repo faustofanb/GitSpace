@@ -23,7 +23,6 @@ use gitspace_application::{
 };
 use gitspace_domain::{
     CheckoutIdentity, Head,
-    discovery::Evidence,
     documents::{DocKey, Kind, Project, Workflow},
     history::Side,
     policy::{Operation, branch_name},
@@ -272,10 +271,9 @@ impl WorkspaceMcpHandler<'_> {
                 ManagedTargetLookup::Unmanaged => {}
             }
 
-            let (policy, effective) = self.load_effective_policy(&entry, &repo_rel)?;
-            let mount_eff =
-                policy.resolve(&repo_rel, &Evidence::default(), None, &[Operation::Mount])?;
-            if !mount_eff.allowed.contains(&Operation::Mount) || mount_eff.conflicted() {
+            let (policy, effective) =
+                self.resolve_effective_policy(&entry, &repo_rel, None, &[Operation::Mount])?;
+            if !effective.allowed.contains(&Operation::Mount) || effective.conflicted() {
                 return Err(
                     "当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into(),
                 );
@@ -506,10 +504,9 @@ impl WorkspaceMcpHandler<'_> {
                 .document
                 .round
                 .ok_or_else(|| "受管需求缺少轮次字段".to_owned())?;
-            let (policy, _) = self.load_effective_policy(entry, repo_rel)?;
-            let proposed = policy.resolve(
+            let (_, proposed) = self.resolve_effective_policy(
+                entry,
                 repo_rel,
-                &Evidence::default(),
                 Some(&item.overrides),
                 &[Operation::Mount],
             )?;

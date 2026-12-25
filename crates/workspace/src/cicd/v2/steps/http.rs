@@ -30,13 +30,13 @@ fn curl_cfg_quote(raw: &str) -> io::Result<String> {
     Ok(format!("\"{escaped}\""))
 }
 
-/// 写入权限为 `0600` 的临时文件。
+/// 写入权限为 `0600` 的临时文件（显式向上传递权限设置错误）。
 fn write_private_temp(content: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let f = tempfile::NamedTempFile::new()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(f.path(), fs::Permissions::from_mode(0o600));
+        fs::set_permissions(f.path(), fs::Permissions::from_mode(0o600))?;
     }
     fs::write(f.path(), content)?;
     Ok(f)
@@ -248,7 +248,21 @@ fn execute_single_curl(
 
     let code_str = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
     let status_code = code_str.parse::<u16>().unwrap_or(0);
-    let body = fs::read_to_string(resp_file.path()).unwrap_or_default();
+    // 单次 HTTP 响应体读取上限设为 4 MiB，防止异常流响应体推高内存。
+    const MAX_HTTP_BODY_BYTES: u64 = 4 * 1024 * 1024;
+    let body = match fs::File::open(resp_file.path()) {
+        Ok(file) => {
+            let mut raw = Vec::new();
+            file.take(MAX_HTTP_BODY_BYTES + 1).read_to_end(&mut raw)?;
+            if raw.len() as u64 > MAX_HTTP_BODY_BYTES {
+                return Err(io::Error::other(
+                    "HTTP 响应体超过 4 MiB 安全上限，已中止读取",
+                ));
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+        Err(_) => String::new(),
+    };
     if status_code == 0 && !status.success() {
         let err = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         if !err.is_empty() {
@@ -430,6 +444,9 @@ pub(super) fn run_http_request(
             exit_code: Some(0),
             ..Default::default()
         });
+    }
+    if gitspace_domain::cicd::StepKind::HttpRequest(spec.clone()).has_deploy_side_effect() {
+        super::ensure_deploy_authorized(ctx, "HTTP 变更请求")?;
     }
 
     let body_temp = match body_text {

@@ -115,7 +115,10 @@ impl LocalRegistry {
 
     /// 读取指定工作区严格基于生效指针（及全局默认层）的「需求立项必须人工审核」配置与来源。
     /// 绝不回退至未激活的 `policy.json` 草稿，确保与 `confirm_work` / `record_decision` 严格一致。
-    pub fn effective_manual_project_approval(&self, key: WorkspaceKey) -> io::Result<(bool, String)> {
+    pub fn effective_manual_project_approval(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<(bool, String)> {
         let inputs = self.inputs(key, Source::Active)?;
         inputs
             .active
@@ -161,9 +164,19 @@ impl LocalRegistry {
 
     /// 读取指定工作区当前生效策略（优先活动指针，无活动版本时回退草稿，均缺失或异常时返回默认空策略）。
     pub fn load_effective_policy(&self, key: WorkspaceKey) -> Policy {
-        match self.active_policy(key) {
-            Ok((Some(_), active)) => active,
-            _ => self.draft(key).map(|(p, _)| p).unwrap_or_default(),
+        self.load_effective_policy_checked(key).unwrap_or_default()
+    }
+
+    /// 严格读取指定工作区当前生效策略（Fail-Closed）：仅在活动版本与草稿均不存在时返回默认空策略，
+    /// 指针损坏、审计指纹不符或草稿解析异常一律返回 `Err`，防止策略门禁静默降级。
+    pub fn load_effective_policy_checked(&self, key: WorkspaceKey) -> io::Result<Policy> {
+        match self.active_policy(key)? {
+            (Some(_), active) => Ok(active),
+            (None, _) => match self.draft(key) {
+                Ok((p, _)) => Ok(p),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Policy::default()),
+                Err(e) => Err(e),
+            },
         }
     }
 

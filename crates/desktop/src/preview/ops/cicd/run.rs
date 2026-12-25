@@ -1200,7 +1200,33 @@ impl WorkspacePreview {
         for (k, v) in user_inputs {
             inputs.insert(k, v);
         }
-        let effective_policy = db.load_effective_policy(key);
+        let effective_policy = match db.load_effective_policy_checked(key) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(format!("读取生效策略失败，已阻止启动流水线 · {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let other_env_prefixes: Vec<String> = ops
+            .cicd
+            .config_v2
+            .environments
+            .iter()
+            .filter(|e| e.id != env.id)
+            .flat_map(|e| {
+                let mut list = vec![gitspace_workspace::normalize_conf_prefix("", &e.id)];
+                for c in &e.connections {
+                    if let gitspace_domain::cicd::ConnectionKind::SshHost(s) = &c.kind {
+                        list.push(gitspace_workspace::normalize_conf_prefix(
+                            &s.conf_prefix,
+                            &e.id,
+                        ));
+                    }
+                }
+                list
+            })
+            .collect();
         let generated_files_by_repo: BTreeMap<String, Vec<String>> = pipeline
             .jobs
             .iter()
@@ -1231,6 +1257,7 @@ impl WorkspacePreview {
             review_reference,
             runner,
             generated_files_by_repo,
+            other_env_prefixes,
         };
 
         let selected_ids: BTreeSet<String> = match &only_job_ids {

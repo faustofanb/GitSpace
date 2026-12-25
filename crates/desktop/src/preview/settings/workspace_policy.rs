@@ -1937,7 +1937,10 @@ impl WorkspacePreview {
             .policy
             .effective_manual_project_approval(Some(&page.global_policy))
         {
-            Ok((d_val, d_src)) => ((d_val, d_src.as_str()) != (*eff_manual, eff_src.as_str()), None),
+            Ok((d_val, d_src)) => (
+                (d_val, d_src.as_str()) != (*eff_manual, eff_src.as_str()),
+                None,
+            ),
             Err(e) => (true, Some(e)),
         };
         let owner_global = cx.weak_entity();

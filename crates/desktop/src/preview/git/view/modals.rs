@@ -1168,8 +1168,14 @@ impl WorkspacePreview {
         let discard_block_reason: Option<String> = (|| {
             let db = self.workspace_db().ok()?;
             let ws_key = p.query.checkout.repo.workspace;
-            if db.manual(ws_key).unwrap_or(false) {
-                return Some("当前工作区处于人工验收保护期，已禁止自动丢弃变更".into());
+            match db.manual(ws_key) {
+                Ok(true) => {
+                    return Some("当前工作区处于人工验收保护期，已禁止自动丢弃变更".into());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return Some(format!("无法确认人工验收保护状态，已阻断丢弃变更：{e}"));
+                }
             }
             let profile = self.session.profile.as_ref()?;
             let primary_name = profile
@@ -1188,8 +1194,16 @@ impl WorkspacePreview {
         let auto_stash_block_reason: Option<String> = (|| {
             let db = self.workspace_db().ok()?;
             let ws_key = p.query.checkout.repo.workspace;
-            if db.manual(ws_key).unwrap_or(false) {
-                return Some("当前工作区处于人工验收保护期，已禁止自动储藏并拉取".into());
+            match db.manual(ws_key) {
+                Ok(true) => {
+                    return Some("当前工作区处于人工验收保护期，已禁止自动储藏并拉取".into());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return Some(format!(
+                        "无法确认人工验收保护状态，已阻断自动储藏并拉取：{e}"
+                    ));
+                }
             }
             let profile = self.session.profile.as_ref()?;
             let primary_name = profile

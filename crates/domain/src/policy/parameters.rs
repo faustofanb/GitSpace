@@ -590,8 +590,11 @@ pub fn require_manual_project_approval(effective: &Effective) -> Result<(bool, S
         .rev()
         .find_map(|line| {
             let prefix = line.split(" · ").next()?.trim();
-            matches!(prefix, "工作区" | "预设" | "全局" | "预设包" | "需求" | "仓库")
-                .then_some(prefix.to_owned())
+            matches!(
+                prefix,
+                "工作区" | "预设" | "全局" | "预设包" | "需求" | "仓库"
+            )
+            .then_some(prefix.to_owned())
         })
         .unwrap_or_else(|| "默认".into());
     Ok((enabled, origin))

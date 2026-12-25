@@ -354,9 +354,7 @@ impl Policy {
         if requirement.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
             return Err("未知需求策略字段".into());
         }
-        if requirement
-            .is_some_and(|l| l.contains_key("workflow.require_manual_project_approval"))
-        {
+        if requirement.is_some_and(|l| l.contains_key("workflow.require_manual_project_approval")) {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
         }
         let defaults = defaults::providers();

@@ -67,8 +67,20 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// 返回用于 Expect 的临时脚本内容（密码仅从环境变量读取，严禁写入脚本正文或 argv）。
+/// 安全不变量：仅在 `GITSPACE_EXPECT_SSH_AUTH=1` 且尚未完成认证时响应密码提示；
+/// 遇到交互式主机指纹确认立即 Fail-Closed 退出 13；使用有限总超时退出 124，绝不进入无限等待。
 const EXPECT_WRAPPER_SCRIPT: &str = r#"
 set timeout 60
+set max_secs 1800
+if {[info exists env(GITSPACE_EXPECT_MAX_SECS)] && [string is integer -strict $env(GITSPACE_EXPECT_MAX_SECS)] && $env(GITSPACE_EXPECT_MAX_SECS) > 0} {
+    set max_secs $env(GITSPACE_EXPECT_MAX_SECS)
+}
+set start_ts [clock seconds]
+set expect_ssh_auth 0
+if {[info exists env(GITSPACE_EXPECT_SSH_AUTH)] && $env(GITSPACE_EXPECT_SSH_AUTH) eq "1"} {
+    set expect_ssh_auth 1
+}
+set ssh_authed 0
 set ssh_pw ""
 set sudo_pw ""
 if {[info exists env(GITSPACE_SSH_PASSWORD)]} {
@@ -84,10 +96,12 @@ spawn -noecho {*}$argv
 
 expect {
     -re "(?i)are you sure you want to continue connecting.*\\?" {
-        send -- "yes\r"
-        exp_continue
+        catch {close}
+        catch {wait}
+        exit 13
     }
     -exact "GITSPACE_SUDO_PROMPT:" {
+        set ssh_authed 1
         if {$sudo_pw eq "" && $ssh_pw ne ""} {
             set send_pw $ssh_pw
         } else {
@@ -103,6 +117,9 @@ expect {
         exp_continue
     }
     -re "(?i)(password|passphrase).*:" {
+        if {$expect_ssh_auth == 0 || $ssh_authed == 1} {
+            exp_continue
+        }
         incr ssh_tries
         if {$ssh_tries > 3 || $ssh_pw eq ""} {
             catch {close}
@@ -110,10 +127,15 @@ expect {
             exit 11
         }
         send -- "$ssh_pw\r"
+        set ssh_authed 1
         exp_continue
     }
     timeout {
-        set timeout -1
+        if {[expr {[clock seconds] - $start_ts}] >= $max_secs} {
+            catch {close}
+            catch {wait}
+            exit 124
+        }
         exp_continue
     }
     eof {
@@ -167,6 +189,8 @@ fn build_ssh_args(
             args.push("BatchMode=no".into());
             args.push("-o".into());
             args.push("PubkeyAuthentication=no".into());
+            args.push("-o".into());
+            args.push("NumberOfPasswordPrompts=1".into());
         }
     }
     args.push("-p".into());
@@ -215,6 +239,8 @@ fn build_scp_args(
             args.push("BatchMode=no".into());
             args.push("-o".into());
             args.push("PubkeyAuthentication=no".into());
+            args.push("-o".into());
+            args.push("NumberOfPasswordPrompts=1".into());
         }
     }
     args.push("-P".into());
@@ -347,6 +373,11 @@ fn run_remote_transport_cmd(
             Command::new(&expect_bin)
         };
         c.arg(&temp_path).arg(bin).args(args);
+        c.env(
+            "GITSPACE_EXPECT_SSH_AUTH",
+            if need_ssh_expect { "1" } else { "0" },
+        );
+        c.env("GITSPACE_EXPECT_MAX_SECS", "1800");
         if let Some(pw) = creds.ssh_password.as_deref().filter(|s| !s.is_empty()) {
             c.env("GITSPACE_SSH_PASSWORD", pw);
         }
@@ -1446,6 +1477,17 @@ fn validate_rollback_version(ver: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// 当启用 `sudo` 且自定义远端命令包含 shell 复合运算符时，用 `sh -c` 包裹以保持整体提权语义。
+fn wrap_remote_op_cmd(sp: &str, tpl: &str, use_sudo: bool) -> String {
+    let is_compound =
+        tpl.contains("&&") || tpl.contains("||") || tpl.contains(';') || tpl.contains('|');
+    if use_sudo && is_compound {
+        format!("{sp}sh -c {}", shell_quote(tpl))
+    } else {
+        format!("{sp}{tpl}")
+    }
+}
+
 /// 在目标服务器上执行只读状态查看、备份列表、版本回滚或服务日志读取，返回 `(退出码, 脱敏输出行)`。
 pub fn execute_remote_op(
     server: &ServerSshConfig,
@@ -1468,7 +1510,7 @@ pub fn execute_remote_op(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                format!("{sp}{tpl}")
+                wrap_remote_op_cmd(&sp, tpl, server.use_sudo)
             } else if !default_script.is_empty() {
                 format!("{sp}{} status", shell_quote(default_script))
             } else {
@@ -1486,7 +1528,7 @@ pub fn execute_remote_op(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                format!("{sp}{tpl}")
+                wrap_remote_op_cmd(&sp, tpl, server.use_sudo)
             } else if !default_script.is_empty() {
                 format!("{sp}{} list-backups", shell_quote(default_script))
             } else {
@@ -1508,7 +1550,7 @@ pub fn execute_remote_op(
                 .filter(|s| !s.is_empty())
             {
                 let ver_q = version.as_deref().map(shell_quote).unwrap_or_default();
-                format!("{sp}{}", tpl.replace("{version}", &ver_q))
+                wrap_remote_op_cmd(&sp, &tpl.replace("{version}", &ver_q), server.use_sudo)
             } else if !default_script.is_empty() {
                 if let Some(ref v) = version {
                     format!(
@@ -1534,7 +1576,7 @@ pub fn execute_remote_op(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                format!("{sp}{tpl}")
+                wrap_remote_op_cmd(&sp, tpl, server.use_sudo)
             } else if !default_script.is_empty() {
                 format!("{sp}{} service logs", shell_quote(default_script))
             } else {
@@ -1599,4 +1641,35 @@ pub fn execute_remote_op(
     )?;
     let out = lines.lock().map(|g| g.clone()).unwrap_or_default();
     Ok((code, out))
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+
+    #[test]
+    fn expect_wrapper_script_enforces_security_invariants() {
+        assert!(!EXPECT_WRAPPER_SCRIPT.contains("set timeout -1"));
+        assert!(!EXPECT_WRAPPER_SCRIPT.contains("send -- \"yes\\r\""));
+        assert!(EXPECT_WRAPPER_SCRIPT.contains("GITSPACE_EXPECT_SSH_AUTH"));
+        assert!(EXPECT_WRAPPER_SCRIPT.contains("GITSPACE_EXPECT_MAX_SECS"));
+        assert!(EXPECT_WRAPPER_SCRIPT.contains("exit 13"));
+        assert!(EXPECT_WRAPPER_SCRIPT.contains("exit 124"));
+    }
+
+    #[test]
+    fn wrap_remote_op_cmd_quotes_compound_cmds_under_sudo() {
+        assert_eq!(
+            wrap_remote_op_cmd("sudo -n ", "cd /app && ./status.sh", true),
+            "sudo -n sh -c 'cd /app && ./status.sh'"
+        );
+        assert_eq!(
+            wrap_remote_op_cmd("sudo -n ", "systemctl status app", true),
+            "sudo -n systemctl status app"
+        );
+        assert_eq!(
+            wrap_remote_op_cmd("", "cd /app && ./status.sh", false),
+            "cd /app && ./status.sh"
+        );
+    }
 }

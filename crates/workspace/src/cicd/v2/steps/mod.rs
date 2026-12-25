@@ -82,6 +82,26 @@ impl Drop for SemaphorePermit<'_> {
     }
 }
 
+/// 在具备部署/外部脚本/写请求副作用的步骤执行器入口二次断言授权与人工验收保护门禁。
+pub(super) fn ensure_deploy_authorized(ctx: &StepExecCtx<'_>, label: &str) -> io::Result<()> {
+    if ctx.mode == CicdRunMode::DryRun {
+        return Ok(());
+    }
+    if ctx.manual_protected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("当前处于人工验收保护期，已拦截{label}"),
+        ));
+    }
+    if (ctx.env.production || ctx.env.require_approval) && !ctx.approval_granted {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("目标环境要求本次独立审批，已拦截{label}"),
+        ));
+    }
+    Ok(())
+}
+
 /// 单个步骤执行器共享的运行时上下文。
 pub struct StepExecCtx<'a> {
     /// 仅适用于独立部署节点的受限恢复，禁止再次执行部署脚本。

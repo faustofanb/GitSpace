@@ -245,7 +245,8 @@ impl LocalRegistry {
             let _wt_lock =
                 LocalRegistry::exclusive(&self.checkpoints_wt_lock_path(entry.key, &wt_id))?;
             let (prev_entry, coding_round, reused_hit) = {
-                let _ledger_lock = LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
+                let _ledger_lock =
+                    LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
                 let ledger = self.load_checkpoint_ledger(entry.key)?;
                 let hit = req
                     .idempotency_key
@@ -347,7 +348,8 @@ impl LocalRegistry {
                 .unwrap_or((None, None));
 
             let outcome_item = {
-                let _ledger_lock = LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
+                let _ledger_lock =
+                    LocalRegistry::exclusive(&self.checkpoints_lock_path(entry.key))?;
                 let mut ledger = self.load_checkpoint_ledger(entry.key)?;
                 if let Some(hit) = ledger.find_idempotent(
                     req_id,
@@ -370,9 +372,7 @@ impl LocalRegistry {
                         reason: "工作树与上一检查点内容完全一致，未产生重复提交".into(),
                     }
                 } else {
-                    let parent_id = ledger
-                        .latest_for(req_id, &repo_rel, &wt_id)
-                        .map(|e| e.id);
+                    let parent_id = ledger.latest_for(req_id, &repo_rel, &wt_id).map(|e| e.id);
                     let cp = CheckpointEntry {
                         id: Uuid::new_v4(),
                         workspace: entry.key,

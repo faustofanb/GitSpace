@@ -429,6 +429,37 @@ pub fn validate(cfg: &CicdWorkspaceConfigV2) -> io::Result<()> {
     if cfg.schema_version != 2 {
         return Err(io::Error::other("仅支持保存 v2"));
     }
+    for env in &cfg.environments {
+        for conn in &env.connections {
+            if let ConnectionKind::SshHost(spec) = &conn.kind {
+                let v1 = super::migrate::ssh_v2_to_v1(spec);
+                if !v1.host.trim().is_empty() {
+                    super::super::conf::validate_server_ssh_config(&v1)?;
+                } else {
+                    for cmd_val in [
+                        v1.preflight_cmd.as_deref(),
+                        v1.remote_ops.status_cmd.as_deref(),
+                        v1.remote_ops.list_backups_cmd.as_deref(),
+                        v1.remote_ops.rollback_cmd.as_deref(),
+                        v1.remote_ops.service_logs_cmd.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if cmd_val.contains(['\0', '\n', '\r']) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "环境 {} 连接 {} 远端命令包含非法换行或空字符",
+                                    env.id, conn.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut ids = BTreeSet::new();
     for p in &cfg.pipelines {
         if !ids.insert(&p.id)

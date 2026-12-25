@@ -372,11 +372,7 @@ impl WorkspacePreview {
                                             .text_color(cx.theme().muted_foreground)
                                             .child(numbers),
                                     )
-                                    .child(
-                                        shell::text(("code", i), text)
-                                            .px_2()
-                                            .text_color(color),
-                                    )
+                                    .child(shell::text(("code", i), text).px_2().text_color(color))
                                     .when(!p.delta && !v.busy(), |row| {
                                         row.on_click(cx.listener(move |v, _, w, cx| {
                                             v.mark_line(i, true, w, cx)

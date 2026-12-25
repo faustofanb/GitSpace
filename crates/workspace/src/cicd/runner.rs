@@ -11,9 +11,10 @@ use super::{
         self, CdToolOverrides, UploadItem, deploy_remote_target_with_tail, describe_remote_failure,
         preflight_remote_server, wait_for_http_health,
     },
-    check_config_0600, cleanup_prepared,
+    cleanup_prepared,
     conf::{
-        load_env_from_conf, normalize_conf_prefix, read_conf_tool_bins, validate_server_ssh_config,
+        check_conf_0600, load_env_from_conf, normalize_conf_prefix, read_conf_tool_bins,
+        validate_server_ssh_config,
     },
     config::{default_five, default_thirty},
     ensure_safe_reusable_dir, expand_deploy_args, format_bytes, is_aborted,
@@ -273,7 +274,7 @@ pub fn execute_cicd_run_with_context(
 
     if let Some(cfg_path) = env.config_path.as_deref().filter(|s| !s.trim().is_empty())
         && env.require_0600
-        && let Err(e) = check_config_0600(cfg_path)
+        && let Err(e) = check_conf_0600(Path::new(cfg_path))
     {
         let msg = e.to_string();
         emit_log(format!("[预检失败] {msg}"));
