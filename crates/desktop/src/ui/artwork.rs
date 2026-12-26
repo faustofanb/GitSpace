@@ -303,7 +303,7 @@ fn decode_dimensions(image: &Image) -> Result<(i32, i32), String> {
 #[cfg(test)]
 mod tests {
     use super::{builtin_backdrop_image, decode_dimensions};
-    use gitspace_workspace::builtin_themes;
+    use crate::themes::builtin_themes;
 
     #[test]
     fn all_twelve_builtin_webp_backdrops_decode_with_valid_dimensions() {

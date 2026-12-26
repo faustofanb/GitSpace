@@ -293,7 +293,7 @@ impl WorkspacePreview {
                     .label("复制常驻配置")
                     .tooltip("复制 --mcp-workspace 模式配置 JSON（无需临时令牌）")
                     .on_click(cx.listener(|v, _, _, cx| {
-                        match gitspace_workspace::mcp::workspace_mcp_config() {
+                        match gitspace_workspace::mcp::workspace_mcp_config_for(v.workspace_key()) {
                             Ok(cfg) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(cfg));
                                 v.error = None;
@@ -315,7 +315,9 @@ impl WorkspacePreview {
                     .label("导出项目配置")
                     .tooltip("导出 JSON 和 TOML 到项目 .gitspace-local，供客户端按需加载")
                     .on_click(cx.listener(|v, _, _, cx| {
-                        match gitspace_workspace::mcp::sync_workspace_client_configs() {
+                        match gitspace_workspace::mcp::sync_workspace_client_configs_for(
+                            v.workspace_key(),
+                        ) {
                             Ok(list) => {
                                 v.error = None;
                                 v.receipt = Some(format!(

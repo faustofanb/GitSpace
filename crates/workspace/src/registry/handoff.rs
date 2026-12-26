@@ -349,7 +349,15 @@ impl LocalRegistry {
         };
         let dir = self.folder(entry.key);
         require_directory(&dir)?;
-        // 须在读取与校验 expected_version 之前持有 handoff.lock，避免并发写入 TOCTOU。
+        // 锁外预先收集 Git/检查点实时锚点，避免持有工作区锁或交接锁期间执行子进程。
+        let (anchors, auto_scope) = self.collect_live_handoff_anchors(entry, req_id);
+        let spec_version = self
+            .load_spec_version_ledger(entry.key, req_id)
+            .ok()
+            .flatten()
+            .map(|l| l.current_version);
+        // 固定锁序：`workspace.lock -> handoff.lock`，在锁内完成 expected_version CAS 检查与原子写入。
+        let _ws_lock = self.lock_workspace(entry.key)?;
         let _lock = LocalRegistry::exclusive(&self.handoff_lock_path(entry.key))?;
         let current_md = vault.read_requirement_handoff(req_id)?;
         if let Some(expected) = req.expected_version.as_deref().map(str::trim) {
@@ -363,17 +371,11 @@ impl LocalRegistry {
                 ));
             }
         }
-        let path = vault.compact_requirement_handoff(req_id, &req.digest)?;
+        let path = vault.compact_requirement_handoff_locked(req_id, &req.digest)?;
         let written_md = vault.read_requirement_handoff(req_id)?.unwrap_or_default();
         let handoff_md_digest = sha256_hex(written_md.as_bytes());
         let (_, doc_digest, delivery_round, original_digest) =
             self.read_requirement_digests(entry, req_id)?;
-        let spec_version = self
-            .load_spec_version_ledger(entry.key, req_id)
-            .ok()
-            .flatten()
-            .map(|l| l.current_version);
-        let (anchors, auto_scope) = self.collect_live_handoff_anchors(entry, req_id);
         let now = jiff::Zoned::now()
             .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string();

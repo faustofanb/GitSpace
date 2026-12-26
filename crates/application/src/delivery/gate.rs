@@ -480,3 +480,101 @@ impl Plan {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 校验原因字段拦截空白、NUL 与超长输入，合法原因去除首尾空白。
+    #[test]
+    fn reason_validates_empty_nul_and_size_limit() -> io::Result<()> {
+        assert!(reason("").is_err());
+        assert!(reason("   \n").is_err());
+        assert!(reason("bad\0text").is_err());
+        assert!(reason(&"x".repeat(4097)).is_err());
+        assert_eq!(reason("  核验通过  ")?, "核验通过");
+        Ok(())
+    }
+
+    /// 校验策略未授权 Git 动作时 `permission` 必须阻断。
+    #[test]
+    fn permission_blocks_disallowed_git_action() -> io::Result<()> {
+        let ws = gitspace_domain::WorkspaceKey::fresh();
+        let common = gitspace_domain::DirectoryIdentity {
+            path: PathBuf::from("/tmp/repo/.git"),
+            inode: 1,
+            created: None,
+        };
+        let checkout = gitspace_domain::CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: ws,
+                common: common.clone(),
+            },
+            git_dir: PathBuf::from("/tmp/repo/.git"),
+            relative_path: PathBuf::from("api"),
+        };
+        let base = Oid::parse(&"1".repeat(40)).ok_or_else(|| invalid("bad synthetic oid"))?;
+        let task = Task {
+            key: DocKey {
+                workspace: ws,
+                id: "REQ-1".into(),
+            },
+            opened: Uuid::nil(),
+            round: 1,
+            primary: checkout.clone(),
+        };
+        let rules = Rules {
+            required: vec![],
+            environment: "local".into(),
+            targets: vec![],
+            tests: vec![],
+            private: vec![],
+            test_type: "test".into(),
+            test_body: "ok".into(),
+            business: "feat: {summary}".into(),
+            validation: "both".into(),
+            cleanup: "retain".into(),
+            commit: true,
+            git: vec![],
+        };
+        let fp = Fingerprint::of(&"stub")?;
+        let row = Row {
+            validation: Validation {
+                checks: BTreeMap::new(),
+                history: vec![],
+            },
+            task: task.clone(),
+            tree: Binding {
+                owner: Some(task),
+                checkout,
+                location: common.clone(),
+                control: common,
+                branch: "task/REQ-1".into(),
+                base: base.clone(),
+                receipt: Uuid::nil(),
+                claimed: false,
+            },
+            rules,
+            review: None,
+            approvals: fp.clone(),
+            changes: vec![],
+            blockers: vec![],
+            input: String::new(),
+            actual: Observed {
+                head: base,
+                index: fp.clone(),
+                shared: false,
+                ignored: false,
+                sources: vec![],
+                destinations: BTreeMap::new(),
+                primary: fp.clone(),
+                hooks: [PathBuf::from("/tmp/h1"), PathBuf::from("/tmp/h2")],
+                settings: fp,
+            },
+            ledger: Ledger::default(),
+        };
+        assert!(permission(&row, GitAction::CommitIndex).is_err());
+        assert!(validated(&row).is_err());
+        Ok(())
+    }
+}

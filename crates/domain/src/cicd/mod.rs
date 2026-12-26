@@ -4,6 +4,7 @@
 pub mod composition;
 pub mod dag;
 pub mod delivery;
+pub mod dsl;
 pub use delivery::*;
 pub mod expr;
 pub mod model;

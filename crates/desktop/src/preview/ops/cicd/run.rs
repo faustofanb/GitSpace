@@ -1581,7 +1581,7 @@ impl WorkspacePreview {
         for (k, v) in user_inputs {
             inputs.insert(k, v);
         }
-        let effective_policy = match db.load_effective_policy_checked(key) {
+        let effective_policy = match db.load_active_policy_checked(key) {
             Ok(pol) => pol,
             Err(e) => {
                 self.error = Some(format!("读取生效策略失败，已阻止启动流水线 · {e}"));
@@ -1608,6 +1608,7 @@ impl WorkspacePreview {
                 list
             })
             .collect();
+        let global_layer = db.load_global_policy_layer().ok();
         let generated_files_by_repo: BTreeMap<String, Vec<String>> = pipeline
             .jobs
             .iter()
@@ -1615,8 +1616,11 @@ impl WorkspacePreview {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter_map(|rel| {
-                let pats =
-                    gitspace_domain::policy::resolved_generated_files(&effective_policy, &rel);
+                let pats = gitspace_domain::policy::resolved_generated_files_with_global(
+                    &effective_policy,
+                    global_layer.as_ref(),
+                    &rel,
+                );
                 (!pats.is_empty()).then_some((rel, pats))
             })
             .collect();
@@ -1691,6 +1695,9 @@ impl WorkspacePreview {
         let (tx, rx) = std::sync::mpsc::channel::<CicdRunEventV2>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<RunRecordV2>();
 
+        let run_gen = ops.cicd.run_gen.wrapping_add(1);
+        ops.cicd.run_gen = run_gen;
+        let ops_key = ops.key;
         ops.cicd.running = true;
         ops.cicd.cancelling = false;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
@@ -1720,23 +1727,37 @@ impl WorkspacePreview {
             });
         cx.notify();
 
+        let cancel_bg = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            let record =
-                execute_pipeline_run(ctx, env, pipeline, mode, job_sources, cancel, &move |ev| {
+            let record = execute_pipeline_run(
+                ctx,
+                env,
+                pipeline,
+                mode,
+                job_sources,
+                cancel_bg,
+                &move |ev| {
                     let _ = tx.send(ev);
-                });
+                },
+            );
             let _ = done_tx.send(record);
         });
 
         let owner = cx.weak_entity();
+        let cancel_poll = Arc::clone(&cancel);
         cx.spawn_in(w, async move |_, cx| {
             let mut finished: Option<RunRecordV2> = None;
+            let mut disconnected = false;
             let mut poll_tick = 0u32;
             let mut last_override_meta: Option<(String, u64)> = None;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
+                if owner.upgrade().is_none() {
+                    cancel_poll.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
                 poll_tick = poll_tick.wrapping_add(1);
                 let mut logs_batch = Vec::new();
                 let mut job_events = Vec::new();
@@ -1750,24 +1771,75 @@ impl WorkspacePreview {
                         }
                     }
                 }
-                if finished.is_none()
-                    && let Ok(rec) = done_rx.try_recv()
-                {
-                    finished = Some(rec);
+                if finished.is_none() {
+                    match done_rx.try_recv() {
+                        Ok(rec) => finished = Some(rec),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                        }
+                    }
+                }
+                if disconnected {
+                    let _ = cx.update(|_, cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            if let Some(ops) = &mut v.ops
+                                && ops.key == ops_key
+                                && ops.cicd.run_gen == run_gen
+                            {
+                                ops.cicd.running = false;
+                                ops.cicd.cancelling = false;
+                                ops.cicd.cancel = None;
+                                log_view.update(cx, |lv, cx| {
+                                    if !logs_batch.is_empty() {
+                                        lv.append_summary_logs(logs_batch, cx);
+                                    }
+                                    lv.append_summary_logs(
+                                        vec!["[错误] 后台 CI/CD 执行线程异常中断".into()],
+                                        cx,
+                                    );
+                                    lv.set_running(false, cx);
+                                });
+                                v.error =
+                                    Some("后台 CI/CD 执行线程异常中断，已复位运行状态".into());
+                                cx.notify();
+                            }
+                        });
+                    });
+                    break;
                 }
                 let check_override = poll_tick.is_multiple_of(3) || finished.is_some();
                 if job_events.is_empty() && step_events.is_empty() && finished.is_none() {
                     if !logs_batch.is_empty() || check_override {
-                        let _ = cx.update(|_, cx| {
-                            log_view.update(cx, |lv, cx| {
-                                if !logs_batch.is_empty() {
-                                    lv.append_summary_logs(logs_batch, cx);
-                                }
-                                if check_override {
-                                    lv.refresh_override_file_log(&mut last_override_meta, cx);
-                                }
-                            });
-                        });
+                        let still_current = cx
+                            .update(|_, cx| {
+                                owner.update(cx, |v, cx| {
+                                    let Some(ops) = &v.ops else {
+                                        return false;
+                                    };
+                                    if ops.key != ops_key || ops.cicd.run_gen != run_gen {
+                                        return false;
+                                    }
+                                    log_view.update(cx, |lv, cx| {
+                                        if !logs_batch.is_empty() {
+                                            lv.append_summary_logs(logs_batch, cx);
+                                        }
+                                        if check_override {
+                                            lv.refresh_override_file_log(
+                                                &mut last_override_meta,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                    true
+                                })
+                            })
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(false);
+                        if !still_current {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -1777,6 +1849,9 @@ impl WorkspacePreview {
                     .update(|_, cx| {
                         owner.update(cx, |v, cx| {
                             let Some(ops) = &mut v.ops else { return None };
+                            if ops.key != ops_key || ops.cicd.run_gen != run_gen {
+                                return None;
+                            }
                             for j in job_events {
                                 if let Some(slot) =
                                     ops.cicd.live_jobs.iter_mut().find(|x| x.id == j.id)

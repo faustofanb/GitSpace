@@ -1057,6 +1057,7 @@ pub fn install_tool_with_mise(
         cmd.env(k, v);
     }
 
+    super::configure_child_process_group(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| io::Error::other(format!("无法启动 mise（{mise_bin}）· {e}")))?;
@@ -1475,8 +1476,18 @@ pub fn execute_mise_task(
         "-C".into(),
         workspace_root.display().to_string(),
     ];
-    argv.extend(extra_args.iter().cloned());
+    if is_dry {
+        argv.push("--dry-run".into());
+    }
     argv.push(task.to_owned());
+    let pass_args: Vec<&String> = extra_args
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "--" | "--dry-run" | "-n"))
+        .collect();
+    if !pass_args.is_empty() {
+        argv.push("--".into());
+        argv.extend(pass_args.into_iter().cloned());
+    }
     let mut cmd = Command::new(&mise_bin);
     cmd.args(&argv)
         .current_dir(workspace_root)

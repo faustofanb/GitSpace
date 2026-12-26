@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::preview::settings::SettingsSection;
-use gitspace_domain::{discovery::Override, jobs::command as valid_command};
+use gitspace_domain::{discovery::Override, jobs::command_with_allowlist};
 pub(in crate::preview) use gitspace_workspace::RepoCommand;
 use gitspace_workspace::{CommandOrigin, apply_repo_command_order, upsert_repo_command_policy};
 use gpui_kit::component::{
@@ -316,11 +316,39 @@ impl WorkspacePreview {
                                         .collect();
                                     let kind = kind_save.read(cx).clone();
                                     let is_repo_scope = *scope_save.read(cx);
+                                    let extra_allowed: Vec<String> = o_save
+                                        .update(cx, |v, _| {
+                                            let key = v.workspace_key()?;
+                                            let db = v.workspace_db().ok()?;
+                                            let pol = gitspace_workspace::repo_ops::read_ops_policy(
+                                                &db, key,
+                                            )
+                                            .ok()?;
+                                            let mut extra = Vec::new();
+                                            for layer in [
+                                                Some(&pol.preset),
+                                                Some(&pol.workspace),
+                                                pol.repositories.get(&repo_save),
+                                            ]
+                                            .into_iter()
+                                            .flatten()
+                                            {
+                                                if let Some(Override::Set(vs)) =
+                                                    layer.get("ops.allowed_executables")
+                                                {
+                                                    extra.extend(vs.iter().cloned());
+                                                }
+                                            }
+                                            Some(extra)
+                                        })
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default();
                                     if name.is_empty()
                                         || name.contains('.')
                                         || name.contains("::")
                                         || args.is_empty()
-                                        || !valid_command(&args)
+                                        || !command_with_allowlist(&args, &extra_allowed)
                                     {
                                         let _ = o_save.update(cx, |v, cx| {
                                             v.error = Some(
@@ -825,7 +853,7 @@ impl WorkspacePreview {
             upsert_repo_command_policy(&db, ws_key, &repo_rel, repo_scope, &policy_key, value)?;
             if let Some(mark) = origin_mark {
                 let scope_key = if repo_scope { repo_rel.as_str() } else { "" };
-                let _ = db.set_command_origin(ws_key, scope_key, &policy_key, mark);
+                db.set_command_origin(ws_key, scope_key, &policy_key, mark)?;
             }
             let sig_seq = db
                 .emit_refresh_signal_with_paths(

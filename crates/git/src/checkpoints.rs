@@ -1074,4 +1074,29 @@ mod tests {
         assert!(cp3_dup.reused_tree);
         Ok(())
     }
+
+    #[test]
+    fn ensure_shadow_store_is_idempotent_and_rejects_regular_file() -> io::Result<()> {
+        let tmp = TempDirGuard::new("gitspace-cp-idemp")?;
+        let shadow = tmp.path().join("shadow.git");
+        ensure_shadow_store(&shadow)?;
+        assert!(shadow.join("HEAD").is_file());
+        // 二次调用必须幂等。
+        ensure_shadow_store(&shadow)?;
+
+        let bad_file = tmp.path().join("not-a-dir");
+        fs::write(&bad_file, "x")?;
+        assert!(ensure_shadow_store(&bad_file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn diff_checkpoint_commits_rejects_missing_shadow_dir() -> io::Result<()> {
+        let tmp = TempDirGuard::new("gitspace-cp-missing")?;
+        let missing = tmp.path().join("missing.git");
+        let oid =
+            Oid::parse(&"a".repeat(40)).ok_or_else(|| io::Error::other("invalid synthetic oid"))?;
+        assert!(diff_checkpoint_commits(&missing, None, &oid, None).is_err());
+        Ok(())
+    }
 }

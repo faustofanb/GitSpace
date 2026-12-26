@@ -9,12 +9,17 @@ use crate::{
     registry::mcp::audit::record_workspace_event,
     repo_ops::{
         CommandOrigin, RepoCommand, RepoCommandMetaPatch, SaveRepoCommandRequest,
-        assemble_repo_commands, assemble_repo_commands_full, normalize_repo_command_spec,
-        read_ops_policy, run_repo_command_blocking, save_repo_command, upsert_repo_command_policy,
+        assemble_repo_commands, assemble_repo_commands_full,
+        normalize_repo_command_spec_with_allowlist, read_ops_policy,
+        run_repo_command_blocking_with_allowlist, save_repo_command, upsert_repo_command_policy,
     },
 };
 use gitspace_application::{Registry, WorkspaceRef};
-use gitspace_domain::{CheckoutIdentity, discovery::Override, policy::Policy};
+use gitspace_domain::{
+    CheckoutIdentity,
+    discovery::Override,
+    policy::{Operation, Policy},
+};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -23,9 +28,39 @@ use std::{
 use uuid::Uuid;
 
 impl WorkspaceMcpHandler<'_> {
-    /// 清单、写入回读及运行仅使用同一份命令配置，损坏时禁止回退并执行历史命令。
+    /// 从已激活策略提取额外的 `ops.allowed_executables` 白名单（未激活草稿绝不参与放行）。
+    fn active_extra_executables(effective: &gitspace_domain::policy::Effective) -> Vec<String> {
+        effective
+            .fields
+            .get("ops.allowed_executables")
+            .filter(|r| !r.disabled && r.conflict.is_none())
+            .map(|r| r.values.clone())
+            .unwrap_or_default()
+    }
+
+    /// 映射命令类别到策略权限 `Operation`。
+    fn command_kind_operation(kind: &str) -> Option<Operation> {
+        match kind.trim() {
+            "compile" => Some(Operation::Compile),
+            "check" => Some(Operation::Check),
+            "test" => Some(Operation::Test),
+            "package" => Some(Operation::Package),
+            "service" => Some(Operation::Service),
+            "terminal" => Some(Operation::Terminal),
+            _ => None,
+        }
+    }
+
+    /// 清单与草稿编辑使用命令草稿；**执行与权限校验**必须走 `load_active_ops_policy`。
     fn load_ops_policy(&self, entry: &WorkspaceRef) -> Result<Policy, String> {
         read_ops_policy(self.db, entry.key).map_err(|e| e.to_string())
+    }
+
+    /// 严格读取已激活策略（绝不回退至未激活 `policy.json` 草稿）。
+    fn load_active_ops_policy(&self, entry: &WorkspaceRef) -> Result<Policy, String> {
+        self.db
+            .load_active_policy_checked(entry.key)
+            .map_err(|e| format!("读取已激活策略失败 · {e}"))
     }
 
     fn resolve_ops_checkout(
@@ -170,7 +205,13 @@ impl WorkspaceMcpHandler<'_> {
             .collect();
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
-            let (policy_key, _) = normalize_repo_command_spec(name, kind, &cmd_args)?;
+            let manual_protected = self
+                .db
+                .manual(entry.key)
+                .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?;
+            if manual_protected {
+                return Err("当前工作区处于人工验收保护期，禁止通过 MCP 新增或修改仓库命令".into());
+            }
             let is_repo_scope = scope == "repo";
             let repo_rel = if is_repo_scope {
                 let profile = self.read_profile(&entry)?;
@@ -181,6 +222,18 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 String::new()
             };
+            let (_, active_eff) = self.resolve_effective_policy(
+                &entry,
+                if is_repo_scope { &repo_rel } else { "." },
+                None,
+                &[Operation::McpEdit],
+            )?;
+            if active_eff.conflicted() || !active_eff.allowed.contains(&Operation::McpEdit) {
+                return Err("当前已激活策略不允许通过 MCP 修改仓库命令（需 mcp_edit 权限）".into());
+            }
+            let extra_allowed = Self::active_extra_executables(&active_eff);
+            let (policy_key, _) =
+                normalize_repo_command_spec_with_allowlist(name, kind, &cmd_args, &extra_allowed)?;
             // 未声明用途的旧客户端只把全新命令视为临时，编辑现有命令不改变其归属。
             let policy = self.load_ops_policy(&entry)?;
             let layer = if is_repo_scope {
@@ -265,17 +318,24 @@ impl WorkspaceMcpHandler<'_> {
                 "temporary": temporary,
                 "requirement_id": requirement_id,
                 "purpose": purpose,
+                "requires_policy_activation": true,
                 "command": command,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "ops_command_upsert",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -313,6 +373,24 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 String::new()
             };
+            if self
+                .db
+                .manual(entry.key)
+                .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?
+            {
+                return Err("当前工作区处于人工验收保护期，禁止通过 MCP 修改仓库命令状态".into());
+            }
+            let (_, active_eff) = self.resolve_effective_policy(
+                &entry,
+                if is_repo_scope { &repo_rel } else { "." },
+                None,
+                &[Operation::McpEdit],
+            )?;
+            if active_eff.conflicted() || !active_eff.allowed.contains(&Operation::McpEdit) {
+                return Err(
+                    "当前已激活策略不允许通过 MCP 修改仓库命令状态（需 mcp_edit 权限）".into(),
+                );
+            }
             let policy_key = if raw_key.contains('.') {
                 if !(raw_key.starts_with("job.")
                     || raw_key.starts_with("service.")
@@ -382,14 +460,20 @@ impl WorkspaceMcpHandler<'_> {
                 "changed": changed,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "ops_command_set_state",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -410,7 +494,8 @@ impl WorkspaceMcpHandler<'_> {
                 opt_str(args, "repo"),
                 opt_str(args, "worktree_path"),
             )?;
-            let policy = self.load_ops_policy(&entry)?;
+            // 安全边界：MCP 执行命令严格基于已激活策略，绝不直接执行未激活 policy.json 草稿中的新增命令。
+            let policy = self.load_active_ops_policy(&entry)?;
             let (commands, _) =
                 assemble_repo_commands_full(self.db, entry.key, &target_dir, &repo_rel, &policy);
             let cmd = if let Some(exact) = commands.iter().find(|c| c.key == raw_key) {
@@ -422,7 +507,7 @@ impl WorkspaceMcpHandler<'_> {
                     [only] => *only,
                     [] => {
                         return Err(format!(
-                            "仓库 {repo_rel} 未找到命令：{raw_key}（可先调用 ops_command_list 查看）"
+                            "仓库 {repo_rel} 的已激活策略中未找到命令：{raw_key}（草稿新增命令须先在桌面端预览并激活策略）"
                         ));
                     }
                     _ => {
@@ -441,6 +526,28 @@ impl WorkspaceMcpHandler<'_> {
                     cmd.key, cmd.kind_key
                 ));
             }
+            let required_op = Self::command_kind_operation(&cmd.kind_key).ok_or_else(|| {
+                format!(
+                    "命令 {} 类别 '{}' 不受支持，已拒绝执行",
+                    cmd.key, cmd.kind_key
+                )
+            })?;
+            let (_, active_eff) =
+                self.resolve_effective_policy(&entry, &repo_rel, None, &[required_op])?;
+            if active_eff.conflicted() || !active_eff.allowed.contains(&required_op) {
+                return Err(format!(
+                    "当前已激活策略不允许执行 {}（需 {} 权限）",
+                    cmd.key,
+                    required_op.key()
+                ));
+            }
+            let extra_allowed = Self::active_extra_executables(&active_eff);
+            if !gitspace_domain::jobs::command_with_allowlist(&cmd.args, &extra_allowed) {
+                return Err(format!(
+                    "命令 {} 的可执行程序不在受允许的构建工具白名单内，已拒绝执行",
+                    cmd.key
+                ));
+            }
             let manual_protected = self
                 .db
                 .manual(entry.key)
@@ -456,12 +563,14 @@ impl WorkspaceMcpHandler<'_> {
                 .load_cicd_config(entry.key)
                 .map(|c| c.toolchain)
                 .unwrap_or_default();
-            let out = run_repo_command_blocking(
+            let out = run_repo_command_blocking_with_allowlist(
                 &target_dir,
                 &cmd.args,
                 &toolchain,
                 Some(Duration::from_secs(timeout_secs)),
                 None,
+                None,
+                &extra_allowed,
             )
             .map_err(|e| format!("启动或执行命令失败 · {e}"))?;
             let line_truncated = out.lines.len() > MAX_OPS_OUTPUT_LINES;
@@ -502,14 +611,20 @@ impl WorkspaceMcpHandler<'_> {
                 "diagnostics": diagnostics,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "ops_command_run",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 }
@@ -564,10 +679,14 @@ mod batch1_tests {
         )?;
 
         fs::write(db.folder(key).join("manual.json"), "{broken json")?;
-        let handler = WorkspaceMcpHandler { db: &db };
-        let err = handler
-            .tool_ops_command_list(&json!({"workspace": key.0.to_string()}))
-            .expect_err("corrupted manual.json must fail closed");
+        let handler = WorkspaceMcpHandler {
+            db: &db,
+            scope: crate::mcp::WorkspaceMcpScope::ActiveOnly,
+        };
+        let Err(err) = handler.tool_ops_command_list(&json!({"workspace": key.0.to_string()}))
+        else {
+            panic!("corrupted manual.json must fail closed");
+        };
         assert!(err.contains("人工验收保护"), "unexpected err: {err}");
         Ok(())
     }

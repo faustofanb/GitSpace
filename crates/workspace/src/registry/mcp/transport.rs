@@ -40,8 +40,21 @@ pub(super) struct Grant {
     enabled: AtomicBool,
     pub(super) replied: AtomicBool,
     clients: AtomicUsize,
+    auth_failures: AtomicUsize,
     sockets: Mutex<BTreeMap<Uuid, UnixStream>>,
     pub(super) gate: Mutex<()>,
+}
+
+/// 无 `unsafe` 的常量时间字节数组比较，防止令牌校验时序侧信道。
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 impl Grant {
     /// 唤醒阻塞读取并撤销批准，关闭后不保留等待一小时的转发线程。
@@ -70,9 +83,14 @@ impl Grant {
         let mut r = BufReader::new(socket.try_clone()?);
         let mut secret = [0u8; 16];
         r.read_exact(&mut secret)?;
-        if &secret != self.token.as_bytes() || !self.live() {
+        if !ct_eq(&secret, self.token.as_bytes()) || !self.live() {
+            let fails = self.auth_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            if fails >= 5 {
+                self.shutdown();
+            }
             return Err(denied());
         }
+        self.auth_failures.store(0, Ordering::Release);
         let mut session = Session::new(self.scope.clone(), self.replies).with_edits(self.edits);
         let connection = Connection(self, session.client());
         self.sockets
@@ -144,16 +162,40 @@ fn frame(r: &mut impl BufRead, max: u64) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// 套接字位于本用户已经完成登记的私有目录。随机文件名避免清理他人或旧实例的路径。
+/// 套接字位于本用户已经完成登记的私有目录。若路径超过 macOS Unix socket `SUN_LEN` 限制，
+/// 安全回退至用户专属 `0o700` 临时运行目录并用登记目录 SHA-256 前缀隔离。
 fn endpoint(db: &LocalRegistry, id: Uuid) -> io::Result<PathBuf> {
     let m = db.directory().symlink_metadata()?;
     let home = dirs::home_dir().ok_or_else(denied)?.metadata()?;
     if !m.is_dir() || m.uid() != home.uid() || m.permissions().mode() & 0o077 != 0 {
         return Err(denied());
     }
-    Ok(db
-        .directory()
-        .join(format!("s-{}", &id.simple().to_string()[..16])))
+    let name = format!("s-{}", &id.simple().to_string()[..16]);
+    let direct = db.directory().join(&name);
+    if direct.as_os_str().len() < 100 {
+        return Ok(direct);
+    }
+    let uid = home.uid();
+    let dir_hash = gitspace_application::sha256_hex(db.directory().as_os_str().as_encoded_bytes());
+    // 固定短目录避免 GUI 与外部 AI 客户端因 TMPDIR 不同导致套接字路径失配或超过 SUN_LEN。
+    let run_dir = PathBuf::from(format!("/tmp/gs-mcp-{uid}"));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(denied()),
+        }
+    }
+    let rm = run_dir.symlink_metadata().map_err(|_| denied())?;
+    if !rm.is_dir() || rm.uid() != uid || rm.permissions().mode() & 0o077 != 0 {
+        return Err(denied());
+    }
+    Ok(run_dir.join(format!(
+        "s-{}-{}",
+        &dir_hash[..8],
+        &id.simple().to_string()[..16]
+    )))
 }
 
 /// 只由原工作区的视图持有，离开页面不自动结束会话。
@@ -235,11 +277,13 @@ impl Server {
             enabled: AtomicBool::new(true),
             replied: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
+            auth_failures: AtomicUsize::new(0),
             sockets: Mutex::default(),
             gate: Mutex::new(()),
         });
         grant.event("desktop", "enable", id, id, "requested", 0)?;
         let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let state = grant.clone();
         let inode = path.symlink_metadata()?.ino();
@@ -339,17 +383,29 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
-/// 生成工作区级常驻 MCP 客户端配置 JSON（无需临时令牌）。
+/// 生成工作区级常驻 MCP 客户端配置 JSON（无需临时令牌，默认兼容当前活动区）。
 pub fn workspace_mcp_config() -> io::Result<String> {
+    workspace_mcp_config_for(None)
+}
+
+/// 生成工作区级常驻 MCP 客户端配置 JSON；传入 `Some(key)` 时钉死到指定工作区。
+pub fn workspace_mcp_config_for(
+    workspace: Option<gitspace_domain::WorkspaceKey>,
+) -> io::Result<String> {
     let exe = std::env::current_exe()?
         .to_str()
         .ok_or_else(denied)?
         .to_owned();
+    let mut args = vec!["--mcp-workspace".to_owned()];
+    if let Some(key) = workspace {
+        args.push("--workspace-key".to_owned());
+        args.push(key.0.to_string());
+    }
     Ok(json!({
         "mcpServers": {
             "gitspace": {
                 "command": exe,
-                "args": ["--mcp-workspace"],
+                "args": args,
                 "env": {"GITSPACE_PROJECT_ROOT":LocalRegistry::for_user()?.directory().parent().ok_or_else(denied)?}
             }
         }
@@ -359,7 +415,18 @@ pub fn workspace_mcp_config() -> io::Result<String> {
 
 /// 常驻和临时配置分开导出，项目外启动的客户端也能定位相同的登记目录。
 pub fn sync_workspace_client_configs() -> io::Result<Vec<String>> {
-    export_clients(&LocalRegistry::for_user()?, &workspace_mcp_config()?, false)
+    sync_workspace_client_configs_for(None)
+}
+
+/// 导出工作区级常驻 MCP 配置（JSON 与 TOML），传入 `Some(key)` 时默认钉死到该工作区。
+pub fn sync_workspace_client_configs_for(
+    workspace: Option<gitspace_domain::WorkspaceKey>,
+) -> io::Result<Vec<String>> {
+    export_clients(
+        &LocalRegistry::for_user()?,
+        &workspace_mcp_config_for(workspace)?,
+        false,
+    )
 }
 
 /// 同源生成 JSON 与 TOML，避免覆盖用户现有的第三方客户端偏好。

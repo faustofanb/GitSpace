@@ -1314,8 +1314,11 @@ fn version_bump_handles_ambiguous_short_code_rejects_traversal_and_pushes_via_gi
     let bare = dir.path().join("origin.git");
     fs::create_dir_all(&bare)?;
     run_git(&bare, &["init", "--bare", "-b", "main"])?;
-    run_git(dir.path(), &["clone", &bare.display().to_string(), "app"])?;
+    run_git(&bare, &["config", "http.receivepack", "true"])?;
+    let _srv = crate::cicd::tests::LoopbackGitHttp::start(dir.path())?;
+    run_git(dir.path(), &["clone", &_srv.url("origin.git"), "app"])?;
     let repo = dir.path().join("app");
+    run_git(&repo, &["checkout", "-B", "main"])?;
     run_git(&repo, &["config", "user.name", "t"])?;
     run_git(&repo, &["config", "user.email", "t@example.invalid"])?;
     // 故意在行尾注释内保留相同短数字以验证偏移定位精确性（不得误改注释中的 1）

@@ -34,7 +34,27 @@ fn main() {
         std::process::exit(1)
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp-workspace")) {
-        if args.next().is_none() && gitspace_workspace::mcp::workspace_stdio().is_ok() {
+        let mut scope = gitspace_workspace::mcp::WorkspaceMcpScope::ActiveOnly;
+        let mut ok = true;
+        while let Some(flag) = args.next() {
+            if flag == std::ffi::OsStr::new("--allow-multi-workspace") {
+                scope = gitspace_workspace::mcp::WorkspaceMcpScope::MultiWorkspace;
+            } else if flag == std::ffi::OsStr::new("--workspace-key") {
+                match args.next().and_then(|v| v.into_string().ok()) {
+                    Some(k) if !k.trim().is_empty() => {
+                        scope = gitspace_workspace::mcp::WorkspaceMcpScope::Pinned(k);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && gitspace_workspace::mcp::workspace_stdio_with_scope(scope).is_ok() {
             return;
         }
         eprintln!("GitSpace 工作区级 MCP 启动或通信异常");

@@ -56,9 +56,9 @@ pub fn endpoint(root: &Path, remote: &str, push: bool) -> io::Result<String> {
         ));
     }
     let bad_flags = if push {
-        r"^(remote\..*\.(uploadpack|receivepack|vcs|mirror)|push\.(pushoption|recursesubmodules))$"
+        r"^(remote\..*\.(uploadpack|receivepack|vcs|mirror)|push\.(pushoption|recursesubmodules)|credential\.helper|core\.askpass)$"
     } else {
-        r"^remote\..*\.(uploadpack|vcs|mirror)$"
+        r"^(remote\..*\.(uploadpack|vcs|mirror)|credential\.helper|core\.askpass)$"
     };
     let flags = query(
         root,
@@ -72,7 +72,7 @@ pub fn endpoint(root: &Path, remote: &str, push: bool) -> io::Result<String> {
     )?;
     if flags.status.code() != Some(1) {
         return Err(io::Error::other(
-            "仓库存在受限远端传输配置（uploadpack/vcs/mirror/pushoption），已安全拦截",
+            "仓库存在受限远端传输或凭据助手配置（uploadpack/vcs/mirror/pushoption/credential.helper/core.askPass），已安全拦截",
         ));
     }
     if push {
@@ -86,8 +86,8 @@ pub fn endpoint(root: &Path, remote: &str, push: bool) -> io::Result<String> {
     Ok(endpoint)
 }
 
-/// 校验远端地址属于安全网络协议且不含命令注入字符。
-fn is_safe_remote_url(url: &str) -> bool {
+/// 校验远端地址属于安全网络协议且不含命令注入或前导 `-` 主机名特征。
+pub(crate) fn is_safe_remote_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -103,12 +103,30 @@ fn is_safe_remote_url(url: &str) -> bool {
     }
     if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("ssh://")
     {
-        return true;
+        let after_scheme = trimmed
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        let authority = after_scheme.split('/').next().unwrap_or_default();
+        let host_port = if let Some((userinfo, rest)) = authority.rsplit_once('@') {
+            if userinfo.is_empty() || userinfo.starts_with('-') {
+                return false;
+            }
+            rest
+        } else {
+            authority
+        };
+        let host = host_port.split(':').next().unwrap_or_default();
+        return !host.is_empty() && !host.starts_with('-');
     }
-    // 支持 SCP 风格 `user@host:org/repo.git`
+    // 支持 SCP 风格 `user@host:org/repo.git`，拒绝主机名以 `-` 开头以防 SSH 选项注入。
     if let Some((left, right)) = trimmed.split_once(':')
         && !left.contains('/')
-        && left.contains('@')
+        && let Some((user, host)) = left.rsplit_once('@')
+        && !user.is_empty()
+        && !user.starts_with('-')
+        && !host.is_empty()
+        && !host.starts_with('-')
         && !right.is_empty()
         && !right.starts_with('/')
     {
@@ -617,24 +635,47 @@ fn decode_commit_msgs(raw: &str) -> io::Result<Vec<(Oid, String)>> {
 /// 交互式变基跨冲突自定义提交说明侧车文件名（存放于 `git_dir` 下，结束/放弃/退出时清理）。
 const REBASE_MSGS_FILE: &str = "gitspace-rebase-msgs";
 
-/// 将变基自定义提交说明编码与发起前 `HEAD` 绑定，原子写入 `<git_dir>/gitspace-rebase-msgs`。
+/// 将变基自定义提交说明编码与发起前 `HEAD` 绑定，原子写入 `<git_dir>/gitspace-rebase-msgs`（使用独占随机临时文件与 `0600` 权限）。
 fn save_rebase_msgs_sidecar(git_dir: &Path, orig_head: &str, encoded: &str) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let target = git_dir.join(REBASE_MSGS_FILE);
-    let tmp = git_dir.join(format!("{REBASE_MSGS_FILE}.tmp-{}", std::process::id()));
     let content = format!("orig_head={}\n{encoded}", orig_head.trim());
-    {
+    let mut attempt = 0u32;
+    let tmp = loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = git_dir.join(format!(
+            "{REBASE_MSGS_FILE}.tmp-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+        match opts.open(&candidate) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, &target)?;
     Ok(())
 }
 
@@ -2162,6 +2203,10 @@ mod tests {
         assert!(!is_safe_remote_url("--upload-pack=sh"));
         assert!(!is_safe_remote_url("https://example.com/repo.git?x=1"));
         assert!(!is_safe_remote_url("https://example.com/a b.git"));
+        assert!(!is_safe_remote_url(
+            "ssh://-oProxyCommand=id@example.com/repo.git"
+        ));
+        assert!(!is_safe_remote_url("ssh://@example.com/repo.git"));
     }
 
     #[test]

@@ -169,7 +169,7 @@ pub(super) fn display_slice_to_raw(
 
 /// 纯文本视图（「仓库文件」预览与回退纯文本差异）共用的轻量选区状态。
 #[derive(Clone, Debug, Default)]
-pub(super) struct PlainSelectionState {
+pub(in crate::preview) struct PlainSelectionState {
     /// 当前选区 `(锚点, 焦点)`。
     pub(super) selection: Option<(DiffPoint, DiffPoint)>,
     /// 是否正在进行左键拖选。

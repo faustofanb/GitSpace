@@ -56,6 +56,7 @@ pub fn endpoint(value: &str) -> Option<(&str, &str)> {
 
 /// 服务、终端共用特征装配和来源记录，空配置不猜测任何启动程序。
 pub fn specs(repo: &str, e: &Effective) -> Result<Vec<Spec>, String> {
+    let extra_allowed = e.extra_allowed_executables();
     let mut items = vec![];
     for (key, f) in &e.fields {
         let terminal = key.starts_with("terminal.");
@@ -68,7 +69,7 @@ pub fn specs(repo: &str, e: &Effective) -> Result<Vec<Spec>, String> {
         if f.disabled || f.values.is_empty() {
             continue;
         }
-        if f.conflict.is_some() || !crate::jobs::command(&f.values) {
+        if f.conflict.is_some() || !crate::jobs::command_with_allowlist(&f.values, &extra_allowed) {
             return Err(format!("{key} 指令无效"));
         }
         let get = |field: &str| -> Result<&[String], String> {
@@ -228,8 +229,8 @@ mod tests {
     fn service_policy_and_terminal_are_independent() -> Result<(), String> {
         let mut p = Policy::default();
         for (k, v) in [
-            ("service.api", "serve-tool"),
-            ("terminal.api", "console-tool"),
+            ("service.api", "cargo"),
+            ("terminal.api", "mise"),
             ("probe.api", "http:/health"),
             ("port.api", "auto"),
         ] {
@@ -248,10 +249,12 @@ mod tests {
             list.iter()
                 .any(|s| s.terminal && !s.permitted && s.fixed.is_none())
         );
-        assert!(list.iter().any(|s| !s.terminal
-            && s.args == ["serve-tool"]
-            && s.fixed == Some(4321)
-            && s.permitted));
+        assert!(
+            list.iter().any(|s| !s.terminal
+                && s.args == ["cargo"]
+                && s.fixed == Some(4321)
+                && s.permitted)
+        );
         Ok(())
     }
 }

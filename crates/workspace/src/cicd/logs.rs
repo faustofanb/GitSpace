@@ -79,6 +79,11 @@ impl RunLogWriter {
             .create(true)
             .append(true)
             .open(&run_log_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&run_log_path, fs::Permissions::from_mode(0o600));
+        }
         Ok(Self {
             run_log_path,
             run_file: Mutex::new(file),

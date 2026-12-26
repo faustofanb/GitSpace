@@ -11,8 +11,10 @@ use crate::discovery::{
 };
 pub use parameters::{
     Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
-    require_manual_project_approval, resolved_default_checkout, resolved_generated_files,
-    resolved_template_path, safe_default_checkout, safe_generated_pattern,
+    require_manual_project_approval, resolved_default_checkout,
+    resolved_default_checkout_with_global, resolved_generated_files,
+    resolved_generated_files_with_global, resolved_template_path,
+    resolved_template_path_with_global, safe_default_checkout, safe_generated_pattern,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -182,7 +184,7 @@ impl Effective {
     }
 
     /// 清空、关闭及冲突项都不能生成执行参数。
-    fn value(&self, field: &str) -> Option<&str> {
+    pub fn value(&self, field: &str) -> Option<&str> {
         self.fields
             .get(field)
             .filter(|f| f.conflict.is_none() && !f.disabled)
@@ -242,6 +244,7 @@ fn field_supported(key: &str) -> bool {
             | "open.editor"
             | "open.terminal"
             | "open.apps"
+            | "ops.allowed_executables"
             | "cicd.build"
             | "cicd.artifact"
             | "cicd.extra_build"
@@ -418,16 +421,30 @@ impl Policy {
         Ok(result)
     }
 
-    /// 仅按已生效策略层核对单仓 Git 动作权限，无需全工作区磁盘扫描。
+    /// 仅按已生效策略层核对单仓 Git 动作权限（不含全局默认层，兼容既有调用方）。
     pub fn allows_git_action(
         &self,
         repo: &str,
         action: crate::history::GitAction,
     ) -> Result<(), String> {
+        self.allows_git_action_with_global(None, repo, action)
+    }
+
+    /// 按含全局默认层在内的已生效策略层核对单仓 Git 动作权限，无需全工作区磁盘扫描。
+    pub fn allows_git_action_with_global(
+        &self,
+        global: Option<&Layer>,
+        repo: &str,
+        action: crate::history::GitAction,
+    ) -> Result<(), String> {
         self.validate()?;
+        if global.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
+            return Err("未知全局策略字段".into());
+        }
         let patch = defaults::patch(self.pack);
         let layers = [
             ("预设包", Some(&patch)),
+            ("全局", global),
             ("预设", Some(&self.preset)),
             ("工作区", Some(&self.workspace)),
             ("仓库", self.repositories.get(repo)),

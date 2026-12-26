@@ -1,6 +1,7 @@
 //! 桌面端运行时外观偏好（以 GPUI `Global` 统一托管，替代零散可变全局静态变量）。
 
-use gitspace_workspace::{LocalRegistry, ThemeCatalog};
+use crate::themes::{ThemeCatalog, load_theme_catalog_from_dir};
+use gitspace_workspace::LocalRegistry;
 use gpui_kit::{App, BorrowAppContext, FontWeight, Global};
 use std::sync::LazyLock;
 
@@ -75,7 +76,7 @@ impl UiPrefs {
     pub fn init(cx: &mut App) {
         if !cx.has_global::<Self>() {
             let theme_catalog = LocalRegistry::for_user()
-                .map(|db| db.load_theme_catalog())
+                .map(|db| load_theme_catalog_from_dir(&db.themes_dir()))
                 .unwrap_or_else(|_| ThemeCatalog::builtin());
             cx.set_global(Self {
                 theme_catalog,

@@ -154,18 +154,9 @@ fn setting_row(
         .child(div().flex_shrink_0().child(control))
 }
 
-/// 解析 `KEY=VALUE` 行列表。
+/// 解析 `KEY=VALUE` 行列表（委托领域层纯解析器）。
 fn parse_kv(raw: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in raw.lines() {
-        if let Some((k, v)) = line.trim().split_once('=') {
-            let key = k.trim();
-            if !key.is_empty() {
-                map.insert(key.to_owned(), v.trim().to_owned());
-            }
-        }
-    }
-    map
+    gitspace_domain::cicd::dsl::parse_kv(raw)
 }
 
 /// 格式化 `BTreeMap` 为多行 `KEY=VALUE`。

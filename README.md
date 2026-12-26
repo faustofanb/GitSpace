@@ -11,8 +11,9 @@
 ![UI](https://img.shields.io/badge/UI-GPUI%20%26%20gpui--kit-teal)
 ![MCP](https://img.shields.io/badge/MCP-42%20tools%20%7C%205%20guides-purple)
 ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey)
+![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
 
-[核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [MCP 接入](#mcp-接入与-ai-协作) · [配置与数据](#四级自动配置与数据目录) · [文档导航](#文档导航) · [开发与验证](#开发与验证)
+[核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [MCP 接入](#mcp-接入与-ai-协作) · [配置与数据](#四级自动配置与数据目录) · [文档导航](#文档导航) · [开发与验证](#开发与验证) · [许可证](#许可证)
 
 </div>
 
@@ -37,7 +38,7 @@
 | --- | --- |
 | **需求工作台** | 默认平静三栏（左队列 + 中五层工作面 + 右可折检视器），一键切换五列状态看板（`待分诊 / 已立项 / 进行中 / 验收中 / 已完成`，共用 `WorkBucket` 去重口径，禁止拖拽绕过门禁）；支持受管立项（含可配置 `workflow.require_manual_project_approval`）、多仓分工、工作树按需建树与失效/分支残留恢复、双阶段外部工作树认领与安全清理、`原始需求.md` 只追加归档、`assets/` 附件、业务版本追踪（`spec_versions`）、三层滚动 `handoff.md`、外部结案与多目标交付矩阵。 |
 | **多仓 Git 工作台** | 顶部 `提交历史 / 工作区变更 / 仓库文件` 三态切换；多泳道增量提交图（上限 128 泳道 + 过滤虚线连通 + `path:` / `diff:` 检索）；`File → Hunk → Line` 三级对称暂存/取消暂存/丢弃；零依赖语法高亮与可配置差异标记（颜色 + `+-`）；全模式 Blame（工作区/索引/HEAD）与 `--follow` 文件历史；真三方冲突工作台（Base / Ours / Theirs）；首父链可视化交互式变基编排；变更行持久批注与 Markdown 导出；影子库 AI 编码检查点（`checkpoints`）；内置单仓异步终端。 |
-| **运维与 CI/CD v2** | 默认「仓库命令」模式自动探测 Maven / Gradle / pnpm / npm / Cargo / Go 装配命令，叠加 `policy.json` 覆写与 AI 临时命令来源管理，支持 `LiveLogBuffer` 实时流式日志与 `路径:行号` 只读源码跳转；本地/远端一体化 **CI/CD v2 DAG 编排引擎**（v1 执行器已退役），支持 `${{ ... }}` 表达式、步骤组捕获/挂载/升级、外部 `0600` `.conf` 凭据同步与全局脱敏、原生 SSH/SCP/sudo 原子落盘与部署、部分恢复计划、内置 Bash 脚本编辑器与交互式登录 Shell + `mise` 工具链环境装配；受管服务、端口探针与 macOS PTY 终端。 |
+| **运维与 CI/CD v2** | 默认「仓库命令」模式自动探测 Maven / Gradle / pnpm / npm / Cargo / Go 装配命令，叠加 `policy.json` 覆写与 `ops.allowed_executables` 可执行文件白名单（硬禁止 shell/解释器）及 AI 临时命令来源管理，支持 `LiveLogBuffer` 实时流式日志与 `路径:行号` 只读源码跳转；本地/远端一体化 **CI/CD v2 DAG 编排引擎**（v1 执行器已退役），支持 `${{ ... }}` 表达式、步骤组捕获/挂载/升级、外部 `0600` `.conf` 凭据同步与全局脱敏、原生 SSH/SCP/sudo 原子落盘与部署、部分恢复计划、内置 Bash 脚本编辑器与交互式登录 Shell + `mise` 工具链环境装配；受管服务、端口探针与 macOS PTY 终端。 |
 | **知识库与文档中心** | 语义四组默认侧栏树（知识库 / 需求文档 / 挂载目录 / 项目与架构只读，可切物理树或平铺，自动识别 `.gitspace-vault` 与已有 `knowledge/`）；纯领域 `markdown_ast` 两阶段编译（GFM 表格、可折叠 Callout、双链悬停预览、失效波浪线、安全本地图片与剪贴板粘贴落盘 `assets/`）；`阅读 \| 分屏 \| 源码` 三态与 2 秒静默分离草稿（`editor-drafts.json`）；块级三方冲突裁决；右侧四页签（大纲 / 属性安全编辑 / 关联与 1-hop、2-hop Canvas 局部图谱 / 体检与一键修复）；`⌘P` 快速切换器；SQLite FTS5 v2 多字段 BM25 章节切片索引。 |
 | **双模 MCP 与 AI 协作** | 提供 `--mcp-workspace` 常驻工作区模式（**42 项工具** + **5 套内置指引**）与 `--mcp-stdio <session_id>` 单工作树审阅协作模式（私有 Unix 套接字 + 一次性单行修改审批 + 脱敏审计）；内置第三方 AI Agent 管理（CLI / OpenAI Chat / OpenAI Responses / Anthropic Messages），自动继承交互式登录 Shell 与 `mise` 环境，支持只读导入本机 `~/.codex` 与 `~/.claude` 配置，驱动流式提交说明生成与按需提交前自检。 |
 | **四级自动配置** | 借鉴条件装配与默认实现退让机制，按 `预设 < 工作区 < 单仓 < 单需求` 四层差量合成，支持显式禁用、清空与恢复继承；内置 4 套策略包（`general` / `fixed` / `git_flow` / `trunk_based`）与 4 套开箱场景预设；设置页将「文档与知识库」与「工作流与交付」彻底拆分并支持原地热重载。 |
@@ -92,8 +93,8 @@ flowchart TB
 | `gitspace-domain` | [crates/domain/src/lib.rs](crates/domain/src/lib.rs) | 零 GPUI、零 I/O 纯领域层：工作区/仓库/检出身份、发现规则、四级策略（`Pack`）、文档结构与 `markdown_ast`、生命周期/漂移/查询、业务版本、检查点、历史/动作、任务树与简称校验、审阅与交付门禁（DoD）、CI/CD v2 模型/DAG/表达式/YAML、任务/服务/远端契约。 |
 | `gitspace-application` | [crates/application/src/lib.rs](crates/application/src/lib.rs) | 用例编排与端口契约：登记预览与确认、策略复核、文档条件保存与图谱、需求立项（含可配置自动立项）与概览投影、建树/认领/清理/失效恢复、审阅与交付（含外部结案）、重开与关系、检查点、业务版本、三层交接、本地运维/服务/远端对账、双模 MCP 协议（`mcp.rs` & `mcp/workspace.rs`）。 |
 | `gitspace-git` | [crates/git/src/lib.rs](crates/git/src/lib.rs) | 受控系统 Git 子进程封装：固定参数、禁可选锁/钩子/惰性拉取、协作取消令牌、历史/多泳道/Blame/`--follow`、工作树创建/同步/恢复、局部索引暂存、提交与优选、单仓动作、影子库检查点、CI/CD Git 操作。 |
-| `gitspace-workspace` | [crates/workspace/src/lib.rs](crates/workspace/src/lib.rs) | 本机持久化与运行时适配器：隔离登记与并发锁、4 套场景预设、文档监听与 SQLite FTS5 v2 索引、`repo_ops` 运维命令共享模块、CI/CD v2 唯一执行引擎、`0600` `.conf` 同步与全局脱敏、Bash 解析与工具链/`mise` 装配、第三方 AI Agent、12 套内置主题目录、双模 MCP 传输与脱敏审计。 |
-| `gitspace-desktop` | [crates/desktop/src/main.rs](crates/desktop/src/main.rs) | 原生桌面入口与 CLI 路由：多工作区 TAB、`AppShell`、五大一级视图（需求 / Git / 运维 / 文档 / MCP）、三栏设置中心、空间交互层（命令中心 / 总览墙 / 通知胶囊）、4 种表面材质与 19 项可重绑快捷键。 |
+| `gitspace-workspace` | [crates/workspace/src/lib.rs](crates/workspace/src/lib.rs) | 本机持久化与运行时适配器：隔离登记与并发锁、4 套场景预设、文档监听与 SQLite FTS5 v2 索引、通用目录监听器 `DirChangeWatcher`、`repo_ops` 运维命令共享模块、CI/CD v2 唯一执行引擎、`0600` `.conf` 同步与全局脱敏、Bash 解析与工具链/`mise` 装配、第三方 AI Agent、双模 MCP 传输与 fail-closed 脱敏审计。 |
+| `gitspace-desktop` | [crates/desktop/src/main.rs](crates/desktop/src/main.rs) | 原生桌面入口与 CLI 路由：多工作区 TAB、`AppShell`、五大一级视图（需求 / Git / 运维 / 文档 / MCP）、12 套内置成对主题目录（`themes/`）、三栏设置中心、空间交互层（命令中心 / 总览墙 / 通知胶囊）、4 种表面材质与 19 项可重绑快捷键。 |
 
 ## 快速开始
 
@@ -172,7 +173,7 @@ cargo build --locked --release -j 1 -p gitspace-desktop --bin gitspace
 
 | 模式 | 启动参数 | 作用范围 | 典型用途 |
 | --- | --- | --- | --- |
-| **工作区常驻模式**（推荐） | `--mcp-workspace`（或无参数 `--mcp-stdio`） | 已登记工作区清单，按工具参数核对目标工作区 | 需求立项与流转、业务版本追踪、滚动交接、编码检查点、文档读写/检索、工作树与只读 Git、受控运维命令、CI/CD v2 诊断与配置维护 |
+| **工作区常驻模式**（推荐） | `--mcp-workspace`（默认限定活动工作区 `ActiveOnly`；可选 `--workspace-key <uuid\|path>` 钉选单区或 `--allow-multi-workspace` 显式放开多区；无参数 `--mcp-stdio` 等价） | 默认单活动工作区（桌面导出配置自动钉选当前工作区） | 需求立项与流转、业务版本追踪、滚动交接、编码检查点、文档读写/检索、工作树与只读 Git、受控运维命令（白名单校验）、CI/CD v2 诊断与配置维护 |
 | **单工作树审阅协作模式** | `--mcp-stdio <session_id>` | 单一需求轮次与受管任务树（私有 Unix 套接字 + `0600` 短期令牌） | 读取审阅差异、回应打回批注、提交需人工一次性批准的单行修改提案 |
 
 ### 客户端配置示例（`--mcp-workspace`）
@@ -279,6 +280,10 @@ cargo build --locked --release -j 1 -p gitspace-desktop --bin gitspace
 | [问题清单与优化路线](docs/06-问题清单与优化路线.md) | 已交付演进里程碑、历史设计问题归档、已知边界与后续 Roadmap |
 | [AI 提示词](docs/05-AI提示词.md) | 研发、审查与外部 AI 协作提示词模板 |
 | [仓库协作约定](AGENTS.md) | 本仓分支、工作位置、实现边界与最小验证命令 |
+| [安全策略](SECURITY.md) | 支持版本、信任边界安全模型与私密漏洞报告指引 |
+| [贡献指南](CONTRIBUTING.md) | 环境要求、分层约束、验证命令、脱敏检查与双协议说明 |
+| [变更日志](CHANGELOG.md) | `v1.0.0` 基线及 `[Unreleased]` 质量与安全加固记录 |
+| [CI 工作流](.github/workflows/ci.yml) | 自动化格式、Clippy（全目标）、核心库单测与桌面端单测门禁（隔离集成/压测在本地执行） |
 
 ## 开发与验证
 
@@ -297,8 +302,8 @@ cargo build --locked --release -j 1 -p gitspace-desktop --bin gitspace
 # 1. 格式检查（按修改包范围指定 -p）
 cargo fmt -p gitspace-domain -p gitspace-application -p gitspace-git -p gitspace-workspace -p gitspace-desktop -- --check
 
-# 2. 全仓 Clippy（警告视为错误）
-cargo clippy --locked --workspace --no-deps -j 1 -- -D warnings
+# 2. 全仓 Clippy（警告视为错误，覆盖全部目标含测试）
+cargo clippy --locked --workspace --all-targets --no-deps -j 1 -- -D warnings
 
 # 3. 桌面编译检查与核心库单测
 cargo check-desktop
@@ -306,7 +311,18 @@ cargo test-core
 
 # 4. 桌面端单元测试
 cargo test --locked -j 1 -p gitspace-desktop --bin gitspace
+
+# 5. 隔离集成与压测套件
+cargo test --locked -j 1 -p gitspace-workspace --test registration -- --test-threads=1
+cargo test --locked -j 1 -p gitspace-workspace --test perf_stress -- --test-threads=1
 ```
+
+## 许可证
+
+本项目采用双许可证授权，任选其一：
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
 
 ## 技术栈与致谢
 

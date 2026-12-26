@@ -1085,13 +1085,18 @@ impl WorkspacePreview {
             if let Some(prof) = profile {
                 match db.load_effective_policy_checked(prof.workspace.key) {
                     Ok(pol) => {
+                        let global = db.load_global_policy_layer().ok();
                         for co in &prof.repositories {
                             let rel = co.relative_path.display().to_string();
                             if let Ok(brs) = reader.repo_local_branches(co) {
                                 branches_map.insert(rel.clone(), brs);
                             }
                             let tpl_path =
-                                gitspace_domain::policy::resolved_template_path(&pol, &rel);
+                                gitspace_domain::policy::resolved_template_path_with_global(
+                                    &pol,
+                                    global.as_ref(),
+                                    &rel,
+                                );
                             if let Ok(opts) =
                                 reader.repo_checkout_options_with_template(co, tpl_path.as_deref())
                             {
@@ -1331,7 +1336,12 @@ impl WorkspacePreview {
                 return;
             }
         };
-        let mut list = gitspace_domain::policy::resolved_generated_files(&pol, &repo_rel);
+        let global = db.load_global_policy_layer().ok();
+        let mut list = gitspace_domain::policy::resolved_generated_files_with_global(
+            &pol,
+            global.as_ref(),
+            &repo_rel,
+        );
         let norm = rel_path.trim().replace('\\', "/");
         if !norm.is_empty() && !list.contains(&norm) {
             list.push(norm);

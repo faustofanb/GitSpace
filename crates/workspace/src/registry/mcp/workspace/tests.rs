@@ -44,6 +44,21 @@ fn send(db: &LocalRegistry, reqs: &[Value]) -> io::Result<Vec<Value>> {
         .collect()
 }
 
+fn send_multi(db: &LocalRegistry, reqs: &[Value]) -> io::Result<Vec<Value>> {
+    let mut input = String::new();
+    for r in reqs {
+        input.push_str(&serde_json::to_string(r)?);
+        input.push('\n');
+    }
+    let mut output = Vec::new();
+    serve_workspace_multi(db, io::Cursor::new(input.as_bytes()), &mut output)?;
+    let text = String::from_utf8(output).map_err(io::Error::other)?;
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).map_err(io::Error::other))
+        .collect()
+}
+
 fn call_payload(resp: &Value) -> Result<Value, String> {
     if resp["result"]["isError"].as_bool() == Some(true) {
         return Err(resp["result"]["content"][0]["text"]
@@ -310,7 +325,17 @@ fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()
     gitspace_application::policy::confirm_policy(&scoped_a, &port_a, pol_plan_a)?;
     assert_eq!(db.load()?.active, Some(key_b));
 
-    let replies = send(
+    // 默认 ActiveOnly 作用域必须拦截对非活动工作区 AlphaWS 的调用。
+    let active_only_replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-200","title":"越界验证","body":"不应成功"}}}),
+        ],
+    )?;
+    assert_eq!(active_only_replies[1]["result"]["isError"], true);
+
+    let replies = send_multi(
         &db,
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
@@ -422,36 +447,72 @@ fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
     let outside_dir = temp.path().join("outside");
     fs::create_dir_all(&outside_dir)?;
 
+    // 激活策略 helper（严格遵循仅从 Source::Active 执行的新安全边界）
+    struct TestWsReader(Registration);
+    impl gitspace_application::WorkspaceReader for TestWsReader {
+        fn inspect(&self, _root: &Path) -> io::Result<gitspace_domain::Preview> {
+            let item = &self.0.repositories[0];
+            Ok(gitspace_domain::Preview {
+                root: self.0.workspace.root.clone(),
+                config: Default::default(),
+                entries: vec![gitspace_domain::Observation {
+                    relative_path: item.relative_path.clone(),
+                    state: gitspace_domain::RepositoryState::Independent(Box::new(
+                        gitspace_domain::Repository {
+                            common: item.repo.common.clone(),
+                            git_dir: item.git_dir.clone(),
+                            head: gitspace_domain::Head::Branch("main".into()),
+                            oid: None,
+                            remotes: vec![],
+                            occupied: vec![],
+                            evidence: Default::default(),
+                        },
+                    )),
+                }],
+            })
+        }
+    }
+    let reg_entry = db.load()?.find(ws_key)?.clone();
+    let reg = db.read(&reg_entry)?;
+    let ws_reader = TestWsReader(reg);
+    let activate = || -> io::Result<()> {
+        let cat = db.load()?;
+        let p = gitspace_application::policy::preview_policy(
+            &db,
+            &ws_reader,
+            &cat,
+            gitspace_application::policy::Source::Draft,
+        )?;
+        gitspace_application::policy::confirm_policy(&db, &ws_reader, p)?;
+        Ok(())
+    };
+
     let replies = send(
         &db,
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
-            // 2. 新增 compile 命令
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v1"],"temporary":true,"requirement_id":"REQ-20261221-901","purpose":"仅验证本次需求"}}}),
+            // 2. 新增白名单 compile 命令（写入草稿，尚未激活）
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["cargo","--version"],"temporary":true,"requirement_id":"REQ-20261221-901","purpose":"仅验证本次需求"}}}),
             // 3. 编辑同一命令
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v2"]}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["cargo","--version"]}}}),
             // 4. 新增 check 命令（用于测试人工验收保护拦截）
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_check","kind":"check","args":["printf","chk"],"temporary":false}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_check","kind":"check","args":["cargo","--version"],"temporary":false}}}),
             // 5. 新增 service 命令（用于测试长驻进程拦截）
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"dev_srv","kind":"service","args":["printf","srv"]}}}),
-            // 6. 拒绝禁用 shell 包装器
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"dev_srv","kind":"service","args":["cargo","--version"]}}}),
+            // 6. 拒绝禁用 shell 包装器与解释器
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_sh","kind":"check","args":["bash","-c","echo hi"]}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_py","kind":"compile","args":["python3","-c","print(1)"]}}}),
             // 7. 列出命令
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ops_command_list","arguments":{}}}),
-            // 8. 主检出执行
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
-            // 9. 工作树内执行
-            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"smoke_build","worktree_path":wt_dir.display().to_string()}}}),
-            // 10. 拒绝工作区外路径
-            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build","worktree_path":outside_dir.display().to_string()}}}),
-            // 11. 拒绝 service 长驻命令
-            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"service.dev_srv"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ops_command_list","arguments":{}}}),
+            // 8. 未激活草稿命令禁止执行（Fail-Closed）
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
         ],
     )?;
 
     let created = call_payload(&replies[1]).map_err(io::Error::other)?;
     assert_eq!(created["action"], "created");
     assert_eq!(created["policy_key"], "job.smoke_build");
+    assert_eq!(created["requires_policy_activation"], true);
     let updated = call_payload(&replies[2]).map_err(io::Error::other)?;
     assert_eq!(updated["action"], "updated");
     assert_eq!(created["origin"], "ai");
@@ -467,32 +528,49 @@ fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
         call_payload(&replies[4]).map_err(io::Error::other)?["temporary"],
         true
     );
-    assert!(call_payload(&replies[3]).is_ok());
-    assert!(call_payload(&replies[4]).is_ok());
-    // 禁止 bash
+    // 禁止 bash 与 python3
     assert!(call_payload(&replies[5]).is_err());
+    assert!(call_payload(&replies[6]).is_err());
 
-    let listed = call_payload(&replies[6]).map_err(io::Error::other)?;
+    let listed = call_payload(&replies[7]).map_err(io::Error::other)?;
     assert_eq!(
         listed["repos"][0]["commands"].as_array().map(Vec::len),
         Some(3)
     );
+    // 未激活草稿不可执行
+    assert!(call_payload(&replies[8]).is_err());
 
-    let run_primary = call_payload(&replies[7]).map_err(io::Error::other)?;
+    // 激活策略后允许执行白名单命令
+    activate()?;
+    let run_replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"smoke_build","worktree_path":wt_dir.display().to_string()}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build","worktree_path":outside_dir.display().to_string()}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"service.dev_srv"}}}),
+        ],
+    )?;
+    let run_primary = call_payload(&run_replies[1]).map_err(io::Error::other)?;
     assert_eq!(run_primary["passed"], true);
     assert_eq!(run_primary["is_primary"], true);
-    assert_eq!(run_primary["output"], "ok-v2");
+    assert!(
+        run_primary["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cargo")
+    );
 
-    let run_wt = call_payload(&replies[8]).map_err(io::Error::other)?;
+    let run_wt = call_payload(&run_replies[2]).map_err(io::Error::other)?;
     assert_eq!(run_wt["passed"], true);
     assert_eq!(run_wt["is_primary"], false);
-    assert_eq!(run_wt["output"], "ok-v2");
 
     // 拒绝工作区外路径与 service 命令
-    assert!(call_payload(&replies[9]).is_err());
-    assert!(call_payload(&replies[10]).is_err());
+    assert!(call_payload(&run_replies[3]).is_err());
+    assert!(call_payload(&run_replies[4]).is_err());
 
-    // 开启人工验收保护：允许 compile，拦截 check
+    // 开启人工验收保护：允许已激活 compile，拦截 check 及任何 upsert / set_state
     db.protect_acceptance(ws_key, false)?;
     let guard_replies = send(
         &db,
@@ -501,8 +579,7 @@ fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_check"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"smoke_build","action":"disable"}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"job.smoke_build","action":"reset"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"sneaky","kind":"compile","args":["cargo","--version"]}}}),
         ],
     )?;
     assert_eq!(
@@ -510,26 +587,30 @@ fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
         true
     );
     assert!(call_payload(&guard_replies[2]).is_err());
-    assert_eq!(
-        call_payload(&guard_replies[3]).map_err(io::Error::other)?["action"],
-        "disable"
-    );
+    assert!(call_payload(&guard_replies[3]).is_err());
     assert!(call_payload(&guard_replies[4]).is_err());
-    let reset = call_payload(&guard_replies[5]).map_err(io::Error::other)?;
-    assert_eq!(reset["action"], "reset");
-    assert_eq!(reset["changed"], true);
 
-    // 复核回归：拒绝非布尔 temporary；工作区作用域回执须回显 requirement_id 与 purpose。
+    // 复核回归：解除保护后验证 disable / reset 与元数据回显。
+    db.protect_acceptance(ws_key, true)?;
     let extra = send(
         &db,
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_temp","kind":"check","args":["printf","x"],"temporary":"false"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"scope":"workspace","name":"ws_echo","kind":"check","args":["printf","w"],"temporary":true,"requirement_id":"REQ-20261224-005","purpose":"回显元数据验证"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"smoke_build","action":"disable"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"job.smoke_build","action":"reset"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_temp","kind":"check","args":["cargo","--version"],"temporary":"false"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"scope":"workspace","name":"ws_echo","kind":"check","args":["cargo","--version"],"temporary":true,"requirement_id":"REQ-20261224-005","purpose":"回显元数据验证"}}}),
         ],
     )?;
-    assert!(call_payload(&extra[1]).is_err_and(|e| e.contains("布尔值")));
-    let ws_echo = call_payload(&extra[2]).map_err(io::Error::other)?;
+    assert_eq!(
+        call_payload(&extra[1]).map_err(io::Error::other)?["action"],
+        "disable"
+    );
+    let reset = call_payload(&extra[2]).map_err(io::Error::other)?;
+    assert_eq!(reset["action"], "reset");
+    assert_eq!(reset["changed"], true);
+    assert!(call_payload(&extra[3]).is_err_and(|e| e.contains("布尔值")));
+    let ws_echo = call_payload(&extra[4]).map_err(io::Error::other)?;
     assert_eq!(ws_echo["scope"], "workspace");
     assert_eq!(ws_echo["temporary"], true);
     assert_eq!(ws_echo["requirement_id"], "REQ-20261224-005");
@@ -922,8 +1003,10 @@ fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
     };
     db.append_cicd_run(ws_key, rec)?;
 
-    let img = temp.path().join("shot.png");
+    let img = ws.join("shot.png");
     fs::write(&img, b"\x89PNG\r\n\x1a\nimg")?;
+    let outside_img = temp.path().join("outside.png");
+    fs::write(&outside_img, b"\x89PNG\r\n\x1a\noutside")?;
 
     let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
     let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"new","body":"测试","original_text":"  用户原文\n第二行  ","image_paths":[img.display().to_string()]}}});
@@ -951,6 +1034,7 @@ fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"git_log_recent","arguments":{"repo":"app","limit":5}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cicd_status","arguments":{}}}),
         json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cicd_run_logs","arguments":{"run_id":"run-1","kind":"summary","tail":50}}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"requirement_asset_attach","arguments":{"req_id":req_id,"text":"越界附件","image_paths":[outside_img.display().to_string()]}}}),
     ];
     let replies = send(&db, &calls)?;
     let h_compact = call_payload(&replies[1]).map_err(io::Error::other)?;
@@ -972,6 +1056,7 @@ fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
     assert!(!log_str.contains(secret_pw), "secret leaked: {log_str}");
     assert!(!log_str.contains("\\u001b"), "ANSI leaked: {log_str}");
     assert!(log_str.contains("OK"));
+    assert_eq!(replies[9]["result"]["isError"], true);
     Ok(())
 }
 
@@ -3185,5 +3270,20 @@ fn serve_workspace_preserves_order_barrier_and_shelf_cache_freshness() -> io::Re
     )?;
     let s3 = call_payload(&replies2[1]).map_err(io::Error::other)?;
     assert!(s3["total"].as_u64().unwrap_or(0) >= 1);
+
+    // 审计文件损坏时，写工具必须 fail-closed 拒绝写入且不得污染既有知识文档。
+    fs::write(db.folder(ws_key).join("mcp-audit.json"), "{corrupt-audit")?;
+    let replies3 = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"KNOW-BLOCKED","title":"应被阻断","body":"不可写入"}}}),
+        ],
+    )?;
+    assert!(
+        call_payload(&replies3[1]).is_err(),
+        "expected doc_upsert to fail closed when mcp-audit.json is corrupt"
+    );
     Ok(())
 }

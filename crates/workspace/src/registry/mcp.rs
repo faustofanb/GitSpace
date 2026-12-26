@@ -23,9 +23,15 @@ use gitspace_domain::{
 };
 use serde_json::{Value, json};
 use std::{io, path::Path, sync::Arc};
-pub use transport::{Server, relay, stdio, sync_workspace_client_configs, workspace_mcp_config};
+pub use transport::{
+    Server, relay, stdio, sync_workspace_client_configs, sync_workspace_client_configs_for,
+    workspace_mcp_config, workspace_mcp_config_for,
+};
 use uuid::Uuid;
-pub use workspace::{serve_workspace, workspace_stdio};
+pub use workspace::{
+    WorkspaceMcpScope, serve_workspace, serve_workspace_multi, serve_workspace_with_scope,
+    workspace_stdio, workspace_stdio_with_scope,
+};
 
 /// 必须来自本区已批准立项。用户单独选择一条分工，不从客户端读取任意路径。
 #[derive(Clone, PartialEq, Eq)]

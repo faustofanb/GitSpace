@@ -62,10 +62,15 @@ fn conn_pool() -> &'static std::sync::Mutex<Vec<CachedConn>> {
 }
 
 /// 逐出指定路径的全部缓存连接（重建或替换库文件前调用）。
-fn evict_cached_conns(path: &Path) {
+pub(crate) fn evict_workspace_index_conns(path: &Path) {
     if let Ok(mut pool) = conn_pool().lock() {
         pool.retain(|c| c.path != path);
     }
+}
+
+/// 逐出指定路径的全部缓存连接（模块内别名）。
+fn evict_cached_conns(path: &Path) {
+    evict_workspace_index_conns(path);
 }
 
 fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
@@ -111,7 +116,7 @@ fn open_raw(path: &Path, read: bool, enable_wal: bool) -> io::Result<(Connection
     let pragmas = if read {
         "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864; PRAGMA query_only=ON;"
     } else if enable_wal {
-        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864; PRAGMA journal_mode=WAL;"
+        "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=16777216;"
     } else {
         "PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000;"
     };
@@ -928,6 +933,7 @@ impl LocalVault {
                 }
             }
         } else if query.section_mode {
+            let fallback_cap = (limit * 4).clamp(64, 512) as i64;
             // 1–2 字符短词章节切片检索：直接匹配 `sections` 列（external-content 不重复存储小写副本），并回退无章节脚本文档。
             let mut stmt = sql(db.prepare(
                 "SELECT s.doc_id, s.heading_path, s.anchor, s.start_line, s.body_text,
@@ -939,10 +945,18 @@ impl LocalVault {
                    AND (?3 IS NULL OR d.kind = ?3)
                    AND (?4 IS NULL OR d.format = ?4)
                    AND (?5 = 0 OR d.readonly = 0)
-                 ORDER BY score DESC, s.doc_id, s.start_line",
+                 ORDER BY score DESC, s.doc_id, s.start_line
+                 LIMIT ?6",
             ))?;
             let rows = sql(stmt.query_map(
-                params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                params![
+                    &needle,
+                    origin_sql,
+                    kind_sql,
+                    format_sql,
+                    ro_sql,
+                    fallback_cap
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -992,10 +1006,18 @@ impl LocalVault {
                        AND (?3 IS NULL OR d.kind = ?3)
                        AND (?4 IS NULL OR d.format = ?4)
                        AND (?5 = 0 OR d.readonly = 0)
-                     ORDER BY score DESC, d.id",
+                     ORDER BY score DESC, d.id
+                     LIMIT ?6",
                 ))?;
                 let fb_rows = sql(fb_stmt.query_map(
-                    params![&needle, origin_sql, kind_sql, format_sql, ro_sql],
+                    params![
+                        &needle,
+                        origin_sql,
+                        kind_sql,
+                        format_sql,
+                        ro_sql,
+                        fallback_cap
+                    ],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
                 ))?;
                 for row in fb_rows {

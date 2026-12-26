@@ -889,6 +889,27 @@ fn render_block(block: &MarkdownBlock, rctx: &mut RenderCtx<'_>, cx: &App) -> An
     }
 }
 
+/// 按需渲染预编译文档的单个顶层块（供 >80 块超长文档虚拟化列表懒渲染使用，滚动往返零丢失）。
+pub(in crate::preview) fn render_compiled_block_at(
+    id_prefix: &str,
+    compiled: &CompiledMarkdown,
+    index: usize,
+    hooks: &MarkdownRenderHooks<'_>,
+    cx: &App,
+) -> AnyElement {
+    let Some(block) = compiled.doc.blocks.get(index) else {
+        return div().into_any_element();
+    };
+    let block_prefix = format!("{id_prefix}-b{index}");
+    let mut rctx = RenderCtx {
+        id_prefix: &block_prefix,
+        next_id: 0,
+        hooks,
+        compiled,
+    };
+    render_block(block, &mut rctx, cx)
+}
+
 /// 将预编译缓存渲染为顶层块元素数组（索引与 `heading_blocks` / `line_to_block` 严格一致）。
 pub(in crate::preview) fn render_compiled_blocks(
     id_prefix: &str,

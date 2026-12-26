@@ -519,15 +519,26 @@ fn parse_conf_line(line: &str) -> Option<(String, String)> {
     Some((key.to_owned(), parse_conf_value(val_raw)))
 }
 
-/// 读取并解析 shell 风格外部 `.conf` 文件为有序键值表（不执行任何 shell）。
+/// 读取并解析 shell 风格外部 `.conf` 文件为有序键值表（不执行任何 shell，始终拒绝符号链接）。
 pub fn read_external_conf(path: &Path, require_0600: bool) -> io::Result<BTreeMap<String, String>> {
     if require_0600 {
         check_conf_0600(path)?;
-    } else if !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("外部配置文件不存在 · {}", path.display()),
-        ));
+    } else {
+        let meta = path.symlink_metadata().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("外部配置文件不存在 · {}", path.display()),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "外部配置文件必须是常规文件且禁止符号链接 · {}",
+                    path.display()
+                ),
+            ));
+        }
     }
     let content = fs::read_to_string(path)?;
     let mut map = BTreeMap::new();

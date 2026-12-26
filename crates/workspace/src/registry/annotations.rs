@@ -75,6 +75,24 @@ struct GitAnnotationsFile {
     items: Vec<GitLineAnnotation>,
 }
 
+const MAX_GIT_ANNOTATIONS_ITEMS: usize = 2000;
+const MAX_GIT_ANNOTATIONS_BYTES: usize = 4 * 1024 * 1024;
+
+/// 校验并限制批注台账总量（最多 2000 条且序列化后不超过 4 MiB）。
+fn enforce_annotations_cap(file: &mut GitAnnotationsFile) -> io::Result<()> {
+    if file.items.len() > MAX_GIT_ANNOTATIONS_ITEMS {
+        let drop_n = file.items.len() - MAX_GIT_ANNOTATIONS_ITEMS;
+        file.items.drain(0..drop_n);
+    }
+    let bytes = serde_json::to_vec(file).map_err(io::Error::other)?;
+    if bytes.len() > MAX_GIT_ANNOTATIONS_BYTES {
+        return Err(io::Error::other(
+            "Git 行级批注文件超过 4 MiB 上限，请清理旧批注后再保存",
+        ));
+    }
+    Ok(())
+}
+
 impl LocalRegistry {
     /// 读取指定工作区的 Git 行级批注列表；文件不存在时返回空列表。
     pub fn load_git_annotations(&self, key: WorkspaceKey) -> io::Result<Vec<GitLineAnnotation>> {
@@ -91,7 +109,7 @@ impl LocalRegistry {
         }
     }
 
-    /// 原子保存指定工作区的 Git 行级批注列表（仅限授权工作区）。
+    /// 原子保存指定工作区的 Git 行级批注列表（仅限授权工作区，执行条数与字节上限保护）。
     pub fn save_git_annotations(
         &self,
         key: WorkspaceKey,
@@ -103,10 +121,11 @@ impl LocalRegistry {
         let _guard = self.lock_workspace(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
-        let file = GitAnnotationsFile {
+        let mut file = GitAnnotationsFile {
             schema_version: 2,
             items: items.to_vec(),
         };
+        enforce_annotations_cap(&mut file)?;
         write_json(&dir.join("git-annotations.json"), &file, true)
     }
 
@@ -129,13 +148,11 @@ impl LocalRegistry {
         }
         current.retain(|n| n.checkout_rel != checkout);
         current.extend(items.iter().filter(here).cloned());
-        write_json(
-            &self.folder(key).join("git-annotations.json"),
-            &GitAnnotationsFile {
-                schema_version: 2,
-                items: current,
-            },
-            true,
-        )
+        let mut file = GitAnnotationsFile {
+            schema_version: 2,
+            items: current,
+        };
+        enforce_annotations_cap(&mut file)?;
+        write_json(&self.folder(key).join("git-annotations.json"), &file, true)
     }
 }

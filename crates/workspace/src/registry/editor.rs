@@ -161,7 +161,14 @@ impl LocalVault {
                 }
             }
         }
+        const MAX_EDITOR_DRAFTS_BYTES: usize = 4 * 1024 * 1024;
         drafts.revision = Some(Uuid::new_v4());
+        let encoded_len = serde_json::to_vec(&drafts).map_err(io::Error::other)?.len();
+        if encoded_len > MAX_EDITOR_DRAFTS_BYTES {
+            return Err(io::Error::other(
+                "编辑草稿总量超过 4 MiB 安全预算，请先保存或关闭部分未保存标签",
+            ));
+        }
         write_json(&self.data().join("editor-drafts.json"), &drafts, true)?;
         Ok(drafts)
     }

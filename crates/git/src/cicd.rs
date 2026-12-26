@@ -168,6 +168,15 @@ fn cicd_git_ro(dir: &Path, args: &[&str]) -> Command {
 /// 构造 CI/CD 专用的安全 Git 命令，兼容主仓、关联工作树与独立部署目录。
 fn cicd_git(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
+    git.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        let safe = std::env::split_paths(&path).filter(|d| d.is_absolute() && !d.starts_with(dir));
+        if let Ok(joined) = std::env::join_paths(safe)
+            && !joined.is_empty()
+        {
+            git.env("PATH", joined);
+        }
+    }
     git.current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -176,6 +185,7 @@ fn cicd_git(dir: &Path, args: &[&str]) -> Command {
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("LC_ALL", "C")
         .args([
             "--no-pager",
@@ -191,6 +201,10 @@ fn cicd_git(dir: &Path, args: &[&str]) -> Command {
                 "core.hooksPath=/dev/null"
             },
             "-c",
+            "credential.helper=",
+            "-c",
+            "core.askPass=",
+            "-c",
             "maintenance.auto=false",
             "-c",
             "gc.auto=0",
@@ -204,12 +218,82 @@ fn cicd_git(dir: &Path, args: &[&str]) -> Command {
     git
 }
 
-/// 构造 CI/CD 专用的联网 Git 命令，保留用户全局配置（凭据助手、SSH 与代理设置），仍关闭钩子与交互提示。
+/// 解析本地或用户全局 Git 身份（剥离仓内 `PATH` 并关闭钩子与网络协议），供无交互提交/拣选显式传入 `-c`。
+fn resolve_git_identity(dir: &Path) -> (Option<String>, Option<String>) {
+    let read_key = |key: &str| -> Option<String> {
+        let mut cmd = Command::new("git");
+        if let Some(path) = std::env::var_os("PATH") {
+            let safe =
+                std::env::split_paths(&path).filter(|d| d.is_absolute() && !d.starts_with(dir));
+            if let Ok(joined) = std::env::join_paths(safe)
+                && !joined.is_empty()
+            {
+                cmd.env("PATH", joined);
+            }
+        }
+        let out = cmd
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("LC_ALL", "C")
+            .args([
+                "--no-pager",
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                if cfg!(windows) {
+                    "core.hooksPath=NUL"
+                } else {
+                    "core.hooksPath=/dev/null"
+                },
+                "config",
+                "--get",
+                key,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!v.is_empty() && !v.chars().any(char::is_control)).then_some(v)
+    };
+    (read_key("user.name"), read_key("user.email"))
+}
+
+/// 构造保留用户 `user.name`/`user.email` 身份的安全 CI/CD Git 命令（用于 commit 与 cherry-pick）。
+fn cicd_git_with_identity(dir: &Path, args: &[&str]) -> Command {
+    let (name, email) = resolve_git_identity(dir);
+    let mut git = cicd_git(dir, &[]);
+    if let Some(n) = name {
+        git.arg("-c").arg(format!("user.name={n}"));
+    }
+    if let Some(e) = email {
+        git.arg("-c").arg(format!("user.email={e}"));
+    }
+    git.args(args);
+    git
+}
+
+/// 构造 CI/CD 专用的联网 Git 命令，保留用户全局配置（凭据助手、SSH 与代理设置），
+/// 但剥离仓内 `PATH`、限制传输协议并关闭钩子与交互提示。
 fn cicd_net_git(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
+    if let Some(path) = std::env::var_os("PATH") {
+        let safe = std::env::split_paths(&path).filter(|d| d.is_absolute() && !d.starts_with(dir));
+        if let Ok(joined) = std::env::join_paths(safe)
+            && !joined.is_empty()
+        {
+            git.env("PATH", joined);
+        }
+    }
     git.current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "http:https:ssh")
         .env("LC_ALL", "C")
         .args([
             "--no-pager",
@@ -240,6 +324,110 @@ fn cicd_net_git(dir: &Path, args: &[&str]) -> Command {
         .args(args)
         .stdin(Stdio::null());
     git
+}
+
+/// 联网前校验仓本地配置不包含高危执行钩子、filter 或不安全的远端 URL。
+fn check_cicd_remote_safety(dir: &Path, remote: &str, push: bool) -> io::Result<()> {
+    let bad_flags = if push {
+        r"^(remote\..*\.(uploadpack|receivepack|vcs|mirror)|core\.sshcommand|credential\.helper|core\.askpass|filter\..*\.(clean|smudge|process))$"
+    } else {
+        r"^(remote\..*\.(uploadpack|vcs|mirror)|core\.sshcommand|credential\.helper|core\.askpass|filter\..*\.(clean|smudge|process))$"
+    };
+    let flags = cicd_git_ro(
+        dir,
+        &[
+            "config",
+            "--local",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            bad_flags,
+        ],
+    )
+    .output()?;
+    if flags.status.code() != Some(1) {
+        return Err(io::Error::other(
+            "仓库本地存在受限 Git 执行配置（filter/uploadpack/sshCommand/credential.helper/core.askPass），已安全拦截",
+        ));
+    }
+    let check_url_cmd = |url_args: &[&str], label: &str| -> io::Result<()> {
+        let url_out = cicd_git_ro(dir, url_args).output()?;
+        if !url_out.status.success() {
+            return Err(io::Error::other(format!(
+                "无法读取远端 `{remote}` 的 {label} URL，已按安全策略拦截联网操作"
+            )));
+        }
+        let mut saw_url = false;
+        for line in String::from_utf8_lossy(&url_out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_url = true;
+            if !crate::actions::is_safe_remote_url(trimmed) {
+                return Err(io::Error::other(
+                    "远端 URL 协议或格式存在风险，已安全拦截联网操作",
+                ));
+            }
+        }
+        if !saw_url {
+            return Err(io::Error::other(format!(
+                "远端 `{remote}` 缺少有效的 {label} URL，已安全拦截联网操作"
+            )));
+        }
+        Ok(())
+    };
+    check_url_cmd(&["remote", "get-url", "--all", remote], "抓取")?;
+    if push {
+        check_url_cmd(&["remote", "get-url", "--push", "--all", remote], "推送")?;
+    }
+    Ok(())
+}
+
+/// 安全采集 `HEAD^{tree}` OID 与脏/未跟踪文件集合（供构建指纹缓存使用，复用加固 Git 配置）。
+pub fn read_tree_and_dirty_files(
+    work_dir: &Path,
+) -> Option<(String, std::collections::BTreeSet<String>)> {
+    let tree_out = cicd_git_ro(
+        work_dir,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"],
+    )
+    .output()
+    .ok()?;
+    if !tree_out.status.success() {
+        return None;
+    }
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    if tree_oid.is_empty() {
+        return None;
+    }
+    let st_out = cicd_git_ro(work_dir, &["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .ok()?;
+    if !st_out.status.success() {
+        return None;
+    }
+    let mut dirty = std::collections::BTreeSet::new();
+    let mut parts = st_out.stdout.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        if !path.is_empty() {
+            dirty.insert(path);
+        }
+        if (x == b'R' || x == b'C')
+            && let Some(orig) = parts.next()
+        {
+            let orig_path = String::from_utf8_lossy(orig).into_owned();
+            if !orig_path.is_empty() {
+                dirty.insert(orig_path);
+            }
+        }
+    }
+    Some((tree_oid, dirty))
 }
 
 /// 提取脱敏后的 Git 失败消息，并给出可读的中文错误分类。
@@ -322,42 +510,47 @@ fn kill_process_group(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// 执行可响应取消标志的外部命令（无取消标志时直接 `output()`）。
+/// 执行可响应取消标志、有界采集（16 MiB）与硬超时的外部命令（独立进程组回收）。
 fn run_cmd_with_cancel(cmd: &mut Command, cancel: Option<&AtomicBool>) -> io::Result<Output> {
-    let Some(flag) = cancel else {
-        return cmd.output();
-    };
-    if flag.load(Ordering::Acquire) {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
     }
+    const MAX_CAP: u64 = 16 * 1024 * 1024;
+    let timeout = crate::NETWORK_TIMEOUT;
     configure_process_group(cmd);
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_handle = stdout.map(|mut s| {
+    let out_handle = stdout.map(|s| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
+            let _ = s.take(MAX_CAP).read_to_end(&mut buf);
             buf
         })
     });
-    let err_handle = stderr.map(|mut s| {
+    let err_handle = stderr.map(|s| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
+            let _ = s.take(MAX_CAP).read_to_end(&mut buf);
             buf
         })
     });
+    let started = std::time::Instant::now();
     let status = loop {
-        if flag.load(Ordering::Acquire) {
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
             kill_process_group(&mut child);
-            if let Some(h) = out_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = err_handle {
-                let _ = h.join();
-            }
+            drop(out_handle);
+            drop(err_handle);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+        }
+        if started.elapsed() >= timeout {
+            kill_process_group(&mut child);
+            drop(out_handle);
+            drop(err_handle);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("CI/CD Git 命令执行超时（超过 {} 秒）", timeout.as_secs()),
+            ));
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -460,6 +653,7 @@ pub fn pull_primary_checkout_with_options(
         }
     }
     let (remote, remote_branch) = resolve_pull_remote_target(repo_dir, &branch, fallback_remote)?;
+    check_cicd_remote_safety(repo_dir, &remote, false)?;
     let before_oid = resolve_commit_oid(repo_dir, "HEAD")?;
     let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
     let mut fetch_cmd = cicd_net_git(
@@ -583,6 +777,7 @@ pub fn fetch_remote_branch_with_cancel(
             &check,
         ));
     }
+    check_cicd_remote_safety(repo_dir, remote, false)?;
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
     let mut fetch_cmd = cicd_net_git(
         repo_dir,
@@ -1079,6 +1274,7 @@ pub fn assemble_selective_release_branch(
                     "--no-track",
                     "-b",
                     new_branch_name,
+                    "--",
                     dir_str,
                     &base_oid,
                 ],
@@ -1112,7 +1308,9 @@ pub fn assemble_selective_release_branch(
 
     let mut picked_oids = Vec::with_capacity(to_pick.len());
     for commit in to_pick {
-        let out = cicd_git(&work_dir, &["cherry-pick", "--no-edit", "-x", &commit.oid]).output()?;
+        let out =
+            cicd_git_with_identity(&work_dir, &["cherry-pick", "--no-edit", "-x", &commit.oid])
+                .output()?;
         if !out.status.success() {
             let conflict_files = list_conflict_files(&work_dir);
             if abort_on_conflict {
@@ -1192,7 +1390,7 @@ pub fn add_detached_worktree_at_oid(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
     let out = cicd_git(
         repo_root,
-        &["worktree", "add", "--detach", target_str, &clean_oid],
+        &["worktree", "add", "--detach", "--", target_str, &clean_oid],
     )
     .output()?;
     if !out.status.success() {
@@ -1322,7 +1520,7 @@ pub fn commit_and_push_single_file(
         ));
     }
 
-    let mut commit_cmd = cicd_git(cwd, &["commit", "-m", msg, "--", clean_file]);
+    let mut commit_cmd = cicd_git_with_identity(cwd, &["commit", "-m", msg, "--", clean_file]);
     let commit_out = run_cmd_with_cancel(&mut commit_cmd, cancel)?;
     if !commit_out.status.success() {
         return Err(git_err(
@@ -1331,8 +1529,9 @@ pub fn commit_and_push_single_file(
         ));
     }
 
+    check_cicd_remote_safety(cwd, remote, true)?;
     let refspec = format!("HEAD:{branch}");
-    let mut push_cmd = cicd_net_git(cwd, &["push", remote, &refspec]);
+    let mut push_cmd = cicd_net_git(cwd, &["push", "--", remote, &refspec]);
     let push_out = run_cmd_with_cancel(&mut push_cmd, cancel)?;
     if !push_out.status.success() {
         return Err(git_err(
@@ -1480,6 +1679,177 @@ pub fn restore_tracked_paths(dir: &Path, paths: &[String]) -> io::Result<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// 供单元测试使用的回环 HTTP Git CGI 服务（仅绑定 `127.0.0.1:0`，`Drop` 时自动停止）。
+    struct LoopbackGitHttp {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackGitHttp {
+        fn start(project_root: &Path) -> io::Result<Self> {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+            let exec_out = Command::new("git").arg("--exec-path").output()?;
+            let backend = PathBuf::from(String::from_utf8_lossy(&exec_out.stdout).trim())
+                .join("git-http-backend");
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let root = project_root.to_path_buf();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let join = std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    });
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let target = parts.next().unwrap_or("/").to_owned();
+                    let (path_info, query) =
+                        target.split_once('?').unwrap_or((target.as_str(), ""));
+                    let mut content_len: usize = 0;
+                    let mut content_type = String::new();
+                    let mut chunked = false;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vv = v.trim();
+                            match kl.as_str() {
+                                "content-length" => content_len = vv.parse().unwrap_or(0),
+                                "content-type" => content_type = vv.to_owned(),
+                                "transfer-encoding" => {
+                                    chunked = vv.to_ascii_lowercase().contains("chunked")
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut body = Vec::new();
+                    if chunked {
+                        loop {
+                            let mut sz_line = String::new();
+                            if reader.read_line(&mut sz_line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let sz = usize::from_str_radix(
+                                sz_line.trim().split(';').next().unwrap_or("0"),
+                                16,
+                            )
+                            .unwrap_or(0);
+                            if sz == 0 {
+                                break;
+                            }
+                            let mut buf = vec![0u8; sz];
+                            if reader.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            body.extend_from_slice(&buf);
+                            let mut crlf = [0u8; 2];
+                            let _ = reader.read_exact(&mut crlf);
+                        }
+                    } else if content_len > 0 {
+                        body.resize(content_len, 0);
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let mut cmd = Command::new(&backend);
+                    cmd.env("GIT_PROJECT_ROOT", &root)
+                        .env("GIT_HTTP_EXPORT_ALL", "1")
+                        .env("REQUEST_METHOD", &method)
+                        .env("PATH_INFO", path_info)
+                        .env("QUERY_STRING", query)
+                        .env("CONTENT_TYPE", &content_type)
+                        .env("CONTENT_LENGTH", body.len().to_string())
+                        .env("REMOTE_USER", "tester")
+                        .env("REMOTE_ADDR", "127.0.0.1")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+                    let Ok(mut child) = cmd.spawn() else { continue };
+                    if let Some(mut sin) = child.stdin.take() {
+                        let _ = sin.write_all(&body);
+                    }
+                    let Ok(out) = child.wait_with_output() else {
+                        continue;
+                    };
+                    let sep = out
+                        .stdout
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| (i, 4))
+                        .or_else(|| {
+                            out.stdout
+                                .windows(2)
+                                .position(|w| w == b"\n\n")
+                                .map(|i| (i, 2))
+                        });
+                    let (hdr_bytes, resp_body) = match sep {
+                        Some((i, d)) => (&out.stdout[..i], &out.stdout[i + d..]),
+                        None => (&b""[..], &out.stdout[..]),
+                    };
+                    let mut status = "200 OK".to_owned();
+                    let mut out_hdrs = Vec::new();
+                    for line in String::from_utf8_lossy(hdr_bytes).lines() {
+                        let trimmed = line.trim();
+                        if let Some(st) = trimmed
+                            .strip_prefix("Status:")
+                            .or_else(|| trimmed.strip_prefix("status:"))
+                        {
+                            status = st.trim().to_owned();
+                        } else if !trimmed.is_empty() {
+                            out_hdrs.push(trimmed.to_owned());
+                        }
+                    }
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\n");
+                    for h in out_hdrs {
+                        let _ = write!(stream, "{h}\r\n");
+                    }
+                    let _ = write!(
+                        stream,
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp_body);
+                    let _ = stream.flush();
+                }
+            });
+            Ok(Self {
+                port,
+                stop,
+                join: Some(join),
+            })
+        }
+
+        fn url(&self, repo_name: &str) -> String {
+            format!("http://127.0.0.1:{}/{repo_name}", self.port)
+        }
+    }
+
+    impl Drop for LoopbackGitHttp {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.join.take() {
+                let _ = h.join();
+            }
+        }
+    }
 
     #[test]
     fn parses_commit_log_and_cherry_output() -> io::Result<()> {
@@ -1549,16 +1919,49 @@ mod tests {
             let bare = root.join("origin.git");
             std::fs::create_dir_all(&bare)?;
             run_git(&bare, &["init", "--bare", "-b", "main"])?;
-            run_git(&root, &["clone", &bare.display().to_string(), "dev"])?;
-            run_git(&root, &["clone", &bare.display().to_string(), "other"])?;
+            run_git(&bare, &["config", "http.receivepack", "true"])?;
+            let srv = LoopbackGitHttp::start(&root)?;
+            let remote_url = srv.url("origin.git");
+            run_git(&root, &["clone", &remote_url, "dev"])?;
+            run_git(&root, &["clone", &remote_url, "other"])?;
             let dev = root.join("dev");
             let other = root.join("other");
+            run_git(&dev, &["checkout", "-B", "main"])?;
+            run_git(&other, &["checkout", "-B", "main"])?;
 
             std::fs::write(dev.join("f.txt"), "v1\n")?;
             run_git(&dev, &["add", "f.txt"])?;
             run_git(&dev, &["commit", "-m", "v1"])?;
             run_git(&dev, &["push", "-u", "origin", "main"])?;
             run_git(&other, &["pull", "origin", "main"])?;
+
+            // 0. 安全拦截：file:// 与本地裸仓路径以及受限 config 均被拒绝
+            run_git(
+                &dev,
+                &[
+                    "remote",
+                    "add",
+                    "evil-file",
+                    &format!("file://{}", bare.display()),
+                ],
+            )?;
+            assert!(
+                pull_primary_checkout(&dev, "evil-file").is_err()
+                    || check_cicd_remote_safety(&dev, "evil-file", false).is_err()
+            );
+            run_git(&dev, &["remote", "remove", "evil-file"])?;
+            run_git(
+                &dev,
+                &["remote", "add", "evil-bare", &bare.display().to_string()],
+            )?;
+            assert!(check_cicd_remote_safety(&dev, "evil-bare", false).is_err());
+            run_git(&dev, &["remote", "remove", "evil-bare"])?;
+            run_git(&dev, &["config", "--local", "core.sshCommand", "echo pwn"])?;
+            assert!(pull_primary_checkout(&dev, "origin").is_err());
+            run_git(&dev, &["config", "--local", "--unset", "core.sshCommand"])?;
+            run_git(&dev, &["config", "--local", "credential.helper", "!sh"])?;
+            assert!(pull_primary_checkout(&dev, "origin").is_err());
+            run_git(&dev, &["config", "--local", "--unset", "credential.helper"])?;
 
             // 1. 已是最新
             let same = pull_primary_checkout(&dev, "origin")?;
@@ -1665,8 +2068,11 @@ mod tests {
             let bare = root.join("origin.git");
             std::fs::create_dir_all(&bare)?;
             run_git(&bare, &["init", "--bare", "-b", "main"])?;
-            run_git(&root, &["clone", &bare.display().to_string(), "work"])?;
+            run_git(&bare, &["config", "http.receivepack", "true"])?;
+            let srv = LoopbackGitHttp::start(&root)?;
+            run_git(&root, &["clone", &srv.url("origin.git"), "work"])?;
             let work = root.join("work");
+            run_git(&work, &["checkout", "-B", "main"])?;
             run_git(&work, &["config", "user.name", "t"])?;
             run_git(&work, &["config", "user.email", "t@example.invalid"])?;
             std::fs::write(work.join("version.json"), "{\"v\":\"1.0.0\"}\n")?;

@@ -52,6 +52,15 @@ pub(super) fn run_ssh_upload(
 ) -> io::Result<StepOutcome> {
     let (resolved_conn_id, server) = find_ssh_conn(ctx, &spec.connection_id)?;
     let local_raw = ctx.eval_str(&spec.local_path)?;
+    if local_raw.trim().is_empty()
+        || local_raw.trim_start().starts_with('-')
+        || local_raw.contains([':', '\0', '\n', '\r'])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("SSH 上传本地路径非法（禁止前导 `-`、冒号或控制字符）：{local_raw}"),
+        ));
+    }
     let local_path = PathBuf::from(&local_raw);
     let remote_staged = make_remote_staged_path(
         &server,

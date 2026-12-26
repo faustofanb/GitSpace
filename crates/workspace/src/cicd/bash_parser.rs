@@ -2053,7 +2053,8 @@ pub fn execute_external_bash_script_with_toolchain(
     let (effective_path, tool_env) =
         super::toolchain::build_effective_toolchain_env_for_dir(toolchain, &[], Some(cwd));
     let mut cmd = Command::new("/bin/bash");
-    cmd.arg(script_path)
+    cmd.arg("--")
+        .arg(script_path)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -2304,19 +2305,63 @@ pub fn create_bash_script_from_template(
             "脚本路径禁止包含 .. 路径穿越段",
         ));
     }
+    let ws_canon = workspace_root.canonicalize()?;
     let target = if candidate.is_absolute() {
         candidate
     } else {
-        workspace_root.join(candidate)
+        ws_canon.join(candidate)
     };
-    if target.exists() {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "脚本路径缺少父目录"))?;
+    // 在 create_dir_all 之前先校验最深已存在祖先目录位于工作区边界内且无越界软链。
+    let mut existing = parent;
+    while !existing.exists() {
+        existing = existing.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "脚本路径超出工作区边界")
+        })?;
+    }
+    if existing.symlink_metadata()?.file_type().is_symlink() {
         return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("脚本文件已存在 · {}", target.display()),
+            io::ErrorKind::PermissionDenied,
+            format!("脚本父目录包含符号链接，已拒绝创建 · {}", target.display()),
         ));
     }
-    save_bash_script_content(&target, template.body(), true)?;
-    Ok(target.canonicalize().unwrap_or(target))
+    let existing_canon = existing.canonicalize()?;
+    if !existing_canon.starts_with(&ws_canon) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "脚本路径超出当前工作区边界，已拒绝创建 · {}",
+                target.display()
+            ),
+        ));
+    }
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent_canon = parent.canonicalize()?;
+    if !parent_canon.starts_with(&ws_canon) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "脚本路径超出当前工作区边界，已拒绝创建 · {}",
+                target.display()
+            ),
+        ));
+    }
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "脚本路径缺少文件名"))?;
+    let safe_target = parent_canon.join(file_name);
+    if safe_target.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("脚本文件已存在 · {}", safe_target.display()),
+        ));
+    }
+    save_bash_script_content(&safe_target, template.body(), true)?;
+    Ok(safe_target.canonicalize().unwrap_or(safe_target))
 }
 
 /// 从工作区 `deploy/` 目录提取配置的变更摘要。

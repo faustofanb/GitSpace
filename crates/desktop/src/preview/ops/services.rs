@@ -1182,10 +1182,8 @@ impl WorkspacePreview {
                                 .icon(shell::icon("globe").size(px(12.)))
                                 .label(format!(":{port}"))
                                 .tooltip("在浏览器打开本地服务地址")
-                                .on_click(move |_, _, _| {
-                                    let _ = std::process::Command::new("open")
-                                        .arg(format!("http://127.0.0.1:{port}"))
-                                        .spawn();
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&format!("http://127.0.0.1:{port}"));
                                 }),
                         )
                     })

@@ -348,9 +348,10 @@ mod tests {
             root: ws_id,
             version: Uuid::new_v4(),
         };
-        let mut catalog = Catalog::default();
-        catalog.active = Some(ws_key);
-        catalog.workspaces.push(entry.clone());
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
         let profile = Registration {
             workspace: entry,
             repositories: vec![primary.clone()],

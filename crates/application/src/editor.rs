@@ -402,3 +402,53 @@ impl Archive {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 校验空草稿、跨工作区隔离、越界路径与非法 UTF-8 选区边界拦截。
+    #[test]
+    fn drafts_present_and_check_enforce_workspace_and_utf8_bounds() {
+        let ws = WorkspaceKey::fresh();
+        let other = WorkspaceKey::fresh();
+        let mut drafts = Drafts::empty(ws);
+        assert!(!drafts.present());
+        assert!(drafts.check(ws).is_ok());
+        assert!(drafts.check(other).is_err());
+
+        drafts.source = Some(SourceDraft {
+            key: DocKey {
+                workspace: ws,
+                id: "REQ-1".into(),
+            },
+            round: 1,
+            repo: "api".into(),
+            receipt: Uuid::new_v4(),
+            tabs: vec![Buffer {
+                path: PathBuf::from("src/lib.rs"),
+                opened: "中文".into(),
+                local: "中文".into(),
+                selections: vec![(0..3, false)],
+                scroll: 0,
+            }],
+            current: 0,
+            filter: String::new(),
+        });
+        assert!(drafts.present());
+        assert!(drafts.check(ws).is_ok());
+
+        // 非 UTF-8 字符边界应被拦截。
+        if let Some(s) = &mut drafts.source {
+            s.tabs[0].selections = vec![(1..2, false)];
+        }
+        assert!(drafts.check(ws).is_err());
+
+        // 越界路径应被拦截。
+        if let Some(s) = &mut drafts.source {
+            s.tabs[0].selections = vec![(0..3, false)];
+            s.tabs[0].path = PathBuf::from("../escape.rs");
+        }
+        assert!(drafts.check(ws).is_err());
+    }
+}

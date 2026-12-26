@@ -566,8 +566,10 @@ fn stress_lock_isolation_ui_state_editor_drafts_and_signals() -> io::Result<()> 
         ui_handles.push(thread::spawn(move || -> io::Result<Vec<Duration>> {
             let mut lats = Vec::with_capacity(20);
             for i in 0..20usize {
-                let mut state = WorkspaceUiState::default();
-                state.view = format!("view-{tid}-{i}");
+                let state = WorkspaceUiState {
+                    view: format!("view-{tid}-{i}"),
+                    ..WorkspaceUiState::default()
+                };
                 let t0 = Instant::now();
                 db_c.save_ui_state(ws_key, &state)?;
                 let loaded = db_c.load_ui_state(ws_key)?;
@@ -1219,14 +1221,12 @@ fn stress_managed_lifecycle_worktrees_checkpoints_handoff_and_spec_versions() ->
             "repos": ["backend: 接口实现", "web: 页面联动", "mobile: 客户端适配"]
         }}}),
     ];
-    let mut next_id = 3i64;
-    for r in repos {
+    for (next_id, r) in (3i64..).zip(repos) {
         reqs.push(json!({"jsonrpc":"2.0","id":next_id,"method":"tools/call","params":{"name":"worktree_create","arguments":{
             "req_id": req_id,
             "repo": r,
             "slug": format!("stress_{r}")
         }}}));
-        next_id += 1;
     }
     let replies = send_mcp(&db, &reqs)?;
     let wt_paths: Vec<PathBuf> = (2..5)
@@ -1657,8 +1657,10 @@ fn stress_multi_workspace_isolation_and_nonblocking_repo_subprocess() -> io::Res
         let v = vault_a.clone();
         move || -> io::Result<()> {
             for i in 0..15 {
-                let mut st = WorkspaceUiState::default();
-                st.view = format!("a-{i}");
+                let st = WorkspaceUiState {
+                    view: format!("a-{i}"),
+                    ..WorkspaceUiState::default()
+                };
                 db.save_ui_state(ws, &st)?;
                 let _ =
                     db.emit_refresh_signal_with_paths(ws, &["git"], Some("repo-a"), None, &[])?;
@@ -1673,8 +1675,10 @@ fn stress_multi_workspace_isolation_and_nonblocking_repo_subprocess() -> io::Res
         let v = vault_b.clone();
         move || -> io::Result<()> {
             for i in 0..15 {
-                let mut st = WorkspaceUiState::default();
-                st.view = format!("b-{i}");
+                let st = WorkspaceUiState {
+                    view: format!("b-{i}"),
+                    ..WorkspaceUiState::default()
+                };
                 db.save_ui_state(ws, &st)?;
                 let _ =
                     db.emit_refresh_signal_with_paths(ws, &["git"], Some("repo-b"), None, &[])?;

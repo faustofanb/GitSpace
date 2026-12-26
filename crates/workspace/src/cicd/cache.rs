@@ -68,47 +68,7 @@ fn collect_local_configs(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 
 /// 采集 `HEAD^{tree}` OID 与脏/未跟踪文件列表（非 Git 仓或无 `HEAD` 时返回 `None`）。
 fn git_tree_and_dirty_files(work_dir: &Path) -> Option<(String, BTreeSet<String>)> {
-    let tree_out = std::process::Command::new("git")
-        .current_dir(work_dir)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
-        .output()
-        .ok()?;
-    if !tree_out.status.success() {
-        return None;
-    }
-    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
-    if tree_oid.is_empty() {
-        return None;
-    }
-    let st_out = std::process::Command::new("git")
-        .current_dir(work_dir)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["status", "--porcelain=v1", "-z", "-uall"])
-        .output()
-        .ok()?;
-    if !st_out.status.success() {
-        return None;
-    }
-    let mut dirty = BTreeSet::new();
-    let mut parts = st_out.stdout.split(|&b| b == 0);
-    while let Some(entry) = parts.next() {
-        if entry.len() < 4 {
-            continue;
-        }
-        let x = entry[0];
-        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
-        if !path.is_empty() {
-            dirty.insert(path);
-        }
-        if (x == b'R' || x == b'C')
-            && let Some(orig) = parts.next()
-            && !orig.is_empty()
-        {
-            dirty.insert(String::from_utf8_lossy(orig).into_owned());
-        }
-    }
-    Some((tree_oid, dirty))
+    gitspace_git::cicd::read_tree_and_dirty_files(work_dir)
 }
 
 /// 超过 16 MiB 的脏/未跟踪文件按 `(size, mtime_ns)` 生成元数据指纹，避免整文件哈希拖慢构建。
@@ -231,13 +191,24 @@ pub(super) fn store_cached_artifact(cache_dir: &Path, key: &str, source: &Path) 
     }
     fs::create_dir_all(cache_dir)?;
     let (artifact, sha_path) = cache_entry_paths(cache_dir, key);
-    let tmp = artifact.with_extension(format!("artifact.{}.tmp", std::process::id()));
-    fs::copy(source, &tmp)?;
-    let checksum = file_sha256(&tmp)?;
-    fs::rename(&tmp, &artifact)?;
-    let sha_tmp = sha_path.with_extension(format!("sha256.{}.tmp", std::process::id()));
-    fs::write(&sha_tmp, format!("{checksum}\n"))?;
-    fs::rename(&sha_tmp, &sha_path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(cache_dir)?;
+    {
+        use std::io::Write;
+        let mut src = fs::File::open(source)?;
+        io::copy(&mut src, tmp.as_file_mut())?;
+        tmp.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    let checksum = file_sha256(tmp.path())?;
+    tmp.persist(&artifact).map_err(|e| e.error)?;
+    let mut sha_tmp = tempfile::NamedTempFile::new_in(cache_dir)?;
+    {
+        use std::io::Write;
+        sha_tmp.write_all(format!("{checksum}\n").as_bytes())?;
+        sha_tmp.flush()?;
+    }
+    sha_tmp.as_file().sync_all()?;
+    sha_tmp.persist(&sha_path).map_err(|e| e.error)?;
 
     // 保留最近 5 份缓存，避免长期发版占满磁盘。
     let mut entries = Vec::new();

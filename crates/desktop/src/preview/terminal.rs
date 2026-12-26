@@ -515,9 +515,35 @@ fn build_pty_command(
             let shell = std::env::var("SHELL")
                 .ok()
                 .filter(|s| Path::new(s).is_file())
-                .unwrap_or_else(|| "/bin/zsh".to_owned());
+                .unwrap_or_else(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        "/bin/zsh".to_owned()
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        "/bin/sh".to_owned()
+                    }
+                    #[cfg(windows)]
+                    {
+                        "cmd.exe".to_owned()
+                    }
+                });
             let mut b = CommandBuilder::new(&shell);
-            b.arg("-i");
+            #[cfg(windows)]
+            {
+                let is_cmd = Path::new(&shell)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"));
+                if !is_cmd {
+                    b.arg("-i");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                b.arg("-i");
+            }
             (b, shell)
         }
     };
@@ -689,10 +715,15 @@ impl TerminalView {
                     .unwrap_or_default();
 
                 if let Some((db, key, rel, gen_slot)) = gen_files_spec {
+                    let global = db.load_global_policy_layer().ok();
                     let patterns = db
-                        .load_effective_policy_checked(key)
+                        .load_active_policy_checked(key)
                         .map(|policy| {
-                            gitspace_domain::policy::resolved_generated_files(&policy, &rel)
+                            gitspace_domain::policy::resolved_generated_files_with_global(
+                                &policy,
+                                global.as_ref(),
+                                &rel,
+                            )
                         })
                         .unwrap_or_default();
                     if !patterns.is_empty() {
@@ -1272,7 +1303,7 @@ impl TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         if self.running.load(Ordering::Acquire) && !self.terminating.swap(true, Ordering::AcqRel) {
-            self.cancelled.store(true, Ordering::Relaxed);
+            self.cancelled.store(true, Ordering::Release);
             let pid_val = self.child_pid.lock().ok().and_then(|g| *g);
             let pgid_val = self.pgid.lock().ok().and_then(|g| *g);
             let writer_tx = Arc::clone(&self.writer_tx);
@@ -1999,10 +2030,7 @@ mod tests {
 
         assert!(writer.join().is_ok());
         let total_elapsed = t_start.elapsed();
-        let mut r_lats = match reader.join() {
-            Ok(v) => v,
-            Err(_) => Vec::new(),
-        };
+        let mut r_lats: Vec<std::time::Duration> = reader.join().unwrap_or_default();
         assert!(!r_lats.is_empty());
         r_lats.sort();
         let p50_ms = r_lats[r_lats.len() / 2].as_secs_f64() * 1000.0;

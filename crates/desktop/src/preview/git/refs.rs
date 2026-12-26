@@ -479,7 +479,7 @@ struct NavSnapsCache {
 }
 
 /// 导航只持有一份可见索引。折叠与搜索互不破坏对方状态。
-pub(super) struct Navigator {
+pub(in crate::preview) struct Navigator {
     search: Entity<InputState>,
     _events: Subscription,
     folded: BTreeSet<String>,

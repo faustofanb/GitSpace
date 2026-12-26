@@ -708,7 +708,6 @@ pub(super) struct WorkspacePreview {
     last_toasted_receipt: Option<String>,
     pub(super) dragging_commit_col: Option<(u8, f32, u16)>,
     pub(super) runtime: runtime::WorkspaceEventBus,
-    pub(super) gen_guard: runtime::GenerationGuard,
     watch: WorkspaceWatchState,
     commit_hub: CommitJobHub,
     pending_initial_mode: Option<(gitspace_domain::CheckoutIdentity, git::GitMode)>,
@@ -895,7 +894,6 @@ impl WorkspacePreview {
             last_toasted_receipt: None,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
-            gen_guard: runtime::GenerationGuard::default(),
             watch: WorkspaceWatchState::new(last_refresh_seq),
             commit_hub: CommitJobHub::default(),
             pending_initial_mode: None,
@@ -995,7 +993,6 @@ impl WorkspacePreview {
             last_toasted_receipt: None,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
-            gen_guard: runtime::GenerationGuard::default(),
             watch: WorkspaceWatchState::new(0),
             commit_hub: CommitJobHub::default(),
             pending_initial_mode: None,
@@ -1453,16 +1450,13 @@ impl WorkspacePreview {
             if self.has_active_doc_editor() || !self.watch.can_retry_now("documents") {
                 doc_watch_handled_docs = false;
             } else if self.desk.is_some() {
-                let doc_gen = self.gen_guard.next("docs");
-                if self.gen_guard.is_current("docs", doc_gen) {
-                    let has_incremental_watcher = self
-                        .desk
-                        .as_ref()
-                        .is_some_and(|d| d.opened.watcher.is_some());
-                    // 有增量监听时优先增量刷新，仅无监听器时才退回全量扫库。
-                    let full = !has_incremental_watcher;
-                    self.refresh_documents(full, false, window, cx);
-                }
+                let has_incremental_watcher = self
+                    .desk
+                    .as_ref()
+                    .is_some_and(|d| d.opened.watcher.is_some());
+                // 有增量监听时优先增量刷新，仅无监听器时才退回全量扫库。
+                let full = !has_incremental_watcher;
+                self.refresh_documents(full, false, window, cx);
             }
         }
 
@@ -1565,10 +1559,7 @@ impl WorkspacePreview {
                 self.invalidate_inactive_git_tabs(inv_opt.as_deref());
             }
             if active_matches {
-                let git_gen = self.gen_guard.next("git");
-                if self.gen_guard.is_current("git", git_gen) {
-                    self.refresh_active_git_background(window, cx);
-                }
+                self.refresh_active_git_background(window, cx);
             } else if !is_external && let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
                 self.invalidate_inactive_git_tabs(inv_opt.as_deref());
             }
@@ -1579,10 +1570,7 @@ impl WorkspacePreview {
             self.read_work(false, window, cx);
         }
         if reactions.refresh_documents && self.desk.is_some() && !self.has_active_doc_editor() {
-            let doc_gen = self.gen_guard.next("docs");
-            if self.gen_guard.is_current("docs", doc_gen) {
-                self.refresh_documents(true, false, window, cx);
-            }
+            self.refresh_documents(true, false, window, cx);
         }
         if reactions.refresh_ops
             && self.ops.is_some()
@@ -1738,12 +1726,25 @@ impl WorkspacePreview {
             self.ops.as_ref().map(|o| o.owned_count()).unwrap_or(0) + self.running_bg_count();
         CloseGuards {
             writing: self.tasks.write_label(),
-            running_job: self.ops.as_ref().is_some_and(|o| o.running.is_some()),
+            running_job: self
+                .ops
+                .as_ref()
+                .is_some_and(|o| o.running.is_some() || o.cicd.running),
             unsaved_work: self.editing_work() && self.board.as_ref().is_some_and(|b| b.has_form()),
             unsaved_docs: self.desk.is_some() && self.editing() && !self.editing_work(),
             mcp_servers,
             pending_approvals: self.pending_approvals_count(),
             owned_services,
+        }
+    }
+
+    /// 关闭标签前主动取消仍在运行的 CI/CD 任务，防止遗留后台线程与子进程。
+    pub(super) fn cancel_cicd_if_running(&mut self) {
+        if let Some(ops) = &mut self.ops
+            && let Some(flag) = &ops.cicd.cancel
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            ops.cicd.cancelling = true;
         }
     }
 
@@ -2133,7 +2134,7 @@ impl WorkspacePreview {
                 if let Some(key) = self.workspace_key()
                     && let Ok(db) = self.workspace_db()
                 {
-                    let pol = match db.load_effective_policy_checked(key) {
+                    let pol = match db.load_active_policy_checked(key) {
                         Ok(pol) => pol,
                         Err(e) => {
                             self.error = Some(format!("读取生效策略失败：{e}"));
@@ -2143,8 +2144,13 @@ impl WorkspacePreview {
                     };
                     if let Some(g) = &mut self.git {
                         let rel = g.query.checkout.relative_path.display().to_string();
+                        let global = db.load_global_policy_layer().ok();
                         g.generated_files =
-                            gitspace_domain::policy::resolved_generated_files(&pol, &rel);
+                            gitspace_domain::policy::resolved_generated_files_with_global(
+                                &pol,
+                                global.as_ref(),
+                                &rel,
+                            );
                         g.changes.bump_cache();
                     }
                     let approval_pair = match db.effective_manual_project_approval(key) {
@@ -2583,15 +2589,32 @@ impl WorkspacePreview {
         cx.refresh_windows();
     }
 
-    /// 切换并持久化指定内置主题预设，立即在全部工作区生效。
+    /// 切换并持久化指定内置主题预设，立即在全部工作区生效（后台序列化落盘并丢弃过期写入）。
     pub(super) fn select_theme_preset(preset_id: &str, window: Option<&mut Window>, cx: &mut App) {
+        static APPEARANCE_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static APPEARANCE_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         let mut cfg = LocalRegistry::for_user()
             .ok()
             .and_then(|db| db.load_appearance().ok())
             .unwrap_or_default();
         cfg.theme_preset = crate::themes::find_preset(preset_id, cx).id.clone();
         if let Ok(db) = LocalRegistry::for_user() {
-            let _ = db.save_appearance(&cfg);
+            let seq = APPEARANCE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let cfg_bg = cfg.clone();
+            cx.background_spawn(async move {
+                let Ok(_guard) = APPEARANCE_SAVE_LOCK.lock() else {
+                    return;
+                };
+                if APPEARANCE_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                    return;
+                }
+                if let Err(e) = db.save_appearance(&cfg_bg) {
+                    eprintln!("[gitspace] 保存主题外观配置失败 · {e}");
+                }
+            })
+            .detach();
         }
         Self::apply_appearance(&cfg, window, cx);
     }
@@ -3126,9 +3149,22 @@ impl WorkspacePreview {
             let root_full = b.vault_root_path().display().to_string();
             let root_copy = root_full.clone();
             let root_short = {
-                let mut parts = root_full.rsplit('/').take(2).collect::<Vec<_>>();
-                parts.reverse();
-                parts.join("/")
+                let p = Path::new(&root_full);
+                let mut comps = p
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>();
+                comps.reverse();
+                if comps.is_empty() {
+                    root_full.clone()
+                } else {
+                    comps.join("/")
+                }
             };
             return h_flex()
                 .id("status-work-ctx")

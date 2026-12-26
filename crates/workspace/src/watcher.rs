@@ -125,6 +125,95 @@ enum AnchorTarget {
     SignalDir(PathBuf),
 }
 
+/// 通用目录级非递归防抖监听器（回调内零磁盘 I/O，按扩展名白名单过滤）。
+#[derive(Default)]
+struct PendingDirChange {
+    dirty: bool,
+    first_event_at: Option<Instant>,
+    last_event_at: Option<Instant>,
+}
+
+/// 绑定到单个目录的通用轻量非递归防抖监听器（如全局 `themes/` 目录热重载）。
+pub struct DirChangeWatcher {
+    _watcher: RecommendedWatcher,
+    pending: Arc<Mutex<PendingDirChange>>,
+}
+
+impl DirChangeWatcher {
+    /// 启动对指定目录的非递归监听（按小写扩展名白名单过滤）；目录不存在时自动创建。
+    pub fn start(dir: &Path, extensions: &'static [&'static str]) -> io::Result<Self> {
+        if !dir.exists() {
+            fs::create_dir_all(dir)?;
+        }
+        let pending = Arc::new(Mutex::new(PendingDirChange::default()));
+        let sink = Arc::clone(&pending);
+        let mut watcher = RecommendedWatcher::new(
+            move |res: notify::Result<Event>| {
+                let touches = match res {
+                    Err(_) => true,
+                    Ok(event) => {
+                        if event.kind.is_access() {
+                            return;
+                        }
+                        event.paths.is_empty()
+                            || extensions.is_empty()
+                            || event.paths.iter().any(|p| {
+                                p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                                    let lower = ext.to_ascii_lowercase();
+                                    extensions.contains(&lower.as_str())
+                                })
+                            })
+                    }
+                };
+                if !touches {
+                    return;
+                }
+                if let Ok(mut guard) = sink.lock() {
+                    let now = Instant::now();
+                    if guard.first_event_at.is_none() {
+                        guard.first_event_at = Some(now);
+                    }
+                    guard.last_event_at = Some(now);
+                    guard.dirty = true;
+                }
+            },
+            Config::default(),
+        )
+        .map_err(io::Error::other)?;
+        watcher
+            .watch(dir, RecursiveMode::NonRecursive)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            _watcher: watcher,
+            pending,
+        })
+    }
+
+    /// 若存在已满足防抖窗口的变更信号，则消费并返回 `true`。
+    pub fn take_if_ready(&self, debounce: Duration) -> bool {
+        let Ok(mut guard) = self.pending.lock() else {
+            return false;
+        };
+        if !guard.dirty {
+            return false;
+        }
+        let now = Instant::now();
+        let last_ok = guard
+            .last_event_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= debounce);
+        let max_ok = guard
+            .first_event_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= MAX_DEBOUNCE_WAIT);
+        if !last_ok && !max_ok {
+            return false;
+        }
+        guard.dirty = false;
+        guard.first_event_at = None;
+        guard.last_event_at = None;
+        true
+    }
+}
+
 /// 绑定到单个活动工作区标签页的轻量文件锚点监听器（随标签失活即释放）。
 pub struct WorkspaceAnchorWatcher {
     _watcher: RecommendedWatcher,
@@ -176,7 +265,7 @@ impl WorkspaceAnchorWatcher {
             anchors.push(AnchorTarget::DocsRoot(p));
         }
         if let Some(dir) = config_dir.filter(|p| p.is_dir()) {
-            let p = dir.to_path_buf();
+            let p = dir.canonicalize().ok().unwrap_or_else(|| dir.to_path_buf());
             watch_dirs.push(p.clone());
             anchors.push(AnchorTarget::ConfigDir(p));
         }
@@ -192,16 +281,30 @@ impl WorkspaceAnchorWatcher {
 
         let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
-                let Ok(event) = res else {
-                    return;
-                };
-                if event.kind.is_access() || event.paths.is_empty() {
-                    return;
-                }
                 let Ok(mut state) = cb_pending.lock() else {
                     return;
                 };
                 let now = Instant::now();
+                let event = match res {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        // 监听队列溢出或后端报错时标记全量重扫，防止静默丢事件。
+                        for anchor in &cb_anchors {
+                            match anchor {
+                                AnchorTarget::GitRepo { repo_rel, .. } => {
+                                    state.mark_git(repo_rel, now);
+                                }
+                                AnchorTarget::DocsRoot(_) => state.mark_docs(now),
+                                AnchorTarget::ConfigDir(_) => state.mark_config(now),
+                                AnchorTarget::SignalDir(_) => state.mark_refresh(now),
+                            }
+                        }
+                        return;
+                    }
+                };
+                if event.kind.is_access() || event.paths.is_empty() {
+                    return;
+                }
                 for path in &event.paths {
                     classify_event_path(path, &cb_anchors, &mut state, now);
                 }
@@ -210,11 +313,29 @@ impl WorkspaceAnchorWatcher {
         )
         .map_err(|e| io::Error::other(format!("创建工作区文件监听失败 · {e}")))?;
 
+        let mut watch_errors = Vec::new();
+        let mut watched_ok = 0usize;
         for dir in watch_dirs {
-            let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+            if dir.is_dir() {
+                match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                    Ok(()) => watched_ok += 1,
+                    Err(e) => watch_errors.push(format!("{}: {e}", dir.display())),
+                }
+            }
         }
-        if let Some(dir) = docs_watch_dir {
-            let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+        if let Some(dir) = docs_watch_dir
+            && dir.is_dir()
+        {
+            match watcher.watch(&dir, RecursiveMode::Recursive) {
+                Ok(()) => watched_ok += 1,
+                Err(e) => watch_errors.push(format!("{}: {e}", dir.display())),
+            }
+        }
+        if watched_ok == 0 && !watch_errors.is_empty() {
+            return Err(io::Error::other(format!(
+                "注册文件监听目录失败 · {}",
+                watch_errors.join("；")
+            )));
         }
 
         Ok(Self {
@@ -492,5 +613,30 @@ mod tests {
         assert!(!is_high_signal_git_path(Path::new(
             "worktrees/feat-1/index.lock"
         )));
+    }
+
+    #[test]
+    fn dir_change_watcher_creates_dir_and_filters_extensions() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let watch_dir = temp.path().join("themes-watch");
+        let watcher = DirChangeWatcher::start(&watch_dir, &["json"])?;
+        assert!(watch_dir.is_dir());
+        std::thread::sleep(Duration::from_millis(80));
+        fs::write(watch_dir.join("ignore.txt"), "hello")?;
+        std::thread::sleep(Duration::from_millis(220));
+        assert!(!watcher.take_if_ready(Duration::from_millis(120)));
+
+        fs::write(watch_dir.join("custom.json"), "{}")?;
+        let mut seen = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if watcher.take_if_ready(Duration::from_millis(120)) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(seen, "expected DirChangeWatcher to detect custom.json");
+        Ok(())
     }
 }

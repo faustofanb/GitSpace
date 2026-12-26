@@ -14,15 +14,97 @@ pub(in crate::preview::ops) enum CicdLogEvent {
     ActiveTabChanged,
 }
 
+/// 单行 CI/CD 日志的预分类严重级别（避免每帧重复执行 `to_ascii_lowercase`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::preview::ops) enum LogSeverity {
+    /// 普通输出。
+    Normal,
+    /// 错误或拦截输出。
+    Error,
+    /// 警告输出。
+    Warning,
+    /// 子阶段分隔标题。
+    Stage,
+}
+
+impl LogSeverity {
+    /// 映射至旧版筛选下标（`0` 普通、`1` 错误、`2` 警告、`3` 子阶段）。
+    pub(super) fn code(self) -> usize {
+        match self {
+            Self::Normal => 0,
+            Self::Error => 1,
+            Self::Warning => 2,
+            Self::Stage => 3,
+        }
+    }
+}
+
+/// 按关键字对单行 CI/CD 日志进行严重级别分类。
+pub(in crate::preview::ops) fn classify_log_severity(line: &str) -> LogSeverity {
+    let lower = line.to_ascii_lowercase();
+    if ["[warn", "warning:", "清理告警"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        LogSeverity::Warning
+    } else if [
+        "[error",
+        "error:",
+        "[步骤失败]",
+        "[预检拦截]",
+        "permission denied",
+        "fatal:",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        LogSeverity::Error
+    } else if lower.contains("[子阶段]") {
+        LogSeverity::Stage
+    } else {
+        LogSeverity::Normal
+    }
+}
+
+/// 完整重建单组日志行的严重级别缓存（用于任意替换、重载或清空场景，杜绝陈旧缓存）。
+fn rebuild_severities(lines: &[String], cache: &mut Vec<LogSeverity>) {
+    cache.clear();
+    cache.reserve(lines.len());
+    cache.extend(lines.iter().map(|s| classify_log_severity(s)));
+}
+
+/// 以滑窗方式向日志缓冲区与严重级别缓存同步追加新行（上限 `max_lines`，杜绝偏移错位）。
+fn push_capped_with_severities(
+    lines: &mut Vec<String>,
+    severities: &mut Vec<LogSeverity>,
+    batch: Vec<String>,
+    max_lines: usize,
+) {
+    if severities.len() != lines.len() {
+        rebuild_severities(lines, severities);
+    }
+    for line in batch {
+        if lines.len() >= max_lines {
+            let drop_n = lines.len() - max_lines.saturating_sub(1);
+            lines.drain(..drop_n);
+            severities.drain(..drop_n);
+        }
+        severities.push(classify_log_severity(&line));
+        lines.push(line);
+    }
+}
+
 /// 独立持有的 CI/CD 日志状态与滚动视图。
 pub(in crate::preview::ops) struct CicdLogView {
     live_logs: Vec<String>,
+    live_severities: Vec<LogSeverity>,
     tab_log_lines: Vec<String>,
+    tab_severities: Vec<LogSeverity>,
     log_tab: LogViewTab,
     open_log_repos: Vec<String>,
     closed_log_repos: BTreeSet<String>,
     repo_log_stages: BTreeMap<String, Option<RepoLogStage>>,
-    log_scroll: ScrollHandle,
+    uniform_scroll: UniformListScrollHandle,
     log_follow: bool,
     /// 全部、错误、告警、阶段和首尾错误上下文。
     severity_view: usize,
@@ -34,6 +116,7 @@ pub(in crate::preview::ops) struct CicdLogView {
     /// v2 战情台选中的节点/步骤日志文件覆写（`(标题, 路径)`）。
     override_file: Option<(String, String)>,
     override_lines: Vec<String>,
+    override_severities: Vec<LogSeverity>,
     override_seq: u64,
     override_refresh_inflight: bool,
     override_last_len: Option<(String, u64)>,
@@ -48,14 +131,20 @@ impl CicdLogView {
         initial_targets: Vec<TargetRunRecord>,
         active_run_header: Option<String>,
     ) -> Self {
+        let live_severities = initial_logs
+            .iter()
+            .map(|s| classify_log_severity(s))
+            .collect();
         let mut this = Self {
             live_logs: initial_logs,
+            live_severities,
             tab_log_lines: Vec::new(),
+            tab_severities: Vec::new(),
             log_tab: LogViewTab::Summary,
             open_log_repos: Vec::new(),
             closed_log_repos: BTreeSet::new(),
             repo_log_stages: BTreeMap::new(),
-            log_scroll: ScrollHandle::new(),
+            uniform_scroll: UniformListScrollHandle::new(),
             log_follow: true,
             log_just_jumped: false,
             severity_view: 0,
@@ -65,6 +154,7 @@ impl CicdLogView {
             targets: initial_targets,
             override_file: None,
             override_lines: Vec::new(),
+            override_severities: Vec::new(),
             override_seq: 0,
             override_refresh_inflight: false,
             override_last_len: None,
@@ -99,6 +189,21 @@ impl CicdLogView {
         )
     }
 
+    /// 滚动当前虚拟化日志列表至末尾可见行。
+    fn scroll_active_to_bottom(&self) {
+        let len = if self.override_file.is_some() {
+            self.override_lines.len()
+        } else if self.log_tab == LogViewTab::Summary {
+            self.live_logs.len()
+        } else {
+            self.tab_log_lines.len()
+        };
+        if len > 0 {
+            self.uniform_scroll
+                .scroll_to_item(len - 1, ScrollStrategy::Bottom);
+        }
+    }
+
     /// 切换回「总日志」标签并跳到底部跟随。
     pub(super) fn focus_summary(&mut self, cx: &mut Context<Self>) {
         self.override_seq = self.override_seq.wrapping_add(1);
@@ -106,11 +211,13 @@ impl CicdLogView {
         self.override_last_len = None;
         self.override_file = None;
         self.override_lines.clear();
+        self.override_severities.clear();
         self.log_tab = LogViewTab::Summary;
         self.tab_log_lines.clear();
+        self.tab_severities.clear();
         self.log_follow = true;
         self.log_just_jumped = true;
-        self.log_scroll.scroll_to_bottom();
+        self.scroll_active_to_bottom();
         cx.emit(CicdLogEvent::ActiveTabChanged);
         cx.notify();
     }
@@ -122,10 +229,11 @@ impl CicdLogView {
         self.override_refresh_inflight = false;
         self.override_last_len = None;
         self.override_lines = vec!["正在读取日志…".into()];
+        rebuild_severities(&self.override_lines, &mut self.override_severities);
         self.override_file = Some((label, path.clone()));
         self.log_follow = true;
         self.log_just_jumped = true;
-        self.log_scroll.scroll_to_bottom();
+        self.scroll_active_to_bottom();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -141,9 +249,10 @@ impl CicdLogView {
                     return;
                 }
                 v.override_lines = loaded.2;
+                rebuild_severities(&v.override_lines, &mut v.override_severities);
                 v.override_last_len = Some((loaded.0, loaded.1));
                 if v.log_follow {
-                    v.log_scroll.scroll_to_bottom();
+                    v.scroll_active_to_bottom();
                 }
                 cx.notify();
             });
@@ -202,8 +311,9 @@ impl CicdLogView {
                 v.override_last_len = Some((outcome.0, outcome.1));
                 if let Some(lines) = outcome.2 {
                     v.override_lines = lines;
+                    rebuild_severities(&v.override_lines, &mut v.override_severities);
                     if v.log_follow {
-                        v.log_scroll.scroll_to_bottom();
+                        v.scroll_active_to_bottom();
                     }
                     cx.notify();
                 }
@@ -219,8 +329,10 @@ impl CicdLogView {
         self.override_last_len = None;
         self.override_file = None;
         self.override_lines.clear();
+        self.override_severities.clear();
         self.log_tab = LogViewTab::Summary;
         self.tab_log_lines.clear();
+        self.tab_severities.clear();
         self.open_log_repos.clear();
         self.closed_log_repos.clear();
         self.repo_log_stages.clear();
@@ -238,13 +350,15 @@ impl CicdLogView {
         self.active_run_header = None;
         self.targets = initial_targets;
         self.live_logs.clear();
+        self.live_severities.clear();
         if let Some(line) = header_line {
+            self.live_severities.push(classify_log_severity(&line));
             self.live_logs.push(line);
         }
         self.reset_log_tabs_inner();
         self.log_follow = true;
         self.log_just_jumped = true;
-        self.log_scroll.scroll_to_bottom();
+        self.scroll_active_to_bottom();
         cx.notify();
     }
 
@@ -254,12 +368,13 @@ impl CicdLogView {
         self.active_run_header = None;
         self.targets.clear();
         self.live_logs.clear();
+        self.live_severities.clear();
         self.reset_log_tabs_inner();
         self.log_maximized = false;
         cx.notify();
     }
 
-    /// 追加一批总日志行（自动维持 1000 行上限并仅重绘日志实体）。
+    /// 追加一批总日志行（自动维持 1000 行上限与严重级别缓存严格同步，并仅重绘日志实体）。
     pub(in crate::preview::ops) fn append_summary_logs(
         &mut self,
         lines: Vec<String>,
@@ -268,22 +383,12 @@ impl CicdLogView {
         if lines.is_empty() {
             return;
         }
-        if self.log_follow {
-            if self.log_just_jumped {
-                self.log_just_jumped = false;
-            } else if !shell::is_scroll_near_bottom(&self.log_scroll) {
-                self.log_follow = false;
-            }
+        if self.log_follow && self.log_just_jumped {
+            self.log_just_jumped = false;
         }
-        for line in lines {
-            if self.live_logs.len() >= 1000 {
-                let drop_n = self.live_logs.len() - 999;
-                self.live_logs.drain(..drop_n);
-            }
-            self.live_logs.push(line);
-        }
+        push_capped_with_severities(&mut self.live_logs, &mut self.live_severities, lines, 1000);
         if self.log_tab == LogViewTab::Summary && self.log_follow {
-            self.log_scroll.scroll_to_bottom();
+            self.scroll_active_to_bottom();
         }
         cx.notify();
     }
@@ -300,13 +405,14 @@ impl CicdLogView {
         self.running = false;
         self.targets = targets;
         self.live_logs = log_tail;
+        rebuild_severities(&self.live_logs, &mut self.live_severities);
         self.active_run_header = active_run_header;
         self.sync_open_log_repos_inner();
         if let Some((tid, stage)) = auto_open_failed {
             self.open_repo_log_tab_inner(&tid, Some(stage));
             cx.emit(CicdLogEvent::ActiveTabChanged);
         } else if self.log_follow {
-            self.log_scroll.scroll_to_bottom();
+            self.scroll_active_to_bottom();
         }
         cx.notify();
     }
@@ -323,6 +429,7 @@ impl CicdLogView {
         self.running = false;
         self.targets = targets;
         self.live_logs = log_tail;
+        rebuild_severities(&self.live_logs, &mut self.live_severities);
         self.active_run_header = active_run_header;
         self.reset_log_tabs_inner();
         self.sync_open_log_repos_inner();
@@ -331,7 +438,7 @@ impl CicdLogView {
         } else {
             self.log_follow = true;
             self.log_just_jumped = true;
-            self.log_scroll.scroll_to_bottom();
+            self.scroll_active_to_bottom();
         }
         cx.emit(CicdLogEvent::ActiveTabChanged);
         cx.notify();
@@ -368,6 +475,7 @@ impl CicdLogView {
         {
             self.log_tab = LogViewTab::Summary;
             self.tab_log_lines.clear();
+            self.tab_severities.clear();
         }
     }
 
@@ -394,14 +502,16 @@ impl CicdLogView {
         } else {
             self.tab_log_lines.clear();
         }
+        rebuild_severities(&self.tab_log_lines, &mut self.tab_severities);
         self.log_follow = true;
         self.log_just_jumped = true;
-        self.log_scroll.scroll_to_bottom();
+        self.scroll_active_to_bottom();
     }
 
     fn open_repo_log_tab_inner(&mut self, target_id: &str, stage_override: Option<RepoLogStage>) {
         self.override_file = None;
         self.override_lines.clear();
+        self.override_severities.clear();
         self.closed_log_repos.remove(target_id);
         if !self.open_log_repos.iter().any(|x| x == target_id) {
             self.open_log_repos.push(target_id.to_owned());
@@ -435,6 +545,7 @@ impl CicdLogView {
     ) {
         self.override_file = None;
         self.override_lines.clear();
+        self.override_severities.clear();
         self.closed_log_repos.remove(target_id);
         if !self.open_log_repos.iter().any(|x| x == target_id) {
             self.open_log_repos.push(target_id.to_owned());
@@ -465,9 +576,10 @@ impl CicdLogView {
             } else {
                 self.log_tab = LogViewTab::Summary;
                 self.tab_log_lines.clear();
+                self.tab_severities.clear();
                 self.log_follow = true;
                 self.log_just_jumped = true;
-                self.log_scroll.scroll_to_bottom();
+                self.scroll_active_to_bottom();
             }
             cx.emit(CicdLogEvent::ActiveTabChanged);
         }
@@ -488,54 +600,43 @@ impl CicdLogView {
         }
         self.log_tab = LogViewTab::Summary;
         self.tab_log_lines.clear();
+        self.tab_severities.clear();
         self.log_follow = true;
         self.log_just_jumped = true;
-        self.log_scroll.scroll_to_bottom();
+        self.scroll_active_to_bottom();
         cx.emit(CicdLogEvent::ActiveTabChanged);
         cx.notify();
     }
 }
 
-/// 只着色明确的错误行，阶段失败不改变其他业务输出的严重度。
-fn severity(line: &str) -> usize {
-    let lower = line.to_ascii_lowercase();
-    if ["[warn", "warning:", "清理告警"]
-        .iter()
-        .any(|k| lower.contains(k))
-    {
-        2
-    } else if [
-        "[error",
-        "error:",
-        "[步骤失败]",
-        "[预检拦截]",
-        "permission denied",
-        "fatal:",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-    {
-        1
-    } else if lower.contains("[子阶段]") {
-        3
-    } else {
-        0
-    }
-}
-
 impl Render for CicdLogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown_logs = if self.override_file.is_some() {
-            &self.override_lines
+        let (shown_logs, severities) = if self.override_file.is_some() {
+            if self.override_severities.len() != self.override_lines.len() {
+                rebuild_severities(&self.override_lines, &mut self.override_severities);
+            }
+            (
+                self.override_lines.as_slice(),
+                self.override_severities.as_slice(),
+            )
         } else if self.log_tab == LogViewTab::Summary {
-            &self.live_logs
+            if self.live_severities.len() != self.live_logs.len() {
+                rebuild_severities(&self.live_logs, &mut self.live_severities);
+            }
+            (self.live_logs.as_slice(), self.live_severities.as_slice())
         } else {
-            &self.tab_log_lines
+            if self.tab_severities.len() != self.tab_log_lines.len() {
+                rebuild_severities(&self.tab_log_lines, &mut self.tab_severities);
+            }
+            (
+                self.tab_log_lines.as_slice(),
+                self.tab_severities.as_slice(),
+            )
         };
-        // 每行仅计算一次 severity，消除过滤与着色各算一遍 `to_ascii_lowercase` 的分配开销。
         let tagged: Vec<(&str, usize)> = shown_logs
             .iter()
-            .map(|s| (s.as_str(), severity(s)))
+            .zip(severities.iter())
+            .map(|(s, sv)| (s.as_str(), sv.code()))
             .collect();
         let focus = match self.severity_view {
             4 => tagged.iter().position(|(_, sv)| *sv == 1),
@@ -610,7 +711,7 @@ impl Render for CicdLogView {
                         this.log_follow = !this.log_follow;
                         if this.log_follow {
                             this.log_just_jumped = true;
-                            this.log_scroll.scroll_to_bottom();
+                            this.scroll_active_to_bottom();
                         }
                         cx.notify();
                     })),
@@ -625,7 +726,7 @@ impl Render for CicdLogView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.log_follow = true;
                         this.log_just_jumped = true;
-                        this.log_scroll.scroll_to_bottom();
+                        this.scroll_active_to_bottom();
                         let target = if let Some((_, ref path)) = this.override_file {
                             Some((true, None, path.clone()))
                         } else {
@@ -643,6 +744,10 @@ impl Render for CicdLogView {
                                         this.override_lines = res.unwrap_or_else(|e| {
                                             vec![format!("读取日志失败 · {e}")]
                                         });
+                                        rebuild_severities(
+                                            &this.override_lines,
+                                            &mut this.override_severities,
+                                        );
                                     } else {
                                         this.tab_log_lines = res.unwrap_or_else(|_| {
                                             vec![format!(
@@ -650,8 +755,12 @@ impl Render for CicdLogView {
                                                 stage_opt.map_or("目标", |s| s.label())
                                             )]
                                         });
+                                        rebuild_severities(
+                                            &this.tab_log_lines,
+                                            &mut this.tab_severities,
+                                        );
                                     }
-                                    this.log_scroll.scroll_to_bottom();
+                                    this.scroll_active_to_bottom();
                                     cx.notify();
                                 });
                             })
@@ -730,10 +839,13 @@ impl Render for CicdLogView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.override_file.is_some() {
                             this.override_lines.clear();
+                            this.override_severities.clear();
                         } else if this.log_tab == LogViewTab::Summary {
                             this.live_logs.clear();
+                            this.live_severities.clear();
                         } else {
                             this.tab_log_lines.clear();
+                            this.tab_severities.clear();
                         }
                         cx.notify();
                     })),
@@ -1151,66 +1263,74 @@ impl Render for CicdLogView {
             );
         }
 
-        let mut log_inner = v_flex()
-            .w_full()
-            .min_w_0()
-            .p_3()
-            .pr(px(16.))
-            .gap(px(2.))
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_xs()
-            .line_height(px(18.));
-        if shown_logs.is_empty() {
-            log_inner = log_inner.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.log_tab == LogViewTab::Summary {
-                        "选择仓库目标及源码来源（主检出 / 工作树 / 发布分支 / 挑提交），点击「预演」「仅构建」「仅发布」或「构建并发布」查看实时输出。"
-                    } else {
-                        "当前标签暂无日志输出。"
-                    }),
-            );
+        let log_el = if shown_logs.is_empty() {
+            div()
+                .id("cicd-log-scroll")
+                .size_full()
+                .p_3()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .line_height(px(18.))
+                .text_color(cx.theme().muted_foreground)
+                .bg(cx.theme().muted.opacity(0.2))
+                .child(if self.log_tab == LogViewTab::Summary {
+                    "选择仓库目标及源码来源（主检出 / 工作树 / 发布分支 / 挑提交），点击「预演」「仅构建」「仅发布」或「构建并发布」查看实时输出。"
+                } else {
+                    "当前标签暂无日志输出。"
+                })
+                .into_any_element()
         } else {
-            for (line, sv) in shown_logs {
-                log_inner = log_inner.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .text_color(match sv {
-                            1 => cx.theme().danger,
-                            2 => cx.theme().warning,
-                            _ => cx.theme().foreground,
-                        })
-                        .whitespace_normal()
-                        .child(line.to_owned()),
-                );
+            let owned_logs: Vec<(String, usize)> = shown_logs
+                .into_iter()
+                .map(|(line, sv)| (line.to_owned(), sv))
+                .collect();
+            let count = owned_logs.len();
+            if self.log_follow && count > 0 {
+                self.uniform_scroll
+                    .scroll_to_item(count - 1, ScrollStrategy::Bottom);
             }
-        }
-        let log_el = div()
-            .id("cicd-log-scroll")
+            let mono = cx.theme().mono_font_family.clone();
+            let danger = cx.theme().danger;
+            let warning = cx.theme().warning;
+            let fg = cx.theme().foreground;
+            uniform_list("cicd-log-list", count, move |range, _, _| {
+                range
+                    .map(|ix| {
+                        let (ref line, sv) = owned_logs[ix];
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .pr(px(16.))
+                            .h(px(18.))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .line_height(px(18.))
+                            .text_color(match sv {
+                                1 => danger,
+                                2 => warning,
+                                _ => fg,
+                            })
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(line.clone())
+                            .into_any_element()
+                    })
+                    .collect()
+            })
+            .track_scroll(&self.uniform_scroll)
             .size_full()
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.log_scroll)
+            .bg(cx.theme().muted.opacity(0.2))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let dy = ev.delta.pixel_delta(px(18.)).y;
                 if dy > px(0.) && this.log_follow {
                     this.log_follow = false;
                     cx.notify();
-                } else if dy < px(0.)
-                    && !this.log_follow
-                    && shell::is_scroll_near_bottom(&this.log_scroll)
-                {
-                    this.log_follow = true;
-                    cx.notify();
                 }
             }))
-            .bg(cx.theme().muted.opacity(0.2))
-            .child(log_inner);
+            .into_any_element()
+        };
         v_flex()
             .flex_1()
             .w_full()
@@ -1218,16 +1338,85 @@ impl Render for CicdLogView {
             .min_h_0()
             .child(log_bar)
             .child(log_tabs)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(shell::log_scroll_box(
-                        "cicd-log-vbar",
-                        &self.log_scroll,
-                        log_el,
-                    )),
-            )
+            .child(v_flex().flex_1().min_h_0().w_full().child(log_el))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 校验日志严重级别分类、滑窗淘汰同步与等长替换重建。
+    #[::core::prelude::v1::test]
+    fn classify_and_sync_severities_cache() {
+        assert_eq!(classify_log_severity("normal line"), LogSeverity::Normal);
+        assert_eq!(
+            classify_log_severity("[WARN] deprecated flag"),
+            LogSeverity::Warning
+        );
+        assert_eq!(
+            classify_log_severity("[步骤失败] exit code 1"),
+            LogSeverity::Error
+        );
+        assert_eq!(
+            classify_log_severity("fatal: unable to access"),
+            LogSeverity::Error
+        );
+        assert_eq!(
+            classify_log_severity("[子阶段] 构建前端"),
+            LogSeverity::Stage
+        );
+
+        let mut lines = Vec::new();
+        let mut cache = Vec::new();
+        push_capped_with_severities(
+            &mut lines,
+            &mut cache,
+            vec![
+                "hello".to_owned(),
+                "warning: x".to_owned(),
+                "error: boom".to_owned(),
+            ],
+            3,
+        );
+        assert_eq!(
+            cache,
+            vec![
+                LogSeverity::Normal,
+                LogSeverity::Warning,
+                LogSeverity::Error
+            ]
+        );
+
+        // 达到上限后继续滑窗淘汰，必须同步更新严重级别而不留陈旧分类。
+        push_capped_with_severities(&mut lines, &mut cache, vec!["plain tail".to_owned()], 3);
+        assert_eq!(
+            lines,
+            vec![
+                "warning: x".to_owned(),
+                "error: boom".to_owned(),
+                "plain tail".to_owned()
+            ]
+        );
+        assert_eq!(
+            cache,
+            vec![
+                LogSeverity::Warning,
+                LogSeverity::Error,
+                LogSeverity::Normal
+            ]
+        );
+
+        // 等长内容替换后 rebuild_severities 必须完整刷新。
+        lines = vec![
+            "fatal: replaced".to_owned(),
+            "[子阶段] S1".to_owned(),
+            "ok".to_owned(),
+        ];
+        rebuild_severities(&lines, &mut cache);
+        assert_eq!(
+            cache,
+            vec![LogSeverity::Error, LogSeverity::Stage, LogSeverity::Normal]
+        );
     }
 }

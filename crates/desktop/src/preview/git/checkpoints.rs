@@ -9,7 +9,7 @@ use gitspace_domain::checkpoints::{CheckpointDiffMode, CheckpointEntry, Checkpoi
 
 /// 当前正在右栏展示的检查点差异上下文。
 #[derive(Clone, Debug)]
-pub(super) struct ActiveCheckpointDiff {
+pub(in crate::preview) struct ActiveCheckpointDiff {
     /// 关联需求编号。
     pub(super) req_id: String,
     /// 关联仓库相对路径键。
@@ -23,7 +23,7 @@ pub(super) struct ActiveCheckpointDiff {
 }
 
 /// 单仓 Git 页签下的编码检查点面板状态。
-pub(super) struct CheckpointDrawerState {
+pub(in crate::preview) struct CheckpointDrawerState {
     /// 抽屉是否展开。
     pub(super) open: bool,
     /// 是否正在后台读取检查点历史。

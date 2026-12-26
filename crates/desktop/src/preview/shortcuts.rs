@@ -201,7 +201,9 @@ pub(super) fn validate_shortcut_spec(raw: &str) -> Result<String, String> {
         (&parts[..parts.len() - 2], "-")
     } else {
         if parts.len() < 2 {
-            return Err("至少需要一个修饰键（cmd / ctrl / alt），例如 cmd-shift-k".into());
+            return Err(
+                "至少需要一个修饰键（cmd / ctrl / alt / secondary），例如 cmd-shift-k".into(),
+            );
         }
         (&parts[..parts.len() - 1], parts[parts.len() - 1])
     };
@@ -213,7 +215,11 @@ pub(super) fn validate_shortcut_spec(raw: &str) -> Result<String, String> {
     let mut seen_mods = BTreeSet::new();
     for m in mods {
         let canon = match *m {
-            "cmd" | "super" | "meta" | "secondary" => {
+            "secondary" => {
+                has_primary_mod = true;
+                "secondary"
+            }
+            "cmd" | "super" | "meta" => {
                 has_primary_mod = true;
                 "cmd"
             }
@@ -228,7 +234,7 @@ pub(super) fn validate_shortcut_spec(raw: &str) -> Result<String, String> {
             "shift" => "shift",
             other => {
                 return Err(format!(
-                    "不支持的修饰键：{other}（仅支持 cmd / ctrl / alt / shift）"
+                    "不支持的修饰键：{other}（仅支持 cmd / ctrl / alt / shift / secondary）"
                 ));
             }
         };
@@ -236,8 +242,12 @@ pub(super) fn validate_shortcut_spec(raw: &str) -> Result<String, String> {
             norm_mods.push(canon);
         }
     }
+    if seen_mods.contains("secondary") && (seen_mods.contains("cmd") || seen_mods.contains("ctrl"))
+    {
+        return Err("secondary 不可与 cmd 或 ctrl 同时使用，请只保留其一".into());
+    }
     if !has_primary_mod {
-        return Err("必须包含 cmd、ctrl 或 alt 修饰键，以免劫持正常输入".into());
+        return Err("必须包含 cmd、ctrl、alt 或 secondary 修饰键，以免劫持正常输入".into());
     }
     let valid_key = (key_token.len() == 1
         && key_token
@@ -286,7 +296,47 @@ pub(super) fn validate_shortcut_spec(raw: &str) -> Result<String, String> {
     Ok(format!("{}-{key_token}", norm_mods.join("-")))
 }
 
-/// 将 GPUI 键位字符串格式化为 macOS 可读徽章文本（如 `cmd-shift-k` → `⌘⇧K`）。
+/// 将规范化快捷键解析为当前平台的等效修饰键集合（用于跨 `secondary`/`cmd`/`ctrl` 冲突检测与解绑）。
+fn platform_canonical_key(norm: &str) -> String {
+    let (mods_str, key_token) = if let Some(prefix) = norm.strip_suffix("--") {
+        (prefix, "-")
+    } else if let Some((prefix, last)) = norm.rsplit_once('-') {
+        (prefix, last)
+    } else {
+        return norm.to_owned();
+    };
+    let mut seen = BTreeSet::new();
+    let mut mods: Vec<&'static str> = Vec::new();
+    for m in mods_str.split('-').filter(|s| !s.is_empty()) {
+        let resolved = match m {
+            "secondary" => {
+                if cfg!(target_os = "macos") {
+                    "cmd"
+                } else {
+                    "ctrl"
+                }
+            }
+            "ctrl" | "control" => "ctrl",
+            "alt" | "option" | "opt" => "alt",
+            "shift" => "shift",
+            "cmd" | "super" | "meta" => "cmd",
+            _ => continue,
+        };
+        if seen.insert(resolved) {
+            mods.push(resolved);
+        }
+    }
+    mods.sort_by_key(|m| match *m {
+        "ctrl" => 0,
+        "alt" => 1,
+        "shift" => 2,
+        "cmd" => 3,
+        _ => 4,
+    });
+    format!("{}-{key_token}", mods.join("-"))
+}
+
+/// 将 GPUI 键位字符串格式化为当前平台可读徽章文本（macOS 为 `⌘⇧K`，非 macOS 为 `Ctrl+Shift+K`）。
 pub(super) fn format_shortcut_display(gpui_key: &str) -> String {
     let trimmed = gpui_key.trim().to_ascii_lowercase();
     let (mods_str, key_token) = if let Some(prefix) = trimmed.strip_suffix("--") {
@@ -298,11 +348,20 @@ pub(super) fn format_shortcut_display(gpui_key: &str) -> String {
     };
     let mut out = String::new();
     for m in mods_str.split('-').filter(|s| !s.is_empty()) {
+        #[cfg(target_os = "macos")]
         match m {
             "ctrl" | "control" => out.push('⌃'),
             "alt" | "option" | "opt" => out.push('⌥'),
             "shift" => out.push('⇧'),
             "cmd" | "super" | "meta" | "secondary" => out.push('⌘'),
+            _ => {}
+        }
+        #[cfg(not(target_os = "macos"))]
+        match m {
+            "ctrl" | "control" | "secondary" => out.push_str("Ctrl+"),
+            "alt" | "option" | "opt" => out.push_str("Alt+"),
+            "shift" => out.push_str("Shift+"),
+            "cmd" | "super" | "meta" => out.push_str("Super+"),
             _ => {}
         }
     }
@@ -336,20 +395,21 @@ pub(super) fn effective_shortcut_key<'a>(
         .unwrap_or(spec.default_key)
 }
 
-/// 检查 `candidate_key` 是否与其他动作的当前生效键位冲突（返回冲突动作中文名）。
+/// 检查 `candidate_key` 是否与其他动作的当前生效键位冲突（按平台等效修饰键比对）。
 pub(super) fn check_shortcut_conflict(
     action_id: &str,
     candidate_key: &str,
     overrides: &BTreeMap<String, String>,
 ) -> Option<&'static str> {
     let norm = validate_shortcut_spec(candidate_key).ok()?;
+    let target = platform_canonical_key(&norm);
     for spec in SHORTCUT_SPECS {
         if spec.id == action_id {
             continue;
         }
         let eff = effective_shortcut_key(spec, overrides);
         let eff_norm = validate_shortcut_spec(eff).unwrap_or_else(|_| eff.to_owned());
-        if eff_norm == norm {
+        if platform_canonical_key(&eff_norm) == target {
             return Some(spec.label);
         }
     }
@@ -374,15 +434,15 @@ pub(super) fn apply_workspace_shortcuts(overrides: &BTreeMap<String, String>, cx
         if let Some(raw) = overrides.get(spec.id)
             && let Ok(norm) = validate_shortcut_spec(raw)
         {
-            active_keys.insert(norm);
+            active_keys.insert(platform_canonical_key(&norm));
         } else {
-            active_keys.insert(spec.default_key.to_owned());
+            active_keys.insert(platform_canonical_key(spec.default_key));
         }
     }
     // 先将不再使用的旧自定义键与被覆写的默认键置为 `UnboundShortcut`。
     for old_raw in prev.values() {
         if let Ok(norm) = validate_shortcut_spec(old_raw)
-            && !active_keys.contains(&norm)
+            && !active_keys.contains(&platform_canonical_key(&norm))
             && let Some(static_key) = intern_shortcut_key(&norm)
         {
             bindings.push(KeyBinding::new(
@@ -393,7 +453,9 @@ pub(super) fn apply_workspace_shortcuts(overrides: &BTreeMap<String, String>, cx
         }
     }
     for spec in SHORTCUT_SPECS {
-        if overrides.contains_key(spec.id) && !active_keys.contains(spec.default_key) {
+        if overrides.contains_key(spec.id)
+            && !active_keys.contains(&platform_canonical_key(spec.default_key))
+        {
             bindings.push(KeyBinding::new(
                 spec.default_key,
                 UnboundShortcut,
@@ -443,6 +505,19 @@ mod tests {
         assert_eq!(format_shortcut_display("shift-cmd-k"), "⇧⌘K");
         assert_eq!(format_shortcut_display("ctrl-tab"), "⌃Tab");
         assert_eq!(format_shortcut_display("cmd-alt-right"), "⌘⌥→");
+        // `secondary` 必须保持独立规范键，不与 `cmd` / `ctrl` 混淆。
+        assert_eq!(
+            validate_shortcut_spec("Secondary-Shift-P"),
+            Ok("shift-secondary-p".to_owned())
+        );
+        assert_ne!(
+            validate_shortcut_spec("secondary-k"),
+            validate_shortcut_spec("ctrl-k")
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(format_shortcut_display("secondary-k"), "⌘K");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(format_shortcut_display("secondary-k"), "Ctrl+K");
     }
 
     #[std::prelude::v1::test]
@@ -462,5 +537,23 @@ mod tests {
             check_shortcut_conflict("git_files", "alt-ctrl-k", &ov),
             Some("打开全局悬浮命令中心")
         );
+        // `secondary` 在 macOS 等效 `cmd`、非 macOS 等效 `ctrl`，必须检出跨别名冲突并拒绝冗余组合。
+        assert!(validate_shortcut_spec("cmd-secondary-k").is_err());
+        assert!(validate_shortcut_spec("ctrl-secondary-k").is_err());
+        #[cfg(target_os = "macos")]
+        {
+            let empty = BTreeMap::new();
+            assert_eq!(
+                check_shortcut_conflict("git_files", "secondary-k", &empty),
+                Some("打开全局悬浮命令中心")
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                check_shortcut_conflict("git_files", "secondary-alt-k", &ov),
+                Some("打开全局悬浮命令中心")
+            );
+        }
     }
 }

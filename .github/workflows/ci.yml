@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure synthetic Git identity for tests
+        run: |
+          git config --global user.name "GitSpace CI"
+          git config --global user.email "ci@example.invalid"
+
+      - name: Install locked Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (all targets, warnings as errors)
+        run: cargo clippy --locked --workspace --all-targets --no-deps -j 1 -- -D warnings
+
+      - name: Core library unit tests
+        run: cargo test --locked -j 1 -p gitspace-domain -p gitspace-application -p gitspace-git -p gitspace-workspace --lib
+
+      - name: Desktop binary unit tests
+        run: cargo test --locked -j 1 -p gitspace-desktop --bin gitspace

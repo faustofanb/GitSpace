@@ -2,14 +2,14 @@
 //! 表面辅助与相对字号阶梯。
 //!
 //! 设计原则：「九分金石水墨作骨，一分诗词丹青点睛（Quiet Chrome, Loud Signal）」。
-//! 全部内置主题数据与动态加载/校验/导出逻辑统一收敛于 `gitspace_workspace::themes`。
+//! 全部内置主题数据与动态加载/校验/导出逻辑统一收敛于 `crate::themes`。
 
 use super::prefs::UiPrefs;
-use gitspace_workspace::LocalRegistry;
-pub use gitspace_workspace::{
+pub use crate::themes::builtin::{
     ThemeCatalog, ThemeControlStyle, ThemeIndicatorStyle, ThemeLoadDiagnostic, ThemeModeKind,
     ThemeSpec as ThemePreset, ThemeSurfaceStyle,
 };
+use gitspace_workspace::LocalRegistry;
 use gpui_kit::{
     App, Background, BoxShadow, FontFeatures, Hsla, Pixels, Rgba, Window,
     base::motion::Spring,
@@ -528,7 +528,7 @@ pub struct CapsuleSolidTokens {
 /// 重新从用户数据目录 `themes/*.json` 扫描并加载主题目录，返回 `(总数, 自定义数, 诊断错误数)`。
 pub fn reload_theme_catalog(cx: &mut App) -> (usize, usize, usize) {
     let catalog = LocalRegistry::for_user()
-        .map(|db| db.load_theme_catalog())
+        .map(|db| crate::themes::load_theme_catalog_from_dir(&db.themes_dir()))
         .unwrap_or_else(|_| ThemeCatalog::builtin());
     let summary = (
         catalog.themes.len(),
@@ -919,15 +919,30 @@ pub fn apply_theme_preset(
         {
             "PingFang SC".to_owned()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            ".SystemUIFont".to_owned()
+            "Segoe UI".to_owned()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            "Noto Sans".to_owned()
         }
     } else {
         ui_font_family.trim().to_owned()
     };
     let code_font = if code_font_family.trim().is_empty() {
-        "Menlo".to_owned()
+        #[cfg(target_os = "macos")]
+        {
+            "Menlo".to_owned()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "Consolas".to_owned()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            "JetBrains Mono".to_owned()
+        }
     } else {
         code_font_family.trim().to_owned()
     };
@@ -1388,5 +1403,15 @@ mod tests {
             "dark modal overlay alpha out of range: {}",
             dark.a
         );
+    }
+
+    #[test]
+    fn default_platform_fonts_avoid_macos_private_ui_alias() {
+        let src = include_str!("tokens.rs");
+        assert!(!src.contains(concat!(".System", "UIFont")));
+        assert!(src.contains("\"Segoe UI\""));
+        assert!(src.contains("\"Noto Sans\""));
+        assert!(src.contains("\"Consolas\""));
+        assert!(src.contains("\"JetBrains Mono\""));
     }
 }

@@ -81,38 +81,171 @@ fn write_exec_script(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 构造测试用最小 `CicdRunContext`。
-fn test_ctx(root: &Path) -> CicdRunContext {
-    CicdRunContext {
-        lock_path: root.join("cicd.lock"),
-        tmp_root: root.join("cicd-tmp"),
-        log_root: root.join("cicd-logs"),
-        artifact_root: root.join("cicd-artifacts"),
-        cache_root: root.join("cicd-cache"),
-        keep_logs: 30,
-        keep_runs: 5,
-        manual_protected: false,
-        cd_tools: CdToolOverrides::default(),
-        toolchain: CicdToolchainConfig::default(),
-        pull_before_primary_build: false,
-        fail_fast: true,
-        dirty_branch_policy: DirtyBranchPolicy::default(),
-        enforce_backend_before_frontend: true,
-        generated_files_by_repo: BTreeMap::new(),
+/// 供隔离测试使用的回环 HTTP Git CGI 服务（避免削弱生产端协议白名单）。
+pub(super) struct LoopbackGitHttp {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackGitHttp {
+    pub(super) fn start(project_root: &Path) -> io::Result<Self> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::process::Stdio;
+        let exec_out = Command::new("git").arg("--exec-path").output()?;
+        let backend = PathBuf::from(String::from_utf8_lossy(&exec_out.stdout).trim())
+            .join("git-http-backend");
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let root = project_root.to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                });
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+                let (path_info, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+                let mut content_len: usize = 0;
+                let mut content_type = String::new();
+                let mut chunked = false;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "content-length" => content_len = v.trim().parse().unwrap_or(0),
+                            "content-type" => content_type = v.trim().to_owned(),
+                            "transfer-encoding" => {
+                                chunked = v.trim().to_ascii_lowercase().contains("chunked")
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body = Vec::new();
+                if chunked {
+                    loop {
+                        let mut sz_line = String::new();
+                        if reader.read_line(&mut sz_line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let sz = usize::from_str_radix(
+                            sz_line.trim().split(';').next().unwrap_or("0"),
+                            16,
+                        )
+                        .unwrap_or(0);
+                        if sz == 0 {
+                            break;
+                        }
+                        let mut buf = vec![0u8; sz];
+                        if reader.read_exact(&mut buf).is_err() {
+                            break;
+                        }
+                        body.extend_from_slice(&buf);
+                        let mut crlf = [0u8; 2];
+                        let _ = reader.read_exact(&mut crlf);
+                    }
+                } else if content_len > 0 {
+                    body.resize(content_len, 0);
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut cmd = Command::new(&backend);
+                cmd.env("GIT_PROJECT_ROOT", &root)
+                    .env("GIT_HTTP_EXPORT_ALL", "1")
+                    .env("REQUEST_METHOD", &method)
+                    .env("PATH_INFO", path_info)
+                    .env("QUERY_STRING", query)
+                    .env("CONTENT_TYPE", &content_type)
+                    .env("CONTENT_LENGTH", body.len().to_string())
+                    .env("REMOTE_USER", "tester")
+                    .env("REMOTE_ADDR", "127.0.0.1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let Ok(mut child) = cmd.spawn() else { continue };
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(&body);
+                }
+                let Ok(out) = child.wait_with_output() else {
+                    continue;
+                };
+                let sep = out
+                    .stdout
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| (i, 4))
+                    .or_else(|| {
+                        out.stdout
+                            .windows(2)
+                            .position(|w| w == b"\n\n")
+                            .map(|i| (i, 2))
+                    });
+                let (hdr_bytes, resp_body) = match sep {
+                    Some((i, d)) => (&out.stdout[..i], &out.stdout[i + d..]),
+                    None => (&b""[..], &out.stdout[..]),
+                };
+                let mut status = "200 OK".to_owned();
+                let mut out_hdrs = Vec::new();
+                for line in String::from_utf8_lossy(hdr_bytes).lines() {
+                    let trimmed = line.trim();
+                    if let Some(st) = trimmed
+                        .strip_prefix("Status:")
+                        .or_else(|| trimmed.strip_prefix("status:"))
+                    {
+                        status = st.trim().to_owned();
+                    } else if !trimmed.is_empty() {
+                        out_hdrs.push(trimmed.to_owned());
+                    }
+                }
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n");
+                for h in out_hdrs {
+                    let _ = write!(stream, "{h}\r\n");
+                }
+                let _ = write!(
+                    stream,
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp_body);
+                let _ = stream.flush();
+            }
+        });
+        Ok(Self {
+            port,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    pub(super) fn url(&self, repo_name: &str) -> String {
+        format!("http://127.0.0.1:{}/{repo_name}", self.port)
     }
 }
 
-/// 构造测试用最小 `DeployEnv`。
-fn test_env(script: Option<&Path>) -> DeployEnv {
-    DeployEnv {
-        id: "test".into(),
-        name: "测试环境".into(),
-        production: false,
-        config_path: None,
-        require_0600: false,
-        deploy_script: script.map(|p| p.display().to_string()),
-        deploy_args: vec!["{env}".into(), "{target}".into(), "{commit}".into()],
-        server: None,
+impl Drop for LoopbackGitHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -120,15 +253,16 @@ fn test_env(script: Option<&Path>) -> DeployEnv {
 fn git_fetches_remote_and_syncs_reusable_deploy_dir_preserving_ignored() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let (bare, dev_repo) = setup_bare_and_clone(temp.path())?;
+    run_git(&bare, &["config", "http.receivepack", "true"])?;
+    let srv = LoopbackGitHttp::start(temp.path())?;
+    let remote_url = srv.url("origin.git");
+    run_git(&dev_repo, &["remote", "set-url", "origin", &remote_url])?;
     commit_file(&dev_repo, ".gitignore", "node_modules/\n", "chore: ignore")?;
     let oid1 = commit_file(&dev_repo, "a.txt", "v1\n", "feat: v1")?;
     run_git(&dev_repo, &["push", "-u", "origin", "main"])?;
 
     let deploy_dir = temp.path().join("deploy-clone");
-    run_git(
-        temp.path(),
-        &["clone", &bare.display().to_string(), "deploy-clone"],
-    )?;
+    run_git(temp.path(), &["clone", &remote_url, "deploy-clone"])?;
     fs::create_dir_all(deploy_dir.join("node_modules"))?;
     fs::write(deploy_dir.join("node_modules/marker"), "keep-me")?;
     fs::write(deploy_dir.join("a.txt"), "dirty-change\n")?;
@@ -600,8 +734,9 @@ fn isolated_cd_transport(
     let elevate = passwords.map_or_else(String::new, |(pw, sudo)| {
         format!(
             r#"case "$last" in
-  *GITSPACE_SUDO_PROMPT:*)
-    printf 'GITSPACE_SUDO_PROMPT:'
+  *GITSPACE_SUDO_PROMPT*)
+    marker=$(printf '%s' "$last" | sed -n 's/.*sudo -S -p \([^ ]*\).*/\1/p')
+    printf '%s' "${{marker:-GITSPACE_SUDO_PROMPT:}}"
     IFS= read -r spw
     test "$spw" = '{sudo}' || exit 6
     echo 'SSH_SUDO_OK {pw} {sudo}' ;;
@@ -647,6 +782,42 @@ echo "UPLOAD_END $dest" >> '{events}'
             expect_bin: passwords.map(|_| PathBuf::from("/usr/bin/expect")),
         },
     ))
+}
+
+#[cfg(unix)]
+#[test]
+fn cd_expect_uses_dynamic_sudo_nonce_and_unsets_password_env() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (server, tools) = isolated_cd_transport(
+        temp.path(),
+        "echo deployed",
+        Some(("ssh-pw-1", "sudo-pw-2")),
+    )?;
+    let creds = EnvServerCredentials {
+        ssh_password: Some("ssh-pw-1".into()),
+        sudo_password: Some("sudo-pw-2".into()),
+        ..Default::default()
+    };
+    let scrubber = SecretScrubber::from_credentials(&creds);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let lines = std::sync::Mutex::new(Vec::new());
+    let res = preflight_remote_server(&server, &creds, &tools, &scrubber, &cancel, &|l| {
+        if let Ok(mut g) = lines.lock() {
+            g.push(l);
+        }
+    });
+    if Path::new("/usr/bin/expect").is_file() {
+        assert!(
+            res.is_ok(),
+            "preflight with dynamic sudo nonce failed: {res:?}"
+        );
+    }
+    // 验证 Expect 脚本在 spawn 前清空密码环境变量且不再硬编码静态 sudo 提示符
+    let cd_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cicd/cd.rs"))?;
+    assert!(cd_src.contains("unset env(GITSPACE_SSH_PASSWORD)"));
+    assert!(cd_src.contains("unset env(GITSPACE_SUDO_PASSWORD)"));
+    assert!(cd_src.contains("GITSPACE_SUDO_PROMPT_MARKER"));
+    Ok(())
 }
 
 #[test]

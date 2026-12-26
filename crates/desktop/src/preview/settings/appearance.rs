@@ -126,7 +126,12 @@ impl WorkspacePreview {
                     } else {
                         None
                     };
-                    let art_source = shell::preset_backdrop_source(preset);
+                    // 仅当前选中主题卡片加载全分辨率 WebP 底图，其余 11 张使用纯色色板预览以控制 GPU 纹理占用。
+                    let art_source = if selected {
+                        shell::preset_backdrop_source(preset)
+                    } else {
+                        None
+                    };
                     let p_dark = preset.mode.is_dark();
                     let p_indicator = preset.style.indicator;
                     let p_seal = preset.seal.clone();
@@ -391,16 +396,27 @@ impl WorkspacePreview {
                     .on_click(cx.listener(|v, _, _, cx| {
                         let current = crate::themes::active_preset(cx).clone();
                         let res = LocalRegistry::for_user()
-                            .and_then(|db| db.export_theme_template(&current));
+                            .and_then(|db| db.ensure_themes_dir())
+                            .and_then(|dir| crate::themes::export_theme_to_dir(&dir, &current));
                         match res {
                             Ok(path) => {
                                 crate::themes::reload_theme_catalog(cx);
-                                let _ = gitspace_workspace::open_file_in_text_editor(&path);
-                                v.receipt = Some(format!(
-                                    "已导出主题模板（保存即热重载）：{}",
-                                    path.display()
-                                ));
-                                v.error = None;
+                                match gitspace_workspace::open_file_in_text_editor(&path) {
+                                    Ok(()) => {
+                                        v.receipt = Some(format!(
+                                            "已导出主题模板（保存即热重载）：{}",
+                                            path.display()
+                                        ));
+                                        v.error = None;
+                                    }
+                                    Err(e) => {
+                                        v.receipt = Some(format!(
+                                            "已导出主题模板（保存即热重载）：{}",
+                                            path.display()
+                                        ));
+                                        v.error = Some(format!("自动打开编辑器失败 · {e}"));
+                                    }
+                                }
                             }
                             Err(e) => {
                                 v.error = Some(format!("导出主题模板失败 · {e}"));

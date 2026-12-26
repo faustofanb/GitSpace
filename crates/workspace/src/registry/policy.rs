@@ -167,6 +167,13 @@ impl LocalRegistry {
         self.load_effective_policy_checked(key).unwrap_or_default()
     }
 
+    /// 严格仅读取已激活策略（`policy-head.json`），绝不回退至未审批的 `policy.json` 草稿。
+    /// 指针缺失时返回默认空策略；指针或审计摘要异常一律 Fail-Closed 返回 `Err`。
+    pub fn load_active_policy_checked(&self, key: WorkspaceKey) -> io::Result<Policy> {
+        let (_, active) = self.active_policy(key)?;
+        Ok(active)
+    }
+
     /// 严格读取指定工作区当前生效策略（Fail-Closed）：仅在活动版本与草稿均不存在时返回默认空策略，
     /// 指针损坏、审计指纹不符或草稿解析异常一律返回 `Err`，防止策略门禁静默降级。
     pub fn load_effective_policy_checked(&self, key: WorkspaceKey) -> io::Result<Policy> {
