@@ -6,7 +6,6 @@ pub(super) mod repo_ops;
 pub(super) mod services;
 use super::*;
 use gitspace_application::{
-    Registry,
     editor::{self, EditorPort},
     jobs::{self, Board, Location, Plan, Report},
     work::WorkStore,
@@ -77,6 +76,8 @@ pub(super) struct Ops {
     key: WorkspaceKey,
     groups: Vec<Group>,
     light_groups: Vec<LightReqGroup>,
+    pub(in crate::preview) detail_loaded: bool,
+    pub(in crate::preview) cicd_extras_loaded: bool,
     manual: bool,
     current: usize,
     all: bool,
@@ -97,24 +98,32 @@ pub(super) enum Reply {
     Preview(Box<gitspace_application::services::Launch>),
     Sent(String),
 
-    Loaded {
+    LoadedFast {
         key: WorkspaceKey,
         live: Vec<gitspace_application::services::View>,
-        groups: Vec<Group>,
-        light_groups: Vec<LightReqGroup>,
         manual: bool,
-        current: usize,
         all: bool,
         repos: Vec<repo_ops::RepoOpsEntry>,
         active_repo: usize,
         preferred_mode: Option<Mode>,
+        preferred_req_id: Option<String>,
         cicd_cfg: Box<gitspace_workspace::CicdWorkspaceConfig>,
         cicd_cfg_v2: Box<gitspace_domain::cicd::CicdWorkspaceConfigV2>,
         cicd_choices: std::collections::BTreeMap<String, cicd::RepoSourceChoices>,
         cicd_runs: Vec<gitspace_workspace::CicdRunRecord>,
         cicd_runs_v2: Vec<gitspace_domain::cicd::RunRecordV2>,
         cicd_scripts: Vec<gitspace_workspace::ParsedBashScript>,
+        cicd_extras_loaded: bool,
         switch_view: bool,
+    },
+    DetailLoaded {
+        key: WorkspaceKey,
+        groups: Vec<Group>,
+        light_groups: Vec<LightReqGroup>,
+        current: usize,
+        loaded_shelf: Option<Arc<gitspace_workspace::Shelf>>,
+        cicd_branches: Option<std::collections::BTreeMap<String, Vec<String>>>,
+        cicd_scripts: Option<Vec<gitspace_workspace::ParsedBashScript>>,
     },
     Finished(usize, Report),
     Reload,
@@ -128,9 +137,9 @@ impl Reply {
     }
 }
 impl Ops {
-    /// 只从已确认的本区文档读取分工，并同步扫描已登记仓库的运维命令与工作树。
+    /// 首屏轻量加载：单次复合扫描仓库命令、检出列表、CI/CD 配置与运行历史，不阻塞文档库或每树状态。
     #[allow(clippy::too_many_arguments)]
-    fn load(
+    fn load_fast(
         db: LocalRegistry,
         catalog: gitspace_application::Catalog,
         key: WorkspaceKey,
@@ -140,30 +149,103 @@ impl Ops {
         preferred_checkout: Option<PathBuf>,
         preferred_mode: Option<Mode>,
         switch_view: bool,
-        cached_shelf: Option<Arc<gitspace_workspace::Shelf>>,
         cancel: &gitspace_workspace::CancelToken,
     ) -> io::Result<Outcome> {
+        cancel.check()?;
         let manual = db.manual(key)?;
-        let (repos, active_repo) = repo_ops::RepoOpsState::scan(
+        let live = db.services(key)?;
+        let include_cicd_extras = matches!(preferred_mode, Some(Mode::Pipelines));
+        let fast = gitspace_workspace::facade::scan_ops_workspace_fast(
             &db,
             &catalog,
             key,
             preferred_repo.as_deref(),
             preferred_checkout.as_deref(),
+            include_cicd_extras,
+            cancel,
         )?;
-        let (cicd_cfg, cicd_cfg_v2, cicd_choices, cicd_runs, cicd_runs_v2, cicd_scripts) =
-            cicd::CicdState::scan(&db, &catalog, key)?;
+        let repos = fast
+            .repos
+            .into_iter()
+            .map(|item| repo_ops::RepoOpsEntry {
+                rel: item.rel,
+                checkout: item.checkout,
+                checkouts: item.checkouts,
+                checkout_options: item.checkout_options,
+                configured_default_checkout: item.configured_default_checkout,
+                active_co: item.active_co,
+                commands: item.commands,
+                detected: item.detected,
+            })
+            .collect();
+        Ok(Reply::LoadedFast {
+            key,
+            live,
+            manual,
+            all,
+            repos,
+            active_repo: fast.active_repo,
+            preferred_mode,
+            preferred_req_id: id,
+            cicd_cfg: Box::new(fast.cicd.config),
+            cicd_cfg_v2: Box::new(fast.cicd.config_v2),
+            cicd_choices: fast.cicd.choices,
+            cicd_runs: fast.cicd.runs,
+            cicd_runs_v2: fast.cicd.runs_v2,
+            cicd_scripts: fast.cicd.bash_scripts,
+            cicd_extras_loaded: include_cicd_extras,
+            switch_view,
+        }
+        .outcome())
+    }
+
+    /// 二阶段后台水合：补齐受管需求图、零 `git status` 轻量工作树与可选 CI/CD 分支脚本。
+    #[allow(clippy::too_many_arguments)]
+    fn load_detail(
+        db: LocalRegistry,
+        catalog: gitspace_application::Catalog,
+        key: WorkspaceKey,
+        manual: bool,
+        preferred_req_id: Option<String>,
+        repo_checkouts: Vec<(
+            gitspace_domain::CheckoutIdentity,
+            Vec<gitspace_workspace::CheckoutOption>,
+        )>,
+        extra_bash_scripts: Vec<String>,
+        need_cicd_extras: bool,
+        cached_shelf: Option<Arc<gitspace_workspace::Shelf>>,
+        cancel: &gitspace_workspace::CancelToken,
+    ) -> io::Result<Outcome> {
+        cancel.check()?;
+        let (cicd_branches, cicd_scripts) = if need_cicd_extras {
+            let (branches, scripts) = gitspace_workspace::facade::scan_cicd_branches_and_scripts(
+                &db,
+                &catalog,
+                key,
+                &extra_bash_scripts,
+                cancel,
+            )?;
+            (Some(branches), Some(scripts))
+        } else {
+            (None, None)
+        };
+        cancel.check()?;
         let mut groups = vec![];
+        let mut loaded_shelf = None;
         let mut draft_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut doc_map: std::collections::BTreeMap<String, (String, Option<String>)> =
             std::collections::BTreeMap::new();
         let entry = catalog.find(key)?;
         if let VaultStatus::Ready(vault) = db.inspect_vault(entry)? {
-            let port = LocalWorkspace::new(db.clone(), catalog.clone());
-            // 优先复用跨视图共享的 `Shelf` 快照，避免打开运维页时阻塞全库二次扫描。
+            let port = LocalWorkspace::with_cancel(db.clone(), catalog.clone(), cancel.clone());
+            // 优先复用跨视图共享的 `Shelf` 快照，冷启未命中时回传给宿主缓存避免后续视图重扫。
             let shelf = match cached_shelf.filter(|s| s.library.workspace == key) {
                 Some(s) => s,
-                None => Arc::new(vault.refresh_cancellable(None, false, cancel)?),
+                None => {
+                    let refreshed = Arc::new(vault.refresh_cancellable(None, false, cancel)?);
+                    loaded_shelf = Some(refreshed.clone());
+                    refreshed
+                }
             };
             if let Ok(book) = vault.notebook() {
                 for d in book.drafts.values() {
@@ -173,6 +255,7 @@ impl Ops {
                 }
             }
             for page in shelf.library.pages.values() {
+                cancel.check()?;
                 if page.document.kind == gitspace_domain::documents::Kind::Requirement {
                     doc_map.insert(
                         page.document.key.id.clone(),
@@ -192,6 +275,7 @@ impl Ops {
                 let board = Board::load(&port, page.clone(), manual)?;
                 let mut result = Report::default();
                 for (name, job) in &board.graph {
+                    cancel.check()?;
                     let root = &board.roots[&job.repo];
                     if let Some(r) = db.job_record(root, name)? {
                         result.records.insert(name.clone(), r);
@@ -201,6 +285,7 @@ impl Ops {
                 let mut remote_issues = vec![];
                 if let Some(project) = &page.document.project {
                     for assignment in &project.repositories {
+                        cancel.check()?;
                         if board
                             .roots
                             .get(&assignment.repo)
@@ -222,84 +307,80 @@ impl Ops {
                 });
             }
         }
-        // 自动聚合未立项（或未签收）轻量跨仓需求的活跃隔离工作树。
+        cancel.check()?;
+        // 复用一阶段检出快照，零 `git status` 聚合轻量跨仓需求工作树。
         let managed_ids: std::collections::BTreeSet<String> = groups
             .iter()
             .map(|g| g.board.page.document.key.id.clone())
             .collect();
         let mut light_groups = vec![];
-        if let Ok(profile) = db.read(entry) {
-            let policy = gitspace_workspace::repo_ops::read_ops_policy(&db, key)?;
-            let wt_map = super::work::scan_worktree_reqs(&db, &catalog, &profile);
-            for (req_id, disc) in wt_map {
-                if managed_ids.contains(&req_id) {
-                    continue;
-                }
-                let doc_info = doc_map.get(&req_id);
-                if doc_info.is_some_and(|(_, st)| st.as_deref() == Some("done")) {
-                    continue;
-                }
-                let mut repo_tasks: Vec<LightRepoTask> = disc
-                    .worktrees
-                    .into_iter()
-                    .map(|wt| {
-                        let (cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
-                            &db, key, &wt.path, &wt.repo, &policy,
-                        );
-                        let enabled = cmds
-                            .into_iter()
-                            .filter(|c| !c.disabled && !c.args.is_empty())
-                            .collect();
-                        LightRepoTask {
-                            repo_rel: wt.repo,
-                            checkout: wt.checkout,
-                            branch: wt.branch,
-                            cwd: wt.path,
-                            commands: enabled,
-                        }
-                    })
-                    .collect();
-                repo_tasks.sort_by(|a, b| a.repo_rel.cmp(&b.repo_rel));
-                if repo_tasks.is_empty() {
-                    continue;
-                }
-                let (title, state, has_doc) = match doc_info {
-                    Some((t, st)) => (t.clone(), st.clone(), true),
-                    None => (disc.title, None, false),
-                };
-                light_groups.push(LightReqGroup {
-                    has_draft: draft_ids.contains(&req_id),
-                    id: req_id,
-                    title,
-                    state,
-                    has_doc,
-                    repos: repo_tasks,
-                });
+        let policy = gitspace_workspace::repo_ops::read_ops_policy(&db, key)?;
+        let wt_map = super::work::scan_worktree_reqs_from_options(
+            &db,
+            &catalog,
+            &entry.root.path,
+            &repo_checkouts,
+            cancel,
+        )?;
+        for (req_id, disc) in wt_map {
+            cancel.check()?;
+            if managed_ids.contains(&req_id) {
+                continue;
             }
-            light_groups.sort_by(|a, b| b.id.cmp(&a.id));
+            let doc_info = doc_map.get(&req_id);
+            if doc_info.is_some_and(|(_, st)| st.as_deref() == Some("done")) {
+                continue;
+            }
+            let mut repo_tasks: Vec<LightRepoTask> = disc
+                .worktrees
+                .into_iter()
+                .map(|wt| {
+                    let (cmds, _) = gitspace_workspace::repo_ops::assemble_repo_commands_full(
+                        &db, key, &wt.path, &wt.repo, &policy,
+                    );
+                    let enabled = cmds
+                        .into_iter()
+                        .filter(|c| !c.disabled && !c.args.is_empty())
+                        .collect();
+                    LightRepoTask {
+                        repo_rel: wt.repo,
+                        checkout: wt.checkout,
+                        branch: wt.branch,
+                        cwd: wt.path,
+                        commands: enabled,
+                    }
+                })
+                .collect();
+            repo_tasks.sort_by(|a, b| a.repo_rel.cmp(&b.repo_rel));
+            if repo_tasks.is_empty() {
+                continue;
+            }
+            let (title, state, has_doc) = match doc_info {
+                Some((t, st)) => (t.clone(), st.clone(), true),
+                None => (disc.title, None, false),
+            };
+            light_groups.push(LightReqGroup {
+                has_draft: draft_ids.contains(&req_id),
+                id: req_id,
+                title,
+                state,
+                has_doc,
+                repos: repo_tasks,
+            });
         }
+        light_groups.sort_by(|a, b| b.id.cmp(&a.id));
         let current = groups
             .iter()
-            .position(|g| Some(&g.board.page.document.key.id) == id.as_ref())
+            .position(|g| Some(&g.board.page.document.key.id) == preferred_req_id.as_ref())
             .unwrap_or_default();
-        Ok(Reply::Loaded {
+        Ok(Reply::DetailLoaded {
             key,
-            live: db.services(key)?,
             groups,
             light_groups,
-            manual,
             current,
-            all,
-            repos,
-            active_repo,
-            preferred_mode,
-            cicd_cfg: Box::new(cicd_cfg),
-            cicd_cfg_v2: Box::new(cicd_cfg_v2),
-            cicd_choices,
-            cicd_runs,
-            cicd_runs_v2,
+            loaded_shelf,
+            cicd_branches,
             cicd_scripts,
-            switch_view,
         }
         .outcome())
     }
@@ -308,17 +389,34 @@ impl Ops {
         self.live.iter().filter(|v| v.owned).count()
     }
 
+    /// 格式化底部状态栏文案，区分首屏未水合与全量已水合状态。
+    pub(super) fn format_status_text(
+        detail_loaded: bool,
+        repo_count: usize,
+        req_count: usize,
+        manual: bool,
+    ) -> String {
+        let guard = if manual {
+            "人工验收保护中，仅允许最小编译"
+        } else {
+            "本机重任务串行"
+        };
+        if detail_loaded {
+            format!("{req_count} 条研发需求   ·   {guard}   ·   运行结果不代签验收")
+        } else {
+            format!(
+                "{repo_count} 个仓库   ·   后台同步需求任务中   ·   {guard}   ·   运行结果不代签验收"
+            )
+        }
+    }
+
     /// 只在确有执行记录时展示结果，计数同时覆盖受管需求与活跃轻量跨仓需求。
     pub(super) fn status(&self) -> String {
-        let total = self.groups.len() + self.light_groups.len();
-        format!(
-            "{} 条研发需求   ·   {}   ·   运行结果不代签验收",
-            total,
-            if self.manual {
-                "人工验收保护中，仅允许最小编译"
-            } else {
-                "本机重任务串行"
-            }
+        Self::format_status_text(
+            self.detail_loaded,
+            self.repo_ops.repos.len(),
+            self.groups.len() + self.light_groups.len(),
+            self.manual,
         )
     }
 }
@@ -438,19 +536,15 @@ impl WorkspacePreview {
             )
         });
         let catalog = self.session.catalog.clone();
-        let cached_shelf = self
-            .cached_shelf
-            .as_ref()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, s)| s.clone());
+        self.tasks.invalidate_read_lane(Lane::OpsDetail);
         self.run_read(
             Lane::Ops,
-            "核对运维任务与当前输入",
+            "读取运维仓库与配置",
             Some(format!("{}:{all}", key.0)),
             w,
             cx,
             move |db, cancel| {
-                Ops::load(
+                Ops::load_fast(
                     db,
                     catalog,
                     key,
@@ -460,6 +554,58 @@ impl WorkspacePreview {
                     preferred_checkout,
                     target_mode,
                     switch_view,
+                    &cancel,
+                )
+            },
+        );
+    }
+
+    /// 在 `Lane::OpsDetail` 启动后台次级水合（需求任务图、轻量工作树与可选 CI/CD 分支脚本）。
+    pub(super) fn hydrate_ops_detail(
+        &mut self,
+        preferred_req_id: Option<String>,
+        force_cicd_extras: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ops) = &self.ops else {
+            return;
+        };
+        let key = ops.key;
+        if self.workspace_key() != Some(key) {
+            return;
+        }
+        let manual = ops.manual;
+        let repo_checkouts = ops
+            .repo_ops
+            .repos
+            .iter()
+            .map(|r| (r.checkout.clone(), r.checkout_options.clone()))
+            .collect::<Vec<_>>();
+        let extra_bash_scripts = ops.cicd.config_v2.external_bash_scripts.clone();
+        let need_cicd_extras = force_cicd_extras || !ops.cicd_extras_loaded;
+        let cached_shelf = self
+            .cached_shelf
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, s)| s.clone());
+        let catalog = self.session.catalog.clone();
+        self.run_read(
+            Lane::OpsDetail,
+            "同步需求任务与流水线细节",
+            Some(format!("{}:{need_cicd_extras}", key.0)),
+            w,
+            cx,
+            move |db, cancel| {
+                Ops::load_detail(
+                    db,
+                    catalog,
+                    key,
+                    manual,
+                    preferred_req_id,
+                    repo_checkouts,
+                    extra_bash_scripts,
+                    need_cicd_extras,
                     cached_shelf,
                     &cancel,
                 )
@@ -476,6 +622,8 @@ impl WorkspacePreview {
                 self.open_ops_with_mode_opt(Some(mode), None, None, false, w, cx);
             }
         } else {
+            self.tasks.invalidate_read_lane(Lane::Ops);
+            self.tasks.invalidate_read_lane(Lane::OpsDetail);
             self.ops = None;
         }
     }
@@ -488,27 +636,31 @@ impl WorkspacePreview {
             Reply::Sent(id) => {
                 self.console.clear(&id, w, cx);
             }
-            Reply::Loaded {
+            Reply::LoadedFast {
                 key,
                 live,
-                groups,
-                light_groups,
                 manual,
-                current,
                 all,
                 repos,
                 active_repo,
                 preferred_mode,
+                preferred_req_id,
                 cicd_cfg,
                 cicd_cfg_v2,
                 cicd_choices,
                 cicd_runs,
                 cicd_runs_v2,
                 cicd_scripts,
+                cicd_extras_loaded,
                 switch_view,
             } => {
                 let (
                     mode,
+                    groups,
+                    light_groups,
+                    detail_loaded,
+                    old_cicd_extras_loaded,
+                    current,
                     selected,
                     selected_light,
                     filter_req_id,
@@ -524,28 +676,16 @@ impl WorkspacePreview {
                     sizing,
                     mut cicd_state,
                 ) = if let Some(old) = self.ops.take().filter(|o| o.key == key) {
-                    let sel = old.selected.filter(|(i, id)| {
-                        groups.get(*i).is_some_and(|g| {
-                            g.board.graph.contains_key(id)
-                                && old.groups.get(*i).is_some_and(|a| {
-                                    a.board.page.document.key == g.board.page.document.key
-                                })
-                        })
-                    });
-                    let sel_light = old.selected_light.filter(|(rid, rrel)| {
-                        light_groups
-                            .iter()
-                            .any(|g| &g.id == rid && g.repos.iter().any(|r| &r.repo_rel == rrel))
-                    });
-                    let keep_filter = old.filter_req_id.filter(|fid| {
-                        groups.iter().any(|g| &g.board.page.document.key.id == fid)
-                            || light_groups.iter().any(|g| &g.id == fid)
-                    });
                     (
                         preferred_mode.unwrap_or(old.mode),
-                        sel,
-                        sel_light,
-                        keep_filter,
+                        old.groups,
+                        old.light_groups,
+                        old.detail_loaded,
+                        old.cicd_extras_loaded,
+                        old.current,
+                        old.selected,
+                        old.selected_light,
+                        old.filter_req_id,
                         old.selected_bg_run,
                         old.svc_panes,
                         old._svc_sizing,
@@ -565,14 +705,13 @@ impl WorkspacePreview {
                     let svc_panes =
                         cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
                     let svc_sizing = cx.observe(&svc_panes, |_, _, cx| cx.notify());
-                    let default_mode =
-                        preferred_mode.unwrap_or(if groups.is_empty() && light_groups.is_empty() {
-                            Mode::Repos
-                        } else {
-                            Mode::Jobs
-                        });
                     (
-                        default_mode,
+                        preferred_mode.unwrap_or(Mode::Repos),
+                        vec![],
+                        vec![],
+                        false,
+                        false,
+                        0,
                         None,
                         None,
                         None,
@@ -597,6 +736,7 @@ impl WorkspacePreview {
                         cicd_runs,
                         cicd_runs_v2,
                         cicd_scripts,
+                        !cicd_extras_loaded,
                     );
                     st
                 } else {
@@ -642,6 +782,8 @@ impl WorkspacePreview {
                     key,
                     groups,
                     light_groups,
+                    detail_loaded,
+                    cicd_extras_loaded: cicd_extras_loaded || old_cicd_extras_loaded,
                     manual,
                     current,
                     all,
@@ -671,6 +813,55 @@ impl WorkspacePreview {
                 if switch_view {
                     self.set_active_view(PrimaryView::Ops, cx);
                     self.focus_if_active(w, cx);
+                }
+                if switch_view || self.active_view == PrimaryView::Ops {
+                    self.hydrate_ops_detail(preferred_req_id, !cicd_extras_loaded, w, cx);
+                }
+            }
+            Reply::DetailLoaded {
+                key,
+                groups,
+                light_groups,
+                current,
+                loaded_shelf,
+                cicd_branches,
+                cicd_scripts,
+            } => {
+                if let Some(shelf) = loaded_shelf
+                    && self.workspace_key() == Some(key)
+                    && self.cached_shelf.as_ref().is_none_or(|(k, _)| *k != key)
+                {
+                    self.shelf_seq = self.shelf_seq.wrapping_add(1);
+                    self.cached_shelf = Some((key, shelf));
+                }
+                if let Some(ops) = &mut self.ops
+                    && ops.key == key
+                {
+                    ops.selected = ops.selected.take().filter(|(i, id)| {
+                        groups.get(*i).is_some_and(|g| {
+                            g.board.graph.contains_key(id)
+                                && ops.groups.get(*i).is_some_and(|a| {
+                                    a.board.page.document.key == g.board.page.document.key
+                                })
+                        })
+                    });
+                    ops.selected_light = ops.selected_light.take().filter(|(rid, rrel)| {
+                        light_groups
+                            .iter()
+                            .any(|g| &g.id == rid && g.repos.iter().any(|r| &r.repo_rel == rrel))
+                    });
+                    ops.filter_req_id = ops.filter_req_id.take().filter(|fid| {
+                        groups.iter().any(|g| &g.board.page.document.key.id == fid)
+                            || light_groups.iter().any(|g| &g.id == fid)
+                    });
+                    ops.groups = groups;
+                    ops.light_groups = light_groups;
+                    ops.current = current;
+                    ops.detail_loaded = true;
+                    if let (Some(branches), Some(scripts)) = (cicd_branches, cicd_scripts) {
+                        ops.cicd.apply_detail_extras(branches, scripts);
+                        ops.cicd_extras_loaded = true;
+                    }
                 }
             }
             Reply::Finished(i, result) => {
@@ -1001,17 +1192,9 @@ impl WorkspacePreview {
 }
 
 impl WorkspacePreview {
-    /// 同一列表切换单需求与工作区范围，执行按钮始终标明具体需求。
-    pub(super) fn ops_body(&self, ops: &Ops, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.busy();
+    /// 按需构建运维需求筛选胶囊栏（仅在远端流水线与需求任务视图中构造）。
+    fn ops_req_filter(&self, ops: &Ops, busy: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
-        let mut list = v_flex()
-            .id("jobs-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3();
         let active_filter = ops.filter_req_id.as_deref();
         let all_active = active_filter.is_none() && ops.all;
         let mut filter = h_flex()
@@ -1063,6 +1246,174 @@ impl WorkspacePreview {
                         }))
                     }),
             );
+        }
+        for (li, lg) in ops.light_groups.iter().enumerate() {
+            let fid_btn = lg.id.clone();
+            let selected_pill = active_filter == Some(lg.id.as_str());
+            filter = filter.child(
+                shell::segmented_item(("filter-light", li), selected_pill, cx)
+                    .child(format!("{} ({})", lg.id, lg.repos.len()))
+                    .when(busy, |el| el.opacity(0.6))
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = &mut v.ops {
+                                p.all = false;
+                                p.filter_req_id = Some(fid_btn.clone());
+                                p.selected = None;
+                                p.selected_light = None;
+                                cx.notify()
+                            }
+                        }))
+                    }),
+            );
+        }
+        filter
+    }
+
+    /// 同一列表切换单需求与工作区范围，执行按钮始终标明具体需求；子视图优先早返回避免每帧构造废弃节点。
+    pub(super) fn ops_body(&self, ops: &Ops, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy();
+        let running_bg = self.running_bg_count();
+        let live_managed = ops.live.iter().filter(|v| !v.instance.ended).count();
+        let total_bg = self.bg_runs.len();
+        let svc_live = running_bg + live_managed;
+        let svc_total = total_bg + live_managed;
+        let effective_mode = if ops.mode == Mode::Jobs {
+            Mode::Repos
+        } else {
+            ops.mode
+        };
+        let mode_bar = shell::segmented_wrap(cx).children(
+            [
+                ("repos-mode", "仓库命令", Mode::Repos),
+                ("services-mode", "服务与终端", Mode::Services),
+                ("remote-mode", "CI/CD", Mode::Pipelines),
+            ]
+            .into_iter()
+            .map(|(id, label, mode)| {
+                shell::segmented_item(id, effective_mode == mode, cx)
+                    .child(label)
+                    .when(mode == Mode::Services && svc_live > 0, |el| {
+                        el.child(shell::pulse_dot("ops-svc-tab-dot", cx.theme().success))
+                            .child(shell::count_badge(svc_live, cx))
+                    })
+                    .when(
+                        mode == Mode::Services && svc_live == 0 && svc_total > 0,
+                        |el| el.child(shell::count_badge(svc_total, cx)),
+                    )
+                    .when(mode == Mode::Pipelines && ops.cicd.running, |el| {
+                        el.child(shell::pulse_dot("ops-cicd-tab-dot", cx.theme().primary))
+                    })
+                    .when(!busy && effective_mode != mode, |el| {
+                        el.on_click(cx.listener(move |v, _, w, cx| {
+                            let hydrate = if let Some(p) = &mut v.ops {
+                                p.mode = mode;
+                                let need_detail = matches!(mode, Mode::Pipelines | Mode::Services)
+                                    && (!p.detail_loaded
+                                        || (mode == Mode::Pipelines && !p.cicd_extras_loaded));
+                                (need_detail, !p.cicd_extras_loaded)
+                            } else {
+                                (false, false)
+                            };
+                            if hydrate.0 && !v.is_loading(Lane::OpsDetail) {
+                                v.hydrate_ops_detail(None, hydrate.1, w, cx);
+                            }
+                            cx.notify();
+                        }))
+                    })
+            }),
+        );
+        let top_bar = shell::toolbar(cx)
+            .child(mode_bar)
+            .child(div().flex_1())
+            .when(ops.running.is_some(), |bar| {
+                bar.child(
+                    Button::new("stop-job")
+                        .small()
+                        .outline()
+                        .label("中止本次")
+                        .on_click(cx.listener(|v, _, _, _| {
+                            if let Some(port) = v.ops.as_ref().and_then(|o| o.running.as_ref()) {
+                                port.cancel()
+                            }
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("manual")
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(ops.manual, |el| {
+                        let warning = cx.theme().warning;
+                        el.border_color(warning.opacity(0.55))
+                            .bg(warning.opacity(0.14))
+                            .text_color(warning)
+                            .child(shell::static_dot(warning))
+                            .child(shell::icon("shield-check").size(px(13.)))
+                            .child("验收保护中 · 点击解除")
+                    })
+                    .when(!ops.manual, |el| {
+                        let t = cx.theme();
+                        el.border_color(t.border)
+                            .bg(t.muted.opacity(0.45))
+                            .text_color(t.foreground)
+                            .hover(|s| s.border_color(t.primary.opacity(0.45)).bg(t.list_hover))
+                            .child(
+                                shell::icon("shield")
+                                    .size(px(13.))
+                                    .text_color(t.muted_foreground),
+                            )
+                            .child("开启验收保护")
+                    })
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(|v, _, w, cx| {
+                            if let Some(o) = &v.ops {
+                                let (key, manual) = (o.key, o.manual);
+                                v.run("切换本区人工验收保护", None, w, cx, move |db| {
+                                    db.protect_acceptance(key, manual)?;
+                                    Ok(Reply::Reload.outcome())
+                                });
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                shell::tool("reload-ops", "refresh-cw", "复核仓库命令、输入和收据")
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.open_ops(w, cx))),
+            );
+        if effective_mode == Mode::Repos {
+            return self.repo_ops_body(ops, top_bar, cx);
+        }
+        if ops.mode == Mode::Services {
+            return self.service_body(ops, top_bar, cx);
+        }
+        if ops.mode == Mode::Pipelines {
+            let filter =
+                (ops.cicd.tab == cicd::CicdTab::Remote).then(|| self.ops_req_filter(ops, busy, cx));
+            return self.cicd_body(ops, top_bar, filter, w, cx);
+        }
+        let filter = self.ops_req_filter(ops, busy, cx);
+        let t = cx.theme();
+        let active_filter = ops.filter_req_id.as_deref();
+        let mut list = v_flex()
+            .id("jobs-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_3();
+        for (i, g) in ops.groups.iter().enumerate() {
+            let doc = &g.board.page.document;
             if let Some(fid) = active_filter {
                 if fid != doc.key.id {
                     continue;
@@ -1261,24 +1612,6 @@ impl WorkspacePreview {
         }
         // 自动聚合的轻量跨仓需求工作树分组
         for (li, lg) in ops.light_groups.iter().enumerate() {
-            let fid_btn = lg.id.clone();
-            let selected_pill = active_filter == Some(lg.id.as_str());
-            filter = filter.child(
-                shell::segmented_item(("filter-light", li), selected_pill, cx)
-                    .child(format!("{} ({})", lg.id, lg.repos.len()))
-                    .when(busy, |el| el.opacity(0.6))
-                    .when(!busy, |el| {
-                        el.on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(p) = &mut v.ops {
-                                p.all = false;
-                                p.filter_req_id = Some(fid_btn.clone());
-                                p.selected = None;
-                                p.selected_light = None;
-                                cx.notify()
-                            }
-                        }))
-                    }),
-            );
             if let Some(fid) = active_filter
                 && fid != lg.id
             {
@@ -1529,122 +1862,6 @@ impl WorkspacePreview {
                 card = card.child(row);
             }
             list = list.child(card);
-        }
-        let running_bg = self.running_bg_count();
-        let live_managed = ops.live.iter().filter(|v| !v.instance.ended).count();
-        let total_bg = self.bg_runs.len();
-        let svc_live = running_bg + live_managed;
-        let svc_total = total_bg + live_managed;
-        let effective_mode = if ops.mode == Mode::Jobs {
-            Mode::Repos
-        } else {
-            ops.mode
-        };
-        let mode_bar = shell::segmented_wrap(cx).children(
-            [
-                ("repos-mode", "仓库命令", Mode::Repos),
-                ("services-mode", "服务与终端", Mode::Services),
-                ("remote-mode", "CI/CD", Mode::Pipelines),
-            ]
-            .into_iter()
-            .map(|(id, label, mode)| {
-                shell::segmented_item(id, effective_mode == mode, cx)
-                    .child(label)
-                    .when(mode == Mode::Services && svc_live > 0, |el| {
-                        el.child(shell::pulse_dot("ops-svc-tab-dot", cx.theme().success))
-                            .child(shell::count_badge(svc_live, cx))
-                    })
-                    .when(
-                        mode == Mode::Services && svc_live == 0 && svc_total > 0,
-                        |el| el.child(shell::count_badge(svc_total, cx)),
-                    )
-                    .when(mode == Mode::Pipelines && ops.cicd.running, |el| {
-                        el.child(shell::pulse_dot("ops-cicd-tab-dot", cx.theme().primary))
-                    })
-                    .when(!busy && effective_mode != mode, |el| {
-                        el.on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(p) = &mut v.ops {
-                                p.mode = mode;
-                                cx.notify()
-                            }
-                        }))
-                    })
-            }),
-        );
-        let top_bar = shell::toolbar(cx)
-            .child(mode_bar)
-            .child(div().flex_1())
-            .when(ops.running.is_some(), |bar| {
-                bar.child(
-                    Button::new("stop-job")
-                        .small()
-                        .outline()
-                        .label("中止本次")
-                        .on_click(cx.listener(|v, _, _, _| {
-                            if let Some(port) = v.ops.as_ref().and_then(|o| o.running.as_ref()) {
-                                port.cancel()
-                            }
-                        })),
-                )
-            })
-            .child(
-                h_flex()
-                    .id("manual")
-                    .flex_shrink_0()
-                    .h(px(26.))
-                    .px_2p5()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(ops.manual, |el| {
-                        el.border_color(t.warning.opacity(0.55))
-                            .bg(t.warning.opacity(0.14))
-                            .text_color(t.warning)
-                            .child(shell::static_dot(t.warning))
-                            .child(shell::icon("shield-check").size(px(13.)))
-                            .child("验收保护中 · 点击解除")
-                    })
-                    .when(!ops.manual, |el| {
-                        el.border_color(t.border)
-                            .bg(t.muted.opacity(0.45))
-                            .text_color(t.foreground)
-                            .hover(|s| s.border_color(t.primary.opacity(0.45)).bg(t.list_hover))
-                            .child(
-                                shell::icon("shield")
-                                    .size(px(13.))
-                                    .text_color(t.muted_foreground),
-                            )
-                            .child("开启验收保护")
-                    })
-                    .when(!busy, |el| {
-                        el.on_click(cx.listener(|v, _, w, cx| {
-                            if let Some(o) = &v.ops {
-                                let (key, manual) = (o.key, o.manual);
-                                v.run("切换本区人工验收保护", None, w, cx, move |db| {
-                                    db.protect_acceptance(key, manual)?;
-                                    Ok(Reply::Reload.outcome())
-                                });
-                            }
-                        }))
-                    }),
-            )
-            .child(
-                shell::tool("reload-ops", "refresh-cw", "复核仓库命令、输入和收据")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, w, cx| v.open_ops(w, cx))),
-            );
-        if effective_mode == Mode::Repos {
-            return self.repo_ops_body(ops, top_bar, cx);
-        }
-        if ops.mode == Mode::Pipelines {
-            return self.cicd_body(ops, top_bar, filter, w, cx);
-        }
-        if ops.mode == Mode::Services {
-            return self.service_body(ops, top_bar, cx);
         }
         let mut main = shell::pane(cx).child(top_bar).child(filter);
         main = if ops.groups.is_empty() && ops.light_groups.is_empty() {
@@ -1985,5 +2202,185 @@ impl WorkspacePreview {
                 ),
             )
             .child(detail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
+    use gitspace_domain::{CheckoutIdentity, DirectoryIdentity, RepoKey, WorkspaceKey};
+    use gitspace_workspace::CancelToken;
+    use std::process::Command;
+
+    #[::core::prelude::v1::test]
+    fn ops_status_text_distinguishes_unhydrated_and_hydrated_states() {
+        let fast = Ops::format_status_text(false, 6, 0, false);
+        assert!(fast.contains("6 个仓库"));
+        assert!(fast.contains("后台同步需求任务中"));
+        assert!(fast.contains("本机重任务串行"));
+
+        let hydrated = Ops::format_status_text(true, 6, 4, true);
+        assert!(hydrated.contains("4 条研发需求"));
+        assert!(hydrated.contains("人工验收保护中"));
+        assert!(!hydrated.contains("后台同步需求任务中"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn scan_worktree_reqs_from_options_groups_and_skips_templates_and_cancels() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-ops-wt-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let ws_root = base.join("ops-wt-ws");
+            std::fs::create_dir_all(&ws_root)?;
+            let ws_canon = ws_root.canonicalize()?;
+            let repo_a = ws_canon.join("repo-a");
+            let repo_b = ws_canon.join("repo-b");
+            let wt_a = ws_canon.join(".worktrees/REQ-20261226-011__repo-a");
+            let wt_tpl = ws_canon.join(".templates/repo-a");
+            let wt_b = ws_canon.join(".worktrees/REQ-20261226-011__repo-b");
+            std::fs::create_dir_all(&repo_a)?;
+            std::fs::create_dir_all(&repo_b)?;
+            let git = |cwd: &Path, args: &[&str]| -> io::Result<()> {
+                let ok = Command::new("git")
+                    .current_dir(cwd)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .status()?
+                    .success();
+                if !ok {
+                    return Err(io::Error::other(format!("git {args:?} failed")));
+                }
+                Ok(())
+            };
+            for r in [&repo_a, &repo_b] {
+                git(r, &["init", "-b", "main"])?;
+                std::fs::write(r.join("README.md"), "init\n")?;
+                git(r, &["add", "README.md"])?;
+                git(r, &["commit", "-m", "init"])?;
+            }
+            git(
+                &repo_a,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "task/REQ-20261226-011__demo-a",
+                    wt_a.to_str().ok_or_else(|| io::Error::other("path"))?,
+                ],
+            )?;
+            git(
+                &repo_a,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "template/demo",
+                    wt_tpl.to_str().ok_or_else(|| io::Error::other("path"))?,
+                ],
+            )?;
+            git(
+                &repo_b,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "task/REQ-20261226-011__demo-b",
+                    wt_b.to_str().ok_or_else(|| io::Error::other("path"))?,
+                ],
+            )?;
+
+            let dir_id = |p: &Path| -> io::Result<DirectoryIdentity> {
+                use std::os::unix::fs::MetadataExt;
+                let path = p.canonicalize()?;
+                let meta = path.symlink_metadata()?;
+                Ok(DirectoryIdentity {
+                    path,
+                    inode: meta.ino(),
+                    created: meta.created().ok(),
+                })
+            };
+            let db = LocalRegistry::at(base.join("registry"));
+            let key = WorkspaceKey::fresh();
+            let co_a = CheckoutIdentity {
+                repo: RepoKey {
+                    workspace: key,
+                    common: dir_id(&repo_a.join(".git"))?,
+                },
+                git_dir: repo_a.join(".git"),
+                relative_path: PathBuf::from("repo-a"),
+            };
+            let co_b = CheckoutIdentity {
+                repo: RepoKey {
+                    workspace: key,
+                    common: dir_id(&repo_b.join(".git"))?,
+                },
+                git_dir: repo_b.join(".git"),
+                relative_path: PathBuf::from("repo-b"),
+            };
+            let entry = WorkspaceRef {
+                key,
+                root: dir_id(&ws_canon)?,
+                version: WorkspaceKey::fresh().0,
+            };
+            let profile = Registration {
+                workspace: entry.clone(),
+                repositories: vec![co_a.clone(), co_b.clone()],
+            };
+            let before = db.load()?;
+            let mut catalog = Catalog {
+                active: Some(key),
+                workspaces: vec![entry],
+            };
+            db.publish(&before, &catalog, Some(&profile))?;
+            catalog = db.load()?;
+
+            let port = LocalWorkspace::new(db.clone(), catalog.clone());
+            let opts_a = port.repo_checkout_options(&co_a)?;
+            let opts_b = port.repo_checkout_options(&co_b)?;
+            let repo_checkouts = vec![(co_a, opts_a), (co_b, opts_b)];
+
+            let live = CancelToken::new();
+            let grouped = super::super::work::scan_worktree_reqs_from_options(
+                &db,
+                &catalog,
+                &ws_canon,
+                &repo_checkouts,
+                &live,
+            )?;
+            assert_eq!(grouped.len(), 1);
+            let req = grouped
+                .get("REQ-20261226-011")
+                .ok_or_else(|| io::Error::other("missing REQ-20261226-011"))?;
+            assert_eq!(req.worktrees.len(), 2);
+
+            let cancelled = CancelToken::new();
+            cancelled.cancel();
+            assert_eq!(
+                super::super::work::scan_worktree_reqs_from_options(
+                    &db,
+                    &catalog,
+                    &ws_canon,
+                    &repo_checkouts,
+                    &cancelled,
+                )
+                .err()
+                .map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
     }
 }

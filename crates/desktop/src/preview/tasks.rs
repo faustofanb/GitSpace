@@ -43,6 +43,8 @@ pub(super) enum Lane {
     GitCopy,
     /// 运维任务与进程视图读取。
     Ops,
+    /// 运维后台次级水合（需求任务图、轻量工作树与 CI/CD 分支脚本）。
+    OpsDetail,
     /// MCP 授权分工与审计读取。
     Mcp,
     /// 策略预览求值。

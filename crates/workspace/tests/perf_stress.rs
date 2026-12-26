@@ -1843,3 +1843,137 @@ fn stress_document_ast_three_way_merge_and_dense_link_graph() -> io::Result<()> 
     );
     Ok(())
 }
+
+/// 压测 9：`REQ-20261226-002` 多仓运维冷启动对比压测（6 仓 × 2 关联工作树 = 18 检出 + 20 需求 + 40 知识文档）。
+#[test]
+fn stress_ops_cold_load_multi_repo_fast_path() -> io::Result<()> {
+    use gitspace_application::trees::TreePort;
+    let temp = isolated_dir()?;
+    let base = temp.path().canonicalize()?;
+    let repos = ["svc-a", "svc-b", "svc-c", "web-d", "web-e", "pkg-f"];
+    let (db, profile, vault) = init_workspace_and_vault(&base, "ops-cold-ws", &repos)?;
+    let ws_root = &profile.workspace.root.path;
+    let wt_root = ws_root.join(".worktrees");
+    fs::create_dir_all(&wt_root)?;
+
+    for (ri, name) in repos.iter().enumerate() {
+        let repo_dir = ws_root.join(name);
+        for wi in 0..2usize {
+            let req_num = ((ri * 2 + wi) % 10) + 1;
+            let branch = format!("task/REQ-20261226-{req_num:03}__sample-{name}-{wi}");
+            let wt = wt_root.join(format!("REQ-20261226-{req_num:03}__{name}-{wi}"));
+            let wt_str = wt
+                .to_str()
+                .ok_or_else(|| io::Error::other("non-utf8 path"))?;
+            git_cmd(
+                &base,
+                &repo_dir,
+                &["worktree", "add", "-b", &branch, wt_str],
+            )?;
+        }
+    }
+    write_synthetic_docs(&vault, 20, 40)?;
+
+    let catalog = db.load()?;
+    let port = LocalWorkspace::new(db.clone(), catalog.clone());
+
+    let t1 = Instant::now();
+    let (ops_entries, _) =
+        facade::scan_repo_ops_workspace(&db, &catalog, profile.workspace.key, None, None)?;
+    let repo_ops_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(ops_entries.len(), 6);
+    assert!(ops_entries.iter().all(|e| e.checkout_options.len() == 3));
+
+    let t2 = Instant::now();
+    let cicd_snap = facade::scan_cicd_workspace(&db, &catalog, profile.workspace.key)?;
+    let cicd_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cicd_snap.choices.len(), 6);
+
+    let t3 = Instant::now();
+    let shelf = vault.refresh(None, false)?;
+    let vault_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    assert!(shelf.library.pages.len() >= 60);
+
+    let t4 = Instant::now();
+    let mut linked_count = 0usize;
+    for primary in &profile.repositories {
+        let options = port.repo_checkout_options(primary)?;
+        let primary_branch = options
+            .iter()
+            .find(|o| o.is_primary)
+            .map(|o| o.branch.as_str());
+        let journal = port.journal(primary).unwrap_or_default();
+        for opt in &options {
+            if opt.is_primary {
+                continue;
+            }
+            let _live = port.inspect_worktree_live_status_with_branch(
+                primary,
+                opt,
+                &journal,
+                primary_branch,
+            );
+            linked_count += 1;
+        }
+    }
+    let live_ms = t4.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(linked_count, 12);
+
+    let cancel = gitspace_workspace::CancelToken::new();
+    let t_fast = Instant::now();
+    let fast_snap = facade::scan_ops_workspace_fast(
+        &db,
+        &catalog,
+        profile.workspace.key,
+        None,
+        None,
+        false,
+        &cancel,
+    )?;
+    let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(fast_snap.repos.len(), 6);
+    assert!(
+        fast_snap
+            .repos
+            .iter()
+            .all(|e| e.checkout_options.len() == 3)
+    );
+    assert_eq!(fast_snap.cicd.choices.len(), 6);
+    assert!(
+        fast_snap
+            .cicd
+            .choices
+            .values()
+            .all(|c| c.branches.is_empty())
+    );
+
+    let t_detail = Instant::now();
+    let (branches_map, _scripts) = facade::scan_cicd_branches_and_scripts(
+        &db,
+        &catalog,
+        profile.workspace.key,
+        &fast_snap.cicd.config_v2.external_bash_scripts,
+        &cancel,
+    )?;
+    let detail_ms = t_detail.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(branches_map.len(), 6);
+    for (rel, expected_choice) in &cicd_snap.choices {
+        assert_eq!(branches_map.get(rel), Some(&expected_choice.branches));
+    }
+
+    let legacy_total_ms = repo_ops_ms + cicd_ms + vault_ms + live_ms;
+    assert!(
+        fast_ms < legacy_total_ms,
+        "fast_ms={fast_ms:.1}ms should be faster than legacy_total_ms={legacy_total_ms:.1}ms"
+    );
+    let speedup = legacy_total_ms / fast_ms.max(0.01);
+    println!(
+        "[STRESS][ops_cold_compare] repos=6 checkouts=18 linked=12 docs={} \
+         scan_repo_ops={repo_ops_ms:.1}ms scan_cicd={cicd_ms:.1}ms \
+         vault_refresh={vault_ms:.1}ms worktree_live(12)={live_ms:.1}ms \
+         legacy_total={legacy_total_ms:.1}ms stage1_fast={fast_ms:.1}ms \
+         stage2_cicd_extras={detail_ms:.1}ms speedup={speedup:.1}x",
+        shelf.library.pages.len()
+    );
+    Ok(())
+}

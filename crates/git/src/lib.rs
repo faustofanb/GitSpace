@@ -42,6 +42,54 @@ pub struct GitSnapshot {
     pub occupied: Vec<Occupancy>,
 }
 
+/// 轻量工作树列表快照（单次 `git worktree list --porcelain -z` 采集，空仓按需回退读 `HEAD`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeListSnapshot {
+    /// 主检出位置。
+    pub main: PathBuf,
+    /// 主检出的分支或游离对象。
+    pub head: Head,
+    /// 其余注册项只作占用展示。
+    pub occupied: Vec<Occupancy>,
+}
+
+/// 单子进程读取主检出及关联工作树列表，支持协作式取消；仅在记录缺失 `HEAD` 时回退读取。
+pub fn list_worktrees_cancellable(
+    root: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<WorktreeListSnapshot> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let trees = query_cancellable(root, &["worktree", "list", "--porcelain", "-z"], cancel)?;
+    if !trees.status.success() {
+        return Err(io::Error::other(
+            "无法列出 Git 工作树，请核对本机 Git 版本和访问权限",
+        ));
+    }
+    let mut registrations = parse_worktrees(&trees.stdout)?;
+    let root_canon = root.canonicalize().ok();
+    let selected = registrations
+        .iter()
+        .position(|(t, _)| {
+            t.path == root || (root_canon.is_some() && t.path.canonicalize().ok() == root_canon)
+        })
+        .ok_or_else(|| io::Error::other("检出位置不在 Git 注册内"))?;
+    if selected != 0 {
+        return Err(io::Error::other("非主检出位置"));
+    }
+    let (primary, _) = registrations.remove(selected);
+    let head = match primary.head {
+        Some(h) => h,
+        None => read_head_cancellable(root, cancel)?,
+    };
+    Ok(WorktreeListSnapshot {
+        main: primary.path,
+        head,
+        occupied: registrations.into_iter().map(|(tree, _)| tree).collect(),
+    })
+}
+
 /// 固定主检出位置后核对分支与注册，拒绝探测过程中发生的引用错位。
 pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
     inspect_checkout(root, true)
@@ -990,9 +1038,21 @@ fn parse_detached(bytes: &[u8]) -> io::Result<Head> {
 
 /// 列出指定仓库的所有本地分支短名（排序去重，不包含远端与标签）。
 pub fn local_branches(root: &Path) -> io::Result<Vec<String>> {
-    let out = query(
+    local_branches_cancellable(root, None)
+}
+
+/// 可协作取消的本地分支列表读取（排序去重，不包含远端与标签）。
+pub fn local_branches_cancellable(
+    root: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<String>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let out = query_cancellable(
         root,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        cancel,
     )?;
     if !out.status.success() {
         return Err(io::Error::other("无法读取本地分支列表"));
@@ -1514,6 +1574,90 @@ worktree /tmp/demo-unborn\0HEAD 0000000000000000000000000000000000000000\0detach
             let committed = inspect_checkout_cancellable(&root, true, None)?;
             assert!(committed.oid.is_some());
             assert!(verify_checkout_unchanged(&root, &committed, None)?);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn list_worktrees_cancellable_matches_inspect_and_handles_edge_cases() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-list-worktrees-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let repo = base.join("repo");
+            let wt = base.join("wt-feature");
+            std::fs::create_dir_all(&repo)?;
+            let root = repo.canonicalize()?;
+            let run = |dir: &Path, args: &[&str]| -> io::Result<()> {
+                let ok = Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .status()?
+                    .success();
+                if !ok {
+                    return Err(io::Error::other(format!("git {args:?} failed")));
+                }
+                Ok(())
+            };
+            // 未提交空仓（0 commits）
+            run(&root, &["init", "-b", "main"])?;
+            let unborn_snap = list_worktrees_cancellable(&root, None)?;
+            assert_eq!(unborn_snap.main, root);
+            assert_eq!(unborn_snap.head, Head::Branch("main".into()));
+            assert!(unborn_snap.occupied.is_empty());
+
+            // 正常提交 + 关联工作树与 `inspect` 对齐
+            std::fs::write(root.join("README.md"), "hello\n")?;
+            run(&root, &["add", "README.md"])?;
+            run(&root, &["commit", "-m", "init"])?;
+            let wt_str = wt
+                .to_str()
+                .ok_or_else(|| io::Error::other("non-utf8 path"))?;
+            run(&root, &["worktree", "add", "-b", "feat/demo", wt_str])?;
+            let full = inspect(&root)?;
+            let fast = list_worktrees_cancellable(&root, None)?;
+            assert_eq!(fast.main, full.main);
+            assert_eq!(fast.head, full.head);
+            assert_eq!(fast.occupied, full.occupied);
+            assert_eq!(
+                local_branches_cancellable(&root, None)?,
+                vec!["feat/demo".to_owned(), "main".to_owned()]
+            );
+
+            // 游离 HEAD
+            run(&root, &["checkout", "--detach", "HEAD"])?;
+            let detached_full = inspect(&root)?;
+            let detached_fast = list_worktrees_cancellable(&root, None)?;
+            assert_eq!(detached_fast.head, detached_full.head);
+            assert!(matches!(detached_fast.head, Head::Detached(_)));
+
+            // 取消令牌立即返回 Interrupted
+            let cancelled = CancelToken::new();
+            cancelled.cancel();
+            assert_eq!(
+                list_worktrees_cancellable(&root, Some(&cancelled))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
+            assert_eq!(
+                local_branches_cancellable(&root, Some(&cancelled))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);

@@ -10,7 +10,7 @@ impl WorkspacePreview {
         &self,
         ops: &Ops,
         top_bar: Div,
-        filter: Stateful<Div>,
+        filter: Option<Stateful<Div>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -37,10 +37,12 @@ impl WorkspacePreview {
             },
         );
         if state.tab == CicdTab::Remote {
-            let main = shell::pane(cx)
+            let mut main = shell::pane(cx)
                 .child(top_bar)
-                .child(shell::toolbar(cx).child(tab_bar).child(div().flex_1()))
-                .child(filter);
+                .child(shell::toolbar(cx).child(tab_bar).child(div().flex_1()));
+            if let Some(filter) = filter {
+                main = main.child(filter);
+            }
             return self.pipeline_body(ops, main, cx);
         }
 

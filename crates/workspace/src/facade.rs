@@ -370,8 +370,7 @@ pub fn scan_cicd_workspace(
         raw_v2
     };
     let config = crate::cicd::v2::project_v2_to_v1(&config_v2);
-    let runs = db.load_cicd_runs(key).unwrap_or_default();
-    let runs_v2 = db.load_cicd_runs_v2(key)?;
+    let (runs, runs_v2) = db.load_cicd_runs_both(key)?;
     let bash_scripts =
         discover_bash_deploy_scripts(&entry.root.path, &config_v2.external_bash_scripts);
     Ok(CicdWorkspaceSnapshot {
@@ -382,6 +381,268 @@ pub fn scan_cicd_workspace(
         runs_v2,
         bash_scripts,
     })
+}
+
+/// 运维首屏单次复合只读扫描结果（复用同一批检出选项，避免重复执行 `git worktree list`）。
+#[derive(Clone, Debug)]
+pub struct OpsWorkspaceFastSnapshot {
+    /// 已装配命令的仓库快照列表。
+    pub repos: Vec<RepoOpsSnapshotEntry>,
+    /// 当前命中的仓库索引。
+    pub active_repo: usize,
+    /// 同轮采集的 CI/CD 工作区快照（当 `include_cicd_extras=false` 时分支与脚本留空待后台补齐）。
+    pub cicd: CicdWorkspaceSnapshot,
+}
+
+/// 单仓快速复合扫描返回元组。
+type FastRepoScanItem = (RepoOpsSnapshotEntry, (String, PathBuf), CicdRepoChoices);
+
+/// CI/CD 二阶段后台补齐返回值：`(仓库相对路径 -> 本地分支列表, 发现的外部 Bash 脚本)`。
+pub type CicdExtrasScan = (BTreeMap<String, Vec<String>>, Vec<ParsedBashScript>);
+
+/// 单次扫描同时装配仓库运维命令与 CI/CD 检出/配置快照，全链路透传协作取消令牌。
+#[allow(clippy::too_many_arguments)]
+pub fn scan_ops_workspace_fast(
+    db: &LocalRegistry,
+    catalog: &Catalog,
+    key: WorkspaceKey,
+    preferred_rel: Option<&str>,
+    preferred_checkout: Option<&Path>,
+    include_cicd_extras: bool,
+    cancel: &CancelToken,
+) -> io::Result<OpsWorkspaceFastSnapshot> {
+    cancel.check()?;
+    let entry = catalog.find(key)?;
+    let profile = db.read(entry)?;
+    let command_policy = crate::repo_ops::read_ops_policy(db, key)?;
+    let policy = db.load_active_policy_checked(key)?;
+    let global_layer = db.load_global_policy_layer().ok();
+    let ui_state = db.load_ui_state(key).unwrap_or_default();
+    let origins = db.load_command_origins(key)?;
+    let metas = db.load_command_metas(key)?;
+    let port = LocalWorkspace::with_cancel(db.clone(), catalog.clone(), cancel.clone());
+    let canon_want = preferred_checkout.and_then(|p| p.canonicalize().ok());
+
+    let mut repos = Vec::with_capacity(profile.repositories.len());
+    let mut repo_pairs = Vec::with_capacity(profile.repositories.len());
+    let mut choices = BTreeMap::new();
+    for chunk in profile.repositories.chunks(3) {
+        cancel.check()?;
+        let chunk_results: Vec<io::Result<FastRepoScanItem>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|co| {
+                    let port = &port;
+                    let policy = &policy;
+                    let global_layer = &global_layer;
+                    let command_policy = &command_policy;
+                    let ui_state = &ui_state;
+                    let origins = &origins;
+                    let metas = &metas;
+                    let canon_want = &canon_want;
+                    s.spawn(move || -> io::Result<_> {
+                        cancel.check()?;
+                        let rel = co.relative_path.display().to_string();
+                        let display = if rel.is_empty() || rel == "." {
+                            entry
+                                .root
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| entry.root.path.display().to_string())
+                        } else {
+                            rel.clone()
+                        };
+                        let tpl_path = gitspace_domain::policy::resolved_template_path_with_global(
+                            policy,
+                            global_layer.as_ref(),
+                            &rel,
+                        );
+                        let configured_default =
+                            gitspace_domain::policy::resolved_default_checkout_with_global(
+                                policy,
+                                global_layer.as_ref(),
+                                &rel,
+                            );
+                        let generated_files =
+                            gitspace_domain::policy::resolved_generated_files_with_global(
+                                policy,
+                                global_layer.as_ref(),
+                                &rel,
+                            );
+                        let primary_root = entry.root.path.join(&co.relative_path);
+                        let (checkout_options, cicd_checkouts) = match port
+                            .repo_checkout_options_with_template(co, tpl_path.as_deref())
+                        {
+                            Ok(opts) => {
+                                let cloned = opts.clone();
+                                (opts, cloned)
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                            Err(_) => (
+                                vec![CheckoutOption {
+                                    label: rel.clone(),
+                                    path: primary_root.clone(),
+                                    branch: "当前".into(),
+                                    is_primary: true,
+                                    is_template: false,
+                                }],
+                                vec![CheckoutOption {
+                                    label: format!("主检出 · {display}"),
+                                    path: primary_root.clone(),
+                                    branch: "当前".into(),
+                                    is_primary: true,
+                                    is_template: false,
+                                }],
+                            ),
+                        };
+                        let checkouts: Vec<(String, PathBuf)> = checkout_options
+                            .iter()
+                            .map(|o| (o.label.clone(), o.path.clone()))
+                            .collect();
+                        let root = checkout_options
+                            .first()
+                            .map(|o| o.path.clone())
+                            .unwrap_or(primary_root);
+                        let default_checkout_idx = crate::history::pick_default_checkout(
+                            &root,
+                            Some(&entry.root.path),
+                            &checkout_options,
+                            configured_default.as_deref(),
+                        );
+                        let active_co = preferred_checkout
+                            .and_then(|want| {
+                                checkouts.iter().position(|(_, p)| {
+                                    p == want
+                                        || canon_want.is_some()
+                                            && p.canonicalize().ok() == *canon_want
+                                })
+                            })
+                            .unwrap_or(default_checkout_idx);
+                        let (mut commands, detected) =
+                            assemble_repo_commands(&root, &rel, command_policy);
+                        apply_command_origins(&mut commands, &rel, origins);
+                        crate::repo_ops::apply_command_metas(&mut commands, &rel, metas);
+                        if let Some(order) = ui_state.repo_command_order.get(&rel) {
+                            apply_repo_command_order(&mut commands, order);
+                        }
+                        let branches = if include_cicd_extras {
+                            match port.repo_local_branches(co) {
+                                Ok(b) => b,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                    return Err(e);
+                                }
+                                Err(_) => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let repo_entry = RepoOpsSnapshotEntry {
+                            rel: rel.clone(),
+                            checkout: co.clone(),
+                            checkouts,
+                            checkout_options,
+                            active_co,
+                            configured_default_checkout: configured_default,
+                            commands,
+                            detected,
+                        };
+                        let pair = (rel, root.clone());
+                        let choice = CicdRepoChoices {
+                            repo_root: root,
+                            checkouts: cicd_checkouts,
+                            branches,
+                            default_checkout_idx,
+                            generated_files,
+                        };
+                        Ok((repo_entry, pair, choice))
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for item in chunk_results {
+            let (repo_entry, pair, choice) = item?;
+            repos.push(repo_entry);
+            choices.insert(pair.0.clone(), choice);
+            repo_pairs.push(pair);
+        }
+    }
+    cancel.check()?;
+    let active_repo = preferred_rel
+        .and_then(|want| repos.iter().position(|r| r.rel == want))
+        .unwrap_or(0);
+    let raw_v2 = db.load_cicd_config_v2(key)?;
+    let config_v2 = if raw_v2.revision.is_none() {
+        crate::cicd::v2::seed_v2_config(&entry.root.path, &repo_pairs, Some(&policy))
+    } else {
+        raw_v2
+    };
+    let config = crate::cicd::v2::project_v2_to_v1(&config_v2);
+    let (runs, runs_v2) = db.load_cicd_runs_both(key)?;
+    cancel.check()?;
+    let bash_scripts = if include_cicd_extras {
+        discover_bash_deploy_scripts(&entry.root.path, &config_v2.external_bash_scripts)
+    } else {
+        Vec::new()
+    };
+    Ok(OpsWorkspaceFastSnapshot {
+        repos,
+        active_repo,
+        cicd: CicdWorkspaceSnapshot {
+            config,
+            config_v2,
+            choices,
+            runs,
+            runs_v2,
+            bash_scripts,
+        },
+    })
+}
+
+/// 运维二阶段后台补齐：并行读取各仓本地分支清单并发现外部 Bash 部署脚本，支持协作取消。
+pub fn scan_cicd_branches_and_scripts(
+    db: &LocalRegistry,
+    catalog: &Catalog,
+    key: WorkspaceKey,
+    extra_bash_scripts: &[String],
+    cancel: &CancelToken,
+) -> io::Result<CicdExtrasScan> {
+    cancel.check()?;
+    let entry = catalog.find(key)?;
+    let profile = db.read(entry)?;
+    let port = LocalWorkspace::with_cancel(db.clone(), catalog.clone(), cancel.clone());
+    let mut branches_map = BTreeMap::new();
+    for chunk in profile.repositories.chunks(3) {
+        cancel.check()?;
+        let chunk_results: Vec<io::Result<(String, Vec<String>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|co| {
+                    let port = &port;
+                    s.spawn(move || -> io::Result<_> {
+                        cancel.check()?;
+                        let rel = co.relative_path.display().to_string();
+                        let branches = match port.repo_local_branches(co) {
+                            Ok(b) => b,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                            Err(_) => Vec::new(),
+                        };
+                        Ok((rel, branches))
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for item in chunk_results {
+            let (rel, branches) = item?;
+            branches_map.insert(rel, branches);
+        }
+    }
+    cancel.check()?;
+    let bash_scripts = discover_bash_deploy_scripts(&entry.root.path, extra_bash_scripts);
+    Ok((branches_map, bash_scripts))
 }
 
 #[cfg(test)]
@@ -448,6 +709,109 @@ mod tests {
         assert!(snap.choices.contains_key("."));
         assert!(snap.runs.is_empty());
         assert!(snap.bash_scripts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_ops_workspace_fast_matches_full_scans_and_honors_cancel() -> io::Result<()> {
+        let dir = tempdir()?;
+        let ws_root = dir.path().join("ops-fast-ws");
+        std::fs::create_dir_all(&ws_root)?;
+        let ws_canon = ws_root.canonicalize()?;
+        let git = |args: &[&str]| -> io::Result<()> {
+            let ok = std::process::Command::new("git")
+                .current_dir(&ws_canon)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status()?
+                .success();
+            if !ok {
+                return Err(io::Error::other(format!("git {args:?} failed")));
+            }
+            Ok(())
+        };
+        git(&["init", "-b", "main"])?;
+        std::fs::write(ws_canon.join("README.md"), "demo\n")?;
+        git(&["add", "README.md"])?;
+        git(&["commit", "-m", "init"])?;
+        git(&["branch", "feat/demo"])?;
+
+        let db = LocalRegistry::at(dir.path().join("registry"));
+        let key = WorkspaceKey::fresh();
+        let common = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: key,
+                common,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(key);
+        next.workspaces.push(entry);
+        db.publish(&before, &next, Some(&profile))?;
+
+        let (ops_ref, active_ref) = scan_repo_ops_workspace(&db, &next, key, None, None)?;
+        let cicd_ref = scan_cicd_workspace(&db, &next, key)?;
+        let live = CancelToken::new();
+
+        let full_fast = scan_ops_workspace_fast(&db, &next, key, None, None, true, &live)?;
+        assert_eq!(full_fast.active_repo, active_ref);
+        assert_eq!(full_fast.repos.len(), ops_ref.len());
+        assert_eq!(full_fast.repos[0].rel, ops_ref[0].rel);
+        assert_eq!(full_fast.repos[0].checkouts, ops_ref[0].checkouts);
+        assert_eq!(full_fast.repos[0].commands, ops_ref[0].commands);
+        assert_eq!(
+            full_fast.cicd.choices["."].branches,
+            cicd_ref.choices["."].branches
+        );
+        assert_eq!(
+            full_fast.cicd.choices["."].checkouts,
+            cicd_ref.choices["."].checkouts
+        );
+        assert_eq!(full_fast.cicd.bash_scripts, cicd_ref.bash_scripts);
+
+        let stage1 = scan_ops_workspace_fast(&db, &next, key, None, None, false, &live)?;
+        assert!(stage1.cicd.choices["."].branches.is_empty());
+        assert!(stage1.cicd.bash_scripts.is_empty());
+        let (branches, scripts) = scan_cicd_branches_and_scripts(
+            &db,
+            &next,
+            key,
+            &stage1.cicd.config_v2.external_bash_scripts,
+            &live,
+        )?;
+        assert_eq!(branches["."], cicd_ref.choices["."].branches);
+        assert_eq!(scripts, cicd_ref.bash_scripts);
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            scan_ops_workspace_fast(&db, &next, key, None, None, true, &cancelled)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert_eq!(
+            scan_cicd_branches_and_scripts(&db, &next, key, &[], &cancelled)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
         Ok(())
     }
 }

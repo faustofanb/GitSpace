@@ -179,6 +179,7 @@ impl WorkspacePreview {
                         Lane::Mcp,
                         Lane::Policy,
                         Lane::Scan,
+                        Lane::OpsDetail,
                     ])
                     .map(ToOwned::to_owned)
             });
