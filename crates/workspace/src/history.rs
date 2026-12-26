@@ -214,6 +214,7 @@ impl LocalWorkspace {
         co: &CheckoutIdentity,
         template_path: Option<&str>,
     ) -> io::Result<Vec<CheckoutOption>> {
+        self.check_cancelled()?;
         let root = self.checkout_root(co)?;
         let ws_root = self
             .catalog
@@ -224,14 +225,18 @@ impl LocalWorkspace {
             gitspace_domain::Head::Branch(name) => name.clone(),
             gitspace_domain::Head::Detached(oid) => format!("游离 {}", &oid[..oid.len().min(8)]),
         };
-        let Ok(snap) = gitspace_git::inspect(&root) else {
-            return Ok(vec![CheckoutOption {
-                label: co.relative_path.display().to_string(),
-                path: root,
-                branch: "未知引用".into(),
-                is_primary: true,
-                is_template: false,
-            }]);
+        let snap = match gitspace_git::list_worktrees_cancellable(&root, Some(&self.cancel)) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+            Err(_) => {
+                return Ok(vec![CheckoutOption {
+                    label: co.relative_path.display().to_string(),
+                    path: root,
+                    branch: "未知引用".into(),
+                    is_primary: true,
+                    is_template: false,
+                }]);
+            }
         };
         let primary_branch = branch_name(&snap.head);
         let mut out = vec![CheckoutOption {
@@ -277,8 +282,9 @@ impl LocalWorkspace {
 
     /// 读取指定已登记仓库的本地分支清单（`refs/heads/*`）。
     pub fn repo_local_branches(&self, co: &CheckoutIdentity) -> io::Result<Vec<String>> {
+        self.check_cancelled()?;
         let root = self.checkout_root(co)?;
-        gitspace_git::local_branches(&root)
+        gitspace_git::local_branches_cancellable(&root, Some(&self.cancel))
     }
 
     /// 将保存的引用全名列表解析为当前最新的 `(引用全名, OID)` 列表（自动忽略已删除引用）。

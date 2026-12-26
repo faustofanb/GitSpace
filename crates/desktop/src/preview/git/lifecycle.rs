@@ -56,7 +56,10 @@ impl WorkspacePreview {
                 }
             }
             PrimaryView::Ops => {
-                if self.ops.is_some() {
+                if let Some(ops) = &self.ops {
+                    if !ops.detail_loaded && !self.is_loading(Lane::OpsDetail) {
+                        self.hydrate_ops_detail(None, false, w, cx);
+                    }
                     self.focus_if_active(w, cx);
                 } else {
                     self.open_ops(w, cx);

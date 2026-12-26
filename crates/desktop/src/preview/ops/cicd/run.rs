@@ -11,7 +11,11 @@ impl WorkspacePreview {
             ops.mode = Mode::Pipelines;
             ops.cicd.tab = CicdTab::Local;
             ops.cicd.view_mode = CicdViewMode::Studio;
+            let need_detail = !ops.detail_loaded || !ops.cicd_extras_loaded;
             self.set_active_view(PrimaryView::Ops, cx);
+            if need_detail && !self.is_loading(Lane::OpsDetail) {
+                self.hydrate_ops_detail(None, false, w, cx);
+            }
             cx.notify();
             return;
         }
@@ -33,7 +37,11 @@ impl WorkspacePreview {
             ops.cicd.view_mode = CicdViewMode::Config;
             ops.cicd.config_section = section;
             ops.cicd.config_env_idx = ops.cicd.active_env;
+            let need_detail = !ops.detail_loaded || !ops.cicd_extras_loaded;
             self.set_active_view(PrimaryView::Ops, cx);
+            if need_detail && !self.is_loading(Lane::OpsDetail) {
+                self.hydrate_ops_detail(None, false, w, cx);
+            }
             if section == CicdConfigSection::Toolchain {
                 self.refresh_cicd_toolchains_async(false, w, cx);
             }

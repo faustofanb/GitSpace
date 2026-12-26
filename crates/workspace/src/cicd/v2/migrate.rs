@@ -1274,28 +1274,35 @@ impl LocalRegistry {
             .ok_or_else(|| io::Error::other("缺少保存后的配置版本"))
     }
 
-    /// 读取本区最近 CI/CD v2 运行记录（自动兼容并合并历史 v1 记录，最多 30 条）。
-    pub fn load_cicd_runs_v2(&self, key: WorkspaceKey) -> io::Result<Vec<RunRecordV2>> {
+    /// 单次读取 `cicd-runs.json` 与 `cicd-runs-v2.json`，返回 `(v1_runs, v2_runs)`（最多 30 条）。
+    pub fn load_cicd_runs_both(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<(Vec<CicdRunRecord>, Vec<RunRecordV2>)> {
         self.check_scope(key)?;
         let dir = self.folder(key);
         if require_directory(&dir).is_err() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut v2_runs = if dir.join("cicd-runs-v2.json").try_exists()? {
             read_json::<Vec<RunRecordV2>>(&dir.join("cicd-runs-v2.json"))?
         } else {
             Vec::new()
         };
+        let v1_runs = self.load_cicd_runs(key).unwrap_or_default();
         let seen_ids: BTreeSet<String> = v2_runs.iter().map(|r| r.run_id.clone()).collect();
-        if let Ok(v1_runs) = self.load_cicd_runs(key) {
-            for r in v1_runs {
-                if !seen_ids.contains(&r.run_id) {
-                    v2_runs.push(project_run_v1_to_v2(&r));
-                }
+        for r in &v1_runs {
+            if !seen_ids.contains(&r.run_id) {
+                v2_runs.push(project_run_v1_to_v2(r));
             }
         }
         v2_runs.truncate(30);
-        Ok(v2_runs)
+        Ok((v1_runs, v2_runs))
+    }
+
+    /// 读取本区最近 CI/CD v2 运行记录（自动兼容并合并历史 v1 记录，最多 30 条）。
+    pub fn load_cicd_runs_v2(&self, key: WorkspaceKey) -> io::Result<Vec<RunRecordV2>> {
+        self.load_cicd_runs_both(key).map(|(_, v2)| v2)
     }
 
     /// 追加一条 v2 运行记录并保留最近 30 条（仅写入 `cicd-runs-v2.json`，保留历史 `cicd-runs.json` 只读兼容读取）。

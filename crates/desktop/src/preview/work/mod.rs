@@ -190,22 +190,72 @@ pub(super) fn parse_handoff_section(content: &str, title: &str) -> String {
     gitspace_application::handoff::parse_handoff_section(content, title)
 }
 
-/// 扫描当前工作区全部已登记仓库的活跃关联工作树，按需求编号聚合（只读、零副作用）。
-pub(super) fn scan_worktree_reqs(
+/// 复用一阶段已采集的检出选项，零 `git status` 轻量聚合各仓活跃需求工作树（支持协作取消）。
+pub(super) fn scan_worktree_reqs_from_options(
     db: &LocalRegistry,
     catalog: &gitspace_application::Catalog,
-    profile: &gitspace_application::Registration,
-) -> BTreeMap<String, DiscoveredReq> {
-    scan_worktree_reqs_and_templates(db, catalog, profile).0
-}
-
-/// 单次遍历同时聚合需求关联工作树、实况状态与本地模板开发环境工作树（`.templates`）。
-pub(super) fn scan_worktree_reqs_and_templates(
-    db: &LocalRegistry,
-    catalog: &gitspace_application::Catalog,
-    profile: &gitspace_application::Registration,
-) -> (BTreeMap<String, DiscoveredReq>, Vec<WorktreeLink>) {
-    scan_worktrees_full(db, catalog, profile).0
+    ws_root: &Path,
+    repo_checkouts: &[(CheckoutIdentity, Vec<gitspace_workspace::CheckoutOption>)],
+    cancel: &gitspace_workspace::CancelToken,
+) -> io::Result<BTreeMap<String, DiscoveredReq>> {
+    cancel.check()?;
+    let port = LocalWorkspace::with_cancel(db.clone(), catalog.clone(), cancel.clone());
+    let ws_canon = ws_root.canonicalize().ok();
+    let mut map: BTreeMap<String, DiscoveredReq> = BTreeMap::new();
+    for (primary, options) in repo_checkouts {
+        cancel.check()?;
+        let repo_rel = primary.relative_path.display().to_string();
+        let journal = port.journal(primary).unwrap_or_default();
+        for opt in options {
+            cancel.check()?;
+            if opt.is_primary
+                || opt.is_template
+                || crate::preview::git::commands::is_template_worktree_path(&opt.path)
+            {
+                continue;
+            }
+            let opt_canon = opt.path.canonicalize().ok();
+            let matched = journal.bindings.iter().find(|b| {
+                ws_canon.as_ref().is_some_and(|wr| {
+                    let bp = wr.join(&b.checkout.relative_path);
+                    bp == opt.path
+                        || opt_canon
+                            .as_ref()
+                            .is_some_and(|c| bp.canonicalize().ok().as_ref() == Some(c))
+                }) || b.location.path == opt.path
+            });
+            let owner_id = matched.and_then(|b| b.owner.as_ref().map(|t| t.key.id.clone()));
+            let Some((id, title)) = owner_id
+                .map(|oid| (oid.clone(), oid))
+                .or_else(|| extract_req_from_worktree(&opt.branch, &opt.path))
+            else {
+                continue;
+            };
+            let checkout = match matched {
+                Some(b) if opt_canon.is_some() => b.checkout.clone(),
+                _ => match port.resolve_worktree(primary, &opt.path) {
+                    Ok(co) => co,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                    Err(_) => continue,
+                },
+            };
+            let link = WorktreeLink {
+                repo: repo_rel.clone(),
+                branch: opt.branch.clone(),
+                path: opt.path.clone(),
+                checkout,
+            };
+            let entry = map.entry(id.clone()).or_insert_with(|| DiscoveredReq {
+                id,
+                title,
+                worktrees: Vec::new(),
+            });
+            if !entry.worktrees.iter().any(|w| w.path == link.path) {
+                entry.worktrees.push(link);
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// 只读工作树扫描结果：需求聚合映射、模板工作树与全量实况状态。

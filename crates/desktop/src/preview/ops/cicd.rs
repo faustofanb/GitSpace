@@ -241,34 +241,7 @@ impl Drop for CicdState {
     }
 }
 
-/// `CicdState::scan` 返回的只读扫描结果元组。
-pub(super) type CicdScanOutput = (
-    CicdWorkspaceConfig,
-    CicdWorkspaceConfigV2,
-    BTreeMap<String, RepoSourceChoices>,
-    Vec<CicdRunRecord>,
-    Vec<RunRecordV2>,
-    Vec<ParsedBashScript>,
-);
-
 impl CicdState {
-    /// 委托共享工作区门面执行 CI/CD 只读扫描（配置对齐、检出/分支、历史与脚本发现）。
-    pub(super) fn scan(
-        db: &LocalRegistry,
-        catalog: &gitspace_application::Catalog,
-        key: WorkspaceKey,
-    ) -> io::Result<CicdScanOutput> {
-        let snap = gitspace_workspace::facade::scan_cicd_workspace(db, catalog, key)?;
-        Ok((
-            snap.config,
-            snap.config_v2,
-            snap.choices,
-            snap.runs,
-            snap.runs_v2,
-            snap.bash_scripts,
-        ))
-    }
-
     /// 构造新建状态并初始化独立的日志与远端控制台 GPUI 实体。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -434,7 +407,8 @@ impl CicdState {
         }
     }
 
-    /// 重新载入时保留用户当前已选的来源与勾选。
+    /// 重新载入时保留用户当前已选的来源与勾选；当 `preserve_extras=true` 时保留已有分支与脚本避免闪烁。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn merge_refresh(
         &mut self,
         config: CicdWorkspaceConfig,
@@ -443,13 +417,28 @@ impl CicdState {
         runs: Vec<CicdRunRecord>,
         runs_v2: Vec<RunRecordV2>,
         bash_scripts: Vec<ParsedBashScript>,
+        preserve_extras: bool,
     ) {
         if !self.unsaved {
             self.config = config;
             self.config_v2 = config_v2;
         }
-        self.choices = choices;
-        self.bash_scripts = bash_scripts;
+        if preserve_extras {
+            let old_choices = std::mem::take(&mut self.choices);
+            let mut merged = choices;
+            for (rel, next_ch) in &mut merged {
+                if next_ch.branches.is_empty()
+                    && let Some(old_ch) = old_choices.get(rel)
+                    && !old_ch.branches.is_empty()
+                {
+                    next_ch.branches = old_ch.branches.clone();
+                }
+            }
+            self.choices = merged;
+        } else {
+            self.choices = choices;
+            self.bash_scripts = bash_scripts;
+        }
         if self.active_env >= self.config_v2.environments.len() {
             self.active_env = 0;
         }
@@ -477,6 +466,20 @@ impl CicdState {
             self.runs_v2 = runs_v2;
         }
         self.refresh_env_previews();
+    }
+
+    /// 二阶段后台扫描完成后补填各仓库本地分支清单与外部 Bash 部署脚本列表。
+    pub(super) fn apply_detail_extras(
+        &mut self,
+        branches: BTreeMap<String, Vec<String>>,
+        scripts: Vec<ParsedBashScript>,
+    ) {
+        for (rel, list) in branches {
+            if let Some(ch) = self.choices.get_mut(&rel) {
+                ch.branches = list;
+            }
+        }
+        self.bash_scripts = scripts;
     }
 
     /// 当 `config_v2` 变更后同步投影兼容视图 `config` 与 `env_previews`。
