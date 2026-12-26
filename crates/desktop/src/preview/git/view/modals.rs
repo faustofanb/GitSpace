@@ -1186,7 +1186,11 @@ impl WorkspacePreview {
             let inputs = db.inputs(ws_key, Source::Active).ok()?;
             inputs
                 .active
-                .allows_git_action(primary_name, GitAction::DiscardFile)
+                .allows_git_action_with_global(
+                    Some(&inputs.global),
+                    primary_name,
+                    GitAction::DiscardFile,
+                )
                 .err()
                 .map(|e| format!("策略不允许丢弃变更：{e}"))
         })();
@@ -1212,16 +1216,18 @@ impl WorkspacePreview {
                 .find(|r| r.repo == p.query.checkout.repo)
                 .and_then(|r| r.relative_path.to_str())?;
             let inputs = db.inputs(ws_key, Source::Active).ok()?;
-            if let Err(e) = inputs
-                .active
-                .allows_git_action(primary_name, GitAction::SaveStash)
-            {
+            if let Err(e) = inputs.active.allows_git_action_with_global(
+                Some(&inputs.global),
+                primary_name,
+                GitAction::SaveStash,
+            ) {
                 return Some(format!("策略不允许创建储藏：{e}"));
             }
-            if let Err(e) = inputs
-                .active
-                .allows_git_action(primary_name, GitAction::PopStash)
-            {
+            if let Err(e) = inputs.active.allows_git_action_with_global(
+                Some(&inputs.global),
+                primary_name,
+                GitAction::PopStash,
+            ) {
                 return Some(format!("策略不允许弹出储藏：{e}"));
             }
             None

@@ -15,7 +15,6 @@ use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
 /// 对象只接受完整 OID。
@@ -741,11 +740,16 @@ pub fn remove(primary: &Path, root: &Path, branch: &str, head: &Oid) -> io::Resu
         ));
     }
     let mut cmd = safe_command(primary, &["worktree", "remove", "--"])?;
-    let status = cmd
-        .arg(root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+    cmd.arg(root);
+    let out = super::run_child_captured(
+        cmd,
+        "worktree remove",
+        1024 * 1024,
+        super::LOCAL_WRITE_TIMEOUT,
+        None,
+        None,
+    )?;
+    let status = out.status;
     if !status.success()
         || root.try_exists()?
         || resolve(primary, branch)? != *head
@@ -811,6 +815,54 @@ mod tests {
             // 重置到追踪了 secret.cfg 的 v_collide 时必须精准拦截
             let collisions = reset_collides_with_ignored(&root, &v_collide)?;
             assert_eq!(collisions, vec![PathBuf::from("secret.cfg")]);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
+
+    #[test]
+    fn candidates_short_circuits_equal_base_and_rejects_unrelated_base() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gitspace-candidates-edge-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<String> {
+                let out = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "Tester")
+                    .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Tester")
+                    .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!("git {args:?} failed")));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let _ = run_git(&["init", "-b", "main"])?;
+            std::fs::write(root.join("a.txt"), "1\n")?;
+            let _ = run_git(&["add", "."])?;
+            let _ = run_git(&["commit", "-m", "c1"])?;
+            let c1 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad c1 oid"))?;
+            assert!(candidates(&root, &c1, &c1)?.is_empty());
+            assert!(!known_shared(&root, &c1)?);
+
+            std::fs::write(root.join("a.txt"), "2\n")?;
+            let _ = run_git(&["add", "."])?;
+            let _ = run_git(&["commit", "-m", "c2"])?;
+            let c2 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad c2 oid"))?;
+            // 反向传入（base 为新提交，head 为旧提交）不是祖先，必须拒绝。
+            assert!(candidates(&root, &c2, &c1).is_err());
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&root);

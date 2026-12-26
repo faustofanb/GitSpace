@@ -231,7 +231,7 @@ impl Default for WorkspaceUiState {
 }
 
 impl LocalRegistry {
-    /// 读取单工作区界面布局状态；缺失或损坏时回退默认值，不阻断工作区打开。
+    /// 读取单工作区界面布局状态；缺失时返回默认值，文件损坏或版本不符时先备份现场再回退默认值。
     pub fn load_ui_state(&self, key: WorkspaceKey) -> io::Result<WorkspaceUiState> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
@@ -240,9 +240,19 @@ impl LocalRegistry {
         if require_directory(&dir).is_err() {
             return Ok(WorkspaceUiState::default());
         }
-        match read_json::<WorkspaceUiState>(&dir.join("ui-state.json")) {
+        let path = dir.join("ui-state.json");
+        match read_json::<WorkspaceUiState>(&path) {
             Ok(state) if state.schema_version == 1 => Ok(state),
-            Ok(_) | Err(_) => Ok(WorkspaceUiState::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorkspaceUiState::default()),
+            Ok(_) => {
+                super::backup_corrupt_json(&path);
+                Ok(WorkspaceUiState::default())
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                super::backup_corrupt_json(&path);
+                Ok(WorkspaceUiState::default())
+            }
+            Err(e) => Err(e),
         }
     }
 

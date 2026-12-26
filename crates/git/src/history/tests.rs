@@ -514,7 +514,7 @@ fn metadata_head_only_single_commit_and_ref_oids_work() -> io::Result<()> {
         let refs = current_ref_oids_cancellable(&root, &git_dir, None)?;
         assert_eq!(refs.get("refs/heads/main"), Some(&head));
 
-        let meta = read_metadata_cancellable(&root, &co, &[head.clone()], None)?;
+        let meta = read_metadata_cancellable(&root, &co, std::slice::from_ref(&head), None)?;
         assert!(meta.commits.is_empty());
         assert!(!meta.has_more);
         assert_eq!(meta.oid.as_ref(), Some(&head));

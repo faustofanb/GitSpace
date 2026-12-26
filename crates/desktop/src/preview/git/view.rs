@@ -463,7 +463,7 @@ pub(in crate::preview) fn change_text(change: &Change) -> String {
 }
 
 /// 文件树模式的虚拟化扁平行。目录与文件均在后台投影一次，避免渲染时递归建树。
-pub(super) enum FileEntry {
+pub(in crate::preview) enum FileEntry {
     Dir {
         key: String,
         name: String,

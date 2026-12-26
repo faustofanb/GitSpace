@@ -402,6 +402,38 @@ impl LocalRegistry {
                         excluded_paths: snap.excluded_paths,
                     };
                     ledger.entries.push(cp.clone());
+                    // 单仓最多保留 200 条检查点台账记录（优先淘汰最旧的非初始记录），防止台账无限膨胀。
+                    const MAX_CHECKPOINTS_PER_REPO: usize = 200;
+                    let repo_key = cp.repo.as_str();
+                    let repo_count = ledger.entries.iter().filter(|e| e.repo == repo_key).count();
+                    if repo_count > MAX_CHECKPOINTS_PER_REPO {
+                        let mut to_drop = repo_count - MAX_CHECKPOINTS_PER_REPO;
+                        let mut next = Vec::with_capacity(ledger.entries.len());
+                        for e in ledger.entries.drain(..) {
+                            if to_drop > 0
+                                && e.repo == repo_key
+                                && e.coding_round != 0
+                                && e.id != cp.id
+                            {
+                                to_drop -= 1;
+                                continue;
+                            }
+                            next.push(e);
+                        }
+                        if to_drop > 0 {
+                            let mut kept = Vec::with_capacity(next.len());
+                            for e in next {
+                                if to_drop > 0 && e.repo == repo_key && e.id != cp.id {
+                                    to_drop -= 1;
+                                    continue;
+                                }
+                                kept.push(e);
+                            }
+                            ledger.entries = kept;
+                        } else {
+                            ledger.entries = next;
+                        }
+                    }
                     write_json(&self.checkpoints_ledger_path(entry.key), &ledger, true)?;
                     RepoCheckpointStatus::Created { entry: cp }
                 }

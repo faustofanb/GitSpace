@@ -250,7 +250,7 @@ impl AppearanceConfig {
             _ => "normal",
         }
         .to_owned();
-        let theme_preset = crate::themes::normalize_theme_id(&self.theme_preset);
+        let theme_preset = normalize_theme_id(&self.theme_preset);
         let island_width = match self.island_width.trim() {
             "compact" => "compact",
             "wide" => "wide",
@@ -758,7 +758,7 @@ impl LocalRegistry {
         )
     }
 
-    /// 更新 `ui-state.json` 中某仓库的命令自定义排序列表（供重命名、删除时同步维护，持工作区短锁防丢失更新）。
+    /// 更新 `ui-state.json` 中某仓库的命令自定义排序列表（供重命名、删除时同步维护，统一持 `lock_ui_state` 短锁防丢失更新）。
     pub fn update_repo_command_order(
         &self,
         key: WorkspaceKey,
@@ -768,7 +768,7 @@ impl LocalRegistry {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
-        let _lock = self.lock_workspace(key)?;
+        let _lock = self.lock_ui_state(key)?;
         let mut state = self.load_ui_state(key)?;
         if let Some(order) = state.repo_command_order.get_mut(repo_rel) {
             transform(order);
@@ -831,6 +831,7 @@ impl LocalRegistry {
             })?
         };
         config.validate().map_err(io::Error::other)?;
+        let _guard = self.lock_workspace(key)?;
         write_json(&self.settings_path(key), &config, true)
     }
 
@@ -840,8 +841,12 @@ impl LocalRegistry {
         self.read_optional_config(key, self.policy_path(key), fallback)
     }
 
-    /// 校验 JSON 对象并原子保存策略草稿（不直接启用，仍须通过策略预览与确认）。
-    pub fn save_policy_draft_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+    /// 校验 JSON 对象并原子保存策略草稿（调用方须已持有 `lock_workspace(key)`）。
+    pub(crate) fn save_policy_draft_text_locked(
+        &self,
+        key: WorkspaceKey,
+        raw: &str,
+    ) -> io::Result<()> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
@@ -860,6 +865,12 @@ impl LocalRegistry {
             ));
         }
         write_json(&self.policy_path(key), &value, true)
+    }
+
+    /// 校验 JSON 对象并原子保存策略草稿（不直接启用，仍须通过策略预览与确认）。
+    pub fn save_policy_draft_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        let _guard = self.lock_workspace(key)?;
+        self.save_policy_draft_text_locked(key, raw)
     }
 
     /// 读取本区文档库设置（`documents.json`）文本，缺失时返回默认模板。
@@ -1049,22 +1060,33 @@ impl LocalRegistry {
         self.directory.join("appearance.json")
     }
 
-    /// 读取全局外观与字体偏好；缺失或版本不符时返回默认值。
+    /// 读取全局外观与字体偏好；缺失时返回默认值，文件损坏或版本不符时备份现场后返回默认值。
     pub fn load_appearance(&self) -> io::Result<AppearanceConfig> {
         if require_directory(&self.directory).is_err() {
             return Ok(AppearanceConfig::default());
         }
-        match read_json::<AppearanceConfig>(&self.appearance_path()) {
+        let path = self.appearance_path();
+        match read_json::<AppearanceConfig>(&path) {
             Ok(cfg) if cfg.schema_version == 1 => Ok(cfg.normalized()),
-            Ok(_) | Err(_) => Ok(AppearanceConfig::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AppearanceConfig::default()),
+            Ok(_) => {
+                backup_corrupt_json(&path);
+                Ok(AppearanceConfig::default())
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                backup_corrupt_json(&path);
+                Ok(AppearanceConfig::default())
+            }
+            Err(e) => Err(e),
         }
     }
 
-    /// 原子保存全局外观与字体偏好。
+    /// 原子保存全局外观与字体偏好（持登记锁防止并发写入覆盖）。
     pub fn save_appearance(&self, cfg: &AppearanceConfig) -> io::Result<()> {
         if !self.directory.exists() {
             fs::create_dir_all(&self.directory)?;
         }
+        let _guard = self.lock_registry()?;
         let clean = cfg.normalized();
         write_json(&self.appearance_path(), &clean, true)
     }
@@ -1081,17 +1103,6 @@ impl LocalRegistry {
             fs::create_dir_all(&dir)?;
         }
         Ok(dir)
-    }
-
-    /// 扫描全局自定义主题目录并与 12 套内置毛泽东诗词主题合并。
-    pub fn load_theme_catalog(&self) -> crate::themes::ThemeCatalog {
-        crate::themes::load_theme_catalog_from_dir(&self.themes_dir())
-    }
-
-    /// 将指定主题导出为全局 `themes/` 目录下的自定义单主题 JSON 模板文件。
-    pub fn export_theme_template(&self, spec: &crate::themes::ThemeSpec) -> io::Result<PathBuf> {
-        let dir = self.ensure_themes_dir()?;
-        crate::themes::export_theme_to_dir(&dir, spec)
     }
 
     /// 全局索引（`index.json`）与全局策略文件共用此锁；单工作区业务操作请改用 `lock_workspace(key)`。
@@ -1472,6 +1483,97 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     })
 }
 
+/// 校验主题 ID 是否为安全的 slug：`1..=64` 字节、首字符为 ASCII 字母或数字，其余仅允许 `-`/`_`。
+pub fn is_valid_theme_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
+/// 规范化持久化主题 ID：迁移历史深浅旧 ID、保留合法自定义主题 slug，非法值回退 `snow-clear`。
+pub fn normalize_theme_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "snow-clear".to_owned();
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "default-dark"
+            | "github-dark"
+            | "one-dark"
+            | "tokyo-night"
+            | "dracula"
+            | "nord"
+            | "catppuccin-mocha"
+            | "gruvbox-dark"
+    ) {
+        return "youyan-dawn".to_owned();
+    }
+    if matches!(
+        lowered.as_str(),
+        "default-light"
+            | "github-light"
+            | "catppuccin-latte"
+            | "solarized-light"
+            | "one-light"
+            | "tokyo-day"
+            | "nord-snow"
+            | "rose-pine-dawn"
+            | "everforest-light"
+            | "gruvbox-light"
+            | "ayu-light"
+            | "porcelain-mint"
+    ) {
+        return "snow-clear".to_owned();
+    }
+    if is_valid_theme_id(&lowered) {
+        lowered
+    } else {
+        "snow-clear".to_owned()
+    }
+}
+
+/// 安全读取常规文件（拒绝软链、目录、硬链接与超限对象，供桌面主题目录复用）。
+pub fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_regular(path, limit)
+}
+
+/// 原子写入 JSON 文件（供桌面主题目录导出复用）。
+pub fn write_atomic_json<T: Serialize>(path: &Path, value: &T, overwrite: bool) -> io::Result<()> {
+    write_json(path, value, overwrite)
+}
+
+/// 当 JSON 状态文件损坏或版本不兼容时，将其无覆写备份为 `<name>.corrupt-<epoch>.bak` 以保留现场。
+pub(super) fn backup_corrupt_json(path: &Path) {
+    let Ok(meta) = path.symlink_metadata() else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state.json");
+    let bak = path.with_file_name(format!("{stem}.corrupt-{ts}.bak"));
+    if !bak.exists() {
+        let _ = fs::rename(path, &bak);
+    }
+}
+
 /// 拒绝链接、设备和过大文件。读取中增长也不能绕过大小限制。
 pub(crate) fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
@@ -1695,7 +1797,11 @@ mod tests {
         db.set_command_origin(key, "backend", "job.probe", Some(CommandOrigin::Ai))?;
         let scan = |db: &LocalRegistry| -> io::Result<_> {
             let (repos, _) = crate::facade::scan_repo_ops_workspace(db, &catalog, key, None, None)?;
-            Ok(repos.into_iter().next().unwrap().commands)
+            repos
+                .into_iter()
+                .next()
+                .map(|r| r.commands)
+                .ok_or_else(|| io::Error::other("缺少仓库命令快照"))
         };
         assert!(
             scan(&db)?
@@ -1756,30 +1862,36 @@ mod tests {
         assert_eq!(original.len(), 2);
         db.set_commands_temporary(key, "backend", &root, &original, true)?;
         assert!(units()?.iter().all(|c| c.temporary && !c.show_in_shortcuts));
-        assert!(remove(&original).unwrap_err().contains("已变化"));
+        assert!(remove(&original).is_err_and(|e| e.contains("已变化")));
         let before = db.read_policy_draft_text(key)?;
-        assert!(remove(&units()?).unwrap_err().contains("引用"));
+        assert!(remove(&units()?).is_err_and(|e| e.contains("引用")));
         assert_eq!(db.read_policy_draft_text(key)?, before);
         let mut policy = read_ops_policy(&db, key)?;
         policy
             .repositories
             .get_mut("backend")
-            .unwrap()
+            .ok_or_else(|| io::Error::other("缺少 backend 仓库配置"))?
             .remove("needs.compile");
         db.save_policy_draft_text(key, &LocalRegistry::format_policy(&policy))?;
         db.set_commands_temporary(key, "backend", &root, &units()?, false)?;
         assert!(units()?.iter().all(|c| !c.temporary && c.show_in_shortcuts));
         assert!(units()?.iter().any(|c| c.origin == CommandOrigin::Ai));
-        let shared = list()?.into_iter().find(|c| c.key == "job.common").unwrap();
+        let shared = list()?
+            .into_iter()
+            .find(|c| c.key == "job.common")
+            .ok_or_else(|| io::Error::other("缺少 job.common"))?;
         assert!(remove(&[units()?[0].clone(), shared]).is_err());
-        let auto = list()?.into_iter().find(|c| c.key == "job.test").unwrap();
+        let auto = list()?
+            .into_iter()
+            .find(|c| c.key == "job.test")
+            .ok_or_else(|| io::Error::other("缺少 job.test"))?;
         assert!(remove(&[auto]).is_err());
         let mut selected = units()?;
         selected.push(
             list()?
                 .into_iter()
                 .find(|c| c.key == "job.compile")
-                .unwrap(),
+                .ok_or_else(|| io::Error::other("缺少 job.compile"))?,
         );
         let result = remove(&selected).map_err(io::Error::other)?;
         assert_eq!(result.iter().filter(|o| o.removed_completely).count(), 2);
@@ -2431,13 +2543,14 @@ mod tests {
         assert_eq!(legacy.backdrop_intensity, "standard");
         assert!(legacy.show_theme_ornaments);
 
-        // 全部 12 套内置诗词金石主题预设与合法自定义 slug 必须原样保留。
-        for preset in crate::themes::builtin_themes() {
+        // 代表性诗词主题预设与合法自定义 slug 必须原样保留（完整 12 套目录校验在桌面端 `themes::catalog::tests`）。
+        for preset_id in ["snow-clear", "youyan-dawn", "kunlun-ink"] {
+            assert!(is_valid_theme_id(preset_id));
             let cfg = AppearanceConfig {
-                theme_preset: preset.id.clone(),
+                theme_preset: preset_id.into(),
                 ..loaded.clone()
             };
-            assert_eq!(cfg.normalized().theme_preset, preset.id);
+            assert_eq!(cfg.normalized().theme_preset, preset_id);
         }
         let custom_cfg = AppearanceConfig {
             theme_preset: "  My-West_Lake  ".into(),
@@ -2584,6 +2697,79 @@ mod tests {
         assert_eq!(raw_v2["schema_version"], 2);
         let reloaded = db.load_git_annotations(key)?;
         assert_eq!(reloaded, updated);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_ui_state_and_appearance_are_backed_up_before_fallback() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("data"));
+        fs::create_dir_all(&db.directory)?;
+        let key = WorkspaceKey::fresh();
+        fs::create_dir_all(db.folder(key))?;
+
+        let app_path = db.appearance_path();
+        fs::write(&app_path, "{broken-json")?;
+        let app_cfg = db.load_appearance()?;
+        assert_eq!(app_cfg.schema_version, 1);
+        let app_baks = fs::read_dir(&db.directory)?
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("appearance.json.corrupt-")
+            })
+            .count();
+        assert_eq!(app_baks, 1);
+
+        let ui_path = db.folder(key).join("ui-state.json");
+        fs::write(&ui_path, "{broken-ui")?;
+        let ui_state = db.load_ui_state(key)?;
+        assert_eq!(ui_state.schema_version, 1);
+        let ui_baks = fs::read_dir(db.folder(key))?
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ui-state.json.corrupt-")
+            })
+            .count();
+        assert_eq!(ui_baks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn save_git_annotations_prunes_above_2000_items() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("data"));
+        let key = WorkspaceKey::fresh();
+        fs::create_dir_all(db.folder(key))?;
+        let items: Vec<GitLineAnnotation> = (0..2050)
+            .map(|i| GitLineAnnotation {
+                id: Uuid::new_v4(),
+                checkout_rel: "api".into(),
+                file_path: "src/lib.rs".into(),
+                side_key: "working".into(),
+                left: false,
+                line_no: i + 1,
+                snippet: "s".into(),
+                line_text: String::new(),
+                context_before: None,
+                context_after: None,
+                body: format!("n-{i}"),
+                resolved: false,
+                linked_req_id: None,
+                linked_note_id: None,
+                sync_state: AnnotationSyncState::LocalOnly,
+                sync_error: None,
+                created_at: "2026-12-26 00:00".into(),
+            })
+            .collect();
+        db.save_git_annotations(key, &items)?;
+        let reloaded = db.load_git_annotations(key)?;
+        assert_eq!(reloaded.len(), 2000);
+        assert_eq!(reloaded.first().map(|a| a.body.as_str()), Some("n-50"));
+        assert_eq!(reloaded.last().map(|a| a.body.as_str()), Some("n-2049"));
         Ok(())
     }
 }

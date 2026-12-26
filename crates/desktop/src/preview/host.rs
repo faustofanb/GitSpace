@@ -191,7 +191,7 @@ pub(crate) struct AppShell {
     prev_focus: Option<FocusHandle>,
     prev_tab_idx: Option<usize>,
     ticket: u64,
-    _themes_watcher: Option<Arc<gitspace_workspace::ThemesDirWatcher>>,
+    _themes_watcher: Option<Arc<gitspace_workspace::DirChangeWatcher>>,
     _themes_watch_task: Option<Task<()>>,
 }
 
@@ -206,7 +206,12 @@ impl AppShell {
         });
         let themes_watcher = LocalRegistry::for_user()
             .and_then(|db| db.ensure_themes_dir())
-            .and_then(|dir| gitspace_workspace::ThemesDirWatcher::start(&dir))
+            .and_then(|dir| {
+                gitspace_workspace::DirChangeWatcher::start(
+                    &dir,
+                    &["json", "webp", "png", "jpg", "jpeg"],
+                )
+            })
             .ok()
             .map(Arc::new);
         let themes_watch_task = themes_watcher.clone().map(|watcher| {
@@ -414,8 +419,10 @@ impl AppShell {
             let _guard = tabs_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if tabs_seq.load(Ordering::Acquire) == seq {
-                let _ = db.save_window_tabs(&state);
+            if tabs_seq.load(Ordering::Acquire) == seq
+                && let Err(e) = db.save_window_tabs(&state)
+            {
+                eprintln!("[gitspace] 保存窗口页签失败 · {e}");
             }
         })
         .detach();
@@ -568,8 +575,8 @@ impl AppShell {
                 .get(&key)
                 .copied()
                 == Some(seq);
-            if is_latest {
-                let _ = db.save_ui_state(key, &state);
+            if is_latest && let Err(e) = db.save_ui_state(key, &state) {
+                eprintln!("[gitspace] 保存界面布局状态失败 · {e}");
             }
         })
         .detach();
@@ -1037,6 +1044,9 @@ impl AppShell {
             return;
         };
         let was_active = self.active == Some(ActiveTab::Workspace(key));
+        if let TabState::Active(entity) = &self.tabs[pos].state {
+            entity.update(cx, |v, _| v.cancel_cicd_if_running());
+        }
         self.tabs.remove(pos);
         if was_active {
             self.reset_overlay_for_tab_switch(window, cx);

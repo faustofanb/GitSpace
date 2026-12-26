@@ -763,10 +763,17 @@ fn append_original_requirement_copies_images_and_rejects_bad_inputs() -> io::Res
     fs::write(&img_src, b"\x89PNG\r\n\x1a\nfake")?;
     let bad_ext = temp.path().join("payload.sh");
     fs::write(&bad_ext, b"echo no")?;
+    let fake_png = temp.path().join("forged.png");
+    fs::write(&fake_png, b"not-a-real-png-header")?;
 
     assert!(
         vault
             .append_original_requirement("R11", Some("bad"), &[bad_ext])
+            .is_err()
+    );
+    assert!(
+        vault
+            .append_original_requirement("R11", Some("fake"), &[fake_png])
             .is_err()
     );
     #[cfg(unix)]

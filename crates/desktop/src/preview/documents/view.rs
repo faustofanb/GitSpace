@@ -188,7 +188,7 @@ impl WorkspacePreview {
                 desk.editor = Some(buf);
                 desk.schedule_split_preview(cx);
             } else {
-                desk.body_scroll.set_offset(point(px(0.), px(0.)));
+                desk.reset_body_scroll();
             }
             desk.unfold_ancestors(id, cx);
             desk.warm_selected(cx.theme().is_dark());
@@ -1742,7 +1742,9 @@ impl WorkspacePreview {
                 if let Some(parent) = parent_for_open.clone() {
                     menu =
                         menu.item(PopupMenuItem::new("在访达中定位").on_click(move |_, _, _| {
-                            let _ = gitspace_workspace::reveal_in_file_manager(&parent);
+                            if let Err(e) = gitspace_workspace::reveal_in_file_manager(&parent) {
+                                eprintln!("[gitspace] 在文件管理器中定位失败 · {e}");
+                            }
                         }));
                 }
                 menu
@@ -2141,27 +2143,69 @@ impl WorkspacePreview {
             on_toggle_callout: Some(&callout_handler),
             highlight_slug: desk.highlight_slug.as_deref(),
         };
-        let blocks = render_compiled_blocks(
-            &format!("doc-md-{}", page.document.key.id),
-            &compiled,
-            &hooks,
-            cx,
-        );
+        let block_count = compiled.doc.blocks.len();
+        let body_el = if block_count > 80 {
+            let list_state =
+                desk.ensure_body_list_state(&page.document.key.id, &page.version.0, block_count);
+            let id_prefix = format!("doc-md-{}", page.document.key.id);
+            let compiled_arc = Arc::clone(&compiled);
+            let link_handler_l = link_handler.clone();
+            let callout_handler_l = callout_handler.clone();
+            let from_path_l = page.path.clone();
+            let toggled_l = desk.toggled_callouts.clone();
+            let highlight_l = desk.highlight_slug.clone();
+            let link_resolver_l = desk.link_preview_resolver(Some(from_path_l.clone()));
+            let resolved_chk_l = desk.link_resolved_checker(Some(from_path_l.clone()));
+            let img_resolver_l = desk.image_resolver(from_path_l);
+            gpui_kit::list(list_state, move |ix, _, cx| {
+                let hooks_l = MarkdownRenderHooks {
+                    on_link: Some(&link_handler_l),
+                    link_preview: Some(&link_resolver_l),
+                    link_resolved: Some(&resolved_chk_l),
+                    image_resolver: Some(&img_resolver_l),
+                    toggled_callouts: Some(&toggled_l),
+                    on_toggle_callout: Some(&callout_handler_l),
+                    highlight_slug: highlight_l.as_deref(),
+                };
+                div()
+                    .w_full()
+                    .pb_1p5()
+                    .child(render_compiled_block_at(
+                        &id_prefix,
+                        &compiled_arc,
+                        ix,
+                        &hooks_l,
+                        cx,
+                    ))
+                    .into_any_element()
+            })
+            .flex_1()
+            .min_h_0()
+            .p_5()
+            .into_any_element()
+        } else {
+            let blocks = render_compiled_blocks(
+                &format!("doc-md-{}", page.document.key.id),
+                &compiled,
+                &hooks,
+                cx,
+            );
+            v_flex()
+                .id(SharedString::from(format!("body-{}", page.document.key.id)))
+                .track_scroll(&desk.body_scroll)
+                .flex_1()
+                .min_h_0()
+                .p_5()
+                .gap_1p5()
+                .overflow_y_scroll()
+                .children(blocks)
+                .into_any_element()
+        };
         panel
             .child(bar)
             .when_some(draft_notice_bar, |p, b| p.child(b))
             .child(props_summary)
-            .child(
-                v_flex()
-                    .id(SharedString::from(format!("body-{}", page.document.key.id)))
-                    .track_scroll(&desk.body_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .p_5()
-                    .gap_1p5()
-                    .overflow_y_scroll()
-                    .children(blocks),
-            )
+            .child(body_el)
     }
 
     /// 三栏保持独立滚动，窄屏沿用共享停靠规则。

@@ -81,13 +81,17 @@ pub struct GeneratedPreset {
     pub summary: String,
 }
 
-/// 只读检测单仓 `package.json` 是否包含指定 script 键（零进程调用）。
+/// 只读检测单仓 `package.json` 的 `scripts` 对象是否包含指定键（拒绝软链且限幅 512 KiB，零进程调用）。
 fn has_package_script(root: &Path, name: &str) -> bool {
-    let Ok(raw) = std::fs::read_to_string(root.join("package.json")) else {
+    let Ok(bytes) = crate::registry::read_regular(&root.join("package.json"), 512 * 1024) else {
         return false;
     };
-    let needle = format!("\"{name}\"");
-    raw.contains(&needle)
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    val.get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|scripts| scripts.contains_key(name))
 }
 
 /// 构造通用的多仓排除目录与工具链自动发现配置。
@@ -499,5 +503,72 @@ pub fn generate_workspace_preset(
         policy,
         cicd,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn has_package_script_matches_exact_key_and_rejects_symlink() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"demo","description":"has build:h5 in text","scripts":{"dev":"vite","build":"vite build"}}"#,
+        )?;
+        assert!(has_package_script(root, "build"));
+        assert!(!has_package_script(root, "build:h5"));
+
+        #[cfg(unix)]
+        {
+            let link_root = tmp.path().join("linked");
+            fs::create_dir_all(&link_root)?;
+            std::os::unix::fs::symlink(root.join("package.json"), link_root.join("package.json"))?;
+            assert!(!has_package_script(&link_root, "build"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generate_workspace_preset_detects_rust_and_multi_line_targets() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("api");
+        fs::create_dir_all(&repo)?;
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+        )?;
+        let repos = vec![(
+            "api".to_owned(),
+            repo,
+            Some("main".to_owned()),
+            vec![
+                "main".to_owned(),
+                "release/v1".to_owned(),
+                "prod".to_owned(),
+            ],
+        )];
+        let preset =
+            generate_workspace_preset(PresetProfile::MultiLineDelivery, tmp.path(), &repos);
+        assert_eq!(preset.policy.pack, Pack::Fixed);
+        assert!(preset.summary.contains("1/1"));
+        assert!(preset.summary.contains("2 条候选发布线"));
+        let layer = preset
+            .policy
+            .repositories
+            .get("api")
+            .ok_or_else(|| std::io::Error::other("missing api layer"))?;
+        assert!(layer.contains_key("job.compile"));
+        assert_eq!(
+            layer.get("delivery.targets"),
+            Some(&Override::Set(vec![
+                "release/v1".to_owned(),
+                "prod".to_owned()
+            ]))
+        );
+        Ok(())
     }
 }

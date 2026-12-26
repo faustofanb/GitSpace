@@ -100,20 +100,37 @@ pub(super) fn run_archive_pack(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700));
     }
+    let source_canon = source_dir.canonicalize()?;
+    let staging_canon = staging.path().canonicalize()?;
     let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
     for tf in &spec.json_transforms {
-        let rel = tf.relative_path.trim().trim_start_matches("./");
-        if rel.is_empty() {
+        let trimmed = tf.relative_path.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let orig_path = source_dir.join(rel);
-        if !orig_path.is_file() {
-            return Err(io::Error::new(
+        let rel_buf = crate::cicd::archive::validate_safe_archive_rel_path(trimmed)?;
+        let rel = rel_buf.to_string_lossy().into_owned();
+        let orig_path = source_canon.join(&rel_buf);
+        let orig_meta = orig_path.symlink_metadata().map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("归档 JSON 清洗目标文件不存在 · {}", orig_path.display()),
+            )
+        })?;
+        if !orig_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("归档 JSON 清洗目标必须是常规文件（禁止符号链接）· {rel}"),
             ));
         }
-        let raw_text = fs::read_to_string(&orig_path)?;
+        let orig_canon = orig_path.canonicalize()?;
+        if !orig_canon.starts_with(&source_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("归档 JSON 清洗目标越出源目录边界 · {rel}"),
+            ));
+        }
+        let raw_text = fs::read_to_string(&orig_canon)?;
         let mut json: Value = serde_json::from_str(&raw_text).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -135,9 +152,16 @@ pub(super) fn run_archive_pack(
             json_delete_path(&mut json, del);
             ctx.emit(format!("已清洗 {rel} 中的字段 `{del}`"));
         }
-        let out_file = staging.path().join(rel);
+        let out_file = staging_canon.join(&rel_buf);
         if let Some(parent) = out_file.parent() {
             fs::create_dir_all(parent)?;
+            let parent_canon = parent.canonicalize()?;
+            if !parent_canon.starts_with(&staging_canon) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("归档暂存目录越界 · {rel}"),
+                ));
+            }
         }
         let encoded = serde_json::to_vec(&json)
             .map_err(|e| io::Error::other(format!("序列化清洗后 JSON 失败 · {e}")))?;
@@ -147,7 +171,7 @@ pub(super) fn run_archive_pack(
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o644));
         }
-        staged_files.push((rel.to_owned(), out_file));
+        staged_files.push((rel, out_file));
     }
 
     if let Some(parent) = dest_archive.parent() {
@@ -203,9 +227,10 @@ pub(super) fn run_archive_pack(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "归档打包已中止"));
         }
         let add_st = Command::new(&zip_bin)
-            .current_dir(staging.path())
+            .current_dir(&staging_canon)
             .args(["-q"])
             .arg(&dest_archive)
+            .arg("--")
             .arg(rel)
             .status()
             .map_err(|e| io::Error::other(format!("无法将清洗后文件写入归档 · {e}")))?;

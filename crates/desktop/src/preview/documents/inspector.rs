@@ -7,7 +7,7 @@ use gpui_kit::component::{input::Input, tooltip::Tooltip};
 
 /// 右侧文档检查器当前激活页签。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum DocRightTab {
+pub(in crate::preview) enum DocRightTab {
     #[default]
     Outline,
     Properties,
@@ -461,7 +461,7 @@ impl WorkspacePreview {
                             {
                                 let compiled = d.compiled_for_page(&src_page, dark);
                                 if let Some(idx) = compiled.block_for_line(line) {
-                                    d.body_scroll.scroll_to_top_of_item(idx);
+                                    d.scroll_body_to_block(&src_page, &compiled, idx);
                                     cx.notify();
                                 }
                             }

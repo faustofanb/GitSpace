@@ -219,101 +219,124 @@ pub fn matches_generated_file(rel_path: &str, patterns: &[String]) -> bool {
     })
 }
 
-/// 读取指定仓库在当前策略下生效的 `template.path` 覆写路径并展开 `{repo}` 占位符。
-pub fn resolved_template_path(policy: &super::Policy, repo: &str) -> Option<String> {
-    let mut raw: Option<&str> = None;
-    for item in [
-        policy.preset.get("template.path"),
-        policy.workspace.get("template.path"),
-        policy
-            .repositories
-            .get(repo)
-            .and_then(|l| l.get("template.path")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match item {
-            crate::discovery::Override::Inherit => {}
-            crate::discovery::Override::Disable | crate::discovery::Override::Clear => {
-                raw = None;
-            }
-            crate::discovery::Override::Use(v) => raw = Some(v.as_str()),
-            crate::discovery::Override::Set(vs) => raw = vs.first().map(String::as_str),
-        }
+/// 通过统一四级层解析规则求值单个字段（含预设包、全局、预设、工作区、仓库与可选需求层，支持 `Override::Use(provider_id)`）。
+fn resolve_policy_field_values(
+    policy: &super::Policy,
+    global: Option<&crate::discovery::Layer>,
+    repo: &str,
+    field: &str,
+) -> Option<Vec<String>> {
+    let defaults = super::defaults::providers();
+    let patch = super::defaults::patch(policy.pack);
+    let layers = [
+        ("预设包", Some(&patch)),
+        ("全局", global),
+        ("预设", Some(&policy.preset)),
+        ("工作区", Some(&policy.workspace)),
+        ("仓库", policy.repositories.get(repo)),
+    ];
+    let res = crate::discovery::resolve_field(
+        field,
+        &defaults,
+        &policy.providers,
+        &std::collections::BTreeSet::new(),
+        &layers,
+    );
+    if res.disabled || res.conflict.is_some() || res.values.is_empty() {
+        None
+    } else {
+        Some(res.values)
     }
-    raw.map(|p| p.replace("{repo}", repo))
+}
+
+/// 读取指定仓库在当前策略下生效的 `template.path` 覆写路径并展开 `{repo}` 占位符（兼容无全局层调用）。
+pub fn resolved_template_path(policy: &super::Policy, repo: &str) -> Option<String> {
+    resolved_template_path_with_global(policy, None, repo)
+}
+
+/// 读取指定仓库在含全局默认层在内的策略下生效的 `template.path` 覆写路径并展开 `{repo}` 占位符。
+pub fn resolved_template_path_with_global(
+    policy: &super::Policy,
+    global: Option<&crate::discovery::Layer>,
+    repo: &str,
+) -> Option<String> {
+    resolve_policy_field_values(policy, global, repo, "template.path")
+        .and_then(|vs| vs.into_iter().next())
+        .map(|p| p.replace("{repo}", repo))
 }
 
 /// 读取指定仓库在当前策略下生效的 `checkout.default`（禁用、冲突或未配置返回 `None`）。
 pub fn resolved_default_checkout(policy: &super::Policy, repo: &str) -> Option<String> {
-    let layers = [
-        policy.preset.get("checkout.default"),
-        policy.workspace.get("checkout.default"),
-        policy
-            .repositories
-            .get(repo)
-            .and_then(|l| l.get("checkout.default")),
-    ];
-    let mut current: Option<String> = None;
-    for item in layers.into_iter().flatten() {
-        match item {
-            crate::discovery::Override::Inherit => {}
-            crate::discovery::Override::Disable | crate::discovery::Override::Clear => {
-                current = None;
-            }
-            crate::discovery::Override::Use(v) => {
-                current = safe_default_checkout(v).then(|| v.trim().to_owned());
-            }
-            crate::discovery::Override::Set(vs) => {
-                current = vs
-                    .first()
-                    .filter(|_| vs.len() == 1)
-                    .filter(|v| safe_default_checkout(v))
-                    .map(|v| v.trim().to_owned());
-            }
-        }
-    }
-    current
+    resolved_default_checkout_with_global(policy, None, repo)
+}
+
+/// 读取指定仓库在含全局默认层在内的策略下生效的 `checkout.default`（禁用、冲突或未配置返回 `None`）。
+pub fn resolved_default_checkout_with_global(
+    policy: &super::Policy,
+    global: Option<&crate::discovery::Layer>,
+    repo: &str,
+) -> Option<String> {
+    resolve_policy_field_values(policy, global, repo, "checkout.default")
+        .filter(|vs| vs.len() == 1)
+        .and_then(|vs| vs.into_iter().next())
+        .filter(|v| safe_default_checkout(v))
+        .map(|v| v.trim().to_owned())
 }
 
 /// 读取指定仓库在当前策略下生效的 `git.generated_files` 列表（已处理仓级覆盖、清空与禁用）。
 pub fn resolved_generated_files(policy: &super::Policy, repo: &str) -> Vec<String> {
-    let layers = [
-        policy.preset.get("git.generated_files"),
-        policy.workspace.get("git.generated_files"),
-        policy
-            .repositories
-            .get(repo)
-            .and_then(|l| l.get("git.generated_files")),
-    ];
-    let mut current: Vec<String> = Vec::new();
-    for item in layers.into_iter().flatten() {
-        match item {
-            crate::discovery::Override::Inherit => {}
-            crate::discovery::Override::Disable | crate::discovery::Override::Clear => {
-                current.clear();
-            }
-            crate::discovery::Override::Set(vs) => {
-                current = vs
-                    .iter()
-                    .filter(|v| safe_generated_pattern(v))
-                    .map(|v| v.trim().to_owned())
-                    .collect();
-            }
-            crate::discovery::Override::Use(v) => {
-                if safe_generated_pattern(v) {
-                    current = vec![v.trim().to_owned()];
-                }
-            }
-        }
-    }
-    current
+    resolved_generated_files_with_global(policy, None, repo)
+}
+
+/// 读取指定仓库在含全局默认层在内的策略下生效的 `git.generated_files` 列表。
+pub fn resolved_generated_files_with_global(
+    policy: &super::Policy,
+    global: Option<&crate::discovery::Layer>,
+    repo: &str,
+) -> Vec<String> {
+    resolve_policy_field_values(policy, global, repo, "git.generated_files")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| safe_generated_pattern(v))
+        .map(|v| v.trim().to_owned())
+        .collect()
 }
 
 impl Effective {
+    /// 提取当前生效策略中声明且合法的额外允许可执行文件名（不包含冲突或禁用层）。
+    pub fn extra_allowed_executables(&self) -> Vec<String> {
+        self.fields
+            .get("ops.allowed_executables")
+            .filter(|r| !r.disabled && r.conflict.is_none())
+            .map(|r| {
+                r.values
+                    .iter()
+                    .filter(|v| crate::jobs::is_safe_executable_name(v))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// 按字段校验基数和值域。失败保留用户原值，便于显示具体阻因。
     pub(super) fn validate_values(&mut self, repo: &str) {
+        // 优先校验并提取 `ops.allowed_executables`，确保后续校验 `job.*` / `service.*` / `cicd.*` 时生效。
+        let extra_allowed: Vec<String> = self
+            .fields
+            .get("ops.allowed_executables")
+            .filter(|r| !r.disabled && r.conflict.is_none())
+            .map(|r| {
+                r.values
+                    .iter()
+                    .filter(|v| {
+                        !v.is_empty()
+                            && !v.chars().any(char::is_control)
+                            && crate::jobs::is_safe_executable_name(v)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         for (key, r) in &mut self.fields {
             if r.conflict.is_some() || matches!(key.as_str(), "permissions" | "git.actions") {
                 continue;
@@ -340,9 +363,11 @@ impl Effective {
                         | "git.generated_files"
                         | "cicd.build"
                         | "cicd.extra_build"
+                        | "cicd.deploy"
                         | "cicd.deploy_cmd"
                         | "cicd.precheck"
                         | "open.apps"
+                        | "ops.allowed_executables"
                 ) || key.starts_with("job.")
                     || key.starts_with("needs.")
                     || key.starts_with("pipeline.")
@@ -356,7 +381,7 @@ impl Effective {
                     _ if key.starts_with("job.") => {
                         key != "job.install"
                             && crate::jobs::Kind::parse(value).is_some()
-                            && crate::jobs::command(&r.values[1..])
+                            && crate::jobs::command_with_allowlist(&r.values[1..], &extra_allowed)
                     }
                     _ if key.starts_with("needs.") => {
                         key != "needs.install"
@@ -368,7 +393,7 @@ impl Effective {
                             })
                     }
                     _ if key.starts_with("service.") || key.starts_with("terminal.") => {
-                        crate::jobs::command(&r.values)
+                        crate::jobs::command_with_allowlist(&r.values, &extra_allowed)
                     }
                     _ if key.starts_with("port.") => {
                         r.values.len() == 1
@@ -466,15 +491,28 @@ impl Effective {
                     "task.slug_max_chars" => {
                         value.parse::<usize>().is_ok_and(|n| (4..=32).contains(&n))
                     }
-                    "cicd.build" | "cicd.extra_build" | "cicd.deploy_cmd" | "cicd.precheck" => {
-                        crate::jobs::command(&r.values)
+                    "cicd.build" | "cicd.extra_build" | "cicd.deploy" | "cicd.deploy_cmd"
+                    | "cicd.precheck" => {
+                        crate::jobs::command_with_allowlist(&r.values, &extra_allowed)
                     }
                     "cicd.artifact" | "cicd.extra_artifact" => crate::trees::safe_relative(value),
+                    "cicd.extra_requires_primary" => {
+                        matches!(value.as_str(), "true" | "false" | "0" | "1")
+                    }
+                    "cicd.target" | "delivery.environment" => valid_id(value),
+                    "cicd.workers" => value.parse::<usize>().is_ok_and(|w| (1..=16).contains(&w)),
+                    "cicd.node_heap_mb" => value
+                        .parse::<usize>()
+                        .is_ok_and(|h| (256..=16384).contains(&h)),
                     "cicd.remote_dir" | "cicd.key" => !value.is_empty() && value.len() <= 260,
                     "cicd.host" | "cicd.user" | "open.editor" | "open.terminal" => {
                         !value.is_empty() && value.len() <= 160
                     }
                     "cicd.port" => value.parse::<u16>().is_ok_and(|p| p > 0),
+                    "ops.allowed_executables" => r
+                        .values
+                        .iter()
+                        .all(|v| crate::jobs::is_safe_executable_name(v)),
                     "open.apps" => r.values.iter().all(|v| !v.is_empty() && v.len() <= 260),
                     _ if key.starts_with("role.") => branch_name(value),
                     _ => valid_id(value),

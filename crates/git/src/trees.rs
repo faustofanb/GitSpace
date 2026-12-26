@@ -13,7 +13,7 @@ use gitspace_domain::{
 use std::{
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 /// 链接检出的真实管理目录及 common dir。调用者还要核对文件系统身份和原始登记。
@@ -39,9 +39,16 @@ pub fn linked(root: &Path, branch: &str) -> io::Result<(PathBuf, PathBuf, Oid)> 
     Ok((git, state.common_dir, oid))
 }
 
-/// 非交互执行，失败时附带脱敏且完整的错误输出（隐去 URL 凭据）。
-fn perform(mut cmd: Command) -> io::Result<()> {
-    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+/// 非交互执行（受本地写超时与进程组回收保护），失败时附带脱敏且完整的错误输出。
+fn perform(cmd: Command) -> io::Result<()> {
+    let out = super::run_child_captured(
+        cmd,
+        "worktree",
+        16 * 1024 * 1024,
+        super::LOCAL_WRITE_TIMEOUT,
+        None,
+        None,
+    )?;
     if !out.status.success() {
         return Err(io::Error::other(super::format_git_failure(
             "Git 工作树操作",

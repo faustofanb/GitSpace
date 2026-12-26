@@ -18,6 +18,131 @@ pub struct Line {
     pub text: String,
 }
 
+/// 解析统一差异补丁头 `@@ -old[,count] +new[,count] @@...` 的起始行号。
+pub fn parse_hunk_header_starts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.trim_end_matches('\r').strip_prefix("@@ -")?;
+    let (old_tok, after_old) = rest.split_once(' ')?;
+    let new_tok = after_old.strip_prefix('+')?.split(' ').next()?;
+    if !after_old.contains(" @@") {
+        return None;
+    }
+    let old_start = old_tok.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_tok.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+/// 有界解析 Git 统一差异文本（≤4 MiB、≤50,000 行），返回 `Comparison` 与 hunk 行索引头表。
+pub fn parse_unified_diff(
+    raw: &str,
+) -> Option<(Comparison, std::collections::BTreeMap<usize, String>)> {
+    if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let mut hunk_headers: std::collections::BTreeMap<usize, String> =
+        std::collections::BTreeMap::new();
+    let mut in_hunk = false;
+    let mut old_no = 0usize;
+    let mut new_no = 0usize;
+    let mut group = 0usize;
+    let mut in_changed = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("@@ -") {
+            let Some((o, n)) = parse_hunk_header_starts(line) else {
+                continue;
+            };
+            hunk_headers.insert(lines.len(), line.to_owned());
+            old_no = o;
+            new_no = n;
+            in_hunk = true;
+            in_changed = false;
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            in_changed = false;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('\\') {
+            if let Some(last) = lines.last_mut()
+                && last.text.ends_with('\n')
+            {
+                last.text.pop();
+            }
+            continue;
+        }
+        if lines.len() >= 50_000 {
+            return None;
+        }
+        let mut chars = line.chars();
+        let Some(prefix) = chars.next() else {
+            lines.push(Line {
+                old: Some(old_no),
+                new: Some(new_no),
+                hunk: None,
+                text: "\n".to_owned(),
+            });
+            old_no += 1;
+            new_no += 1;
+            in_changed = false;
+            continue;
+        };
+        let body = &line[prefix.len_utf8()..];
+        match prefix {
+            ' ' => {
+                lines.push(Line {
+                    old: Some(old_no),
+                    new: Some(new_no),
+                    hunk: None,
+                    text: format!("{body}\n"),
+                });
+                old_no += 1;
+                new_no += 1;
+                in_changed = false;
+            }
+            '-' => {
+                if !in_changed {
+                    group += 1;
+                    in_changed = true;
+                }
+                lines.push(Line {
+                    old: Some(old_no),
+                    new: None,
+                    hunk: Some(group),
+                    text: format!("{body}\n"),
+                });
+                old_no += 1;
+            }
+            '+' => {
+                if !in_changed {
+                    group += 1;
+                    in_changed = true;
+                }
+                lines.push(Line {
+                    old: None,
+                    new: Some(new_no),
+                    hunk: Some(group),
+                    text: format!("{body}\n"),
+                });
+                new_no += 1;
+            }
+            _ => {
+                in_hunk = false;
+                in_changed = false;
+            }
+        }
+    }
+    if lines.is_empty() || hunk_headers.is_empty() {
+        return None;
+    }
+    Some((Comparison(lines), hunk_headers))
+}
+
 impl Line {
     /// 左右行号决定当前行是否参与选区。
     pub fn sign(&self) -> char {
@@ -1170,6 +1295,44 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].ours, "Title\n=========\n======= extra\n");
         assert_eq!(parsed[0].theirs, "theirs\n");
+        Ok(())
+    }
+
+    #[test]
+    fn parse_hunk_header_starts_and_unified_diff_cover_edges() -> Result<(), String> {
+        assert_eq!(
+            parse_hunk_header_starts("@@ -12,4 +20,5 @@ fn demo()"),
+            Some((12, 20))
+        );
+        assert_eq!(parse_hunk_header_starts("@@ -1 +1 @@"), Some((1, 1)));
+        assert_eq!(parse_hunk_header_starts("@@ -1 +1"), None);
+        assert_eq!(parse_hunk_header_starts("@@ -bad +1 @@"), None);
+
+        assert!(parse_unified_diff("").is_none());
+        let big = "a".repeat(4 * 1024 * 1024 + 1);
+        assert!(parse_unified_diff(&big).is_none());
+
+        let patch = concat!(
+            "diff --git a/demo.txt b/demo.txt\n",
+            "--- a/demo.txt\n",
+            "+++ b/demo.txt\n",
+            "@@ -1,3 +1,3 @@\n",
+            " line1\n",
+            "-old2\n",
+            "+new2\n",
+            " line3\n",
+            "@@ -10,1 +10,1 @@\n",
+            "-tail_old\n",
+            "\\ No newline at end of file\n",
+            "+tail_new\n",
+            "\\ No newline at end of file\n",
+        );
+        let (cmp, headers) = parse_unified_diff(patch).ok_or("expected parsed diff")?;
+        assert_eq!(headers.len(), 2);
+        assert!(cmp.0.iter().any(|l| l.text == "old2\n" && l.hunk.is_some()));
+        assert!(cmp.0.iter().any(|l| l.text == "new2\n" && l.hunk.is_some()));
+        assert!(cmp.0.iter().any(|l| l.text == "tail_old"));
+        assert!(cmp.0.iter().any(|l| l.text == "tail_new"));
         Ok(())
     }
 }

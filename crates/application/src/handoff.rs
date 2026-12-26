@@ -211,6 +211,41 @@ pub fn evaluate_staleness(
     }
 }
 
+/// 解析 `handoff.md` 中指定段落的内容（兼容 `## 1. 目标`～`## 5. 下一步` 与无编号标题）。
+pub fn parse_handoff_section(content: &str, title: &str) -> String {
+    let mut inside = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(raw_heading) = t.strip_prefix("## ") {
+            let trimmed = raw_heading.trim();
+            let after_digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+            let normalized = if after_digits.len() < trimmed.len() {
+                after_digits
+                    .strip_prefix('.')
+                    .or_else(|| after_digits.strip_prefix('、'))
+                    .map(str::trim_start)
+                    .unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            if normalized.starts_with(title) {
+                inside = true;
+                continue;
+            } else if inside {
+                break;
+            }
+        }
+        if inside && !t.is_empty() {
+            let clean = t.strip_prefix("- ").unwrap_or(t);
+            if clean != "（暂无）" && clean != "（待补充）" {
+                lines.push(clean.to_owned());
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,7 +292,7 @@ mod tests {
             "d1",
             Some("o1"),
             Some(1),
-            &[anchor.clone()],
+            std::slice::from_ref(&anchor),
         );
         assert!(!ok.stale);
 
@@ -268,5 +303,24 @@ mod tests {
         assert_eq!(stale.reasons.len(), 3);
         assert!(stale.guidance.is_some());
         Ok(())
+    }
+
+    /// 验证交接段落解析兼容带序号/中文顿号/无编号标题并过滤占位文本。
+    #[test]
+    fn parse_handoff_section_handles_headings_and_placeholders() {
+        let md = concat!(
+            "# 交接摘要\n",
+            "## 1. 目标\n",
+            "- 完成模块拆分\n",
+            "## 2、已完成\n",
+            "- （暂无）\n",
+            "- 补齐单元测试\n",
+            "## 下一步\n",
+            "- （待补充）\n",
+        );
+        assert_eq!(parse_handoff_section(md, "目标"), "完成模块拆分");
+        assert_eq!(parse_handoff_section(md, "已完成"), "补齐单元测试");
+        assert_eq!(parse_handoff_section(md, "下一步"), "");
+        assert_eq!(parse_handoff_section(md, "不存在"), "");
     }
 }

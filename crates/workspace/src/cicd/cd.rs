@@ -83,15 +83,22 @@ if {[info exists env(GITSPACE_EXPECT_SSH_AUTH)] && $env(GITSPACE_EXPECT_SSH_AUTH
 set ssh_authed 0
 set ssh_pw ""
 set sudo_pw ""
+set sudo_marker "GITSPACE_SUDO_PROMPT:"
+if {[info exists env(GITSPACE_SUDO_PROMPT_MARKER)] && $env(GITSPACE_SUDO_PROMPT_MARKER) ne ""} {
+    set sudo_marker $env(GITSPACE_SUDO_PROMPT_MARKER)
+}
 if {[info exists env(GITSPACE_SSH_PASSWORD)]} {
     set ssh_pw $env(GITSPACE_SSH_PASSWORD)
+    unset env(GITSPACE_SSH_PASSWORD)
 }
 if {[info exists env(GITSPACE_SUDO_PASSWORD)]} {
     set sudo_pw $env(GITSPACE_SUDO_PASSWORD)
+    unset env(GITSPACE_SUDO_PASSWORD)
 }
 set ssh_tries 0
 set sudo_tries 0
 
+set stty_init "-echo"
 spawn -noecho {*}$argv
 
 expect {
@@ -100,7 +107,7 @@ expect {
         catch {wait}
         exit 13
     }
-    -exact "GITSPACE_SUDO_PROMPT:" {
+    -exact $sudo_marker {
         set ssh_authed 1
         if {$sudo_pw eq "" && $ssh_pw ne ""} {
             set send_pw $ssh_pw
@@ -245,6 +252,7 @@ fn build_scp_args(
     }
     args.push("-P".into());
     args.push(server.port.to_string());
+    args.push("--".into());
     args.push(local_path.display().to_string());
     args.push(format!(
         "{}@{}:{}",
@@ -278,7 +286,10 @@ pub fn describe_remote_failure(stage: &str, code: i32, tail: &[String]) -> Strin
             .trim_end()
             .to_owned();
         let trimmed = clean.trim();
-        if trimmed.is_empty() || trimmed == SUDO_PROMPT_MARKER {
+        if trimmed.is_empty()
+            || trimmed == SUDO_PROMPT_MARKER
+            || (trimmed.starts_with("GITSPACE_SUDO_PROMPT_") && trimmed.ends_with(':'))
+        {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -350,6 +361,14 @@ fn run_remote_transport_cmd(
                 .is_some_and(|s| !s.is_empty()));
 
     let mut _temp_expect_guard = None;
+    let prompt_marker = format!("GITSPACE_SUDO_PROMPT_{}:", uuid::Uuid::new_v4().simple());
+    let effective_args: Vec<String> = if use_expect {
+        args.iter()
+            .map(|a| a.replace(SUDO_PROMPT_MARKER, &prompt_marker))
+            .collect()
+    } else {
+        args.to_vec()
+    };
     let mut cmd = if use_expect {
         let mut temp = tempfile::Builder::new()
             .prefix("gitspace-exp-")
@@ -372,12 +391,13 @@ fn run_remote_transport_cmd(
         } else {
             Command::new(&expect_bin)
         };
-        c.arg(&temp_path).arg(bin).args(args);
+        c.arg(&temp_path).arg(bin).args(&effective_args);
         c.env(
             "GITSPACE_EXPECT_SSH_AUTH",
             if need_ssh_expect { "1" } else { "0" },
         );
         c.env("GITSPACE_EXPECT_MAX_SECS", "1800");
+        c.env("GITSPACE_SUDO_PROMPT_MARKER", &prompt_marker);
         if let Some(pw) = creds.ssh_password.as_deref().filter(|s| !s.is_empty()) {
             c.env("GITSPACE_SSH_PASSWORD", pw);
         }
@@ -1192,31 +1212,49 @@ pub fn wait_for_http_health(
     on_line: &dyn Fn(String),
 ) -> io::Result<()> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.chars().any(char::is_control)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("健康检查 URL 仅支持 http:// 或 https:// · {trimmed}"),
+            format!("健康检查 URL 仅支持不含控制字符的 http:// 或 https:// · {trimmed}"),
         ));
     }
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let curl = tools.curl();
     let mut attempt = 0u32;
     let mut last_status: String;
+    let safe_url_display = trimmed.split('?').next().unwrap_or(trimmed);
+    let mut cfg_temp = tempfile::Builder::new()
+        .prefix("gitspace-health-")
+        .suffix(".cfg")
+        .tempfile()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(cfg_temp.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    let escaped_url = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+    writeln!(cfg_temp, "url = \"{escaped_url}\"")?;
+    cfg_temp.flush()?;
+    let cfg_path = cfg_temp.into_temp_path();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
         }
         attempt += 1;
         let out = Command::new(&curl)
+            .args(["-q", "-fsS", "-K"])
+            .arg(&cfg_path)
             .args([
-                "-fsS",
                 "-o",
                 "/dev/null",
                 "-w",
                 "%{http_code}",
                 "--max-time",
                 "5",
-                trimmed,
+                "--proto",
+                "=http,https",
             ])
             .stdin(Stdio::null())
             .output();
@@ -1232,6 +1270,7 @@ pub fn wait_for_http_health(
                 }
                 let err_line =
                     gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&o.stderr))
+                        .replace(trimmed, safe_url_display)
                         .lines()
                         .map(str::trim_end)
                         .filter(|l| !l.trim().is_empty())
@@ -1253,7 +1292,7 @@ pub fn wait_for_http_health(
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "健康检查超时（{timeout_secs}s，最后状态：{last_status}）· {trimmed}"
+                "健康检查超时（{timeout_secs}s，最后状态：{last_status}）· {safe_url_display}"
             )));
         }
         // 分段可取消睡眠，最长等待 3 秒。

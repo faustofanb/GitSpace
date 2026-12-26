@@ -22,7 +22,7 @@ struct Tab {
 }
 
 /// 文件目录和当前标签只活在一个确定的任务树内。
-pub(super) struct Pane {
+pub(in crate::preview) struct Pane {
     pub(super) scope: Scope,
     paths: BTreeSet<PathBuf>,
     expanded: BTreeSet<PathBuf>,

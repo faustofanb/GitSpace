@@ -46,8 +46,8 @@ impl AiAgentKind {
     }
 }
 
-/// 单个第三方 AI Agent 配置档案。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 单个第三方 AI Agent 配置档案（手写脱敏 `Debug`，防止 `api_key` 与 `extra_env` 明文泄入日志）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiAgentProfile {
     /// 稳定标识。
     pub id: String,
@@ -86,6 +86,26 @@ pub struct AiAgentProfile {
     /// 是否为用户自定义条目。
     #[serde(default)]
     pub custom: bool,
+}
+
+impl std::fmt::Debug for AiAgentProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiAgentProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("pass_via_stdin", &self.pass_via_stdin)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "***" })
+            .field("extra_env_keys", &self.extra_env.keys().collect::<Vec<_>>())
+            .field("timeout_secs", &self.timeout_secs)
+            .field("custom", &self.custom)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -824,9 +844,11 @@ fn import_agents_from_dirs(codex_dir: &Path, claude_dir: &Path) -> Vec<AiAgentPr
         }
     }
 
-    // 2. 解析 Codex config.toml + auth.json
+    // 2. 解析 Codex config.toml + auth.json（通过 read_regular 限制大小与拒绝软链）
     let codex_toml_path = codex_dir.join("config.toml");
-    if let Ok(raw_toml) = std::fs::read_to_string(&codex_toml_path) {
+    if let Ok(bytes) = crate::registry::read_regular(&codex_toml_path, 512 * 1024)
+        && let Ok(raw_toml) = String::from_utf8(bytes)
+    {
         let mut section = String::new();
         let mut top_model = String::new();
         let mut top_provider = String::new();
@@ -1973,6 +1995,12 @@ fn invoke_cli_once(
     for (k, v) in &agent.extra_env {
         let key = k.trim();
         if !key.is_empty() && !v.is_empty() {
+            if crate::repo_ops::validate_env_entry(key, v).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Agent 附加环境变量 {key} 未通过安全校验"),
+                ));
+            }
             cmd.env(key, v);
         }
     }
@@ -2309,17 +2337,49 @@ fn invoke_http_api(
     for (k, v) in &agent.extra_env {
         let ek = k.trim();
         if !ek.is_empty() && !v.is_empty() {
+            if crate::repo_ops::validate_env_entry(ek, v).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Agent 附加环境变量 {ek} 未通过安全校验"),
+                ));
+            }
             cmd.env(ek, v);
         }
     }
+    if url.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "接口地址不能包含控制字符",
+        ));
+    }
+    let mut cfg_temp = tempfile::Builder::new()
+        .prefix("gitspace-ai-url-")
+        .tempfile()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(cfg_temp.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    let escaped_url = url.replace('\\', "\\\\").replace('"', "\\\"");
+    writeln!(cfg_temp, "url = \"{escaped_url}\"")?;
+    cfg_temp.flush()?;
+    let (cfg_file, cfg_path) = cfg_temp.keep().map_err(|e| e.error)?;
+    drop(cfg_file);
+    let _url_cfg_guard = TempFileGuard {
+        path: cfg_path.clone(),
+    };
     cmd.args([
+        "-q",
         "-sS",
         "--fail-with-body",
+        "--proto",
+        "=http,https",
         "--max-time",
         &timeout.as_secs().to_string(),
-        "-H",
-        "Content-Type: application/json",
-    ]);
+        "-K",
+    ])
+    .arg(&cfg_path)
+    .args(["-H", "Content-Type: application/json"]);
     if is_anthropic {
         cmd.args(["-H", "anthropic-version: 2023-06-01"]);
     }
@@ -2350,10 +2410,11 @@ fn invoke_http_api(
         cmd.arg("-H").arg(format!("@{}", path.display()));
         header_guard = Some(TempFileGuard { path });
     }
-    cmd.args(["--data-binary", "@-", &url])
+    cmd.args(["--data-binary", "@-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::cicd::configure_child_process_group(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -2449,6 +2510,11 @@ fn invoke_http_api(
                     format!("{err}\n{body_err}")
                 }
             }
+        };
+        let msg = if trimmed_key.is_empty() {
+            msg
+        } else {
+            msg.replace(trimmed_key, "***")
         };
         return Err(io::Error::other(if msg.is_empty() {
             format!("接口调用失败（退出码 {}）", status.code().unwrap_or(-1))
@@ -2892,8 +2958,9 @@ diff --git a/src/main.rs b/src/main.rs
             timeout_secs: 5,
             custom: true,
         };
-        let err = invoke_http_api(&agent, "hello", Duration::from_secs(5), None)
-            .expect_err("must reject CR/LF in API key");
+        let Err(err) = invoke_http_api(&agent, "hello", Duration::from_secs(5), None) else {
+            panic!("must reject CR/LF in API key");
+        };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

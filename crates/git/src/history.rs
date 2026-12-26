@@ -1972,9 +1972,10 @@ pub fn read_file_cancellable(
             (slice, total, truncated)
         }
         None => {
-            let full = root.join(path);
+            let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let full = root_canon.join(path);
             let meta = full.symlink_metadata()?;
-            if !meta.is_file() || !full.canonicalize()?.starts_with(root) {
+            if !meta.is_file() || !full.canonicalize()?.starts_with(&root_canon) {
                 return Err(io::Error::other("目标不是仓内普通文件"));
             }
             let total = meta.len();

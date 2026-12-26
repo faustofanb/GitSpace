@@ -739,6 +739,11 @@ pub(crate) fn run_child_captured(
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
@@ -796,28 +801,55 @@ pub(crate) fn run_child_captured(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
         {
+            #[cfg(unix)]
+            {
+                let pid = c.id();
+                if pid > 1 {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", "--", &format!("-{pid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
             let _ = c.kill();
             let _ = c.wait();
+        }
+    };
+    let bounded_wait_eof = |eof_pair: &Arc<(Mutex<bool>, Condvar)>| {
+        if let Ok(mut guard) = eof_pair.0.lock() {
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while !*guard {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match eof_pair.1.wait_timeout(guard, rem) {
+                    Ok((g, _)) => guard = g,
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
         }
     };
     let exit_status = loop {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             kill_and_join(&holder);
-            if let Some(h) = stdin_handle {
-                let _ = h.join();
-            }
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            bounded_wait_eof(&eof);
+            drop(stdin_handle);
+            drop(stdout_handle);
+            drop(stderr_handle);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
         }
         let elapsed = started.elapsed();
         if elapsed >= timeout {
             kill_and_join(&holder);
-            if let Some(h) = stdin_handle {
-                let _ = h.join();
-            }
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            bounded_wait_eof(&eof);
+            drop(stdin_handle);
+            drop(stdout_handle);
+            drop(stderr_handle);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(

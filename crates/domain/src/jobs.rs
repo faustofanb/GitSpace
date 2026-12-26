@@ -105,15 +105,121 @@ impl State {
     }
 }
 
-/// 非交互命令不接受路径、shell、Git 或启动包装器。可执行程序仍需显式信任。
-pub fn command(args: &[String]) -> bool {
-    let Some(name) = args.first() else {
-        return false;
-    };
-    args.len() <= 96
-        && args
-            .iter()
-            .all(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+/// 强制禁止通过仓库任务/MCP 命令调用的壳、解释器与高危系统工具（即使配置扩展白名单也不可放行）。
+const HARD_FORBIDDEN_EXECUTABLES: &[&str] = &[
+    "sh",
+    "zsh",
+    "bash",
+    "fish",
+    "csh",
+    "dash",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "env",
+    "sudo",
+    "su",
+    "doas",
+    "git",
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "xargs",
+    "osascript",
+    "nohup",
+    "open",
+    "curl",
+    "wget",
+    "nc",
+    "netcat",
+    "socat",
+    "rm",
+    "rmdir",
+    "chmod",
+    "chown",
+    "kill",
+    "killall",
+    "pkill",
+    "dd",
+    "mkfs",
+    "mount",
+    "umount",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "perl",
+    "ruby",
+    "php",
+    "awk",
+    "sed",
+    "eval",
+    "exec",
+    "source",
+    "sqlite3",
+];
+
+/// 默认允许的非交互构建、检查、测试与打包工具白名单（其余可执行文件须通过已激活策略 `ops.allowed_executables` 显式扩展）。
+pub const DEFAULT_ALLOWED_EXECUTABLES: &[&str] = &[
+    "cargo",
+    "rustc",
+    "rustfmt",
+    "clippy-driver",
+    "mvn",
+    "mvnw",
+    "gradle",
+    "gradlew",
+    "ant",
+    "sbt",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "tsc",
+    "vue-tsc",
+    "eslint",
+    "prettier",
+    "biome",
+    "oxlint",
+    "vitest",
+    "jest",
+    "next",
+    "vite",
+    "nuxt",
+    "webpack",
+    "rollup",
+    "esbuild",
+    "turbo",
+    "nx",
+    "go",
+    "flutter",
+    "dart",
+    "make",
+    "cmake",
+    "ninja",
+    "bazel",
+    "just",
+    "mise",
+    "dotnet",
+    "swift",
+    "xcodebuild",
+    "pytest",
+    "uv",
+    "poetry",
+    "phpunit",
+    "composer",
+    "bundle",
+    "rspec",
+    "mix",
+    "rebar3",
+];
+
+/// 判断单个可执行文件名是否为合法的纯文件名且不在强制禁令内。
+pub fn is_safe_executable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
         && name
             .as_bytes()
             .first()
@@ -121,25 +227,32 @@ pub fn command(args: &[String]) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "sh" | "zsh"
-                | "bash"
-                | "fish"
-                | "csh"
-                | "dash"
-                | "cmd"
-                | "powershell"
-                | "pwsh"
-                | "env"
-                | "sudo"
-                | "git"
-                | "ssh"
-                | "xargs"
-                | "osascript"
-                | "nohup"
-                | "open"
-        )
+        && !HARD_FORBIDDEN_EXECUTABLES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// 校验非交互命令：使用默认构建工具白名单，拒绝路径、壳、解释器与系统工具。
+pub fn command(args: &[String]) -> bool {
+    command_with_allowlist(args, &[])
+}
+
+/// 校验非交互命令，允许传入经已激活策略声明的额外可执行文件名（仍受强制禁令约束）。
+pub fn command_with_allowlist(args: &[String], extra_allowed: &[String]) -> bool {
+    let Some(name) = args.first() else {
+        return false;
+    };
+    if args.len() > 96
+        || !args
+            .iter()
+            .all(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+        || !is_safe_executable_name(name)
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    DEFAULT_ALLOWED_EXECUTABLES.contains(&lower.as_str())
+        || extra_allowed
+            .iter()
+            .any(|item| item.trim().eq_ignore_ascii_case(&lower))
 }
 
 /// 按仓装配，只有已有的安装提供方可以生成安装节点。跨仓边写作「仓::任务」。
@@ -147,6 +260,7 @@ pub fn assemble(repo: &str, policy: &Effective) -> Result<BTreeMap<String, Job>,
     if repo.contains("::") {
         return Err("仓路径与任务分隔符冲突".into());
     }
+    let extra_allowed = policy.extra_allowed_executables();
     let mut jobs = BTreeMap::new();
     for (key, field) in &policy.fields {
         if field.disabled || field.values.is_empty() {
@@ -163,7 +277,7 @@ pub fn assemble(repo: &str, policy: &Effective) -> Result<BTreeMap<String, Job>,
         } else {
             continue;
         };
-        if field.conflict.is_some() || !command(args) {
+        if field.conflict.is_some() || !command_with_allowlist(args, &extra_allowed) {
             return Err(format!("{key} 的工具或参数不可执行"));
         }
         let mut needs = BTreeSet::new();
@@ -329,11 +443,11 @@ mod tests {
         let mut p = Policy::default();
         p.workspace.insert(
             "job.small".into(),
-            Override::Set(vec!["compile".into(), "tool".into()]),
+            Override::Set(vec!["compile".into(), "cargo".into()]),
         );
         p.workspace.insert(
             "job.verify".into(),
-            Override::Set(vec!["test".into(), "runner".into()]),
+            Override::Set(vec!["test".into(), "mvn".into()]),
         );
         p.workspace.insert(
             "needs.verify".into(),
@@ -343,7 +457,7 @@ mod tests {
             "a".into(),
             BTreeMap::from([(
                 "job.small".into(),
-                Override::Set(vec!["compile".into(), "custom".into()]),
+                Override::Set(vec!["compile".into(), "pnpm".into()]),
             )]),
         );
         let resolve = |patch| -> Result<_, String> {
@@ -357,7 +471,7 @@ mod tests {
             assemble("a", &cfg)
         };
         let graph = resolve(Override::Inherit)?;
-        assert_eq!(graph["a::small"].args, ["custom"]);
+        assert_eq!(graph["a::small"].args, ["pnpm"]);
         assert!(!graph["a::verify"].permitted);
         assert!(graph["a::verify"].needs.contains("b::check"));
         assert_eq!(graph["a::verify"].needs.len(), 2);
@@ -365,12 +479,45 @@ mod tests {
         assert_eq!(resolve(Override::Clear)?.len(), 1);
         Ok(())
     }
-    /// 不接受仓内路径和 shell 包装，即使作为单独参数提供。
+    /// 不接受仓内路径、shell 包装、通用解释器与系统工具；额外白名单也不可放行强制禁令。
     #[test]
     fn deny_ambiguous_programs() {
-        for s in ["sh", "GIT", "./tool", "a/b", "env", "tool\nother", "-cmd"] {
-            assert!(!command(&[s.into()]))
+        for s in [
+            "sh",
+            "bash",
+            "zsh",
+            "GIT",
+            "./tool",
+            "a/b",
+            "env",
+            "python3",
+            "node",
+            "perl",
+            "ruby",
+            "curl",
+            "rm",
+            "ssh",
+            "tool\nother",
+            "-cmd",
+        ] {
+            assert!(!command(&[s.into()]), "should reject {s}");
         }
-        assert!(command(&["tool".into(), "module one".into()]));
+        assert!(command(&[
+            "cargo".into(),
+            "test".into(),
+            "module one".into()
+        ]));
+        assert!(command_with_allowlist(
+            &["custom-builder".into(), "build".into()],
+            &["custom-builder".into()]
+        ));
+        assert!(!command_with_allowlist(
+            &["python3".into(), "-c".into(), "print(1)".into()],
+            &["python3".into()]
+        ));
+        assert!(!command_with_allowlist(
+            &["bash".into(), "-c".into(), "echo hi".into()],
+            &["bash".into()]
+        ));
     }
 }

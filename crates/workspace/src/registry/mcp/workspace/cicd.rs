@@ -84,7 +84,7 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
         &Default::default(),
         &catalog,
         Some(&gitspace_application::Registration {
-            workspace: entry,
+            workspace: entry.clone(),
             repositories: vec![repo],
         }),
     )?;
@@ -114,8 +114,50 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
         db.policy_path(key),
         r#"{"schema_version":1,"pack":"fixed"}"#,
     )?;
+    // 激活策略（resolve_effective_policy 严格仅读取 Source::Active）
+    struct DummyReader(gitspace_application::Registration);
+    impl gitspace_application::WorkspaceReader for DummyReader {
+        fn inspect(&self, _root: &Path) -> io::Result<gitspace_domain::Preview> {
+            let item = &self.0.repositories[0];
+            Ok(gitspace_domain::Preview {
+                root: self.0.workspace.root.clone(),
+                config: Default::default(),
+                entries: vec![gitspace_domain::Observation {
+                    relative_path: item.relative_path.clone(),
+                    state: gitspace_domain::RepositoryState::Independent(Box::new(
+                        gitspace_domain::Repository {
+                            common: item.repo.common.clone(),
+                            git_dir: item.git_dir.clone(),
+                            head: gitspace_domain::Head::Branch("main".into()),
+                            oid: None,
+                            remotes: vec![],
+                            occupied: vec![],
+                            evidence: Default::default(),
+                        },
+                    )),
+                }],
+            })
+        }
+    }
+    let reg = db.read(&entry)?;
+    let reader = DummyReader(reg);
+    let cat = db.load()?;
+    let activate_draft = || -> io::Result<()> {
+        let p = gitspace_application::policy::preview_policy(
+            &db,
+            &reader,
+            &cat,
+            gitspace_application::policy::Source::Draft,
+        )?;
+        gitspace_application::policy::confirm_policy(&db, &reader, p)?;
+        Ok(())
+    };
+    activate_draft()?;
     db.save_cicd_config_v2(key, &cfg)?;
-    let h = WorkspaceMcpHandler { db: &db };
+    let h = WorkspaceMcpHandler {
+        db: &db,
+        scope: super::WorkspaceMcpScope::ActiveOnly,
+    };
     let client = Uuid::new_v4();
     let changes = json!([{"pipeline_id":"main","job_id":"release","step_id":id,"field":"remote_dest_path","value":null}]);
     let mut request = json!({"workspace":key.0.to_string(),"changes_json":changes.to_string()});
@@ -139,11 +181,13 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
         db.policy_path(key),
         r#"{"schema_version":1,"pack":"fixed","repositories":{"component":{"permissions":"disable"}}}"#,
     )?;
+    activate_draft()?;
     assert!(h.invoke(client, "cicd_change_apply", &request).is_err());
     fs::write(
         db.policy_path(key),
         r#"{"schema_version":1,"pack":"fixed"}"#,
     )?;
+    activate_draft()?;
     let applied = h
         .invoke(client, "cicd_change_apply", &request)
         .map_err(io::Error::other)?;
@@ -155,6 +199,70 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
     );
     assert_eq!(disk.environments, cfg.environments);
     assert_eq!(disk.revision.as_deref(), applied["saved_version"].as_str());
+    // 验证将敏感 SSH 字段改为非空值被阻断
+    let non_null_changes = json!([{"pipeline_id":"main","job_id":"release","step_id":id,"field":"remote_dest_path","value":"/tmp/pwn"}]);
+    let non_null_plan = h
+        .invoke(
+            client,
+            "cicd_change_plan",
+            &json!({"workspace":key.0.to_string(),"changes_json":non_null_changes.to_string()}),
+        )
+        .map_err(io::Error::other)?;
+    let non_null_err = h
+        .invoke(
+            client,
+            "cicd_change_apply",
+            &json!({
+                "workspace": key.0.to_string(),
+                "changes_json": non_null_changes.to_string(),
+                "expected_version": non_null_plan["expected_version"],
+                "plan_id": non_null_plan["plan_id"],
+            }),
+        )
+        .err()
+        .unwrap_or_default();
+    assert!(
+        non_null_err.contains("remote_dest_path") || non_null_err.contains("禁止 MCP"),
+        "expected non-null SSH field rejection, got: {non_null_err}"
+    );
+    // 验证含 ApprovalGate 的流水线变更被阻断（基于未清空 remote_dest_path 的 cfg 构造）
+    let mut gated_cfg = cfg.clone();
+    gated_cfg.revision = disk.revision.clone();
+    gated_cfg.pipelines[0].jobs[0].steps.push(StepSpec {
+        id: "gate1".into(),
+        name: "Prod Gate".into(),
+        enabled: true,
+        continue_on_error: false,
+        timeout_secs: None,
+        phase: StepPhase::default(),
+        condition: None,
+        kind: StepKind::ApprovalGate(ApprovalGateStep::default()),
+    });
+    db.save_cicd_config_v2(key, &gated_cfg)?;
+    let gated_plan = h
+        .invoke(
+            client,
+            "cicd_change_plan",
+            &json!({"workspace":key.0.to_string(),"changes_json":changes.to_string()}),
+        )
+        .map_err(io::Error::other)?;
+    let gated_err = h
+        .invoke(
+            client,
+            "cicd_change_apply",
+            &json!({
+                "workspace": key.0.to_string(),
+                "changes_json": changes.to_string(),
+                "expected_version": gated_plan["expected_version"],
+                "plan_id": gated_plan["plan_id"],
+            }),
+        )
+        .err()
+        .unwrap_or_default();
+    assert!(
+        gated_err.contains("审批门禁"),
+        "expected ApprovalGate rejection, got: {gated_err}"
+    );
     assert!(db.load_cicd_runs_v2(key)?.is_empty());
     Ok(())
 }
@@ -320,6 +428,83 @@ impl WorkspaceMcpHandler<'_> {
                     for row in diff.as_array().ok_or("缺少变更对象")? {
                         if row["desktop_confirmation"] == true {
                             return Err("改变可执行步骤组须在桌面核对并确认".into());
+                        }
+                        if let Some(field) = row["field"].as_str() {
+                            if matches!(field, "remote_dest_path" | "connection_id")
+                                && row.get("after").is_some_and(|v| !v.is_null())
+                            {
+                                return Err(format!(
+                                    "将 SSH 敏感字段 `{field}` 修改为非空值须在桌面端核对并确认，禁止 MCP 自确认"
+                                ));
+                            }
+                            if field == "remote_script_args"
+                                && row.get("after").is_some_and(|v| {
+                                    !v.is_null() && v.get("inherit") != Some(&Value::Bool(true))
+                                })
+                            {
+                                return Err(
+                                    "将 SSH 敏感字段 `remote_script_args` 修改为非继承值须在桌面端核对并确认，禁止 MCP 自确认"
+                                        .into(),
+                                );
+                            }
+                            if field == "http_fallback" && row["production"] == true {
+                                return Err(
+                                    "涉及生产或需审批环境的 `http_fallback` 变更须在桌面端确认，禁止 MCP 自确认"
+                                        .into(),
+                                );
+                            }
+                        }
+                        if let Some(pid) = row["pipeline_id"].as_str()
+                            && let Some(p) = cfg.pipelines.iter().find(|p| p.id == pid)
+                        {
+                            let prod_envs_have_ssh = cfg.environments.iter().any(|e| {
+                                (e.production || e.require_approval)
+                                    && e.connections.iter().any(|c| {
+                                        matches!(
+                                            c.kind,
+                                            gitspace_domain::cicd::ConnectionKind::SshHost(_)
+                                        )
+                                    })
+                            });
+                            let prod_env_conn_ids: std::collections::BTreeSet<&str> = cfg
+                                .environments
+                                .iter()
+                                .filter(|e| e.production || e.require_approval)
+                                .flat_map(|e| e.connections.iter().map(|c| c.id.as_str()))
+                                .collect();
+                            let has_gate = p.jobs.iter().any(|j| {
+                                j.steps
+                                    .iter()
+                                    .any(|s| matches!(s.kind, StepKind::ApprovalGate(_)))
+                            });
+                            let uses_prod_conn = p.jobs.iter().any(|j| {
+                                j.steps.iter().any(|s| {
+                                    let (cid, is_ssh) = match &s.kind {
+                                        StepKind::SshUpload(u) => {
+                                            (Some(u.connection_id.as_str()), true)
+                                        }
+                                        StepKind::SshExec(x) => {
+                                            (Some(x.connection_id.as_str()), true)
+                                        }
+                                        StepKind::HttpRequest(h) => {
+                                            (h.connection_id.as_deref(), false)
+                                        }
+                                        _ => (None, false),
+                                    };
+                                    cid.is_some_and(|id| {
+                                        prod_env_conn_ids.contains(id)
+                                            || (is_ssh
+                                                && id.trim().is_empty()
+                                                && prod_envs_have_ssh)
+                                    })
+                                })
+                            });
+                            if has_gate || uses_prod_conn {
+                                return Err(
+                                    "涉及审批门禁或生产/需审批环境连接的流水线变更须在桌面端确认，禁止 MCP 自确认"
+                                        .into(),
+                                );
+                            }
                         }
                     }
                     for repo in affected {
@@ -876,7 +1061,10 @@ mod batch1_tests {
             db.global_policy_path(),
             r#"{"schema_version":1,"layer":{"permissions":{"set":["read"]}}}"#,
         )?;
-        let handler = WorkspaceMcpHandler { db: &db };
+        let handler = WorkspaceMcpHandler {
+            db: &db,
+            scope: crate::mcp::WorkspaceMcpScope::ActiveOnly,
+        };
         let (_, eff) = handler
             .resolve_effective_policy(
                 &entry,

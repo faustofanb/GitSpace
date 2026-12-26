@@ -132,15 +132,25 @@ fn safe_name(raw: &str) -> String {
     if s.is_empty() { "item".into() } else { s }
 }
 
-/// 写入运行清单 `manifest-v2.json`。
-fn write_manifest_v2(run_dir: &Path, rec: &RunRecordV2) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(rec) {
-        let tmp = run_dir.join("manifest-v2.json.tmp");
-        let dst = run_dir.join("manifest-v2.json");
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, &dst);
-        }
+/// 原子写入运行清单 `manifest-v2.json`（Unix `0o600`、`sync_all` 持久化）。
+fn write_manifest_v2(run_dir: &Path, rec: &RunRecordV2) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(rec)
+        .map_err(|e| io::Error::other(format!("序列化 manifest-v2.json 失败 · {e}")))?;
+    let mut temp = tempfile::NamedTempFile::new_in(run_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
     }
+    std::io::Write::write_all(&mut temp, &bytes)?;
+    temp.as_file().sync_all()?;
+    let dst = run_dir.join("manifest-v2.json");
+    temp.persist(&dst).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Ok(dir_f) = fs::File::open(run_dir) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
 }
 
 /// 构建环境连接字段只读表（供 `${{ connections.<id>.<field> }}` 表达式展开）。
@@ -240,9 +250,30 @@ pub fn execute_pipeline_run(
     let jobs_log_dir = run_log_dir.join("jobs");
     let steps_log_dir = run_log_dir.join("steps");
     let run_artifact_dir = ctx.artifact_root.join(&run_id);
-    let _ = fs::create_dir_all(&jobs_log_dir);
-    let _ = fs::create_dir_all(&steps_log_dir);
-    let _ = fs::create_dir_all(&run_artifact_dir);
+    if let Err(e) = fs::create_dir_all(&jobs_log_dir)
+        .and_then(|()| fs::create_dir_all(&steps_log_dir))
+        .and_then(|()| fs::create_dir_all(&run_artifact_dir))
+    {
+        return RunRecordV2 {
+            origin,
+            schema_version: 2,
+            run_id,
+            pipeline_id: pipeline.id,
+            pipeline_name: pipeline.name,
+            started_at,
+            env_id: env.id,
+            env_name: env.name,
+            mode_key: mode.key().into(),
+            mode_label: mode.label().into(),
+            passed: false,
+            cancelled: false,
+            jobs: Vec::new(),
+            log_tail: vec![format!("初始化 CI/CD 运行日志/产物目录失败 · {e}")],
+            log_dir: Some(run_log_dir.display().to_string()),
+            run_log_path: None,
+            artifact_dir: Some(run_artifact_dir.display().to_string()),
+        };
+    }
     let run_log_path = run_log_dir.join("run.log");
 
     let secret_bag = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -397,7 +428,9 @@ pub fn execute_pipeline_run(
             run_log_path: Some(run_log_path.display().to_string()),
             artifact_dir: Some(run_artifact_dir.display().to_string()),
         };
-        write_manifest_v2(&run_log_dir, &rec);
+        if let Err(e) = write_manifest_v2(&run_log_dir, &rec) {
+            emit_log(format!("[警告] 写入运行清单 manifest-v2.json 失败 · {e}"));
+        }
         rec
     };
 
@@ -1116,7 +1149,12 @@ pub fn execute_pipeline_run(
                     let _res_guard = res_mutex.as_ref().and_then(|m| m.lock().ok());
                     let job_log_path = jobs_log_dir_ref.join(format!("{}.log", safe_name(&job.id)));
                     let job_art_dir = run_artifact_dir_ref.join(safe_name(&job.id));
-                    let _ = fs::create_dir_all(&job_art_dir);
+                    if let Err(e) = fs::create_dir_all(&job_art_dir) {
+                        append_line(
+                            &job_log_path,
+                            &format!("创建任务产物目录失败 · {} · {e}", job_art_dir.display()),
+                        );
+                    }
 
                     let mut rec = job_records_ref
                         .lock()

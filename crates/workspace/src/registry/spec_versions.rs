@@ -231,6 +231,15 @@ impl LocalRegistry {
             snapshot_body: body,
             changes: req.changes.clone(),
         });
+        // 保留 v1 基线与最近 9 个版本的完整正文快照（共 10 份），避免基线对比退化为全量新增。
+        const MAX_FULL_SPEC_SNAPSHOTS: usize = 10;
+        let len = ledger.versions.len();
+        if len > MAX_FULL_SPEC_SNAPSHOTS {
+            let recent_start = len - (MAX_FULL_SPEC_SNAPSHOTS - 1);
+            for old in &mut ledger.versions[1..recent_start] {
+                old.snapshot_body.clear();
+            }
+        }
         let sv_dir = self.spec_versions_dir(entry.key);
         std::fs::create_dir_all(&sv_dir)?;
         write_json(&self.spec_version_path(entry.key, req_id), &ledger, true)?;
@@ -254,5 +263,105 @@ impl LocalRegistry {
                     format!("未找到版本 v{from_version} 或 v{to_version}"),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity;
+    use gitspace_application::Registry;
+    use gitspace_domain::spec_versions::ChangeSource;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn record_spec_version_keeps_full_snapshot_on_latest_10_only() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("data");
+        let ws_dir = tmp.path().join("ws");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+        let git_dir = ws_canon.join(".git");
+        fs::create_dir_all(&git_dir)?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey::fresh();
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let co = gitspace_domain::CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: ws_key,
+                common: identity(&git_dir)?,
+            },
+            git_dir,
+            relative_path: PathBuf::from("."),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(&before, &next, Some(&profile))?;
+        let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        let req_dir = ws_canon.join(".gitspace-vault/需求/2026/REQ-SV-1__版本测试");
+        fs::create_dir_all(&req_dir)?;
+        let req_file = req_dir.join("需求.md");
+        fs::write(
+            &req_file,
+            format!(
+                "---\nschema_version: 1\nid: REQ-SV-1\nworkspace: \"{}\"\ntitle: 版本测试\nslug: 版本测试\nstate: new\nround: 1\nacceptance: pending\n---\n# 版本测试\n\n初始正文\n",
+                ws_key.0
+            ),
+        )?;
+
+        for i in 1..=12u32 {
+            let _ = db.record_spec_version(
+                &entry,
+                &RecordSpecVersionRequest {
+                    req_id: "REQ-SV-1".into(),
+                    source: ChangeSource::Human,
+                    summary: format!("变更 {i}"),
+                    reason: "测试快照上限".into(),
+                    coding_round: Some(i),
+                    changes: vec![],
+                },
+            )?;
+        }
+
+        let ledger = db
+            .load_spec_version_ledger(ws_key, "REQ-SV-1")?
+            .ok_or_else(|| io::Error::other("missing spec version ledger"))?;
+        assert_eq!(ledger.versions.len(), 13); // v1 seed + 12 appended
+        assert!(
+            !ledger.versions[0].snapshot_body.is_empty(),
+            "expected v1 baseline snapshot_body retained"
+        );
+        let recent_start = ledger.versions.len() - 9;
+        for old in &ledger.versions[1..recent_start] {
+            assert!(
+                old.snapshot_body.is_empty(),
+                "expected old middle version v{} snapshot_body cleared",
+                old.spec_version
+            );
+        }
+        for recent in &ledger.versions[recent_start..] {
+            assert!(
+                !recent.snapshot_body.is_empty(),
+                "expected recent version v{} snapshot_body retained",
+                recent.spec_version
+            );
+        }
+        Ok(())
     }
 }

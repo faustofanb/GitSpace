@@ -3,9 +3,7 @@
 //! 以及继承登录 Shell / `mise` 工具链的受控非交互命令执行，供桌面端与 MCP 复用。
 
 use crate::{LocalRegistry, cicd::toolchain};
-use gitspace_domain::{
-    WorkspaceKey, discovery::Override, jobs::command as valid_command, policy::Policy,
-};
+use gitspace_domain::{WorkspaceKey, discovery::Override, policy::Policy};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -781,6 +779,16 @@ pub fn normalize_repo_command_spec(
     kind: &str,
     args: &[String],
 ) -> Result<(String, Vec<String>), String> {
+    normalize_repo_command_spec_with_allowlist(name, kind, args, &[])
+}
+
+/// 校验并规范化仓库命令配置，允许传入已激活策略中声明的额外安全可执行文件名。
+pub fn normalize_repo_command_spec_with_allowlist(
+    name: &str,
+    kind: &str,
+    args: &[String],
+    extra_allowed: &[String],
+) -> Result<(String, Vec<String>), String> {
     let kind = kind.trim();
     if !matches!(kind, "compile" | "check" | "test" | "package" | "service") {
         return Err(format!(
@@ -809,9 +817,9 @@ pub fn normalize_repo_command_spec(
             "命令标识须为 1..=64 位 ASCII 字母、数字、连字符或下划线（不含 . 或 ::）".into(),
         );
     }
-    if args.is_empty() || !valid_command(args) {
+    if args.is_empty() || !gitspace_domain::jobs::command_with_allowlist(args, extra_allowed) {
         return Err(
-            "命令与参数不能为空，首项须为受允许的可执行程序名（禁止路径、shell 包装器、sudo/git/ssh）"
+            "命令与参数不能为空，首项须为受允许的构建工具名（禁止路径、shell/解释器、curl/rm/sudo/git/ssh）"
                 .into(),
         );
     }
@@ -1062,8 +1070,21 @@ pub fn validate_env_entry(key: &str, val: &str) -> Result<(), String> {
             | "BASH_ENV"
             | "ENV"
             | "IFS"
+            | "CDPATH"
+            | "PATH"
+            | "ZDOTDIR"
+            | "PROMPT_COMMAND"
+            | "NODE_OPTIONS"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "RUSTC_WRAPPER"
             | "GIT_SSH_COMMAND"
             | "GIT_EXEC_PATH"
+            | "GIT_EXTERNAL_DIFF"
     ) {
         return Err(format!("出于安全保护，禁止在命令中覆盖环境变量 {key}"));
     }
@@ -1233,7 +1254,7 @@ fn upsert_repo_command_policy_locked(
     }
     pol.repositories.retain(|_, l| !l.is_empty());
     let formatted = LocalRegistry::format_policy(&pol);
-    db.save_policy_draft_text(ws_key, &formatted)?;
+    db.save_policy_draft_text_locked(ws_key, &formatted)?;
     Ok(existed)
 }
 
@@ -1390,8 +1411,28 @@ pub fn save_repo_command(
     ws_key: WorkspaceKey,
     req: SaveRepoCommandRequest,
 ) -> Result<SaveRepoCommandOutcome, String> {
-    let (new_key, values) = normalize_repo_command_spec(&req.name, &req.kind, &req.args)?;
     let pol = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
+    let extra_allowed: Vec<String> = pol
+        .workspace
+        .get("ops.allowed_executables")
+        .or_else(|| pol.preset.get("ops.allowed_executables"))
+        .and_then(|ov| match ov {
+            Override::Set(vs) => Some(vs.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let repo_extra: Vec<String> = pol
+        .repositories
+        .get(&req.repo_rel)
+        .and_then(|l| l.get("ops.allowed_executables"))
+        .and_then(|ov| match ov {
+            Override::Set(vs) => Some(vs.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let merged_extra: Vec<String> = extra_allowed.into_iter().chain(repo_extra).collect();
+    let (new_key, values) =
+        normalize_repo_command_spec_with_allowlist(&req.name, &req.kind, &req.args, &merged_extra)?;
     let target_layer_has = |repo_scope: bool, key: &str| {
         if repo_scope {
             pol.repositories
@@ -1491,10 +1532,12 @@ pub fn save_repo_command(
 
     if relocated && let Some((old_scope, ref old_key)) = req.old_target {
         let old_scope_key = if old_scope { req.repo_rel.as_str() } else { "" };
-        let _ =
-            upsert_repo_command_policy_locked(db, ws_key, &req.repo_rel, old_scope, old_key, None);
-        let _ = db.set_command_origin_locked(ws_key, old_scope_key, old_key, None);
-        let _ = db.set_command_meta_locked(ws_key, old_scope_key, old_key, None);
+        upsert_repo_command_policy_locked(db, ws_key, &req.repo_rel, old_scope, old_key, None)
+            .map_err(|e| format!("已写入新命令，但清理旧策略键失败 · {e}"))?;
+        db.set_command_origin_locked(ws_key, old_scope_key, old_key, None)
+            .map_err(|e| format!("已写入新命令，但清理旧来源标记失败 · {e}"))?;
+        db.set_command_meta_locked(ws_key, old_scope_key, old_key, None)
+            .map_err(|e| format!("已写入新命令，但清理旧扩展元数据失败 · {e}"))?;
     }
     drop(guard);
 
@@ -1628,7 +1671,7 @@ fn remove_command_overrides(
     {
         return Err("命令配置已变化，请刷新后重试".into());
     }
-    db.save_policy_draft_text(ws_key, &LocalRegistry::format_policy(&policy))
+    db.save_policy_draft_text_locked(ws_key, &LocalRegistry::format_policy(&policy))
         .map_err(|e| e.to_string())?;
     let cleanup_error = |e: io::Error| format!("策略已移除，附属信息清理失败，请刷新核对 · {e}");
     db.prune_command_metadata(ws_key, scope, &unique)
@@ -2197,7 +2240,38 @@ pub fn run_repo_command_streaming(
     cancel: Option<&Arc<AtomicBool>>,
     live: Option<&Arc<LiveLogBuffer>>,
 ) -> io::Result<RepoCommandOutput> {
-    run_repo_command_with_stdin(cwd, args, toolchain_cfg, timeout, cancel, live, None)
+    run_repo_command_with_stdin_and_allowlist(
+        cwd,
+        args,
+        toolchain_cfg,
+        timeout,
+        cancel,
+        live,
+        None,
+        &[],
+    )
+}
+
+/// 在指定工作目录内受控执行命令，允许传入已激活策略声明的额外安全可执行文件白名单。
+pub fn run_repo_command_blocking_with_allowlist(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    extra_allowed: &[String],
+) -> io::Result<RepoCommandOutput> {
+    run_repo_command_with_stdin_and_allowlist(
+        cwd,
+        args,
+        toolchain_cfg,
+        timeout,
+        cancel,
+        live,
+        None,
+        extra_allowed,
+    )
 }
 
 /// 在指定工作目录内受控执行命令，同时支持实时日志流与交互式标准输入。
@@ -2211,7 +2285,31 @@ pub fn run_repo_command_with_stdin(
     live: Option<&Arc<LiveLogBuffer>>,
     live_stdin: Option<&Arc<LiveStdinHandle>>,
 ) -> io::Result<RepoCommandOutput> {
-    if !valid_command(args) {
+    run_repo_command_with_stdin_and_allowlist(
+        cwd,
+        args,
+        toolchain_cfg,
+        timeout,
+        cancel,
+        live,
+        live_stdin,
+        &[],
+    )
+}
+
+/// 在指定工作目录内受控执行命令（支持实时日志、标准输入及已激活策略的额外可执行文件白名单）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_repo_command_with_stdin_and_allowlist(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
+    extra_allowed: &[String],
+) -> io::Result<RepoCommandOutput> {
+    if !gitspace_domain::jobs::command_with_allowlist(args, extra_allowed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "命令未通过可执行程序白名单校验",
@@ -2405,6 +2503,7 @@ pub fn parse_diagnostic_locations(
     lines: &[String],
     limit: usize,
 ) -> Vec<(String, PathBuf, usize)> {
+    let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     for line in lines {
@@ -2442,15 +2541,15 @@ pub fn parse_diagnostic_locations(
             let abs = if candidate.is_absolute() {
                 candidate.to_path_buf()
             } else {
-                cwd.join(candidate)
+                cwd_canon.join(candidate)
             };
             if let Ok(canon) = abs.canonicalize()
                 && canon.is_file()
-                && canon.starts_with(cwd)
+                && canon.starts_with(&cwd_canon)
                 && seen.insert((canon.clone(), line_no))
             {
                 let rel = canon
-                    .strip_prefix(cwd)
+                    .strip_prefix(&cwd_canon)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| path_part.to_owned());
                 found.push((rel, canon, line_no));

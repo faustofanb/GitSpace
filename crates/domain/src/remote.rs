@@ -223,7 +223,7 @@ mod tests {
         p.workspace.insert(
             "pipeline.ci".into(),
             Override::Set(
-                ["cli", "org/project", "build", "trigger"]
+                ["mise", "org/project", "build", "trigger"]
                     .map(String::from)
                     .into(),
             ),

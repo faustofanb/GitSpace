@@ -105,15 +105,7 @@ impl WorkspaceMcpHandler<'_> {
         )
         .err();
         match (res, audit_err) {
-            (Ok(mut payload), Some(e)) => {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "audit_warning".into(),
-                        json!(format!("操作已落盘，但审计记录失败：{e}")),
-                    );
-                }
-                Ok(payload)
-            }
+            (Ok(_), Some(e)) => Err(format!("操作已落盘，但审计记录失败（fail-closed）：{e}")),
             (other, _) => other,
         }
     }
@@ -333,15 +325,7 @@ impl WorkspaceMcpHandler<'_> {
         )
         .err();
         match (res, audit_err) {
-            (Ok(mut payload), Some(e)) => {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "audit_warning".into(),
-                        json!(format!("操作已落盘，但审计记录失败：{e}")),
-                    );
-                }
-                Ok(payload)
-            }
+            (Ok(_), Some(e)) => Err(format!("操作已落盘，但审计记录失败（fail-closed）：{e}")),
             (other, _) => other,
         }
     }

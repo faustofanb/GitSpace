@@ -150,6 +150,21 @@ pub(super) fn summary(response: &Value) -> &str {
         .unwrap_or("denied")
 }
 
+/// 写操作前 Fail-Closed 校验本区审计文件可锁且未损坏。
+pub(super) fn check_workspace_audit_writable(
+    db: &LocalRegistry,
+    key: WorkspaceKey,
+) -> io::Result<()> {
+    let dir = db.folder(key);
+    require_directory(&dir)?;
+    let _lock = LocalRegistry::exclusive(&dir.join("mcp-audit.lock"))?;
+    match read_json::<Vec<Event>>(&dir.join("mcp-audit.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(io::Error::other(format!("审计日志不可用，已中止写入：{e}"))),
+    }
+}
+
 /// 记录工作区级常驻 MCP 调用审计（不要求目标工作区是桌面当前活动区，绝不落盘正文或密钥）。
 pub(super) fn record_workspace_event(
     db: &LocalRegistry,
@@ -167,37 +182,27 @@ pub(super) fn record_workspace_event(
         r => r?,
     };
     events.retain(Event::retain);
-    let policy = db.load_effective_policy_checked(key)?;
-    let mut days = 30u64;
-    for ov in [
-        policy.preset.get("mcp.audit_days"),
-        policy.workspace.get("mcp.audit_days"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match ov {
-            gitspace_domain::discovery::Override::Inherit => {}
-            gitspace_domain::discovery::Override::Disable
-            | gitspace_domain::discovery::Override::Clear => {
-                days = 30;
-            }
-            gitspace_domain::discovery::Override::Use(s) => {
-                if let Ok(n) = s.parse::<u64>()
-                    && (1..=365).contains(&n)
-                {
-                    days = n;
-                }
-            }
-            gitspace_domain::discovery::Override::Set(list) => {
-                if let Some(n) = list.first().and_then(|s| s.parse::<u64>().ok())
-                    && (1..=365).contains(&n)
-                {
-                    days = n;
-                }
-            }
-        }
-    }
+    let inputs = gitspace_application::policy::PolicyStore::inputs(
+        db,
+        key,
+        gitspace_application::policy::Source::Active,
+    )?;
+    let days = inputs
+        .active
+        .resolve_with_global(
+            Some(&inputs.global),
+            ".",
+            None,
+            &gitspace_domain::discovery::Evidence::default(),
+            &[],
+        )
+        .ok()
+        .and_then(|eff| {
+            eff.value("mcp.audit_days")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| (1..=365).contains(n))
+        })
+        .unwrap_or(30);
     events.insert(
         0,
         Event {

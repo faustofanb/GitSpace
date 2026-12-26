@@ -713,7 +713,7 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 "body_snapshot"
             };
-            let archive = match vault.append_original_requirement(
+            let archive = match vault.append_original_requirement_scoped(
                 &id,
                 Some(original.unwrap_or(&snapshot)),
                 &images,
@@ -722,7 +722,7 @@ impl WorkspaceMcpHandler<'_> {
                     json!({"status":"saved", "path":path, "source":source, "images":names})
                 }
                 // 单张截图路径过期也不能丢掉已收到的原话。
-                Err(e) if !images.is_empty() => match vault.append_original_requirement(
+                Err(e) if !images.is_empty() => match vault.append_original_requirement_scoped(
                     &id,
                     Some(original.unwrap_or(&snapshot)),
                     &[],
@@ -807,14 +807,20 @@ impl WorkspaceMcpHandler<'_> {
                 "created_docs": created_docs,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_create",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -888,14 +894,20 @@ impl WorkspaceMcpHandler<'_> {
             }
             Ok(payload)
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_set_state",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -943,14 +955,20 @@ impl WorkspaceMcpHandler<'_> {
                 "path": updated.path.display().to_string(),
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_set_tags",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -1025,14 +1043,20 @@ impl WorkspaceMcpHandler<'_> {
                 "transitioned": transitioned,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_start",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -1531,14 +1555,20 @@ impl WorkspaceMcpHandler<'_> {
                 }
             }
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_plan_draft",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -1621,14 +1651,20 @@ impl WorkspaceMcpHandler<'_> {
             None,
             None,
         );
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_doc_upsert",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 
@@ -2048,15 +2084,7 @@ impl WorkspaceMcpHandler<'_> {
         )
         .err();
         match (res, audit_err) {
-            (Ok(mut payload), Some(e)) => {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "audit_warning".into(),
-                        json!(format!("操作已落盘，但审计记录失败：{e}")),
-                    );
-                }
-                Ok(payload)
-            }
+            (Ok(_), Some(e)) => Err(format!("操作已落盘，但审计记录失败（fail-closed）：{e}")),
             (other, _) => other,
         }
     }
@@ -2077,7 +2105,7 @@ impl WorkspaceMcpHandler<'_> {
         let res = (|| -> Result<Value, String> {
             let (vault, _) = self.open_vault_and_library(&entry)?;
             let (orig_path, saved_assets) = vault
-                .append_original_requirement(req_id, text, &image_paths)
+                .append_original_requirement_scoped(req_id, text, &image_paths)
                 .map_err(|e| format!("附加原始需求或图片失败 · {e}"))?;
             Ok(json!({
                 "workspace": entry.key.0.to_string(),
@@ -2086,14 +2114,20 @@ impl WorkspaceMcpHandler<'_> {
                 "saved_assets": saved_assets,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "requirement_asset_attach",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 }
@@ -2152,7 +2186,10 @@ mod batch1_tests {
         };
         let _ = db.enable_vault(plan)?;
 
-        let handler = WorkspaceMcpHandler { db: &db };
+        let handler = WorkspaceMcpHandler {
+            db: &db,
+            scope: crate::mcp::WorkspaceMcpScope::MultiWorkspace,
+        };
         let client = Uuid::new_v4();
         let created_req = handler
             .tool_requirement_create(
@@ -2193,18 +2230,18 @@ mod batch1_tests {
             Some(req_rel_path.as_str())
         );
 
-        let err_cas = handler
-            .tool_requirement_doc_upsert(
-                client,
-                &json!({
-                    "workspace": key.0.to_string(),
-                    "req_id": req_id,
-                    "name": "调研分析",
-                    "content": "# 调研分析\n\n冲突写入。\n",
-                    "expected_version": "stale-version"
-                }),
-            )
-            .expect_err("stale expected_version must be rejected");
+        let Err(err_cas) = handler.tool_requirement_doc_upsert(
+            client,
+            &json!({
+                "workspace": key.0.to_string(),
+                "req_id": req_id,
+                "name": "调研分析",
+                "content": "# 调研分析\n\n冲突写入。\n",
+                "expected_version": "stale-version"
+            }),
+        ) else {
+            panic!("stale expected_version must be rejected");
+        };
         assert!(err_cas.contains("expected_version"), "err={err_cas}");
         Ok(())
     }
@@ -2261,7 +2298,10 @@ mod batch1_tests {
         let inactive_ws = init_ws("ws_inactive", true)?;
         let _active_ws = init_ws("ws_active", true)?;
 
-        let handler = WorkspaceMcpHandler { db: &db };
+        let handler = WorkspaceMcpHandler {
+            db: &db,
+            scope: crate::mcp::WorkspaceMcpScope::MultiWorkspace,
+        };
         let client = Uuid::new_v4();
         let created = handler
             .tool_requirement_create(

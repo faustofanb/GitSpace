@@ -29,7 +29,6 @@ use gitspace_workspace::{
 use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Editor, EditorState, Input, InputState},
-    scroll::{Scrollbar, ScrollbarMode},
     switch::Switch,
 };
 pub(super) use log_view::{CicdLogEvent, CicdLogView};
@@ -227,9 +226,19 @@ pub(in crate::preview) struct CicdState {
     /// 服务器运维台当前输入的目标名或版本号。
     pub(super) remote_ops_target: String,
     pub(in crate::preview) running: bool,
+    /// 单次运行递增代次，用于防止重载 `Ops` 后旧轮询线程串台覆盖新状态。
+    pub(in crate::preview) run_gen: u64,
     /// 用户是否已点击「立即中止」，用于防止重复点击并即时呈现中止中反馈。
-    pub(super) cancelling: bool,
-    pub(super) cancel: Option<Arc<AtomicBool>>,
+    pub(in crate::preview) cancelling: bool,
+    pub(in crate::preview) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for CicdState {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// `CicdState::scan` 返回的只读扫描结果元组。
@@ -419,6 +428,7 @@ impl CicdState {
             remote_ops_module: "jar".into(),
             remote_ops_target: String::new(),
             running: false,
+            run_gen: 0,
             cancelling: false,
             cancel: None,
         }
@@ -561,27 +571,9 @@ pub(in crate::preview) fn stage_tone(stage: TargetStage) -> shell::Tone {
     }
 }
 
-/// 轻量拆分命令行参数（支持单引号与双引号）。
+/// 轻量拆分命令行参数（委托领域层纯解析器）。
 fn split_argv(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in raw.chars() {
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, c) if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    gitspace_domain::cicd::dsl::split_argv(raw)
 }
 
 /// 对已完成运行中的历史遗留进行中阶段做只读归一化展示（避免结束后仍显示「上传中」）。

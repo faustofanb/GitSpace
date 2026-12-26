@@ -499,8 +499,19 @@ fn manual_project_approval_layering_and_validation() -> Result<(), String> {
 fn resolved_template_path_respects_layers_clear_and_repo_placeholder() {
     let mut pol = Policy::default();
     assert_eq!(resolved_template_path(&pol, "api"), None);
+    // Override::Use(id) 必须指向真实提供方 ID，不再把字面量当成路径。
     pol.preset
         .insert("template.path".into(), Override::Use(".tpl/{repo}".into()));
+    assert_eq!(resolved_template_path(&pol, "api"), None);
+    pol.providers.push(Provider {
+        id: "tpl-custom".into(),
+        field: "template.path".into(),
+        requires: vec![],
+        priority: 10,
+        values: vec![".tpl/{repo}".into()],
+    });
+    pol.preset
+        .insert("template.path".into(), Override::Use("tpl-custom".into()));
     assert_eq!(
         resolved_template_path(&pol, "api").as_deref(),
         Some(".tpl/api")
@@ -535,4 +546,178 @@ fn resolved_template_path_respects_layers_clear_and_repo_placeholder() {
         [("template.path".into(), Override::Clear)].into(),
     );
     assert_eq!(resolved_template_path(&pol, "api"), None);
+}
+
+#[test]
+fn global_layer_participates_in_git_action_and_parameter_helpers() -> Result<(), String> {
+    use crate::history::GitAction;
+    use crate::policy::parameters::{
+        resolved_default_checkout_with_global, resolved_generated_files_with_global,
+        resolved_template_path_with_global,
+    };
+    let mut global = Layer::new();
+    global.insert(
+        "git.actions".into(),
+        Override::Set(vec!["index.stage".into(), "index.commit".into()]),
+    );
+    global.insert(
+        "template.path".into(),
+        Override::Set(vec![".global-tpl/{repo}".into()]),
+    );
+    global.insert(
+        "checkout.default".into(),
+        Override::Set(vec!["main".into()]),
+    );
+    global.insert(
+        "git.generated_files".into(),
+        Override::Set(vec!["dist/**".into()]),
+    );
+
+    let mut pol = Policy::default();
+    // 仅由全局层设定白名单时，允许范围以全局为准。
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::Stage)
+            .is_ok()
+    );
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::CommitIndex)
+            .is_ok()
+    );
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::Push)
+            .is_err()
+    );
+
+    // 工作区尝试越界放宽（含 push）时触发上界冲突并 fail-closed。
+    pol.workspace.insert(
+        "git.actions".into(),
+        Override::Set(vec!["index.stage".into(), "push".into()]),
+    );
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::Stage)
+            .is_err()
+    );
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::Push)
+            .is_err()
+    );
+    assert_eq!(
+        resolved_template_path_with_global(&pol, Some(&global), "api").as_deref(),
+        Some(".global-tpl/api")
+    );
+    assert_eq!(
+        resolved_default_checkout_with_global(&pol, Some(&global), "api").as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        resolved_generated_files_with_global(&pol, Some(&global), "api"),
+        vec!["dist/**".to_owned()]
+    );
+
+    // 工作区收紧可覆盖全局允许项。
+    pol.workspace.insert(
+        "git.actions".into(),
+        Override::Set(vec!["index.stage".into()]),
+    );
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::Stage)
+            .is_ok()
+    );
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::CommitIndex)
+            .is_err()
+    );
+
+    // 全局显式禁用时，工作区与仓库均无法恢复。
+    global.insert("git.actions".into(), Override::Disable);
+    assert!(
+        pol.allows_git_action_with_global(Some(&global), "api", GitAction::Stage)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn validate_values_enforces_cicd_and_delivery_bounds() -> Result<(), String> {
+    for (key, bad_vals, good_vals) in [
+        ("cicd.workers", vec!["0", "17", "abc"], vec!["1", "16"]),
+        (
+            "cicd.node_heap_mb",
+            vec!["128", "32768", "not-a-num"],
+            vec!["256", "16384"],
+        ),
+        (
+            "cicd.extra_requires_primary",
+            vec!["yes"],
+            vec!["true", "0"],
+        ),
+        ("cicd.target", vec!["bad target!"], vec!["staging"]),
+        ("delivery.environment", vec!["prod/1"], vec!["staging"]),
+    ] {
+        for bad in bad_vals {
+            let mut pol = Policy::default();
+            pol.workspace.insert(key.into(), set(&[bad]));
+            let r = pol.resolve("api", &Evidence::default(), None, LIMIT)?;
+            assert!(
+                r.fields[key].conflict.is_some(),
+                "expected conflict for {key}={bad}"
+            );
+        }
+        for good in good_vals {
+            let mut pol = Policy::default();
+            pol.workspace.insert(key.into(), set(&[good]));
+            let r = pol.resolve("api", &Evidence::default(), None, LIMIT)?;
+            assert!(
+                r.fields[key].conflict.is_none(),
+                "expected valid value for {key}={good}"
+            );
+        }
+    }
+    let mut deploy_bad = Policy::default();
+    deploy_bad
+        .workspace
+        .insert("cicd.deploy".into(), set(&["sh", "-c", "id"]));
+    assert!(
+        deploy_bad
+            .resolve("api", &Evidence::default(), None, LIMIT)?
+            .fields["cicd.deploy"]
+            .conflict
+            .is_some()
+    );
+    let mut deploy_ok = Policy::default();
+    deploy_ok
+        .workspace
+        .insert("cicd.deploy".into(), set(&["cargo", "build"]));
+    assert!(
+        deploy_ok
+            .resolve("api", &Evidence::default(), None, LIMIT)?
+            .fields["cicd.deploy"]
+            .conflict
+            .is_none()
+    );
+
+    // 验证 ops.allowed_executables 可同时放行 validate_values 与 jobs::assemble，但仍硬禁 shell。
+    let mut allow_pol = Policy::default();
+    allow_pol
+        .workspace
+        .insert("ops.allowed_executables".into(), set(&["custom-tool"]));
+    allow_pol
+        .workspace
+        .insert("job.custom".into(), set(&["check", "custom-tool", "--ok"]));
+    let eff = allow_pol.resolve("api", &Evidence::default(), None, &[Operation::Check])?;
+    assert!(eff.fields["job.custom"].conflict.is_none());
+    let assembled = crate::jobs::assemble("api", &eff)?;
+    assert!(assembled.contains_key("api::custom"));
+
+    let mut shell_pol = Policy::default();
+    shell_pol
+        .workspace
+        .insert("ops.allowed_executables".into(), set(&["sh"]));
+    shell_pol
+        .workspace
+        .insert("job.bad".into(), set(&["check", "sh", "-c", "id"]));
+    let bad_eff = shell_pol.resolve("api", &Evidence::default(), None, &[Operation::Check])?;
+    assert!(bad_eff.fields["ops.allowed_executables"].conflict.is_some());
+    assert!(bad_eff.fields["job.bad"].conflict.is_some());
+    Ok(())
 }

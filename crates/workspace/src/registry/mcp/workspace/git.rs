@@ -453,14 +453,20 @@ impl WorkspaceMcpHandler<'_> {
                 "reused": false,
             }))
         })();
-        let _ = record_workspace_event(
+        let audit_err = record_workspace_event(
             self.db,
             entry.key,
             client,
             "worktree_create",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
-        );
+        )
+        .err();
+        if res.is_ok()
+            && let Some(e) = audit_err
+        {
+            return Err(format!("审计日志写入失败：{e}"));
+        }
         res
     }
 

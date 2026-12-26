@@ -228,20 +228,66 @@ pub(super) fn verify_zip_integrity(path: &Path) -> io::Result<()> {
     }
 }
 
+/// 校验归档内部或 JSON 清洗目标的相对路径（禁止空串、前导 `-`、控制符、绝对路径与 `..`）。
+pub(super) fn validate_safe_archive_rel_path(raw: &str) -> io::Result<PathBuf> {
+    let trimmed = raw.trim();
+    let entry = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if entry.is_empty()
+        || entry.starts_with('-')
+        || entry.contains('\0')
+        || entry.chars().any(char::is_control)
+        || entry.contains('\\')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("归档相对路径非法或包含选项注入特征：{raw}"),
+        ));
+    }
+    let rel = PathBuf::from(entry);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("归档相对路径禁止绝对路径或父目录穿越：{raw}"),
+        ));
+    }
+    Ok(rel)
+}
+
 /// 读取归档或目录中的必需入口文件内容（上限 2 MiB）。
 fn read_entry_content(path: &Path, entry_name: &str) -> io::Result<String> {
-    let entry = entry_name.trim().trim_start_matches("./");
+    let rel = validate_safe_archive_rel_path(entry_name)?;
+    let entry = rel.to_string_lossy().into_owned();
     if path.is_dir() {
-        let target = path.join(entry);
-        if !target.is_file() {
-            return Err(io::Error::other(format!("产物目录缺少必需入口 · {entry}")));
+        let root_canon = path.canonicalize()?;
+        let target = root_canon.join(&rel);
+        let meta = target.symlink_metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other(format!(
+                "产物目录缺少必需常规文件入口（禁止符号链接）· {entry}"
+            )));
         }
-        return fs::read_to_string(target);
+        let target_canon = target.canonicalize()?;
+        if !target_canon.starts_with(&root_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("归档入口越出产物目录边界：{entry}"),
+            ));
+        }
+        return fs::read_to_string(target_canon);
     }
     let out = Command::new("unzip")
-        .args(["-p"])
+        .args(["-p", "--"])
         .arg(path)
-        .arg(entry)
+        .arg(&entry)
         .output()
         .map_err(|e| io::Error::other(format!("无法读取归档入口 {entry} · {e}")))?;
     if !out.status.success() {

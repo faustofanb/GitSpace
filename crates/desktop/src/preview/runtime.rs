@@ -59,26 +59,6 @@ pub(crate) struct EventReactions {
     pub(super) notify_view: bool,
 }
 
-/// 异步请求代际守卫：防止旧请求晚返回覆盖最新视图状态。
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GenerationGuard {
-    counters: BTreeMap<&'static str, u64>,
-}
-
-impl GenerationGuard {
-    /// 为指定通道分配递增代际号。
-    pub(super) fn next(&mut self, channel: &'static str) -> u64 {
-        let entry = self.counters.entry(channel).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
-    }
-
-    /// 核对返回的代际号是否仍为该通道最新值。
-    pub(super) fn is_current(&self, channel: &'static str, generation: u64) -> bool {
-        self.counters.get(channel).copied().unwrap_or(0) == generation
-    }
-}
-
 /// 单仓库轻量只读投影（供总览卡片与灵动胶囊零开销读取）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RepoProjection {
@@ -304,18 +284,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generation_guard_drops_stale_responses() {
-        let mut guard = GenerationGuard::default();
-        let g1 = guard.next("git");
-        let g2 = guard.next("git");
-        let d1 = guard.next("docs");
-        assert!(!guard.is_current("git", g1));
-        assert!(guard.is_current("git", g2));
-        assert!(guard.is_current("docs", d1));
-        assert!(!guard.is_current("ops", 1));
-    }
-
-    #[test]
     fn event_bus_updates_projection_and_bounds_history() {
         let mut bus = WorkspaceEventBus::default();
         bus.sync_repo_snapshot(
@@ -451,12 +419,6 @@ mod tests {
             }
         }
         assert!(bus.history.len() <= MAX_EVENT_HISTORY);
-
-        let mut guard = GenerationGuard::default();
-        let stale = guard.next("git");
-        let current = guard.next("git");
-        assert!(!guard.is_current("git", stale));
-        assert!(guard.is_current("git", current));
         eprintln!(
             "[STRESS][desktop::runtime] 5000 mixed events elapsed={:?} retained_history={}",
             t0.elapsed(),

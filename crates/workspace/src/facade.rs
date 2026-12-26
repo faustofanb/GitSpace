@@ -120,7 +120,8 @@ pub fn scan_repo_ops_workspace(
     let profile = db.read(entry)?;
     // 仅命令使用可编辑草稿。检出位置和模板仍由已审批策略决定。
     let command_policy = crate::repo_ops::read_ops_policy(db, key)?;
-    let policy = db.load_effective_policy_checked(key)?;
+    let policy = db.load_active_policy_checked(key)?;
+    let global_layer = db.load_global_policy_layer().ok();
     let ui_state = db.load_ui_state(key).unwrap_or_default();
     let origins = db.load_command_origins(key)?;
     let metas = db.load_command_metas(key)?;
@@ -134,6 +135,7 @@ pub fn scan_repo_ops_workspace(
                 .map(|co| {
                     let port = &port;
                     let policy = &policy;
+                    let global_layer = &global_layer;
                     let command_policy = &command_policy;
                     let ui_state = &ui_state;
                     let origins = &origins;
@@ -141,10 +143,17 @@ pub fn scan_repo_ops_workspace(
                     let canon_want = &canon_want;
                     s.spawn(move || {
                         let rel = co.relative_path.display().to_string();
-                        let tpl_path =
-                            gitspace_domain::policy::resolved_template_path(policy, &rel);
+                        let tpl_path = gitspace_domain::policy::resolved_template_path_with_global(
+                            policy,
+                            global_layer.as_ref(),
+                            &rel,
+                        );
                         let configured_default =
-                            gitspace_domain::policy::resolved_default_checkout(policy, &rel);
+                            gitspace_domain::policy::resolved_default_checkout_with_global(
+                                policy,
+                                global_layer.as_ref(),
+                                &rel,
+                            );
                         let primary_root = entry.root.path.join(&co.relative_path);
                         let checkout_options = port
                             .repo_checkout_options_with_template(co, tpl_path.as_deref())
@@ -265,7 +274,8 @@ pub fn scan_cicd_workspace(
 ) -> io::Result<CicdWorkspaceSnapshot> {
     let entry = catalog.find(key)?;
     let profile = db.read(entry)?;
-    let policy = Some(db.load_effective_policy_checked(key)?);
+    let policy = Some(db.load_active_policy_checked(key)?);
+    let global_layer = db.load_global_policy_layer().ok();
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut repo_pairs = Vec::with_capacity(profile.repositories.len());
     let mut choices = BTreeMap::new();
@@ -276,6 +286,7 @@ pub fn scan_cicd_workspace(
                 .map(|co| {
                     let port = &port;
                     let policy = &policy;
+                    let global_layer = &global_layer;
                     s.spawn(move || {
                         let rel = co.relative_path.display().to_string();
                         let display = if rel.is_empty() || rel == "." {
@@ -290,15 +301,29 @@ pub fn scan_cicd_workspace(
                             rel.clone()
                         };
                         let root = entry.root.path.join(&co.relative_path);
-                        let tpl_path = policy
-                            .as_ref()
-                            .and_then(|p| gitspace_domain::policy::resolved_template_path(p, &rel));
+                        let tpl_path = policy.as_ref().and_then(|p| {
+                            gitspace_domain::policy::resolved_template_path_with_global(
+                                p,
+                                global_layer.as_ref(),
+                                &rel,
+                            )
+                        });
                         let configured_default = policy.as_ref().and_then(|p| {
-                            gitspace_domain::policy::resolved_default_checkout(p, &rel)
+                            gitspace_domain::policy::resolved_default_checkout_with_global(
+                                p,
+                                global_layer.as_ref(),
+                                &rel,
+                            )
                         });
                         let generated_files = policy
                             .as_ref()
-                            .map(|p| gitspace_domain::policy::resolved_generated_files(p, &rel))
+                            .map(|p| {
+                                gitspace_domain::policy::resolved_generated_files_with_global(
+                                    p,
+                                    global_layer.as_ref(),
+                                    &rel,
+                                )
+                            })
                             .unwrap_or_default();
                         let checkouts = port
                             .repo_checkout_options_with_template(co, tpl_path.as_deref())

@@ -213,17 +213,20 @@ fn execute_single_curl(
         .map_err(|e| io::Error::other(format!("无法执行 curl · {e}")))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    const MAX_CURL_PIPE_BYTES: u64 = 256 * 1024;
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+            let _ = r.by_ref().take(MAX_CURL_PIPE_BYTES).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
         }
         buf
     });
     let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
+            let _ = r.by_ref().take(MAX_CURL_PIPE_BYTES).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
         }
         buf
     });

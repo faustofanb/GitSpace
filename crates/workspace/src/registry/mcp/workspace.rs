@@ -48,12 +48,79 @@ const MAX_OPS_OUTPUT_BYTES: usize = 64 * 1024;
 /// `ops_command_run` 默认超时秒数。
 const DEFAULT_OPS_TIMEOUT_SECS: u64 = 180;
 
+/// 工作区级常驻 MCP 的访问作用域。默认 `ActiveOnly`，桌面端导出配置默认 `Pinned`。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceMcpScope {
+    /// 仅允许访问当前活动工作区（若仅登记了单个工作区则回退该区）。
+    #[default]
+    ActiveOnly,
+    /// 钉死单一工作区（支持 UUID、根路径或唯一目录名）。
+    Pinned(String),
+    /// 显式多工作区兼容模式（仅 `--allow-multi-workspace` 开启）。
+    MultiWorkspace,
+}
+
 /// 基于 `LocalRegistry` 的工作区级工具分派实现。
 struct WorkspaceMcpHandler<'a> {
     db: &'a LocalRegistry,
+    scope: WorkspaceMcpScope,
 }
 
 impl WorkspaceMcpHandler<'_> {
+    /// 判断 `entry` 是否匹配当前 `Pinned` 目标表达式。
+    fn matches_scope_target(entry: &WorkspaceRef, target: &str) -> bool {
+        let q = target.trim();
+        if q.is_empty() {
+            return false;
+        }
+        if let Ok(uuid) = Uuid::parse_str(q)
+            && entry.key.0 == uuid
+        {
+            return true;
+        }
+        let q_path = Path::new(q);
+        if entry.root.path == q_path {
+            return true;
+        }
+        if let (Ok(qc), Ok(ec)) = (q_path.canonicalize(), entry.root.path.canonicalize())
+            && qc == ec
+        {
+            return true;
+        }
+        entry
+            .root
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(q))
+    }
+
+    /// 校验解析出的工作区符合当前 MCP 作用域隔离边界。
+    fn ensure_in_scope(
+        &self,
+        entry: &WorkspaceRef,
+        active: Option<WorkspaceKey>,
+        total_workspaces: usize,
+    ) -> Result<(), String> {
+        match &self.scope {
+            WorkspaceMcpScope::MultiWorkspace => Ok(()),
+            WorkspaceMcpScope::Pinned(target) => {
+                if Self::matches_scope_target(entry, target) {
+                    Ok(())
+                } else {
+                    Err("超出当前 MCP 会话钉死的工作区范围，跨客户访问已拒绝".into())
+                }
+            }
+            WorkspaceMcpScope::ActiveOnly => {
+                if active == Some(entry.key) || (active.is_none() && total_workspaces == 1) {
+                    Ok(())
+                } else {
+                    Err("当前 MCP 会话处于单活动工作区隔离模式（如需跨区请使用 --workspace-key 或 --allow-multi-workspace）".into())
+                }
+            }
+        }
+    }
+
     pub(super) fn resolve_workspace(
         &self,
         spec: Option<&str>,
@@ -66,8 +133,21 @@ impl WorkspaceMcpHandler<'_> {
             return Err("当前尚未登记任何工作区，请先在 GitSpace 桌面端添加并登记工作区".into());
         }
         let active = catalog.active;
+        let total = catalog.workspaces.len();
         let query = spec.map(str::trim).filter(|s| !s.is_empty());
         let Some(q) = query else {
+            if let WorkspaceMcpScope::Pinned(target) = &self.scope {
+                let matched: Vec<&WorkspaceRef> = catalog
+                    .workspaces
+                    .iter()
+                    .filter(|w| Self::matches_scope_target(w, target))
+                    .collect();
+                return match matched.as_slice() {
+                    [only] => Ok(((*only).clone(), active)),
+                    [] => Err(format!("钉死的工作区未登记：{target}")),
+                    _ => Err(format!("钉死的工作区 '{target}' 存在多个匹配，请改用 UUID")),
+                };
+            }
             if let Some(key) = active
                 && let Some(entry) = catalog.workspaces.iter().find(|w| w.key == key)
             {
@@ -83,6 +163,7 @@ impl WorkspaceMcpHandler<'_> {
         if let Ok(uuid) = Uuid::parse_str(q)
             && let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid)
         {
+            self.ensure_in_scope(entry, active, total)?;
             return Ok((entry.clone(), active));
         }
         let q_path = Path::new(q);
@@ -93,6 +174,7 @@ impl WorkspaceMcpHandler<'_> {
                     .as_ref()
                     .is_some_and(|c| w.root.path.canonicalize().ok().as_ref() == Some(c))
         }) {
+            self.ensure_in_scope(entry, active, total)?;
             return Ok((entry.clone(), active));
         }
         let exact: Vec<&WorkspaceRef> = catalog
@@ -101,6 +183,7 @@ impl WorkspaceMcpHandler<'_> {
             .filter(|w| w.root.path.file_name().and_then(|s| s.to_str()) == Some(q))
             .collect();
         if exact.len() == 1 {
+            self.ensure_in_scope(exact[0], active, total)?;
             return Ok((exact[0].clone(), active));
         }
         if exact.len() > 1 {
@@ -121,6 +204,7 @@ impl WorkspaceMcpHandler<'_> {
             })
             .collect();
         if ci.len() == 1 {
+            self.ensure_in_scope(ci[0], active, total)?;
             return Ok((ci[0].clone(), active));
         }
         if ci.len() > 1 {
@@ -139,7 +223,7 @@ impl WorkspaceMcpHandler<'_> {
         self.resolve_effective_policy(entry, repo_rel, None, &[])
     }
 
-    /// 统一按含全局默认层的四级策略求值（Fail-Closed：策略指针/草稿/全局层损坏一律阻断）。
+    /// 统一按含全局默认层的四级已激活策略求值（Fail-Closed：绝不回退至未审批草稿）。
     pub(super) fn resolve_effective_policy(
         &self,
         entry: &WorkspaceRef,
@@ -147,16 +231,9 @@ impl WorkspaceMcpHandler<'_> {
         req_overrides: Option<&BTreeMap<String, gitspace_domain::discovery::Override>>,
         ceiling: &[gitspace_domain::policy::Operation],
     ) -> Result<(Policy, Effective), String> {
-        let policy = match PolicyStore::inputs(self.db, entry.key, Source::Active) {
-            Ok(inputs) if inputs.version.is_some() => inputs.active,
-            Ok(_) => match self.db.read_policy_draft_text(entry.key) {
-                Ok(raw) => LocalRegistry::parse_policy(&raw)
-                    .map_err(|e| format!("解析策略草稿失败 · {e}"))?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::default(),
-                Err(e) => return Err(format!("读取策略草稿失败 · {e}")),
-            },
-            Err(e) => return Err(format!("读取生效策略失败 · {e}")),
-        };
+        let policy = PolicyStore::inputs(self.db, entry.key, Source::Active)
+            .map_err(|e| format!("读取已激活策略失败 · {e}"))?
+            .active;
         let global = self
             .db
             .load_global_policy_layer()
@@ -242,8 +319,12 @@ impl WorkspaceMcpHandler<'_> {
             .load()
             .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
         let active = catalog.active;
+        let total = catalog.workspaces.len();
         let mut items = Vec::with_capacity(catalog.workspaces.len());
         for entry in &catalog.workspaces {
+            if self.ensure_in_scope(entry, active, total).is_err() {
+                continue;
+            }
             let scoped = self.db.scoped(entry.clone());
             let repo_count = scoped
                 .read(entry)
@@ -393,6 +474,13 @@ impl WorkspaceMcpHandler<'_> {
 
 impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
     fn invoke(&self, client: Uuid, name: &str, args: &Value) -> Result<Value, String> {
+        if !is_readonly_tool_name(name)
+            && name != "workspace_refresh"
+            && let Ok((entry, _)) = self.resolve_workspace(helpers::opt_str(args, "workspace"))
+        {
+            super::audit::check_workspace_audit_writable(self.db, entry.key)
+                .map_err(|e| e.to_string())?;
+        }
         let mut result = match name {
             "workspace_list" => self.tool_workspace_list(),
             "workspace_overview" => self.tool_workspace_overview(args),
@@ -728,15 +816,34 @@ fn shelf_stamps_unchanged(shelf: &crate::Shelf) -> bool {
     true
 }
 
-/// 启动工作区级 MCP JSON-RPC 服务循环（只读并发 ≤4、写与控制请求因果屏障、按序写出响应）。
+/// 启动工作区级 MCP JSON-RPC 服务循环（默认 `ActiveOnly` 隔离；只读并发 ≤4、写与控制请求因果屏障）。
 pub fn serve_workspace(
     db: &LocalRegistry,
+    input: impl BufRead,
+    out: impl Write + Send,
+) -> io::Result<()> {
+    serve_workspace_with_scope(db, WorkspaceMcpScope::ActiveOnly, input, out)
+}
+
+/// 以显式多工作区兼容模式启动 MCP 服务循环。
+pub fn serve_workspace_multi(
+    db: &LocalRegistry,
+    input: impl BufRead,
+    out: impl Write + Send,
+) -> io::Result<()> {
+    serve_workspace_with_scope(db, WorkspaceMcpScope::MultiWorkspace, input, out)
+}
+
+/// 按指定工作区作用域启动工作区级 MCP JSON-RPC 服务循环。
+pub fn serve_workspace_with_scope(
+    db: &LocalRegistry,
+    scope: WorkspaceMcpScope,
     mut input: impl BufRead,
     out: impl Write + Send,
 ) -> io::Result<()> {
     const MAX_IN_FLIGHT: usize = 4;
     let mut session = WorkspaceSession::new();
-    let handler = WorkspaceMcpHandler { db };
+    let handler = WorkspaceMcpHandler { db, scope };
     let out_state = std::sync::Mutex::new(OrderedMcpOut {
         next_seq: 0,
         pending: BTreeMap::new(),
@@ -849,10 +956,15 @@ pub fn serve_workspace(
     Ok(())
 }
 
-/// 无窗口常驻工作区级 MCP 标准输入输出入口（`--mcp-workspace`）。
+/// 无窗口常驻工作区级 MCP 标准输入输出入口（`--mcp-workspace`，默认 `ActiveOnly`）。
 pub fn workspace_stdio() -> io::Result<()> {
+    workspace_stdio_with_scope(WorkspaceMcpScope::ActiveOnly)
+}
+
+/// 按指定作用域启动无窗口工作区级 MCP 标准输入输出入口。
+pub fn workspace_stdio_with_scope(scope: WorkspaceMcpScope) -> io::Result<()> {
     let db = LocalRegistry::for_user()?;
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_workspace(&db, BufReader::new(stdin.lock()), stdout)
+    serve_workspace_with_scope(&db, scope, BufReader::new(stdin.lock()), stdout)
 }

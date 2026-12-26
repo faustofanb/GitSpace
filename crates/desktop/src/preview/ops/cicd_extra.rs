@@ -1221,6 +1221,9 @@ impl WorkspacePreview {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<i32>>();
+        let run_gen = ops.cicd.run_gen.wrapping_add(1);
+        ops.cicd.run_gen = run_gen;
+        let ops_key = ops.key;
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         let log_view = ops.cicd.log_view.clone();
@@ -1237,8 +1240,9 @@ impl WorkspacePreview {
         });
         cx.notify();
 
+        let cancel_bg = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            let res = install_tool_with_mise(&tool_spec, &cwd, &tc, &cancel, &move |l| {
+            let res = install_tool_with_mise(&tool_spec, &cwd, &tc, &cancel_bg, &move |l| {
                 let _ = tx.send(l);
             });
             let _ = done_tx.send(res);
@@ -1250,21 +1254,48 @@ impl WorkspacePreview {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
+                if owner.upgrade().is_none() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
                 let mut batch = Vec::new();
                 while let Ok(line) = rx.try_recv() {
                     batch.push(line);
                 }
-                let finished = done_rx.try_recv().ok();
+                let finished = match done_rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(io::Error::other("后台 mise 安装线程异常中断")))
+                    }
+                };
                 if finished.is_none() && !batch.is_empty() {
-                    cx.update(|cx| {
-                        log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
-                    });
+                    let still_current = cx
+                        .update(|cx| {
+                            owner.update(cx, |v, cx| {
+                                if v.ops.as_ref().is_some_and(|ops| {
+                                    ops.key == ops_key && ops.cicd.run_gen == run_gen
+                                }) {
+                                    log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !still_current {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
-                            if let Some(ops) = &mut v.ops {
+                            if let Some(ops) = &mut v.ops
+                                && ops.key == ops_key
+                                && ops.cicd.run_gen == run_gen
+                            {
                                 ops.cicd.running = false;
                                 ops.cicd.cancel = None;
                                 log_view.update(cx, |lv, cx| {
@@ -1356,6 +1387,9 @@ impl WorkspacePreview {
         let (done_tx, done_rx) =
             std::sync::mpsc::channel::<io::Result<gitspace_workspace::BashScriptRunResult>>();
 
+        let run_gen = ops.cicd.run_gen.wrapping_add(1);
+        ops.cicd.run_gen = run_gen;
+        let ops_key = ops.key;
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.view_mode = super::cicd::CicdViewMode::WarRoom;
@@ -1370,6 +1404,7 @@ impl WorkspacePreview {
         });
         cx.notify();
 
+        let cancel_bg = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let res = execute_external_bash_script_with_toolchain(
                 &script_path,
@@ -1380,7 +1415,7 @@ impl WorkspacePreview {
                 manual_protected,
                 &scrubber,
                 &toolchain,
-                &cancel,
+                &cancel_bg,
                 &move |line| {
                     let _ = tx.send(line);
                 },
@@ -1394,21 +1429,48 @@ impl WorkspacePreview {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
+                if owner.upgrade().is_none() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
                 let mut batch = Vec::new();
                 while let Ok(line) = rx.try_recv() {
                     batch.push(line);
                 }
-                let finished = done_rx.try_recv().ok();
+                let finished = match done_rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(io::Error::other("后台 Bash 脚本线程异常中断")))
+                    }
+                };
                 if finished.is_none() && !batch.is_empty() {
-                    cx.update(|cx| {
-                        log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
-                    });
+                    let still_current = cx
+                        .update(|cx| {
+                            owner.update(cx, |v, cx| {
+                                if v.ops.as_ref().is_some_and(|ops| {
+                                    ops.key == ops_key && ops.cicd.run_gen == run_gen
+                                }) {
+                                    log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !still_current {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
-                            if let Some(ops) = &mut v.ops {
+                            if let Some(ops) = &mut v.ops
+                                && ops.key == ops_key
+                                && ops.cicd.run_gen == run_gen
+                            {
                                 ops.cicd.running = false;
                                 ops.cicd.cancel = None;
                                 log_view.update(cx, |lv, cx| {
@@ -1652,6 +1714,9 @@ impl WorkspacePreview {
         let header_line = format!("=== 远端运维：{op_label} · {} ===", env.name);
         let scrubber = SecretScrubber::from_credentials(&creds);
         let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = ops.cicd.run_gen.wrapping_add(1);
+        ops.cicd.run_gen = run_gen;
+        let ops_key = ops.key;
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         let remote_console = ops.cicd.remote_console.clone();
@@ -1663,6 +1728,7 @@ impl WorkspacePreview {
         cx.notify();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<(i32, Vec<String>)>>();
+        let cancel_bg = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let res = execute_remote_op(
                 &server,
@@ -1670,7 +1736,7 @@ impl WorkspacePreview {
                 &CdToolOverrides::default(),
                 &scrubber,
                 op,
-                &cancel,
+                &cancel_bg,
             );
             let _ = done_tx.send(res);
         });
@@ -1681,10 +1747,24 @@ impl WorkspacePreview {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
-                if let Ok(res) = done_rx.try_recv() {
+                if owner.upgrade().is_none() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                let finished = match done_rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(io::Error::other("后台远端运维线程异常中断")))
+                    }
+                };
+                if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
-                            if let Some(ops) = &mut v.ops {
+                            if let Some(ops) = &mut v.ops
+                                && ops.key == ops_key
+                                && ops.cicd.run_gen == run_gen
+                            {
                                 ops.cicd.running = false;
                                 ops.cicd.cancel = None;
                                 match res {
@@ -1785,6 +1865,9 @@ impl WorkspacePreview {
         let (done_tx, done_rx) =
             std::sync::mpsc::channel::<io::Result<gitspace_workspace::BashScriptRunResult>>();
 
+        let run_gen = ops.cicd.run_gen.wrapping_add(1);
+        ops.cicd.run_gen = run_gen;
+        let ops_key = ops.key;
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.view_mode = super::cicd::CicdViewMode::WarRoom;
@@ -1800,6 +1883,7 @@ impl WorkspacePreview {
         cx.notify();
 
         let task_clone = task_name.clone();
+        let cancel_bg = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let res = execute_mise_task(
                 &ws_root,
@@ -1810,7 +1894,7 @@ impl WorkspacePreview {
                 manual_protected,
                 &scrubber,
                 &toolchain,
-                &cancel,
+                &cancel_bg,
                 &move |line| {
                     let _ = tx.send(line);
                 },
@@ -1824,21 +1908,48 @@ impl WorkspacePreview {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
+                if owner.upgrade().is_none() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
                 let mut batch = Vec::new();
                 while let Ok(line) = rx.try_recv() {
                     batch.push(line);
                 }
-                let finished = done_rx.try_recv().ok();
+                let finished = match done_rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(io::Error::other("后台 mise 任务线程异常中断")))
+                    }
+                };
                 if finished.is_none() && !batch.is_empty() {
-                    cx.update(|cx| {
-                        log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
-                    });
+                    let still_current = cx
+                        .update(|cx| {
+                            owner.update(cx, |v, cx| {
+                                if v.ops.as_ref().is_some_and(|ops| {
+                                    ops.key == ops_key && ops.cicd.run_gen == run_gen
+                                }) {
+                                    log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !still_current {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
-                            if let Some(ops) = &mut v.ops {
+                            if let Some(ops) = &mut v.ops
+                                && ops.key == ops_key
+                                && ops.cicd.run_gen == run_gen
+                            {
                                 ops.cicd.running = false;
                                 ops.cicd.cancel = None;
                                 log_view.update(cx, |lv, cx| {

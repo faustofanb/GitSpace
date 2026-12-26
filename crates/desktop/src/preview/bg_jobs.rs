@@ -220,8 +220,36 @@ impl WorkspacePreview {
                 let shell = std::env::var("SHELL")
                     .ok()
                     .filter(|s| Path::new(s).is_file())
-                    .unwrap_or_else(|| "/bin/zsh".to_owned());
-                vec![shell, "-lc".to_owned(), script]
+                    .unwrap_or_else(|| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            "/bin/zsh".to_owned()
+                        }
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        {
+                            "/bin/sh".to_owned()
+                        }
+                        #[cfg(windows)]
+                        {
+                            "cmd.exe".to_owned()
+                        }
+                    });
+                #[cfg(windows)]
+                {
+                    let is_cmd = Path::new(&shell)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"));
+                    if is_cmd {
+                        vec![shell, "/C".to_owned(), script]
+                    } else {
+                        vec![shell, "-lc".to_owned(), script]
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    vec![shell, "-lc".to_owned(), script]
+                }
             }
         };
         let replay_argv = Some(spawn_argv.clone());
