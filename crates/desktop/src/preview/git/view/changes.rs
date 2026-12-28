@@ -890,6 +890,7 @@ impl WorkspacePreview {
             container = container.child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .px_2()
                     .py_1p5()
                     .flex_shrink_0()

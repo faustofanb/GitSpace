@@ -548,6 +548,8 @@ impl WorkspacePreview {
                     });
                     let panes = cx.new(|_| ResizableState::default());
                     let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
+                    let review_panes = cx.new(|_| ResizableState::default());
+                    let review_sizing = cx.observe(&review_panes, |_, _, cx| cx.notify());
                     let init_group_by = match self.ui_state.work_group_by.as_str() {
                         "status" => WorkGroupBy::Status,
                         "repository" => WorkGroupBy::Repository,
@@ -569,6 +571,9 @@ impl WorkspacePreview {
                         panes,
                         list_focus: cx.focus_handle(),
                         _sizing: sizing,
+                        review_panes,
+                        _review_sizing: review_sizing,
+                        review_notes_open: true,
                         query: WorkQuery {
                             group_by: init_group_by,
                             ..WorkQuery::default()

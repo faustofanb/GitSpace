@@ -780,7 +780,7 @@ impl Library {
         hits
     }
 
-    /// 返回指定需求目录下的全部主文档、编号子文档与脚本文档（主文档置顶，其余按数字前缀升序）。
+    /// 返回指定需求目录下的全部主文档、编号子文档与脚本文档（排除图片资产，主文档置顶，其余按数字前缀升序）。
     pub fn requirement_docs(&self, req_id: &str) -> Vec<Arc<Page>> {
         let req_page = self.pages.get(req_id);
         let req_dir = req_page
@@ -790,9 +790,10 @@ impl Library {
             .pages
             .values()
             .filter(|p| {
-                p.document.key.id == req_id
-                    || p.document.owner_requirement.as_deref() == Some(req_id)
-                    || req_dir.is_some_and(|dir| p.path.starts_with(dir))
+                !p.document.format.is_image()
+                    && (p.document.key.id == req_id
+                        || p.document.owner_requirement.as_deref() == Some(req_id)
+                        || req_dir.is_some_and(|dir| p.path.starts_with(dir)))
             })
             .cloned()
             .collect();

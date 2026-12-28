@@ -608,3 +608,44 @@ fn assemble_defers_broken_link_candidates_until_requested() -> Result<(), String
     );
     Ok(())
 }
+
+/// 回归：`requirement_docs` 排除需求目录下 `assets/` 图片资产，且 `next_session_seq` 不受图片时间戳前缀干扰。
+#[test]
+fn requirement_docs_excludes_images_and_preserves_seq() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let req_dir = PathBuf::from("需求/2026/REQ-20261228-001__测试");
+    let req = Arc::new(Page::parse(
+        key,
+        &layout,
+        req_dir.join("需求.md"),
+        "---\nid: REQ-20261228-001\n---\n\n# 测试需求\n".into(),
+    )?);
+    let sub = Arc::new(Page::parse(
+        key,
+        &layout,
+        req_dir.join("01-方案.md"),
+        "# 方案\n".into(),
+    )?);
+    let img = Arc::new(Page::parse_image(
+        key,
+        &layout,
+        req_dir.join("assets/20261225-114155-0-hash.png"),
+        1024,
+        1_700_000_000,
+    )?);
+    let sources = Sources::from([
+        (req.path.clone(), Ok(req.clone())),
+        (sub.path.clone(), Ok(sub.clone())),
+        (img.path.clone(), Ok(img.clone())),
+    ]);
+    let lib = Library::assemble(key, &sources);
+    let docs = lib.requirement_docs("REQ-20261228-001");
+    let names: Vec<&str> = docs
+        .iter()
+        .filter_map(|p| p.path.file_name().and_then(|s| s.to_str()))
+        .collect();
+    assert_eq!(names, vec!["需求.md", "01-方案.md"]);
+    assert_eq!(lib.next_session_seq("REQ-20261228-001", &layout), 2);
+    Ok(())
+}

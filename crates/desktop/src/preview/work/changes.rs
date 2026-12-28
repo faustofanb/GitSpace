@@ -26,8 +26,26 @@ pub(in crate::preview) struct Panel {
     visible: Vec<usize>,
     selected: BTreeSet<usize>,
     target: Option<usize>,
+    /// 按显示列宽预计算当前可见行的最宽行长度（避免每帧遍历整份文件）。
+    widest_cols: usize,
     scroll: UniformListScrollHandle,
     _timer: Task<()>,
+}
+
+/// 统计单行代码的近似显示列宽（去掉尾部换行，`\t` 计 4 列，非 ASCII 字符计 2 列，ASCII 计 1 列）。
+fn display_line_columns(raw: &str) -> usize {
+    raw.trim_end_matches(['\n', '\r'])
+        .chars()
+        .map(|ch| {
+            if ch == '\t' {
+                4
+            } else if ch.is_ascii() {
+                1
+            } else {
+                2
+            }
+        })
+        .sum()
 }
 
 impl Panel {
@@ -84,6 +102,7 @@ impl Panel {
             target,
             visible: vec![],
             selected: BTreeSet::new(),
+            widest_cols: 0,
             scroll: UniformListScrollHandle::new(),
             _timer: timer,
         };
@@ -106,11 +125,19 @@ impl Panel {
         }
     }
 
-    /// 只在切换模式时计算可视行，不在每帧遍历整份文件。
+    /// 只在切换模式时计算可视行与最宽列数，不在每帧遍历整份文件。
     fn rebuild(&mut self) {
         self.visible = self
             .lines()
             .map_or_else(Vec::new, |lines| lines.visible(self.full));
+        self.widest_cols = self.lines().map_or(0, |lines| {
+            self.visible
+                .iter()
+                .filter_map(|&idx| lines.0.get(idx))
+                .map(|line| display_line_columns(&line.text))
+                .max()
+                .unwrap_or(0)
+        });
         if let Some(i) = self
             .target
             .filter(|_| !self.delta)
@@ -425,5 +452,19 @@ impl WorkspacePreview {
                     .child(run),
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_line_columns;
+
+    /// 验证 `display_line_columns` 对 ASCII、Tab、CJK 与 `\r\n` 的列宽估算。
+    #[::core::prelude::v1::test]
+    fn display_line_columns_handles_ascii_tabs_cjk_and_eol() {
+        assert_eq!(display_line_columns(""), 0);
+        assert_eq!(display_line_columns("abc\r\n"), 3);
+        assert_eq!(display_line_columns("\tint x = 1;\n"), 14);
+        assert_eq!(display_line_columns("// 中文注释\n"), 11);
     }
 }
