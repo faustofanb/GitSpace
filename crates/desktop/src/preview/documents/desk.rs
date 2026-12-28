@@ -48,6 +48,8 @@ pub(in crate::preview) struct Desk {
     pub(in crate::preview) draft_buffers: BTreeMap<String, Editor>,
     pub(in crate::preview) autosave_task: Option<Task<()>>,
     pub(in crate::preview) autosave_status: Option<String>,
+    pub(in crate::preview) autosave_enabled: bool,
+    pub(in crate::preview) autosave_delay_secs: u8,
     pub(in crate::preview) autosave_in_flight: bool,
     pub(in crate::preview) autosave_own_revision: bool,
     pub(in crate::preview) autosave_gen: u64,

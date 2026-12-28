@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use std::{io, path::Path, sync::Arc};
 pub use transport::{
     Server, relay, stdio, sync_workspace_client_configs, sync_workspace_client_configs_for,
-    workspace_mcp_config, workspace_mcp_config_for,
+    sync_workspace_client_configs_with_mode, workspace_mcp_config, workspace_mcp_config_for,
+    workspace_mcp_config_with_mode,
 };
 use uuid::Uuid;
 pub use workspace::{
@@ -140,9 +141,9 @@ impl Current {
         })
     }
 
-    /// 传给客户端的文本受敏感内容、类型与大小限制，日志中不记录这些片段。
+    /// 传给客户端的文本受敏感内容、类型与策略 `review.snapshot_bytes` 限制，日志中不记录这些片段。
     fn share(&self, path: &Path, bytes: &[u8]) -> Result<String, &'static str> {
-        if !snapshot_allowed(path, bytes, self.limit.min(48 * 1024)) {
+        if !snapshot_allowed(path, bytes, self.limit) {
             return Err("CONTENT_RESTRICTED");
         }
         String::from_utf8(bytes.to_owned()).map_err(|_| "BINARY")

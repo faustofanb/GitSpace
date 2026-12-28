@@ -920,6 +920,9 @@ pub(super) fn policy_field_meta(key: &str) -> (&'static str, String) {
     match key {
         "template.placement" => ("branch", "模板挂载方式".into()),
         "template.path" => ("branch", "固定模板路径".into()),
+        "checkout.default" => ("branch", "默认工作目录".into()),
+        "worktree.auto_sync_init_files" => ("branch", "建树自动同步配置".into()),
+        "git.generated_files" => ("branch", "构建生成文件".into()),
         "sync.when" => ("branch", "模板同步时机".into()),
         "sync.method" => ("branch", "模板同步方式".into()),
         "task.path" => ("branch", "任务树路径".into()),

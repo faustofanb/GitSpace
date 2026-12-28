@@ -1388,12 +1388,19 @@ impl WorkspacePreview {
         };
         let co_write = q.checkout.clone();
         let co_for_bg = co_write.clone();
+        let transfer = gitspace_domain::history::RemoteTransferOptions {
+            fetch_prune: self.app_prefs.git.fetch_prune,
+            fetch_tags: self.app_prefs.git.fetch_tags,
+            pull_autostash: self.app_prefs.git.pull_autostash,
+            push_follow_tags: self.app_prefs.git.push_follow_tags,
+        };
         self.run_repo_write(&co_write, "复核引用和权限", w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
             let options = gitspace_workspace::ActionPlanOptions {
                 fetch_scope,
                 pull_strategy,
                 push_options,
+                transfer,
                 stash_options,
                 rebase_messages,
                 pure_git,

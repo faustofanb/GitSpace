@@ -216,30 +216,41 @@ impl WorkspacePreview {
                 .child(kind_badge)
                 .child(origin_badge);
             if app.custom {
+                let edit_app = app.clone();
                 let del_id = app.id.clone();
-                right = right.child(
-                    Button::new(("ext-del", idx))
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("trash").size(px(12.)))
-                        .tooltip("移除自定义软件")
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            if let Some(s) = &mut v.settings {
-                                s.external_apps.apps.retain(|a| a.id != del_id);
-                                if s.external_apps.default_terminal.as_deref()
-                                    == Some(del_id.as_str())
-                                {
-                                    s.external_apps.default_terminal = None;
+                right = right
+                    .child(
+                        Button::new(("ext-edit", idx))
+                            .xsmall()
+                            .ghost()
+                            .label("编辑")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_external_app_edit_dialog(edit_app.clone(), w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("ext-del", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("trash").size(px(12.)))
+                            .tooltip("移除自定义软件")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(s) = &mut v.settings {
+                                    s.external_apps.apps.retain(|a| a.id != del_id);
+                                    if s.external_apps.default_terminal.as_deref()
+                                        == Some(del_id.as_str())
+                                    {
+                                        s.external_apps.default_terminal = None;
+                                    }
+                                    if s.external_apps.default_editor.as_deref()
+                                        == Some(del_id.as_str())
+                                    {
+                                        s.external_apps.default_editor = None;
+                                    }
                                 }
-                                if s.external_apps.default_editor.as_deref()
-                                    == Some(del_id.as_str())
-                                {
-                                    s.external_apps.default_editor = None;
-                                }
-                            }
-                            v.save_external_apps_cfg("已移除自定义软件", Some(w), cx);
-                        })),
-                );
+                                v.save_external_apps_cfg("已移除自定义软件", Some(w), cx);
+                            })),
+                    );
             }
             apps_card = apps_card.child(card_row(
                 app.name.clone(),
@@ -279,11 +290,141 @@ impl WorkspacePreview {
                 ),
         );
 
-        // 3. 各仓库打开方式自动装配与单仓覆写卡片
+        // 3. 策略层级打开方式覆盖卡片（全局/工作区/单仓）
+        let open_ed_layer = policy_layer_from(&page.global_policy, &page.policy, &page.scope);
+        let open_ed_ov = open_ed_layer
+            .and_then(|l| l.get("open.editor"))
+            .and_then(|ov| match ov {
+                Override::Set(v) => v.first().map(String::as_str),
+                _ => None,
+            });
+        let open_tm_ov =
+            open_ed_layer
+                .and_then(|l| l.get("open.terminal"))
+                .and_then(|ov| match ov {
+                    Override::Set(v) => v.first().map(String::as_str),
+                    _ => None,
+                });
+        let scope_ed_label = open_ed_ov
+            .map(|id| {
+                editors
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| id.to_owned())
+            })
+            .unwrap_or_else(|| "继承 / 自动装配".into());
+        let scope_tm_label = open_tm_ov
+            .map(|id| {
+                terminals
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| id.to_owned())
+            })
+            .unwrap_or_else(|| "继承 / 自动装配".into());
+        let ed_scope_items: Vec<_> = editors.iter().map(|a| (*a).clone()).collect();
+        let tm_scope_items: Vec<_> = terminals.iter().map(|a| (*a).clone()).collect();
+        let owner_scope = cx.weak_entity();
+        let owner_scope_t = cx.weak_entity();
+        let scope_open_card = card(
+            "策略层级默认打开方式（open.editor / open.terminal）",
+            Some("按上方编辑层级覆写全局默认、工作区默认或当前单仓，未覆写时继承上层或按技术栈自动推荐。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "默认编辑器（策略）",
+            "写入对应层级的 open.editor。",
+            Button::new("ext-scope-ed-btn")
+                .xsmall()
+                .outline()
+                .icon(shell::icon("code").size(px(12.)))
+                .label(scope_ed_label)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let o_inh = owner_scope.clone();
+                    menu = menu.item(PopupMenuItem::new("恢复继承 / 自动装配").on_click(
+                        move |_, w, cx| {
+                            let _ = o_inh.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope)
+                                        .remove("open.editor");
+                                });
+                                v.refresh_settings_external_apps_cache(false, w, cx);
+                            });
+                        },
+                    ));
+                    menu = menu.separator();
+                    for app in &ed_scope_items {
+                        let (o, aid) = (owner_scope.clone(), app.id.clone());
+                        menu = menu.item(PopupMenuItem::new(app.name.clone()).on_click(
+                            move |_, w, cx| {
+                                let _ = o.update(cx, |v, cx| {
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope).insert(
+                                            "open.editor".into(),
+                                            Override::Set(vec![aid.clone()]),
+                                        );
+                                    });
+                                    v.refresh_settings_external_apps_cache(false, w, cx);
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                }),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "默认终端（策略）",
+            "写入对应层级的 open.terminal。",
+            Button::new("ext-scope-tm-btn")
+                .xsmall()
+                .outline()
+                .icon(shell::icon("square-terminal").size(px(12.)))
+                .label(scope_tm_label)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let o_inh = owner_scope_t.clone();
+                    menu = menu.item(PopupMenuItem::new("恢复继承全局默认").on_click(
+                        move |_, w, cx| {
+                            let _ = o_inh.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope)
+                                        .remove("open.terminal");
+                                });
+                                v.refresh_settings_external_apps_cache(false, w, cx);
+                            });
+                        },
+                    ));
+                    menu = menu.separator();
+                    for app in &tm_scope_items {
+                        let (o, aid) = (owner_scope_t.clone(), app.id.clone());
+                        menu = menu.item(PopupMenuItem::new(app.name.clone()).on_click(
+                            move |_, w, cx| {
+                                let _ = o.update(cx, |v, cx| {
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope).insert(
+                                            "open.terminal".into(),
+                                            Override::Set(vec![aid.clone()]),
+                                        );
+                                    });
+                                    v.refresh_settings_external_apps_cache(false, w, cx);
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                }),
+            true,
+            cx,
+        ));
+
+        // 4. 各仓库打开方式自动装配与单仓覆写卡片
         let mut repos_card = card(
             "各仓库打开方式覆盖",
             Some(
-                "按仓库写入 policy.json 的 open.editor / open.terminal，点击底部「保存并预览」后生效。",
+                "按仓库写入 policy.json 的 open.editor / open.terminal，点击底部「保存并生效」后生效。",
             ),
             None,
             cx,
@@ -313,7 +454,7 @@ impl WorkspacePreview {
                     });
                 let owner = cx.weak_entity();
                 let rel_ed = rel.clone();
-                let ed_list: Vec<_> = available.to_vec();
+                let ed_list: Vec<_> = editors.iter().map(|a| (*a).clone()).collect();
                 let ed_btn = Button::new(("ext-repo-ed", idx))
                     .xsmall()
                     .outline()
@@ -325,7 +466,7 @@ impl WorkspacePreview {
                         menu = menu.item(PopupMenuItem::new("恢复自动装配 / 继承").on_click(
                             move |_, w, cx| {
                                 let _ = o_inh.update(cx, |v, cx| {
-                                    v.mutate_policy(w, cx, |pol, _| {
+                                    v.mutate_policy(w, cx, |_, pol, _| {
                                         if let Some(layer) = pol.repositories.get_mut(&r_inh) {
                                             layer.remove("open.editor");
                                         }
@@ -340,7 +481,7 @@ impl WorkspacePreview {
                             menu = menu.item(PopupMenuItem::new(app.name.clone()).on_click(
                                 move |_, w, cx| {
                                     let _ = o.update(cx, |v, cx| {
-                                        v.mutate_policy(w, cx, |pol, _| {
+                                        v.mutate_policy(w, cx, |_, pol, _| {
                                             pol.repositories.entry(r.clone()).or_default().insert(
                                                 "open.editor".into(),
                                                 Override::Set(vec![aid.clone()]),
@@ -355,7 +496,7 @@ impl WorkspacePreview {
                     });
                 let owner_t = cx.weak_entity();
                 let rel_t = rel.clone();
-                let tm_list = available.clone();
+                let tm_list: Vec<_> = terminals.iter().map(|a| (*a).clone()).collect();
                 let tm_btn = Button::new(("ext-repo-tm", idx))
                     .xsmall()
                     .outline()
@@ -367,7 +508,7 @@ impl WorkspacePreview {
                         menu = menu.item(PopupMenuItem::new("恢复继承全局默认").on_click(
                             move |_, w, cx| {
                                 let _ = o_inh.update(cx, |v, cx| {
-                                    v.mutate_policy(w, cx, |pol, _| {
+                                    v.mutate_policy(w, cx, |_, pol, _| {
                                         if let Some(layer) = pol.repositories.get_mut(&r_inh) {
                                             layer.remove("open.terminal");
                                         }
@@ -382,7 +523,7 @@ impl WorkspacePreview {
                             menu = menu.item(PopupMenuItem::new(app.name.clone()).on_click(
                                 move |_, w, cx| {
                                     let _ = o.update(cx, |v, cx| {
-                                        v.mutate_policy(w, cx, |pol, _| {
+                                        v.mutate_policy(w, cx, |_, pol, _| {
                                             pol.repositories.entry(r.clone()).or_default().insert(
                                                 "open.terminal".into(),
                                                 Override::Set(vec![aid.clone()]),
@@ -434,13 +575,166 @@ impl WorkspacePreview {
             .child(scroll_column(
                 "settings-external-apps-scroll",
                 vec![
+                    self.scope_bar(page, cx).into_any_element(),
                     defaults_card.into_any_element(),
+                    scope_open_card.into_any_element(),
                     apps_card.into_any_element(),
                     repos_card.into_any_element(),
                 ],
                 cx,
             ))
-            .child(self.policy_footer(cx))
+            .child(self.policy_footer(page, cx))
+    }
+
+    /// 原地编辑自定义外部软件对话框（名称、类别、路径与参数模板）。
+    fn open_external_app_edit_dialog(
+        &mut self,
+        app: gitspace_workspace::ExternalApp,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gitspace_workspace::ExternalAppKind;
+        let name_in = cx.new(|cx| InputState::new(w, cx).default_value(app.name.clone()));
+        let target_in = cx.new(|cx| InputState::new(w, cx).default_value(app.target.clone()));
+        let args_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("可选参数模板（支持 {dir} {repo} {branch}）")
+                .default_value(app.args.join(" "))
+        });
+        let kind_state = cx.new(|_| app.kind);
+        let owner = cx.weak_entity();
+        let app_id = app.id.clone();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let kind = *kind_state.read(cx);
+            let k_idx = match kind {
+                ExternalAppKind::Editor => 0,
+                ExternalAppKind::Terminal => 1,
+                ExternalAppKind::Other => 2,
+            };
+            let k_cb = kind_state.clone();
+            let o_ok = owner.clone();
+            let aid = app_id.clone();
+            let n_in = name_in.clone();
+            let t_in = target_in.clone();
+            let a_in = args_in.clone();
+            let ks_ok = kind_state.clone();
+            dialog
+                .w(px(500.))
+                .title(format!("编辑自定义软件 · {}", app.name))
+                .child(
+                    v_flex()
+                        .gap_2p5()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("软件类别"),
+                                )
+                                .child(shell::segmented_bar(
+                                    "ext-edit-kind",
+                                    &["编辑器 / IDE", "终端", "其他"],
+                                    k_idx,
+                                    move |ix, _, cx| {
+                                        let next = match ix {
+                                            0 => ExternalAppKind::Editor,
+                                            1 => ExternalAppKind::Terminal,
+                                            _ => ExternalAppKind::Other,
+                                        };
+                                        k_cb.update(cx, |s, cx| {
+                                            *s = next;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("显示名称"),
+                                )
+                                .child(Input::new(&name_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("应用路径或可执行命令"),
+                                )
+                                .child(Input::new(&target_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("参数模板（空格分隔）"),
+                                )
+                                .child(Input::new(&args_in).small()),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("ext-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("ext-edit-save")
+                                .small()
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, w, cx| {
+                                    let name = n_in.read(cx).value().trim().to_owned();
+                                    let target = t_in.read(cx).value().trim().to_owned();
+                                    let args: Vec<String> = a_in
+                                        .read(cx)
+                                        .value()
+                                        .split_whitespace()
+                                        .map(str::to_owned)
+                                        .collect();
+                                    let next_kind = *ks_ok.read(cx);
+                                    if name.is_empty() || target.is_empty() {
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if let Some(s) = &mut v.settings
+                                            && let Some(item) = s
+                                                .external_apps
+                                                .apps
+                                                .iter_mut()
+                                                .find(|a| a.id == aid)
+                                        {
+                                            item.name = name.clone();
+                                            item.target = target;
+                                            item.args = args;
+                                            item.kind = next_kind;
+                                        }
+                                        v.save_external_apps_cfg(
+                                            &format!("已更新自定义软件 · {name}"),
+                                            Some(w),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     /// 快捷键分组卡片编辑器（支持自定义重绑、语法/冲突校验与恢复默认，实时写入 `custom_shortcuts`）。
@@ -1301,6 +1595,16 @@ impl WorkspacePreview {
                             v.test_ai_agent_profile(test_profile.clone(), w, cx);
                         })),
                 );
+            let edit_ag = ag.clone();
+            right = right.child(
+                Button::new(("ai-edit", idx))
+                    .xsmall()
+                    .ghost()
+                    .label("编辑")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_ai_agent_edit_dialog(edit_ag.clone(), w, cx);
+                    })),
+            );
             if ag.custom {
                 let del_id = ag.id.clone();
                 right = right.child(
@@ -1499,6 +1803,9 @@ impl WorkspacePreview {
                                             api_key: key_raw,
                                             extra_env: std::collections::BTreeMap::new(),
                                             timeout_secs: 90,
+                                            temperature_x100: None,
+                                            max_tokens: None,
+                                            reasoning_effort: None,
                                             custom: true,
                                         };
                                         let id = profile.id.clone();
@@ -1529,9 +1836,28 @@ impl WorkspacePreview {
                 ),
         );
 
-        // 3. 提交说明提示词模板卡片
+        // 3. 提交说明默认模板与提示词卡片
+        let cur_tpl = page.ai_agents.default_commit_template;
+        let tpl_opts = [
+            (
+                gitspace_workspace::CommitTemplate::ConventionalZh,
+                "约定式中文",
+            ),
+            (
+                gitspace_workspace::CommitTemplate::ConventionalEn,
+                "Conventional EN",
+            ),
+            (gitspace_workspace::CommitTemplate::Concise, "精简要点"),
+            (gitspace_workspace::CommitTemplate::Detailed, "详细说明"),
+        ];
+        let tpl_sel = tpl_opts
+            .iter()
+            .position(|(t, _)| *t == cur_tpl)
+            .unwrap_or(0);
+        let tpl_labels: Vec<&str> = tpl_opts.iter().map(|(_, l)| *l).collect();
+        let owner_tpl = cx.weak_entity();
         let prompt_card = card(
-            "AI 生成提交说明提示词",
+            "AI 生成提交说明模板与提示词",
             Some("调用时会自动附上当前分支名、变更文件清单与差异内容（上限 24 KiB）。"),
             Some(
                 h_flex()
@@ -1579,6 +1905,22 @@ impl WorkspacePreview {
             ),
             cx,
         )
+        .child(card_row(
+            "默认提交说明模板",
+            "持久化全局默认风格，Git 视图「AI 生成」下拉也会同步使用此默认值。",
+            shell::segmented_bar("ai-def-tpl-seg", &tpl_labels, tpl_sel, move |ix, _, cx| {
+                let tpl = tpl_opts[ix].0;
+                let _ = owner_tpl.update(cx, |v, cx| {
+                    v.commit_hub.commit_template = tpl;
+                    if let Some(s) = &mut v.settings {
+                        s.ai_agents.default_commit_template = tpl;
+                    }
+                    v.save_ai_agents_cfg("已更新默认提交说明模板", cx);
+                });
+            }),
+            false,
+            cx,
+        ))
         .child(
             div().p_4().child(
                 Textarea::new(&page.inputs.ai_commit_prompt)
@@ -1596,5 +1938,399 @@ impl WorkspacePreview {
             ],
             cx,
         ))
+    }
+
+    /// 原地编辑自定义 AI Agent 档案（CLI 参数或 HTTP 接口与采样/推理/超时/环境变量）。
+    fn open_ai_agent_edit_dialog(
+        &mut self,
+        agent: gitspace_workspace::AiAgentProfile,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gitspace_workspace::AiAgentKind;
+        let is_cli = agent.kind == AiAgentKind::Cli;
+        let name_in = cx.new(|cx| InputState::new(w, cx).default_value(agent.name.clone()));
+        let cmd_in = cx.new(|cx| InputState::new(w, cx).default_value(agent.command.clone()));
+        let args_in = cx.new(|cx| InputState::new(w, cx).default_value(agent.args.join(" ")));
+        let url_in = cx.new(|cx| InputState::new(w, cx).default_value(agent.base_url.clone()));
+        let model_in = cx.new(|cx| InputState::new(w, cx).default_value(agent.model.clone()));
+        let env_name_in =
+            cx.new(|cx| InputState::new(w, cx).default_value(agent.api_key_env.clone()));
+        let key_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .masked(true)
+                .placeholder("留空保留原密钥")
+        });
+        let timeout_in =
+            cx.new(|cx| InputState::new(w, cx).default_value(agent.timeout_secs.to_string()));
+        let temp_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("0.0–2.0，留空默认")
+                .default_value(
+                    agent
+                        .temperature_x100
+                        .map(|v| format!("{:.2}", f32::from(v) / 100.0))
+                        .unwrap_or_default(),
+                )
+        });
+        let tokens_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("如 1024，留空默认")
+                .default_value(agent.max_tokens.map(|v| v.to_string()).unwrap_or_default())
+        });
+        let reasoning_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("如 low / medium / high")
+                .default_value(agent.reasoning_effort.clone().unwrap_or_default())
+        });
+        let extra_env_seed = agent
+            .extra_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extra_env_in = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(3)
+                .placeholder("每行一条 KEY=VALUE")
+                .default_value(extra_env_seed)
+        });
+        let stdin_state = cx.new(|_| agent.pass_via_stdin);
+        let owner = cx.weak_entity();
+        let ag_id = agent.id.clone();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let pass_stdin = *stdin_state.read(cx);
+            let stdin_cb = stdin_state.clone();
+            let o_ok = owner.clone();
+            let id_ok = ag_id.clone();
+            let n_ok = name_in.clone();
+            let c_ok = cmd_in.clone();
+            let a_ok = args_in.clone();
+            let u_ok = url_in.clone();
+            let m_ok = model_in.clone();
+            let en_ok = env_name_in.clone();
+            let k_ok = key_in.clone();
+            let to_ok = timeout_in.clone();
+            let tp_ok = temp_in.clone();
+            let tk_ok = tokens_in.clone();
+            let re_ok = reasoning_in.clone();
+            let ee_ok = extra_env_in.clone();
+            let st_ok = stdin_state.clone();
+
+            let mut form = v_flex().gap_2p5().child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("显示名称"),
+                    )
+                    .child(Input::new(&name_in).small()),
+            );
+            if is_cli {
+                form = form
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("可执行程序"),
+                            )
+                            .child(Input::new(&cmd_in).small()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("参数（空格分隔，支持 {prompt}）"),
+                            )
+                            .child(Input::new(&args_in).small()),
+                    )
+                    .child(
+                        Checkbox::new("ai-edit-stdin")
+                            .small()
+                            .checked(pass_stdin)
+                            .label("通过标准输入 stdin 传递提示词")
+                            .on_change(move |on: &bool, _, cx| {
+                                stdin_cb.update(cx, |s, cx| {
+                                    *s = *on;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+            } else {
+                form = form
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Base URL"),
+                                    )
+                                    .child(Input::new(&url_in).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(180.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("模型名"),
+                                    )
+                                    .child(Input::new(&model_in).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("密钥环境变量名"),
+                                    )
+                                    .child(Input::new(&env_name_in).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("更新本地 API Key（可选）"),
+                                    )
+                                    .child(Input::new(&key_in).small()),
+                            ),
+                    );
+            }
+            form = form
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("超时（秒）"),
+                                )
+                                .child(Input::new(&timeout_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Temperature"),
+                                )
+                                .child(Input::new(&temp_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Max Tokens"),
+                                )
+                                .child(Input::new(&tokens_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("推理强度"),
+                                )
+                                .child(Input::new(&reasoning_in).small()),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("附加环境变量（KEY=VALUE）"),
+                        )
+                        .child(Textarea::new(&extra_env_in).h(px(72.))),
+                );
+
+            dialog
+                .w(px(580.))
+                .title(format!("编辑 AI Agent · {}", agent.name))
+                .child(form)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("ai-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("ai-edit-save")
+                                .small()
+                                .primary()
+                                .label("保存")
+                                .on_click({
+                                    let base_agent = agent.clone();
+                                    move |_, w, cx| {
+                                    let name = n_ok.read(cx).value().trim().to_owned();
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    let timeout_secs = to_ok
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<u64>()
+                                        .unwrap_or(90)
+                                        .clamp(10, 600);
+                                    let temperature_x100 = tp_ok
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<f32>()
+                                        .ok()
+                                        .map(|f| (f * 100.0).round().clamp(0.0, 200.0) as u16);
+                                    let max_tokens = tk_ok
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<u32>()
+                                        .ok()
+                                        .map(|n| n.clamp(128, 8192));
+                                    let reasoning = {
+                                        let r = re_ok.read(cx).value().trim().to_owned();
+                                        (!r.is_empty()).then_some(r)
+                                    };
+                                    let mut extra_env = BTreeMap::new();
+                                    let mut env_err = None;
+                                    for line in ee_ok.read(cx).value().lines() {
+                                        if let Some((k, v)) = line.split_once('=') {
+                                            let kt = k.trim();
+                                            let vt = v.trim();
+                                            if !kt.is_empty() {
+                                                if let Err(e) =
+                                                    gitspace_workspace::repo_ops::validate_env_entry(
+                                                        kt, vt,
+                                                    )
+                                                {
+                                                    env_err = Some(e);
+                                                    break;
+                                                }
+                                                extra_env.insert(kt.to_owned(), vt.to_owned());
+                                            }
+                                        }
+                                    }
+                                    if let Some(err) = env_err {
+                                        let _ = o_ok.update(cx, |v, cx| {
+                                            if let Some(s) = &mut v.settings {
+                                                s.notice = Some((
+                                                    format!("附加环境变量不合法 · {err}"),
+                                                    true,
+                                                ));
+                                                cx.notify();
+                                            }
+                                        });
+                                        return;
+                                    }
+                                    let cmd = c_ok.read(cx).value().trim().to_owned();
+                                    let args: Vec<String> = a_ok
+                                        .read(cx)
+                                        .value()
+                                        .split_whitespace()
+                                        .map(str::to_owned)
+                                        .collect();
+                                    let url = u_ok.read(cx).value().trim().to_owned();
+                                    let model = m_ok.read(cx).value().trim().to_owned();
+                                    let env_name = en_ok.read(cx).value().trim().to_owned();
+                                    let new_key = k_ok.read(cx).value().trim().to_owned();
+                                    let stdin_flag = *st_ok.read(cx);
+                                    let base_profile = base_agent.clone();
+                                    w.close_dialog(cx);
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if let Some(s) = &mut v.settings {
+                                            let mut item = s
+                                                .ai_agents
+                                                .agents
+                                                .iter()
+                                                .find(|a| a.id == id_ok)
+                                                .cloned()
+                                                .unwrap_or(base_profile);
+                                            item.custom = true;
+                                            item.name = name.clone();
+                                            item.timeout_secs = timeout_secs;
+                                            item.temperature_x100 = temperature_x100;
+                                            item.max_tokens = max_tokens;
+                                            item.reasoning_effort = reasoning;
+                                            item.extra_env = extra_env;
+                                            if is_cli {
+                                                item.command = cmd;
+                                                item.args = args;
+                                                item.pass_via_stdin = stdin_flag;
+                                            } else {
+                                                item.base_url = url;
+                                                item.model = model;
+                                                item.api_key_env = env_name;
+                                                if !new_key.is_empty() {
+                                                    item.api_key = new_key;
+                                                }
+                                            }
+                                            if let Some(pos) = s
+                                                .ai_agents
+                                                .agents
+                                                .iter()
+                                                .position(|a| a.id == id_ok)
+                                            {
+                                                s.ai_agents.agents[pos] = item;
+                                            } else {
+                                                s.ai_agents.agents.push(item);
+                                            }
+                                        }
+                                        v.save_ai_agents_cfg(
+                                            &format!("已更新 AI Agent · {name}"),
+                                            cx,
+                                        );
+                                    });
+                                }
+                                }),
+                        ),
+                )
+        });
     }
 }

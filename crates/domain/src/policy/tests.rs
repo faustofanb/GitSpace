@@ -848,3 +848,37 @@ fn command_policy_modes_and_activation_scope_rules() -> Result<(), String> {
     assert_eq!(src, "全局");
     Ok(())
 }
+
+/// 验证新增的 `worktree.auto_sync_init_files`、`mcp_prompt` 与 `mcp_timeout_minutes` 读取与校验。
+#[test]
+fn worktree_auto_sync_and_mcp_helpers_work_and_validate() -> Result<(), String> {
+    let mut pol = Policy::default();
+    pol.workspace
+        .insert("worktree.auto_sync_init_files".into(), set(&["false"]));
+    pol.workspace
+        .insert("mcp.prompt".into(), set(&["  遵循隔离工作树规范  "]));
+    pol.workspace
+        .insert("mcp.timeout_minutes".into(), set(&["120"]));
+    let eff = pol.resolve("api", &Evidence::default(), None, &[])?;
+    assert_eq!(eff.auto_sync_init_files(), Some(false));
+    assert_eq!(eff.mcp_prompt().as_deref(), Some("遵循隔离工作树规范"));
+    assert_eq!(eff.mcp_timeout_minutes(), 120);
+
+    // 非法布尔值会触发字段冲突
+    pol.workspace
+        .insert("worktree.auto_sync_init_files".into(), set(&["maybe"]));
+    let bad = pol.resolve("api", &Evidence::default(), None, &[])?;
+    assert!(
+        bad.fields["worktree.auto_sync_init_files"]
+            .conflict
+            .is_some()
+    );
+    assert_eq!(bad.auto_sync_init_files(), None);
+
+    // 默认缺省值安全退让
+    let def = Policy::default().resolve("api", &Evidence::default(), None, &[])?;
+    assert_eq!(def.auto_sync_init_files(), None);
+    assert_eq!(def.mcp_prompt(), None);
+    assert_eq!(def.mcp_timeout_minutes(), 60);
+    Ok(())
+}

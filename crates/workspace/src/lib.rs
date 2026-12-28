@@ -53,7 +53,8 @@ pub use external::{
     ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
     infer_app_from_path, invalidate_installed_apps_cache, launch_external_app,
     launch_external_file, make_custom_app_id, merge_available_apps, open_file_in_text_editor,
-    open_file_with_system_default, resolve_repo_openers, reveal_in_file_manager,
+    open_file_with_system_default, resolve_repo_openers, resolve_repo_openers_with_global,
+    reveal_in_file_manager,
 };
 use gitspace_application::RuleReader;
 use gitspace_application::{Catalog, WorkspaceReader};
@@ -87,8 +88,10 @@ pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
 pub use registry::trees::{SeedSyncReport, validation_policy_for_workspace};
 pub use registry::{
-    AnnotationSyncState, AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry,
-    SavedBgSession, WindowTabs, WorkspaceRefreshSignal, WorkspaceUiState,
+    AnnotationSyncState, AppPrefsConfig, AppearanceConfig, DocSettingsDraft, DocumentsPrefs,
+    GitGlobalPrefs, GitLineAnnotation, LocalRegistry, McpPrefs, OpsPrefs, SavedBgSession,
+    ShellPrefs, TerminalPrefs, WindowTabs, WorkPrefs, WorkspaceRefreshSignal, WorkspaceUiState,
+    format_now_hms,
 };
 pub use registry::{is_valid_theme_id, normalize_theme_id, read_regular_file, write_atomic_json};
 pub use repo_ops::{

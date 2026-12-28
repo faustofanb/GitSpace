@@ -443,7 +443,7 @@ pub(super) struct Details {
     /// 提交变更目录树缓存（键：`(files_version, folded_dirs)`），避免每帧重建树。
     file_tree_cache: FileTreeCache,
     row: Option<usize>,
-    patch: Patch,
+    pub(in crate::preview) patch: Patch,
     compare: Option<(Oid, Oid)>,
 }
 

@@ -5,7 +5,7 @@ use super::*;
 use gitspace_domain::policy::Policy;
 use gitspace_workspace::{
     ExternalApp, ExternalAppKind, ResolvedOpeners, launch_external_app, launch_external_file,
-    open_file_in_text_editor, open_file_with_system_default, resolve_repo_openers,
+    open_file_in_text_editor, open_file_with_system_default, resolve_repo_openers_with_global,
     reveal_in_file_manager,
 };
 use std::path::PathBuf;
@@ -18,6 +18,11 @@ impl WorkspacePreview {
             .ok()
             .and_then(|db| db.load_external_apps().ok())
             .unwrap_or_default();
+        let global = self
+            .registry
+            .as_ref()
+            .ok()
+            .and_then(|db| db.load_global_policy_layer().ok());
         let policy: Option<Policy> = self
             .session
             .catalog
@@ -29,7 +34,13 @@ impl WorkspacePreview {
             })
             .and_then(|raw| LocalRegistry::parse_policy(&raw).ok());
         let features = self.detected_features_for(repo_rel);
-        resolve_repo_openers(&cfg, policy.as_ref(), repo_rel, &features)
+        resolve_repo_openers_with_global(
+            &cfg,
+            policy.as_ref(),
+            global.as_ref(),
+            repo_rel,
+            &features,
+        )
     }
 
     /// 按磁盘清单只读收集指定仓库的技术栈特征，用于自动装配默认 IDE。

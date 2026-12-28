@@ -194,7 +194,18 @@ impl LocalWorkspace {
         drop(_guard);
         let mut lines = vec![];
         let start = std::time::Instant::now();
-        record.state = match run::execute(&root.cwd, workspace, &job.args, self.cancel.flag()) {
+        let ops_prefs = self
+            .registry
+            .load_app_prefs()
+            .map(|p| p.ops)
+            .unwrap_or_default();
+        record.state = match run::execute_with_prefs(
+            &root.cwd,
+            workspace,
+            &job.args,
+            self.cancel.flag(),
+            &ops_prefs,
+        ) {
             Ok(result) => {
                 if matches!(result.state, State::Unknown(_)) {
                     self.cancel()

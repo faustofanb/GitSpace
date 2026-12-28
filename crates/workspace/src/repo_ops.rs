@@ -2409,6 +2409,7 @@ pub fn run_repo_command_with_stdin_and_policy(
         cancel,
         live,
         live_stdin,
+        800,
     )
 }
 
@@ -2467,6 +2468,7 @@ pub fn run_shell_command_with_stdin(
         cancel,
         live,
         live_stdin,
+        800,
     )
 }
 
@@ -2481,6 +2483,7 @@ fn collect_streaming_child(
     cancel: Option<&Arc<AtomicBool>>,
     live: Option<&Arc<LiveLogBuffer>>,
     live_stdin: Option<&Arc<LiveStdinHandle>>,
+    max_log_lines: usize,
 ) -> io::Result<RepoCommandOutput> {
     if let Some(handle) = live_stdin
         && let Some(stdin) = child_stdin.take()
@@ -2489,14 +2492,16 @@ fn collect_streaming_child(
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let max_log_lines = max_log_lines.clamp(200, 5000);
+    let stderr_cap = (max_log_lines / 2).max(200);
     let live_out = live.cloned();
     let t_out = std::thread::spawn(move || match stdout {
-        Some(s) => drain_stream_to_live(s, 800, live_out),
+        Some(s) => drain_stream_to_live(s, max_log_lines, live_out),
         None => (Vec::new(), false),
     });
     let live_err = live.cloned();
     let t_err = std::thread::spawn(move || match stderr {
-        Some(s) => drain_stream_to_live(s, 400, live_err),
+        Some(s) => drain_stream_to_live(s, stderr_cap, live_err),
         None => (Vec::new(), false),
     });
     let mut cancelled = false;
@@ -2541,8 +2546,8 @@ fn collect_streaming_child(
         }
         lines.extend(err_lines);
     }
-    if lines.len() > 800 {
-        let drop_n = lines.len() - 800;
+    if lines.len() > max_log_lines {
+        let drop_n = lines.len() - max_log_lines;
         lines.drain(..drop_n);
         truncated = true;
     }

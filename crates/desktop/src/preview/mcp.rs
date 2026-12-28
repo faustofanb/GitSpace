@@ -163,6 +163,25 @@ impl WorkspacePreview {
         };
         let entry = profile.workspace.clone();
         let root_path = entry.root.path.display().to_string();
+        let timeout_mins = self
+            .workspace_db()
+            .ok()
+            .and_then(|db| {
+                let global = db.load_global_policy_layer().ok();
+                db.load_active_policy_checked(entry.key)
+                    .ok()
+                    .and_then(|pol| {
+                        pol.resolve_with_global(
+                            global.as_ref(),
+                            &target.repo,
+                            None,
+                            &gitspace_domain::discovery::Evidence::default(),
+                            &[],
+                        )
+                        .ok()
+                    })
+            })
+            .map_or(60, |eff| eff.mcp_timeout_minutes());
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, target, entry) = (owner.clone(), target.clone(), entry.clone());
@@ -183,7 +202,10 @@ impl WorkspacePreview {
                         ("目标仓库", target.repo.clone()),
                         ("工作区路径", root_path.clone()),
                         ("写入权限", perm_text.to_owned()),
-                        ("有效时长", "1 小时（切换页面后仍然生效）".to_owned()),
+                        (
+                            "有效时长",
+                            format!("{timeout_mins} 分钟（切换页面后仍然生效）"),
+                        ),
                     ],
                     false,
                     cx,
@@ -275,13 +297,22 @@ impl WorkspacePreview {
                                 format!("常驻工作区模式 · {tool_count} 个工具"),
                                 shell::Tone::Primary,
                                 cx,
+                            ))
+                            .child(shell::badge(
+                                match self.app_prefs.mcp.export_scope_mode.as_str() {
+                                    "auto_cwd" => "导出：按目录隔离",
+                                    "multi_workspace" => "导出：多工作区",
+                                    _ => "导出：锁定本区",
+                                },
+                                shell::Tone::Neutral,
+                                cx,
                             )),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时将自动按客户端启动目录（cwd）隔离绑定到所属工作区，多项目并行时桌面切换页签互不干扰。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭）；不开放自动提交、推送或绕过验收门禁。"),
+                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时将自动按客户端启动目录（cwd）隔离绑定到所属工作区，多项目并行时桌面切换页签互不干扰。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭），在「设置 → MCP 与权限」调整导出作用域模式；不开放自动提交、推送或绕过验收门禁。"),
                     ),
             )
             .child(
@@ -293,7 +324,11 @@ impl WorkspacePreview {
                     .label("复制常驻配置")
                     .tooltip("复制 --mcp-workspace 模式配置 JSON（无需临时令牌）")
                     .on_click(cx.listener(|v, _, _, cx| {
-                        match gitspace_workspace::mcp::workspace_mcp_config_for(v.workspace_key()) {
+                        let mode = v.app_prefs.mcp.export_scope_mode.clone();
+                        match gitspace_workspace::mcp::workspace_mcp_config_with_mode(
+                            v.workspace_key(),
+                            &mode,
+                        ) {
                             Ok(cfg) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(cfg));
                                 v.error = None;
@@ -315,8 +350,10 @@ impl WorkspacePreview {
                     .label("导出项目配置")
                     .tooltip("导出 JSON 和 TOML 到项目 .gitspace-local，供客户端按需加载")
                     .on_click(cx.listener(|v, _, _, cx| {
-                        match gitspace_workspace::mcp::sync_workspace_client_configs_for(
+                        let mode = v.app_prefs.mcp.export_scope_mode.clone();
+                        match gitspace_workspace::mcp::sync_workspace_client_configs_with_mode(
                             v.workspace_key(),
+                            &mode,
                         ) {
                             Ok(list) => {
                                 v.error = None;

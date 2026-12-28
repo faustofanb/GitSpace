@@ -23,6 +23,8 @@ impl WorkspacePreview {
         let page_size = self.ui_state.git_page_size;
         let sort = self.ui_state.git_ref_sort.clone();
         let hidden = self.ui_state.git_ref_hidden.clone();
+        let ignore_ws = self.ui_state.git_ignore_ws;
+        let git_prefs = self.app_prefs.git.clone();
 
         let diff_card = card("差异与文件展示", None, None, cx)
             .child(card_row(
@@ -149,7 +151,9 @@ impl WorkspacePreview {
                                     p.apply_tab_width(n);
                                 }
                                 v.persist_ui_state(cx);
-                                cx.notify();
+                                let mut next = v.app_prefs.clone();
+                                next.git.default_tab_width = n;
+                                v.save_app_prefs(next, cx);
                             });
                         },
                     )
@@ -187,6 +191,52 @@ impl WorkspacePreview {
                 cx,
             ))
             .child(card_row(
+                "默认忽略空白差异",
+                "忽略行尾与缩进空白变更，持久化为当前工作区默认。",
+                Switch::new("sw-ignore-ws")
+                    .checked(ignore_ws)
+                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                        v.ui_state.git_ignore_ws = *on;
+                        if let Some(p) = &mut v.git {
+                            p.layout.ignore_ws = *on;
+                        }
+                        v.persist_ui_state(cx);
+                        let mut next = v.app_prefs.clone();
+                        next.git.diff_ignore_whitespace = *on;
+                        v.save_app_prefs(next, cx);
+                    })),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "差异上下文行数",
+                "折叠状态下变更块上下保留的未修改参考行数（立即应用于当前差异页）。",
+                {
+                    let vals = [3u8, 5, 10];
+                    let sel = vals.iter().position(|&n| n == git_prefs.diff_context_lines);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "diff-ctx-seg",
+                        &["3 行", "5 行", "10 行"],
+                        sel,
+                        move |ix, _, cx| {
+                            let lines = vals[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                let mut next = v.app_prefs.clone();
+                                next.git.diff_context_lines = lines;
+                                v.save_app_prefs(next, cx);
+                                if let Some(p) = &mut v.git {
+                                    p.detail.patch.set_context_lines(lines);
+                                }
+                                cx.notify();
+                            });
+                        },
+                    )
+                },
+                false,
+                cx,
+            ))
+            .child(card_row(
                 "默认展开全部上下文",
                 "关闭时自动折叠未修改行，聚焦实际变更块。",
                 Switch::new("sw-full").checked(full).on_change(cx.listener(
@@ -220,7 +270,9 @@ impl WorkspacePreview {
                             let _ = owner.update(cx, |v, cx| {
                                 v.ui_state.git_page_size = n;
                                 v.persist_ui_state(cx);
-                                cx.notify();
+                                let mut next = v.app_prefs.clone();
+                                next.git.default_page_size = n;
+                                v.save_app_prefs(next, cx);
                             });
                         },
                     )
@@ -351,32 +403,6 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
-            "主仓/工作树切换复用已有页签",
-            "开启时切回主仓或打开工作树优先跳转并保留原页签状态；关闭则重置筛选与滚动重新打开。",
-            Switch::new("sw-git-reuse-tab")
-                .checked(self.ui_state.git_reuse_tab)
-                .on_change(cx.listener(|v, on: &bool, _, cx| {
-                    v.ui_state.git_reuse_tab = *on;
-                    v.persist_ui_state(cx);
-                    cx.notify();
-                })),
-            false,
-            cx,
-        ))
-        .child(card_row(
-            "纯净 Git 模式（不受仓库策略与需求锁定影响）",
-            "开启后单仓 Git 操作跳过仓库策略、构建生成文件过滤、人工验收保护与需求锁定；不影响需求交付与 MCP 权限边界。",
-            Switch::new("sw-git-pure-mode")
-                .checked(self.ui_state.git_pure_mode)
-                .on_change(cx.listener(|v, on: &bool, _, cx| {
-                    v.ui_state.git_pure_mode = *on;
-                    v.persist_ui_state(cx);
-                    cx.notify();
-                })),
-            false,
-            cx,
-        ))
-        .child(card_row(
             "分支排序方式",
             "控制本地/远端/标签分支同级顺序。",
             {
@@ -484,6 +510,55 @@ impl WorkspacePreview {
             row
         });
 
+        let behavior_card = card(
+            "工作区与工作树行为",
+            Some("控制 Git 页签复用、纯净模式以及建树时的默认初始化同步偏好。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "主仓/工作树切换复用已有页签",
+            "开启时切回主仓或打开工作树优先跳转并保留原页签状态；关闭则重置筛选与滚动重新打开。",
+            Switch::new("sw-git-reuse-tab")
+                .checked(self.ui_state.git_reuse_tab)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    v.ui_state.git_reuse_tab = *on;
+                    v.persist_ui_state(cx);
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "纯净 Git 模式（不受仓库策略与需求锁定影响）",
+            "开启后单仓 Git 操作跳过仓库策略、构建生成文件过滤、人工验收保护与需求锁定；不影响需求交付与 MCP 权限边界。",
+            Switch::new("sw-git-pure-mode")
+                .checked(self.ui_state.git_pure_mode)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    v.ui_state.git_pure_mode = *on;
+                    v.persist_ui_state(cx);
+                    let mut next = v.app_prefs.clone();
+                    next.git.default_pure_mode = *on;
+                    v.save_app_prefs(next, cx);
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "建树默认自动同步初始化文件",
+            "全局默认值：新建工作树时自动同步 init.copy / init.link 白名单（可被仓库策略 `worktree.auto_sync_init_files` 覆盖）。",
+            Switch::new("sw-git-auto-sync-init")
+                .checked(git_prefs.auto_sync_init_files)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    let mut next = v.app_prefs.clone();
+                    next.git.auto_sync_init_files = *on;
+                    v.save_app_prefs(next, cx);
+                    cx.notify();
+                })),
+            true,
+            cx,
+        ));
+
         let pull_all_branches = self.ui_state.git_pull_all_branches;
         let pull_strategy = self.ui_state.git_pull_strategy;
         let is_rebase = pull_strategy == gitspace_domain::history::PullStrategy::Rebase;
@@ -528,11 +603,69 @@ impl WorkspacePreview {
                             let _ = owner.update(cx, |v, cx| {
                                 v.ui_state.git_pull_strategy = strategy;
                                 v.persist_ui_state(cx);
-                                cx.notify();
+                                let mut next = v.app_prefs.clone();
+                                next.git.default_pull_strategy = strategy;
+                                v.save_app_prefs(next, cx);
                             });
                         },
                     )
                 },
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "获取自动清理已删远端引用（--prune）",
+                "获取时自动移除远端已删除分支的本地跟踪引用。",
+                Switch::new("sw-fetch-prune")
+                    .checked(git_prefs.fetch_prune)
+                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                        let mut next = v.app_prefs.clone();
+                        next.git.fetch_prune = *on;
+                        v.save_app_prefs(next, cx);
+                        cx.notify();
+                    })),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "获取同步远端标签（--tags）",
+                "获取远端更新时一并拉取远端全部标签。",
+                Switch::new("sw-fetch-tags")
+                    .checked(git_prefs.fetch_tags)
+                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                        let mut next = v.app_prefs.clone();
+                        next.git.fetch_tags = *on;
+                        v.save_app_prefs(next, cx);
+                        cx.notify();
+                    })),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "变基拉取自动储藏（--autostash）",
+                "工作区有未提交修改时，拉取前自动临时储藏并在整合完成后恢复。",
+                Switch::new("sw-pull-autostash")
+                    .checked(git_prefs.pull_autostash)
+                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                        let mut next = v.app_prefs.clone();
+                        next.git.pull_autostash = *on;
+                        v.save_app_prefs(next, cx);
+                        cx.notify();
+                    })),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "推送附带可达附注标签（--follow-tags）",
+                "推送分支提交时自动一并推送关联的附注标签。",
+                Switch::new("sw-push-follow-tags")
+                    .checked(git_prefs.push_follow_tags)
+                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                        let mut next = v.app_prefs.clone();
+                        next.git.push_follow_tags = *on;
+                        v.save_app_prefs(next, cx);
+                        cx.notify();
+                    })),
                 true,
                 cx,
             ));
@@ -542,6 +675,7 @@ impl WorkspacePreview {
             vec![
                 diff_card.into_any_element(),
                 remote_sync_card.into_any_element(),
+                behavior_card.into_any_element(),
                 hist_card.into_any_element(),
                 ref_card.into_any_element(),
             ],

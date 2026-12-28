@@ -648,7 +648,7 @@ impl LocalWorkspace {
                 ),
             ),
         };
-        if !pure_git {
+        if !pure_git && self.should_auto_sync_init_files(co) {
             match self.active_seed_entries(co) {
                 Ok((_, entries)) if !entries.is_empty() => {
                     let report = crate::registry::trees::files::sync_seeds_between(

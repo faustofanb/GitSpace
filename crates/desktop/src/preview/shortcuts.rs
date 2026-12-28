@@ -413,6 +413,30 @@ pub(super) fn check_shortcut_conflict(
             return Some(spec.label);
         }
     }
+    const FIXED_NAV_KEYS: &[(&str, &str)] = &[
+        ("cmd-1", "固定导航：切换工作区 1"),
+        ("cmd-2", "固定导航：切换工作区 2"),
+        ("cmd-3", "固定导航：切换工作区 3"),
+        ("cmd-4", "固定导航：切换工作区 4"),
+        ("cmd-5", "固定导航：切换工作区 5"),
+        ("cmd-6", "固定导航：切换工作区 6"),
+        ("cmd-7", "固定导航：切换工作区 7"),
+        ("cmd-8", "固定导航：切换工作区 8"),
+        ("cmd-9", "固定导航：切换工作区 9"),
+        ("ctrl-tab", "固定导航：下一个工作区"),
+        ("ctrl-shift-tab", "固定导航：上一个工作区"),
+        ("cmd-alt-right", "固定导航：下一个工作区"),
+        ("cmd-alt-left", "固定导航：上一个工作区"),
+        ("[", "固定导航：上一处变更块"),
+        ("]", "固定导航：下一处变更块"),
+        ("space", "固定导航：预览暂存/取消暂存"),
+    ];
+    for &(fixed_key, fixed_label) in FIXED_NAV_KEYS {
+        let fixed_norm = validate_shortcut_spec(fixed_key).unwrap_or_else(|_| fixed_key.to_owned());
+        if platform_canonical_key(&fixed_norm) == target {
+            return Some(fixed_label);
+        }
+    }
     None
 }
 

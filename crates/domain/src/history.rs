@@ -1141,6 +1141,23 @@ pub struct Intent {
     pub commit: Option<Oid>,
 }
 
+/// 远端获取/拉取/推送附加传输开关（默认全部关闭以保持保守行为）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct RemoteTransferOptions {
+    /// 获取时自动清理远端已删除分支的本地跟踪引用（`--prune`）。
+    #[serde(default)]
+    pub fetch_prune: bool,
+    /// 获取时一并同步远端标签（`--tags`）。
+    #[serde(default)]
+    pub fetch_tags: bool,
+    /// 变基拉取前自动储藏并在结束后恢复未提交修改（`--autostash`）。
+    #[serde(default)]
+    pub pull_autostash: bool,
+    /// 推送时一并推送可达的附注标签（`--follow-tags`）。
+    #[serde(default)]
+    pub push_follow_tags: bool,
+}
+
 /// 远端推送附加选项（默认严格非强推、不改上游跟踪）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct PushOptions {

@@ -135,6 +135,7 @@ impl WorkspacePreview {
         let term_cwd = cwd.clone();
         let toolchain_source = self.workspace_db().ok().zip(self.workspace_key());
         let nowrap = self.ui_state.terminal_nowrap;
+        let term_prefs = self.app_prefs.terminal.clone();
         let terminal = cx.new(|cx| {
             terminal::TerminalView::spawn(
                 terminal::TerminalSpawnConfig {
@@ -143,6 +144,7 @@ impl WorkspacePreview {
                     toolchain_source,
                     gen_files_spec: None,
                     nowrap,
+                    prefs: term_prefs,
                 },
                 cx,
             )
@@ -283,6 +285,7 @@ impl WorkspacePreview {
             )
         });
         let nowrap = self.ui_state.terminal_nowrap;
+        let term_prefs = self.app_prefs.terminal.clone();
         let terminal = cx.new(|cx| {
             terminal::TerminalView::spawn(
                 terminal::TerminalSpawnConfig {
@@ -291,6 +294,7 @@ impl WorkspacePreview {
                     toolchain_source,
                     gen_files_spec,
                     nowrap,
+                    prefs: term_prefs,
                 },
                 cx,
             )

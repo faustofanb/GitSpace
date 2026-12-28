@@ -116,6 +116,7 @@ impl NotificationHub {
     const DEDUP_WINDOW: Duration = Duration::from_secs(10);
 
     /// 推入一条新通知并激活顶部胶囊高亮播报；10 秒内同工作区同标题正文仅保留一次，避免刷屏。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push(
         &mut self,
         level: NotifyLevel,
@@ -124,6 +125,31 @@ impl NotificationHub {
         action: NotifyAction,
         autohide_secs: u8,
         workspace: Option<gitspace_domain::WorkspaceKey>,
+    ) -> (u64, u64, u8) {
+        self.push_with_prefs(
+            level,
+            title,
+            message,
+            action,
+            autohide_secs,
+            workspace,
+            true,
+            Self::MAX_ITEMS,
+        )
+    }
+
+    /// 推入一条新通知，并按全局偏好控制时间戳时区与保留条数上限。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_with_prefs(
+        &mut self,
+        level: NotifyLevel,
+        title: String,
+        message: String,
+        action: NotifyAction,
+        autohide_secs: u8,
+        workspace: Option<gitspace_domain::WorkspaceKey>,
+        use_local_time: bool,
+        max_items: usize,
     ) -> (u64, u64, u8) {
         let now = Instant::now();
         self.cooldown
@@ -148,7 +174,7 @@ impl NotificationHub {
         } else {
             autohide_secs.clamp(3, 15)
         };
-        let timestamp = format_utc_hms();
+        let timestamp = gitspace_workspace::format_now_hms(use_local_time);
         self.items.push_front(AppNotification {
             id,
             level,
@@ -160,7 +186,8 @@ impl NotificationHub {
             autohide_secs: secs,
             workspace,
         });
-        while self.items.len() > Self::MAX_ITEMS {
+        let cap = max_items.clamp(20, 200);
+        while self.items.len() > cap {
             if let Some(removed) = self.items.pop_back()
                 && self.expanded_item_id == Some(removed.id)
             {
@@ -228,15 +255,6 @@ impl NotificationHub {
         self.active_banner_id = None;
         self.expanded_item_id = None;
     }
-}
-
-fn format_utc_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
 }
 
 #[cfg(test)]

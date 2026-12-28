@@ -138,22 +138,16 @@ impl RowShapeCache {
 
 type PtyWriteTx = Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>;
 
-/// 终端回滚缓冲行数（适配 16 GB 本机多会话内存预算）。
-const SCROLLBACK_LINES: usize = 2_000;
 /// 默认初始终端行数。
 const DEFAULT_ROWS: u16 = 24;
 /// 默认初始终端列数。
 const DEFAULT_COLS: u16 = 100;
-/// 不换行水平滚动模式下分配给 PTY 的宽列数，避免长日志被提前硬折行。
-const NOWRAP_COLS: u16 = 512;
 /// 终端水平内边距（像素）。
 const TERM_PAD_X: f32 = 14.0;
 /// 终端垂直内边距（像素）。
 const TERM_PAD_Y: f32 = 10.0;
 /// 终端默认字号（像素）。
 const TERM_FONT_SIZE: f32 = 12.0;
-/// 终端行高倍率。
-const TERM_LINE_HEIGHT_RATIO: f32 = 1.48;
 
 /// 终端网格尺寸实现，供 `Term::new` 与 `Term::resize` 使用。
 #[derive(Clone, Copy, Debug)]
@@ -371,7 +365,8 @@ impl Default for CellMetrics {
     fn default() -> Self {
         Self {
             cell_w: 7.4,
-            cell_h: TERM_FONT_SIZE * TERM_LINE_HEIGHT_RATIO,
+            cell_h: TERM_FONT_SIZE
+                * (gitspace_workspace::TerminalPrefs::default().line_height_x100 as f32 / 100.0),
             origin_x: TERM_PAD_X,
             origin_y: TERM_PAD_Y,
             rows: DEFAULT_ROWS,
@@ -496,11 +491,12 @@ fn terminate_pty_tree(
     });
 }
 
-/// 将 `gitspace_workspace::build_effective_toolchain_env_for_dir` 结果装配进 PTY `CommandBuilder`。
+/// 将 `gitspace_workspace::build_effective_toolchain_env_for_dir` 结果与全局终端偏好装配进 PTY `CommandBuilder`。
 fn build_pty_command(
     cwd: &Path,
     argv: Option<&[String]>,
     toolchain: &CicdToolchainConfig,
+    prefs: &gitspace_workspace::TerminalPrefs,
 ) -> (CommandBuilder, String) {
     let (effective_path, env_map) =
         build_effective_toolchain_env_for_dir(toolchain, &[], cwd.is_dir().then_some(cwd));
@@ -514,23 +510,42 @@ fn build_pty_command(
             (b, args.join(" "))
         }
         _ => {
-            let shell = std::env::var("SHELL")
-                .ok()
-                .filter(|s| Path::new(s).is_file())
-                .unwrap_or_else(|| {
-                    #[cfg(target_os = "macos")]
+            let custom_shell = prefs.shell_path.trim();
+            let valid_custom = !custom_shell.is_empty() && {
+                let p = Path::new(custom_shell);
+                p.is_absolute() && p.is_file() && {
+                    #[cfg(unix)]
                     {
-                        "/bin/zsh".to_owned()
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
                     }
-                    #[cfg(all(unix, not(target_os = "macos")))]
+                    #[cfg(not(unix))]
                     {
-                        "/bin/sh".to_owned()
+                        true
                     }
-                    #[cfg(windows)]
-                    {
-                        "cmd.exe".to_owned()
-                    }
-                });
+                }
+            };
+            let shell = if valid_custom {
+                custom_shell.to_owned()
+            } else {
+                std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| Path::new(s).is_file())
+                    .unwrap_or_else(|| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            "/bin/zsh".to_owned()
+                        }
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        {
+                            "/bin/sh".to_owned()
+                        }
+                        #[cfg(windows)]
+                        {
+                            "cmd.exe".to_owned()
+                        }
+                    })
+            };
             let mut b = CommandBuilder::new(&shell);
             #[cfg(windows)]
             {
@@ -539,11 +554,17 @@ fn build_pty_command(
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"));
                 if !is_cmd {
+                    if prefs.login_shell {
+                        b.arg("-l");
+                    }
                     b.arg("-i");
                 }
             }
             #[cfg(not(windows))]
             {
+                if prefs.login_shell {
+                    b.arg("-l");
+                }
                 b.arg("-i");
             }
             (b, shell)
@@ -558,9 +579,21 @@ fn build_pty_command(
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "GitSpace");
-    cmd.env("LANG", "zh_CN.UTF-8");
-    cmd.env_remove("CI");
-    cmd.env_remove("CLAUDECODE");
+    let lang = prefs.lang.trim();
+    cmd.env("LANG", if lang.is_empty() { "zh_CN.UTF-8" } else { lang });
+    if prefs.strip_ci_env {
+        cmd.env_remove("CI");
+        cmd.env_remove("CLAUDECODE");
+    }
+    for (k, v) in &prefs.extra_env {
+        let key = k.trim();
+        if !key.is_empty()
+            && !v.is_empty()
+            && gitspace_workspace::repo_ops::validate_env_entry(key, v).is_ok()
+        {
+            cmd.env(key, v);
+        }
+    }
     (cmd, display)
 }
 
@@ -579,6 +612,8 @@ pub(super) struct TerminalSpawnConfig {
     pub(super) gen_files_spec: Option<TerminalGenFilesSpec>,
     /// 是否启用不换行水平滚动模式。
     pub(super) nowrap: bool,
+    /// 全局内置终端偏好快照。
+    pub(super) prefs: gitspace_workspace::TerminalPrefs,
 }
 
 /// 构建生成文件基线采集规格。
@@ -621,6 +656,7 @@ pub(super) struct TerminalView {
     max_content_cols: Arc<std::sync::atomic::AtomicUsize>,
     marked_text: Option<String>,
     dragging: bool,
+    prefs: gitspace_workspace::TerminalPrefs,
     _poller: Task<()>,
 }
 
@@ -634,6 +670,7 @@ impl TerminalView {
             toolchain_source,
             gen_files_spec,
             nowrap,
+            prefs,
         } = config;
         let focus_handle = cx.focus_handle();
         let rev = Arc::new(AtomicU64::new(1));
@@ -651,7 +688,8 @@ impl TerminalView {
         let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         let pgid: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
         let resize_seq = Arc::new(AtomicU64::new(0));
-        let initial_cols = if nowrap { NOWRAP_COLS } else { DEFAULT_COLS };
+        let nowrap_cols = prefs.nowrap_cols.clamp(160, 1024);
+        let initial_cols = if nowrap { nowrap_cols } else { DEFAULT_COLS };
         let desired_size = Arc::new(Mutex::new(PtySize {
             rows: DEFAULT_ROWS,
             cols: initial_cols,
@@ -661,7 +699,7 @@ impl TerminalView {
         let started = Instant::now();
 
         let term_cfg = TermConfig {
-            scrolling_history: SCROLLBACK_LINES,
+            scrolling_history: prefs.scrollback_lines.clamp(500, 20_000),
             ..TermConfig::default()
         };
         let dims = TermDims {
@@ -691,6 +729,7 @@ impl TerminalView {
             let exit_bg = Arc::clone(&exit_code);
             let elapsed_bg = Arc::clone(&ended_elapsed_ms);
             let cancelled_bg = Arc::clone(&cancelled);
+            let prefs_bg = prefs.clone();
             std::thread::spawn(move || {
                 let fail_with = |msg_prefix: &str, err_text: String| {
                     running_bg.store(false, Ordering::Release);
@@ -754,7 +793,8 @@ impl TerminalView {
                     return;
                 }
 
-                let (cmd, _display) = build_pty_command(&cwd_bg, argv.as_deref(), &toolchain);
+                let (cmd, _display) =
+                    build_pty_command(&cwd_bg, argv.as_deref(), &toolchain, &prefs_bg);
                 let initial_size = size_bg.lock().ok().map(|g| *g).unwrap_or(PtySize {
                     rows: DEFAULT_ROWS,
                     cols: DEFAULT_COLS,
@@ -927,6 +967,7 @@ impl TerminalView {
         Self {
             focus_handle,
             term,
+            prefs,
             writer_tx,
             master: master_arc,
             killer: killer_arc,
@@ -1175,7 +1216,7 @@ impl TerminalView {
         let usable_h = (f32::from(bounds.size.height) - TERM_PAD_Y * 2.0).max(cell_h * 4.0);
         let viewport_cols = (usable_w / cell_w).floor().clamp(20.0, 500.0) as u16;
         let new_cols = if self.nowrap {
-            viewport_cols.max(NOWRAP_COLS)
+            viewport_cols.max(self.prefs.nowrap_cols.clamp(160, 1024))
         } else {
             viewport_cols
         };
@@ -1367,7 +1408,12 @@ impl TerminalView {
             return;
         }
 
-        if mods.alt && !mods.control && key.len() == 1 && key.is_ascii() {
+        if self.prefs.option_as_meta
+            && mods.alt
+            && !mods.control
+            && key.len() == 1
+            && key.is_ascii()
+        {
             let ch = key.as_bytes()[0];
             self.write_bytes(&[0x1b, ch]);
             cx.stop_propagation();
@@ -1506,10 +1552,20 @@ impl EntityInputHandler for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = TermPalette::from_theme(cx);
-        let font_family = cx.theme().mono_font_family.clone();
-        let term_px = f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0);
+        let custom_font = self.prefs.font_family.trim();
+        let font_family = if custom_font.is_empty() {
+            cx.theme().mono_font_family.clone()
+        } else {
+            SharedString::from(custom_font.to_owned())
+        };
+        let term_px = if self.prefs.font_size == 0 {
+            f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0)
+        } else {
+            f32::from(self.prefs.font_size.clamp(10, 24))
+        };
         let font_size = px(term_px);
-        let line_height = px(term_px * TERM_LINE_HEIGHT_RATIO);
+        let line_ratio = f32::from(self.prefs.line_height_x100.clamp(110, 200)) / 100.0;
+        let line_height = px(term_px * line_ratio);
         let view_entity = cx.entity().clone();
         let focus_handle = self.focus_handle.clone();
         let is_focused = self.focus_handle.is_focused(window);
@@ -1569,6 +1625,14 @@ impl Render for TerminalView {
                 cx.listener(|v, _, _, cx| {
                     if v.dragging {
                         v.dragging = false;
+                        if v.prefs.copy_on_select {
+                            let selected = v.term.lock().selection_to_string();
+                            if let Some(text) = selected
+                                && !text.is_empty()
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
                         cx.notify();
                     }
                 }),
@@ -1653,7 +1717,7 @@ impl Render for TerminalView {
                                     );
                                     f32::from(shaped_m.width).max(6.0)
                                 });
-                            let cell_h = term_px * TERM_LINE_HEIGHT_RATIO;
+                            let cell_h = term_px * line_ratio;
                             view_pre.update(cx, |v, cx| {
                                 if v.cached_cell_w.as_ref().is_none_or(|(fam, sz, _)| {
                                     *fam != font_fam || *sz != font_size_bits
@@ -2161,7 +2225,7 @@ mod tests {
             wake: Arc::clone(&wake),
         };
         let cfg = TermConfig {
-            scrolling_history: SCROLLBACK_LINES,
+            scrolling_history: gitspace_workspace::TerminalPrefs::default().scrollback_lines,
             ..TermConfig::default()
         };
         let dims = TermDims {

@@ -400,27 +400,34 @@ fn find_app<'a>(apps: &'a [ExternalApp], selector: &str) -> Option<&'a ExternalA
         .find(|a| a.id.eq_ignore_ascii_case(sel) || a.name.eq_ignore_ascii_case(sel))
 }
 
-/// 从策略层读取单仓/工作区对 `open.editor` 或 `open.terminal` 的覆盖值。
+/// 从策略层读取单仓/工作区/预设/全局层对 `open.editor` 或 `open.terminal` 的覆盖值。
 fn policy_override<'a>(
     policy: Option<&'a Policy>,
+    global: Option<&'a gitspace_domain::discovery::Layer>,
     repo_rel: &str,
     field: &str,
 ) -> Option<(&'static str, &'a Override)> {
-    let p = policy?;
-    if let Some(ov) = p.repositories.get(repo_rel).and_then(|l| l.get(field))
-        && !matches!(ov, Override::Inherit)
-    {
-        return Some(("单仓覆写", ov));
+    if let Some(p) = policy {
+        if let Some(ov) = p.repositories.get(repo_rel).and_then(|l| l.get(field))
+            && !matches!(ov, Override::Inherit)
+        {
+            return Some(("单仓覆写", ov));
+        }
+        if let Some(ov) = p.workspace.get(field)
+            && !matches!(ov, Override::Inherit)
+        {
+            return Some(("工作区覆写", ov));
+        }
+        if let Some(ov) = p.preset.get(field)
+            && !matches!(ov, Override::Inherit)
+        {
+            return Some(("预设覆写", ov));
+        }
     }
-    if let Some(ov) = p.workspace.get(field)
+    if let Some(ov) = global.and_then(|g| g.get(field))
         && !matches!(ov, Override::Inherit)
     {
-        return Some(("工作区覆写", ov));
-    }
-    if let Some(ov) = p.preset.get(field)
-        && !matches!(ov, Override::Inherit)
-    {
-        return Some(("预设覆写", ov));
+        return Some(("全局策略覆写", ov));
     }
     None
 }
@@ -458,10 +465,21 @@ fn auto_editor_candidates(features: &[String]) -> (&'static [&'static str], &'st
     }
 }
 
-/// 解析某个仓库最终生效的默认编辑器、默认终端及其来源追溯。
+/// 解析某个仓库最终生效的默认编辑器、默认终端及其来源追溯（不含全局策略层，兼容既有调用）。
 pub fn resolve_repo_openers(
     cfg: &ExternalAppsConfig,
     policy: Option<&Policy>,
+    repo_rel: &str,
+    detected_features: &[String],
+) -> ResolvedOpeners {
+    resolve_repo_openers_with_global(cfg, policy, None, repo_rel, detected_features)
+}
+
+/// 解析某个仓库最终生效的默认编辑器、默认终端及其来源追溯（按 `单仓 → 工作区 → 预设 → 全局策略 → 自动装配` 合成）。
+pub fn resolve_repo_openers_with_global(
+    cfg: &ExternalAppsConfig,
+    policy: Option<&Policy>,
+    global: Option<&gitspace_domain::discovery::Layer>,
     repo_rel: &str,
     detected_features: &[String],
 ) -> ResolvedOpeners {
@@ -471,7 +489,7 @@ pub fn resolve_repo_openers(
                         global_default: Option<&str>,
                         auto: (&[&str], &str)|
      -> (Option<ExternalApp>, String) {
-        if let Some((src, ov)) = policy_override(policy, repo_rel, field) {
+        if let Some((src, ov)) = policy_override(policy, global, repo_rel, field) {
             match ov {
                 Override::Disable => return (None, format!("{src} · 已禁用")),
                 Override::Clear => return (None, format!("{src} · 已清空")),

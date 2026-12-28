@@ -296,6 +296,31 @@ impl LocalWorkspace {
         Ok((primary_co, entries))
     }
 
+    /// 判断新建或迁移工作树时是否应自动同步 `init.copy` / `init.link` 白名单文件：
+    /// 优先读取已激活策略 `worktree.auto_sync_init_files`，未配置时回退全局偏好 `app-prefs.json`。
+    pub(crate) fn should_auto_sync_init_files(&self, co: &CheckoutIdentity) -> bool {
+        if let Ok(entry) = self.catalog.find(co.repo.workspace)
+            && let Ok(profile) = self.registry.read(entry)
+            && let Some(primary_co) = profile.repositories.iter().find(|r| r.repo == co.repo)
+            && let Some(primary_name) = primary_co.relative_path.to_str()
+            && let Ok(inputs) = self.registry.inputs(co.repo.workspace, Source::Active)
+            && let Ok(eff) = inputs.active.resolve_with_global(
+                Some(&inputs.global),
+                primary_name,
+                None,
+                &Evidence::default(),
+                &[],
+            )
+            && let Some(explicit) = eff.auto_sync_init_files()
+        {
+            return explicit;
+        }
+        self.registry
+            .load_app_prefs()
+            .map(|p| p.git.auto_sync_init_files)
+            .unwrap_or(true)
+    }
+
     /// 为已有工作树安全补齐缺失的 `init.copy` / `init.link` 初始化文件（不覆盖已有目标）。
     pub fn sync_worktree_init_files(&self, co: &CheckoutIdentity) -> io::Result<SeedSyncReport> {
         if Some(co.repo.workspace) != self.catalog.active {

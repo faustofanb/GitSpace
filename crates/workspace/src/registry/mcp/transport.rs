@@ -20,7 +20,7 @@ use std::{
 };
 
 const INPUT: u64 = 64 * 1024;
-const OUTPUT: u64 = 512 * 1024;
+const OUTPUT: u64 = 2 * 1024 * 1024;
 const TOKEN: &str = "GITSPACE_MCP_TOKEN";
 
 /// 短期授权只在桌面进程保留。调用序列化，避免同时扫描同一任务树。
@@ -101,7 +101,7 @@ impl Grant {
             return Err(denied());
         }
         socket.write_all(b"1")?;
-        socket.set_read_timeout(Some(Duration::from_secs(3600)))?;
+        socket.set_read_timeout(Some(Duration::from_secs(self.timeout_secs.max(60))))?;
         while self.live() {
             let Some(line) = frame(&mut r, INPUT)? else {
                 break;
@@ -392,14 +392,30 @@ pub fn workspace_mcp_config() -> io::Result<String> {
 pub fn workspace_mcp_config_for(
     workspace: Option<gitspace_domain::WorkspaceKey>,
 ) -> io::Result<String> {
+    workspace_mcp_config_with_mode(workspace, "pinned")
+}
+
+/// 按指定导出作用域模式（`pinned` | `auto_cwd` | `multi_workspace`）生成常驻 MCP 配置 JSON。
+pub fn workspace_mcp_config_with_mode(
+    workspace: Option<gitspace_domain::WorkspaceKey>,
+    mode: &str,
+) -> io::Result<String> {
     let exe = std::env::current_exe()?
         .to_str()
         .ok_or_else(denied)?
         .to_owned();
     let mut args = vec!["--mcp-workspace".to_owned()];
-    if let Some(key) = workspace {
-        args.push("--workspace-key".to_owned());
-        args.push(key.0.to_string());
+    match mode.trim() {
+        "auto_cwd" => {}
+        "multi_workspace" => {
+            args.push("--allow-multi-workspace".to_owned());
+        }
+        _ => {
+            if let Some(key) = workspace {
+                args.push("--workspace-key".to_owned());
+                args.push(key.0.to_string());
+            }
+        }
     }
     Ok(json!({
         "mcpServers": {
@@ -422,9 +438,17 @@ pub fn sync_workspace_client_configs() -> io::Result<Vec<String>> {
 pub fn sync_workspace_client_configs_for(
     workspace: Option<gitspace_domain::WorkspaceKey>,
 ) -> io::Result<Vec<String>> {
+    sync_workspace_client_configs_with_mode(workspace, "pinned")
+}
+
+/// 按指定作用域模式导出工作区级常驻 MCP 配置（JSON 与 TOML）。
+pub fn sync_workspace_client_configs_with_mode(
+    workspace: Option<gitspace_domain::WorkspaceKey>,
+    mode: &str,
+) -> io::Result<Vec<String>> {
     export_clients(
         &LocalRegistry::for_user()?,
-        &workspace_mcp_config_for(workspace)?,
+        &workspace_mcp_config_with_mode(workspace, mode)?,
         false,
     )
 }

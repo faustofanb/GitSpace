@@ -532,12 +532,47 @@ impl WorkspacePreview {
                         v.save_and_apply_appearance(next, false, w, cx);
                     }))
             },
+            true,
+            cx,
+        ));
+
+        let shell_prefs = self.app_prefs.shell.clone();
+        let startup_card = card(
+            "启动、退出与通知",
+            Some("控制应用启动落点、退出时活跃终端/服务的默认处置方式，以及通知中心显示策略。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "启动视图模式",
+            "选择打开工作区时恢复上次停留视图，还是始终进入下方指定的默认首页。",
+            {
+                let vals = ["restore_last", "default_view"];
+                let sel = usize::from(shell_prefs.startup_view_mode == "default_view");
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "startup-mode-seg",
+                    &["恢复上次视图", "始终打开默认首页"],
+                    sel,
+                    move |ix, _, cx| {
+                        if let Some(val) = vals.get(ix) {
+                            let mode = (*val).to_owned();
+                            let _ = owner.update(cx, |v, cx| {
+                                let mut next = v.app_prefs.clone();
+                                next.shell.startup_view_mode = mode;
+                                v.save_app_prefs(next, cx);
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+            },
             false,
             cx,
         ))
         .child(card_row(
             "默认首页",
-            "打开或恢复工作区时优先进入的一级视图。",
+            "新建工作区或「始终打开默认首页」时优先进入的一级视图。",
             {
                 let keys = ["overview", "work", "git", "ops", "documents", "mcp"];
                 let labels = ["总览", "需求", "Git", "运维", "文档", "MCP"];
@@ -547,12 +582,94 @@ impl WorkspacePreview {
                     if let Some(k) = keys.get(ix) {
                         let key = (*k).to_owned();
                         let _ = view.update(cx, |v, cx| {
-                            v.ui_state.default_view = key;
+                            v.ui_state.default_view = key.clone();
                             v.persist_ui_state(cx);
+                            let mut next = v.app_prefs.clone();
+                            next.shell.default_view = key;
+                            v.save_app_prefs(next, cx);
                             cx.notify();
                         });
                     }
                 })
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "退出时运行中服务处置",
+            "存在活跃终端或常驻服务时，关闭窗口的默认行为。",
+            {
+                let vals = ["ask", "save_and_stop", "stop_only"];
+                let labels = ["每次询问", "保存快照并停止", "直接停止"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == shell_prefs.quit_with_active_sessions)
+                    .unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar("quit-session-seg", &labels, sel, move |ix, _, cx| {
+                    if let Some(val) = vals.get(ix) {
+                        let mode = (*val).to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.shell.quit_with_active_sessions = mode;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "启动自动恢复会话",
+            "打开工作区时自动按上次退出保存的快照恢复后台终端与服务。",
+            Switch::new("sw-auto-restore-bg")
+                .checked(shell_prefs.auto_restore_bg_sessions)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    let mut next = v.app_prefs.clone();
+                    next.shell.auto_restore_bg_sessions = *on;
+                    v.save_app_prefs(next, cx);
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "通知时间使用本机时区",
+            "开启后按系统本地时区展示通知时间戳，关闭则统一显示 UTC。",
+            Switch::new("sw-notify-local-tz")
+                .checked(shell_prefs.notify_use_local_time)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    let mut next = v.app_prefs.clone();
+                    next.shell.notify_use_local_time = *on;
+                    v.save_app_prefs(next, cx);
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "通知历史保留条数",
+            "限制右上角通知中心保留的历史消息上限，避免长时间运行占用过多内存。",
+            {
+                let vals = [20usize, 60, 100, 200];
+                let sel = vals.iter().position(|&n| n == shell_prefs.notify_max_items);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "notify-max-seg",
+                    &["20 条", "60 条", "100 条", "200 条"],
+                    sel,
+                    move |ix, _, cx| {
+                        let max_items = vals[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.shell.notify_max_items = max_items;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
             },
             true,
             cx,
@@ -947,13 +1064,21 @@ impl WorkspacePreview {
                     .ghost()
                     .icon(shell::icon("rotate-ccw").size(px(12.)))
                     .label("恢复默认")
+                    .tooltip("仅重置字体、字号、清晰度与字重，保留当前主题与胶囊设置")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        v.save_and_apply_appearance(
-                            gitspace_workspace::AppearanceConfig::default(),
-                            true,
-                            w,
-                            cx,
-                        );
+                        let def = gitspace_workspace::AppearanceConfig::default();
+                        let mut next = v
+                            .settings
+                            .as_ref()
+                            .map(|s| s.appearance.clone())
+                            .unwrap_or_default();
+                        next.ui_font_family = def.ui_font_family;
+                        next.ui_font_size = def.ui_font_size;
+                        next.code_font_family = def.code_font_family;
+                        next.code_font_size = def.code_font_size;
+                        next.text_clarity = def.text_clarity;
+                        next.ui_font_weight = def.ui_font_weight;
+                        v.save_and_apply_appearance(next, true, w, cx);
                     }))
                     .into_any_element(),
             ),
@@ -1454,6 +1579,7 @@ impl WorkspacePreview {
             "settings-appearance",
             vec![
                 theme_card.into_any_element(),
+                startup_card.into_any_element(),
                 capsule_card.into_any_element(),
                 font_card.into_any_element(),
                 perf_card.into_any_element(),

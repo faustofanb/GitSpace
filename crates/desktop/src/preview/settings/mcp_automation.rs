@@ -2,10 +2,94 @@
 
 use super::*;
 
+/// 计算某集合策略键（`mcp.tools` / `permissions` / `git.actions`）在父层已生效的允许全集（逐层收窄）。
+fn parent_allowed_set(
+    global: &Layer,
+    policy: &Policy,
+    scope: &PolicyScope,
+    key: &str,
+    universe: &[String],
+) -> BTreeSet<String> {
+    let mut allowed: BTreeSet<String> = universe.iter().cloned().collect();
+    let intersect_layer = |allowed: &mut BTreeSet<String>, layer: &Layer| match layer.get(key) {
+        Some(Override::Set(list)) => {
+            let sub: BTreeSet<String> = list.iter().cloned().collect();
+            allowed.retain(|k| sub.contains(k));
+        }
+        Some(Override::Clear | Override::Disable) => allowed.clear(),
+        _ => {}
+    };
+    if matches!(scope, PolicyScope::Workspace | PolicyScope::Repo(_)) {
+        intersect_layer(&mut allowed, global);
+        intersect_layer(&mut allowed, &policy.preset);
+    }
+    if matches!(scope, PolicyScope::Repo(_)) {
+        intersect_layer(&mut allowed, &policy.workspace);
+    }
+    allowed
+}
+
+/// 在父层允许集合内执行复选框切换，避免单仓覆写误写成 `ALL - {clicked}` 导致放宽冲突。
+fn narrowed_toggle_set(
+    parent_allowed: &BTreeSet<String>,
+    current: Option<&Override>,
+    clicked_key: &str,
+    want: bool,
+) -> BTreeSet<String> {
+    let mut set: BTreeSet<String> = match current {
+        Some(Override::Set(list)) => list
+            .iter()
+            .filter(|k| parent_allowed.contains(*k))
+            .cloned()
+            .collect(),
+        Some(Override::Clear | Override::Disable) => BTreeSet::new(),
+        _ => parent_allowed.clone(),
+    };
+    set.remove("codegraph");
+    if want {
+        if parent_allowed.contains(clicked_key) {
+            set.insert(clicked_key.to_owned());
+        }
+    } else {
+        set.remove(clicked_key);
+    }
+    set
+}
+
 impl WorkspacePreview {
-    /// MCP 工具开关、会话参数、能力权限上限与单仓 Git 动作白名单（全部采用规整 3 列 Checkbox 网格）。
+    /// MCP 工具开关、会话参数、能力权限上限与单仓 Git 动作白名单（严格逐层收窄）。
     pub(super) fn settings_mcp(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
-        let layer = policy_layer(&page.policy, &page.scope_repo);
+        let layer = policy_layer_from(&page.global_policy, &page.policy, &page.scope);
+        let tools_universe: Vec<String> = MCP_TOOLS.iter().map(|(k, _)| (*k).to_owned()).collect();
+        let perms_universe: Vec<String> = PERMISSION_GROUPS
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(o, _)| o.key().to_owned()))
+            .collect();
+        let actions_universe: Vec<String> =
+            GitAction::ALL.iter().map(|a| a.key().to_owned()).collect();
+
+        let parent_tools = parent_allowed_set(
+            &page.global_policy,
+            &page.policy,
+            &page.scope,
+            "mcp.tools",
+            &tools_universe,
+        );
+        let parent_perms = parent_allowed_set(
+            &page.global_policy,
+            &page.policy,
+            &page.scope,
+            "permissions",
+            &perms_universe,
+        );
+        let parent_actions = parent_allowed_set(
+            &page.global_policy,
+            &page.policy,
+            &page.scope,
+            "git.actions",
+            &actions_universe,
+        );
+
         let cur_tools: Option<BTreeSet<String>> = match layer.and_then(|l| l.get("mcp.tools")) {
             Some(Override::Set(list)) => Some(list.iter().cloned().collect()),
             Some(Override::Clear | Override::Disable) => Some(BTreeSet::new()),
@@ -21,6 +105,42 @@ impl WorkspacePreview {
             Some(Override::Clear | Override::Disable) => Some(BTreeSet::new()),
             _ => None,
         };
+
+        let export_mode = self.app_prefs.mcp.export_scope_mode.clone();
+        let export_card = card(
+            "MCP 客户端配置导出模式",
+            Some("控制从「MCP」视图生成/同步客户端配置时的默认作用域参数（写入 app-prefs.json）。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "导出默认作用域模式",
+            "固定单区最稳妥；按目录自动隔离适合多工作区并行；多工作区模式附加 --allow-multi-workspace。",
+            {
+                let vals = ["pinned", "auto_cwd", "multi_workspace"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == export_mode.as_str())
+                    .unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "mcp-export-mode-seg",
+                    &["固定当前区", "按目录隔离", "多工作区"],
+                    sel,
+                    move |ix, _, cx| {
+                        let mode = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.mcp.export_scope_mode = mode;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
+            true,
+            cx,
+        ));
 
         let conn_card = card(
             "本机 MCP 连接与会话参数",
@@ -38,7 +158,11 @@ impl WorkspacePreview {
                                 let snippet = r#"{"mcpServers":{"gitspace":{"command":"/path/to/gitspace","args":["--mcp-stdio","<SESSION_ID>"],"env":{"GITSPACE_MCP_TOKEN":"<TOKEN>"}}}}"#;
                                 cx.write_to_clipboard(ClipboardItem::new_string(snippet.into()));
                                 if let Some(s) = &mut v.settings {
-                                    s.notice = Some(("已复制 MCP 客户端接入模板，实际令牌请前往 MCP 视图复制。".into(), false));
+                                    s.notice = Some((
+                                        "已复制 MCP 客户端接入模板，实际令牌请前往 MCP 视图复制。"
+                                            .into(),
+                                        false,
+                                    ));
                                     cx.notify();
                                 }
                             })),
@@ -54,44 +178,101 @@ impl WorkspacePreview {
             ),
             cx,
         )
-        .child(self.policy_field_row(page, "mcp.audit_days", "审计保留天数", "本机 MCP 调用审计日志留存周期。", false, false, cx))
-        .child(self.policy_field_row(page, "mcp.timeout_minutes", "会话超时（分钟）", "范围 5–480 分钟，到期自动失效。", false, false, cx))
-        .child(self.policy_field_row(page, "review.snapshot_bytes", "审阅快照上限", "单次审阅快照最大字节数。", false, false, cx))
-        .child(self.policy_field_row(page, "mcp.prompt", "工作区 AI 协作提示词", "随策略留痕，不超过 2048 字节。", false, true, cx));
+        .child(self.policy_number_row(
+            page,
+            "mcp.audit_days",
+            "审计保留天数",
+            "本机 MCP 调用审计日志留存周期。",
+            "天",
+            1,
+            365,
+            1,
+            &[(7, "7 天"), (30, "30 天"), (90, "90 天"), (180, "180 天")],
+            false,
+            cx,
+        ))
+        .child(self.policy_number_row(
+            page,
+            "mcp.timeout_minutes",
+            "会话超时（分钟）",
+            "到期自动失效。",
+            "分钟",
+            5,
+            480,
+            5,
+            &[(30, "30m"), (60, "60m"), (120, "120m"), (240, "240m")],
+            false,
+            cx,
+        ))
+        .child(self.policy_number_row(
+            page,
+            "review.snapshot_bytes",
+            "审阅快照上限",
+            "单次审阅快照最大字节数。",
+            "字节",
+            16_384,
+            1_048_576,
+            16_384,
+            &[
+                (65_536, "64 KiB"),
+                (262_144, "256 KiB"),
+                (524_288, "512 KiB"),
+                (1_048_576, "1 MiB"),
+            ],
+            false,
+            cx,
+        ))
+        .child(self.policy_multiline_row(
+            page,
+            "mcp.prompt",
+            "工作区 AI 协作提示词",
+            "随策略留痕，注入 workspace_overview。",
+            2048,
+            true,
+            cx,
+        ));
 
         let tool_checks: Vec<AnyElement> = MCP_TOOLS
             .iter()
             .map(|&(t_key, t_label)| {
                 let k = t_key.to_owned();
-                let on = cur_tools.as_ref().is_none_or(|s| s.contains(&k));
+                let allowed_by_parent = parent_tools.contains(&k);
+                let on = allowed_by_parent && cur_tools.as_ref().is_none_or(|s| s.contains(&k));
+                let tools_u = tools_universe.clone();
                 Checkbox::new(SharedString::from(format!("mcpt-{t_key}")))
                     .small()
                     .checked(on)
-                    .label(t_label)
+                    .disabled(!allowed_by_parent)
+                    .label(if allowed_by_parent {
+                        t_label.to_owned()
+                    } else {
+                        format!("{t_label}（上层已禁用）")
+                    })
                     .on_change(cx.listener(move |v, checked: &bool, w, cx| {
                         let want = *checked;
-                        v.mutate_policy(w, cx, |pol, scope| {
-                            let l = policy_layer_mut(pol, scope);
-                            let mut set: BTreeSet<String> = match l.get("mcp.tools") {
-                                Some(Override::Set(list)) => list.iter().cloned().collect(),
-                                Some(Override::Clear | Override::Disable) => BTreeSet::new(),
-                                _ => MCP_TOOLS.iter().map(|(x, _)| (*x).to_owned()).collect(),
-                            };
-                            set.remove("codegraph");
-                            if want {
-                                set.insert(k.clone());
+                        let u = tools_u.clone();
+                        v.mutate_policy(w, cx, |global, pol, scope| {
+                            let parent = parent_allowed_set(global, pol, scope, "mcp.tools", &u);
+                            let cur = policy_layer_from(global, pol, scope)
+                                .and_then(|l| l.get("mcp.tools"))
+                                .cloned();
+                            let next = narrowed_toggle_set(&parent, cur.as_ref(), &k, want);
+                            let ov = if next.is_empty() {
+                                Override::Disable
                             } else {
-                                set.remove(&k);
-                            }
-                            l.insert("mcp.tools".into(), Override::Set(set.into_iter().collect()));
+                                Override::Set(next.into_iter().collect())
+                            };
+                            policy_layer_mut_from(global, pol, scope)
+                                .insert("mcp.tools".into(), ov);
                         });
                     }))
                     .into_any_element()
             })
             .collect();
+        let tools_u_all = tools_universe.clone();
         let tools_card = card(
             "允许调用的 MCP 工具",
-            Some("仅勾选的工具对外暴露（mcp.tools）。"),
+            Some("仅勾选的工具对外暴露（mcp.tools）；上层禁用的工具在当前层不可重新放开。"),
             Some(
                 h_flex()
                     .gap_1()
@@ -100,16 +281,14 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .label("全选")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let u = tools_u_all.clone();
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    let parent =
+                                        parent_allowed_set(global, pol, scope, "mcp.tools", &u);
+                                    policy_layer_mut_from(global, pol, scope).insert(
                                         "mcp.tools".into(),
-                                        Override::Set(
-                                            MCP_TOOLS
-                                                .iter()
-                                                .map(|(x, _)| (*x).to_owned())
-                                                .collect(),
-                                        ),
+                                        Override::Set(parent.into_iter().collect()),
                                     );
                                 });
                             })),
@@ -120,9 +299,9 @@ impl WorkspacePreview {
                             .ghost()
                             .label("全禁")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope)
-                                        .insert("mcp.tools".into(), Override::Clear);
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope)
+                                        .insert("mcp.tools".into(), Override::Disable);
                                 });
                             })),
                     )
@@ -132,8 +311,8 @@ impl WorkspacePreview {
                             .ghost()
                             .label("继承")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).remove("mcp.tools");
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).remove("mcp.tools");
                                 });
                             })),
                     )
@@ -145,15 +324,15 @@ impl WorkspacePreview {
 
         let mut perms_card = card(
             "能力权限上限",
-            Some("控制本层及下级允许执行的操作域（permissions）。"),
+            Some("控制本层及下级允许执行的操作域（permissions），仅能在上层允许范围内收窄。"),
             Some(
                 Button::new("reset-perms")
                     .xsmall()
                     .ghost()
                     .label("恢复继承")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        v.mutate_policy(w, cx, |pol, scope| {
-                            policy_layer_mut(pol, scope).remove("permissions");
+                        v.mutate_policy(w, cx, |global, pol, scope| {
+                            policy_layer_mut_from(global, pol, scope).remove("permissions");
                         });
                     }))
                     .into_any_element(),
@@ -165,34 +344,35 @@ impl WorkspacePreview {
                 .iter()
                 .map(|&(op, label)| {
                     let k = op.key().to_owned();
-                    let on = cur_perms.as_ref().is_none_or(|s| s.contains(&k));
+                    let allowed_by_parent = parent_perms.contains(&k);
+                    let on = allowed_by_parent && cur_perms.as_ref().is_none_or(|s| s.contains(&k));
+                    let u = perms_universe.clone();
                     Checkbox::new(SharedString::from(format!("perm-{k}")))
                         .small()
                         .checked(on)
-                        .label(label)
+                        .disabled(!allowed_by_parent)
+                        .label(if allowed_by_parent {
+                            label.to_owned()
+                        } else {
+                            format!("{label}（上层禁）")
+                        })
                         .on_change(cx.listener(move |v, checked: &bool, w, cx| {
                             let want = *checked;
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                let mut set: BTreeSet<String> = match l.get("permissions") {
-                                    Some(Override::Set(list)) => list.iter().cloned().collect(),
-                                    Some(Override::Clear | Override::Disable) => BTreeSet::new(),
-                                    _ => PERMISSION_GROUPS
-                                        .iter()
-                                        .flat_map(|(_, items)| {
-                                            items.iter().map(|(o, _)| o.key().to_owned())
-                                        })
-                                        .collect(),
-                                };
-                                if want {
-                                    set.insert(k.clone());
+                            let u = u.clone();
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                let parent =
+                                    parent_allowed_set(global, pol, scope, "permissions", &u);
+                                let cur = policy_layer_from(global, pol, scope)
+                                    .and_then(|l| l.get("permissions"))
+                                    .cloned();
+                                let next = narrowed_toggle_set(&parent, cur.as_ref(), &k, want);
+                                let ov = if next.is_empty() {
+                                    Override::Disable
                                 } else {
-                                    set.remove(&k);
-                                }
-                                l.insert(
-                                    "permissions".into(),
-                                    Override::Set(set.into_iter().collect()),
-                                );
+                                    Override::Set(next.into_iter().collect())
+                                };
+                                policy_layer_mut_from(global, pol, scope)
+                                    .insert("permissions".into(), ov);
                             });
                         }))
                         .into_any_element()
@@ -218,15 +398,15 @@ impl WorkspacePreview {
 
         let mut git_card = card(
             "单仓 Git 动作白名单",
-            Some("逐项控制主检出可发起的受控 Git 动作（git.actions）。"),
+            Some("逐项控制主检出可发起的受控 Git 动作（git.actions），不可放宽上层限制。"),
             Some(
                 Button::new("reset-git-actions")
                     .xsmall()
                     .ghost()
                     .label("恢复继承")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        v.mutate_policy(w, cx, |pol, scope| {
-                            policy_layer_mut(pol, scope).remove("git.actions");
+                        v.mutate_policy(w, cx, |global, pol, scope| {
+                            policy_layer_mut_from(global, pol, scope).remove("git.actions");
                         });
                     }))
                     .into_any_element(),
@@ -238,31 +418,36 @@ impl WorkspacePreview {
                 .iter()
                 .map(|&action| {
                     let k = action.key().to_owned();
-                    let on = cur_actions.as_ref().is_none_or(|s| s.contains(&k));
+                    let allowed_by_parent = parent_actions.contains(&k);
+                    let on =
+                        allowed_by_parent && cur_actions.as_ref().is_none_or(|s| s.contains(&k));
+                    let u = actions_universe.clone();
                     Checkbox::new(SharedString::from(format!("gact-{k}")))
                         .small()
                         .checked(on)
-                        .label(action.label())
+                        .disabled(!allowed_by_parent)
+                        .label(if allowed_by_parent {
+                            action.label().to_owned()
+                        } else {
+                            format!("{}（上层禁）", action.label())
+                        })
                         .on_change(cx.listener(move |v, checked: &bool, w, cx| {
                             let want = *checked;
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                let mut set: BTreeSet<String> = match l.get("git.actions") {
-                                    Some(Override::Set(list)) => list.iter().cloned().collect(),
-                                    Some(Override::Clear | Override::Disable) => BTreeSet::new(),
-                                    _ => {
-                                        GitAction::ALL.iter().map(|a| a.key().to_owned()).collect()
-                                    }
-                                };
-                                if want {
-                                    set.insert(k.clone());
+                            let u = u.clone();
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                let parent =
+                                    parent_allowed_set(global, pol, scope, "git.actions", &u);
+                                let cur = policy_layer_from(global, pol, scope)
+                                    .and_then(|l| l.get("git.actions"))
+                                    .cloned();
+                                let next = narrowed_toggle_set(&parent, cur.as_ref(), &k, want);
+                                let ov = if next.is_empty() {
+                                    Override::Disable
                                 } else {
-                                    set.remove(&k);
-                                }
-                                l.insert(
-                                    "git.actions".into(),
-                                    Override::Set(set.into_iter().collect()),
-                                );
+                                    Override::Set(next.into_iter().collect())
+                                };
+                                policy_layer_mut_from(global, pol, scope)
+                                    .insert("git.actions".into(), ov);
                             });
                         }))
                         .into_any_element()
@@ -293,6 +478,7 @@ impl WorkspacePreview {
                 "settings-mcp-scroll",
                 vec![
                     self.scope_bar(page, cx).into_any_element(),
+                    export_card.into_any_element(),
                     conn_card.into_any_element(),
                     tools_card.into_any_element(),
                     perms_card.into_any_element(),
@@ -300,40 +486,18 @@ impl WorkspacePreview {
                 ],
                 cx,
             ))
-            .child(self.policy_footer(cx))
+            .child(self.policy_footer(page, cx))
     }
 
-    /// 运维任务、本地服务/终端与 CI/CD 流水线适配器配置。
+    /// 运维任务、本地服务/终端、探针、资源偏好与 CI/CD 流水线配置。
     pub(super) fn settings_automation(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
         use gitspace_domain::jobs::CommandPolicy;
         let (eff_cmd_pol, eff_cmd_src) = &page.effective_ops_command_policy;
         let (eff_req_act, eff_act_src) = &page.effective_ops_require_activation;
-        let global_ready =
-            page.loaded && page.global_policy_error.is_none() && page.global_policy_fp.is_some();
-        let is_corrupt = page.global_policy_error.is_some();
-        let global_cmd_ov = page.global_policy.get("ops.command_policy");
-        let global_cmd_pol = match global_cmd_ov {
-            Some(Override::Set(l)) => l
-                .first()
-                .and_then(|s| CommandPolicy::parse(s))
-                .unwrap_or_default(),
-            _ => CommandPolicy::Strict,
-        };
-        let global_cmd_idx = match global_cmd_ov {
-            Some(Override::Set(l)) => match l.first().map(String::as_str) {
-                Some("dev") => Some(1),
-                Some("unrestricted") => Some(2),
-                _ => Some(0),
-            },
-            _ => Some(0),
-        };
-        let global_act_ov = page.global_policy.get("ops.require_command_activation");
-        let global_act_idx = match global_act_ov {
-            Some(Override::Set(l)) if l.first().map(String::as_str) == Some("false") => Some(1),
-            _ => Some(0),
-        };
-        let layer = policy_layer(&page.policy, &page.scope_repo);
-        let scope_cmd_idx = match layer.and_then(|l| l.get("ops.command_policy")) {
+        let layer = policy_layer_from(&page.global_policy, &page.policy, &page.scope);
+
+        let scope_cmd_ov = layer.and_then(|l| l.get("ops.command_policy"));
+        let scope_cmd_idx = match scope_cmd_ov {
             None | Some(Override::Inherit) => Some(0),
             Some(Override::Set(l)) => match l.first().map(String::as_str) {
                 Some("strict") => Some(1),
@@ -343,7 +507,8 @@ impl WorkspacePreview {
             },
             _ => None,
         };
-        let ws_act_idx = match page.policy.workspace.get("ops.require_command_activation") {
+        let scope_act_ov = layer.and_then(|l| l.get("ops.require_command_activation"));
+        let scope_act_idx = match scope_act_ov {
             None | Some(Override::Inherit) => Some(0),
             Some(Override::Set(l)) => match l.first().map(String::as_str) {
                 Some("true") => Some(1),
@@ -352,109 +517,16 @@ impl WorkspacePreview {
             },
             _ => None,
         };
-        let global_extra_execs: Vec<String> =
-            match page.global_policy.get("ops.allowed_executables") {
-                Some(Override::Set(list)) => list.clone(),
-                _ => Vec::new(),
-            };
-        let scope_has_exec_override = layer
-            .and_then(|l| l.get("ops.allowed_executables"))
-            .is_some();
-        let extra_execs: Vec<String> = match layer.and_then(|l| l.get("ops.allowed_executables")) {
-            Some(Override::Set(list)) => list.clone(),
-            _ => Vec::new(),
-        };
-        let eff_cmd_pol_val = *eff_cmd_pol;
-        let owner_g_cmd = cx.weak_entity();
         let owner_s_cmd = cx.weak_entity();
-        let owner_g_act = cx.weak_entity();
-        let owner_w_act = cx.weak_entity();
-        let mut global_exec_chips = h_flex().gap_1p5().flex_wrap();
-        if global_extra_execs.is_empty() {
-            global_exec_chips = global_exec_chips.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("全局暂未添加额外可执行文件。"),
-            );
-        } else {
-            for (i, exec_name) in global_extra_execs.iter().enumerate() {
-                let rm = exec_name.clone();
-                let mut chip = Button::new(("rm-ops-global-exec", i))
-                    .xsmall()
-                    .outline()
-                    .rounded(px(6.))
-                    .label(exec_name.clone())
-                    .icon(shell::icon("x").size(px(11.)));
-                if !global_ready {
-                    chip = chip.disabled(true);
-                } else {
-                    chip = chip.on_click(cx.listener(move |v, _, w, cx| {
-                        let Some(s) = &v.settings else {
-                            return;
-                        };
-                        let mut list = match s.global_policy.get("ops.allowed_executables") {
-                            Some(Override::Set(vs)) => vs.clone(),
-                            _ => Vec::new(),
-                        };
-                        list.retain(|x| x != &rm);
-                        let next = if list.is_empty() {
-                            None
-                        } else {
-                            Some(Override::Set(list))
-                        };
-                        v.save_global_policy_field(
-                            "ops.allowed_executables",
-                            next,
-                            "全局允许可执行文件已更新",
-                            w,
-                            cx,
-                        );
-                    }));
-                }
-                global_exec_chips = global_exec_chips.child(chip);
-            }
-        }
-        let mut exec_chips = h_flex().gap_1p5().flex_wrap();
-        if extra_execs.is_empty() {
-            exec_chips = exec_chips.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("当前作用域暂未添加额外可执行文件。"),
-            );
-        } else {
-            for (i, exec_name) in extra_execs.iter().enumerate() {
-                let rm = exec_name.clone();
-                exec_chips = exec_chips.child(
-                    Button::new(("rm-ops-exec", i))
-                        .xsmall()
-                        .outline()
-                        .rounded(px(6.))
-                        .label(exec_name.clone())
-                        .icon(shell::icon("x").size(px(11.)))
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let rm = rm.clone();
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                let mut list = match l.get("ops.allowed_executables") {
-                                    Some(Override::Set(vs)) => vs.clone(),
-                                    _ => Vec::new(),
-                                };
-                                list.retain(|x| x != &rm);
-                                if list.is_empty() {
-                                    l.remove("ops.allowed_executables");
-                                } else {
-                                    l.insert("ops.allowed_executables".into(), Override::Set(list));
-                                }
-                            });
-                        })),
-                );
-            }
-        }
+        let owner_s_act = cx.weak_entity();
+
         let policy_card = card(
             "运维命令执行策略与自动化",
-            Some("按需放宽命令校验严格度与 MCP 新增命令免激活开关，减少自动化验证时反复切回桌面确认。"),
+            Some(match &page.scope {
+                PolicyScope::Global => "当前正在编辑全局默认层，点击底部「保存全局默认」后对全部工作区生效。",
+                PolicyScope::Workspace => "当前正在编辑工作区默认层，点击底部「保存并生效」激活。",
+                PolicyScope::Repo(_) => "当前正在编辑单仓覆写层，权限只能收窄；点击底部「保存并生效」激活。",
+            }),
             None,
             cx,
         )
@@ -494,82 +566,16 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
-            "全局默认 · 命令校验严格度",
-            "立即写入全局策略文件，对所有未覆盖的工作区实时生效。",
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(if global_ready {
-                    shell::segmented_bar_opt(
-                        "ops-global-cmd-pol-seg",
-                        &["严格白名单", "开发脚本放行", "自由模式"],
-                        global_cmd_idx,
-                        move |ix, w, cx| {
-                            let val = match ix {
-                                1 => "dev",
-                                2 => "unrestricted",
-                                _ => "strict",
-                            };
-                            let _ = owner_g_cmd.update(cx, |v, cx| {
-                                v.save_global_policy_field(
-                                    "ops.command_policy",
-                                    Some(Override::Set(vec![val.into()])),
-                                    "全局命令校验策略已更新",
-                                    w,
-                                    cx,
-                                );
-                            });
-                        },
-                    )
-                    .into_any_element()
-                } else {
-                    shell::badge(
-                        if is_corrupt {
-                            "全局策略异常（已保护）"
-                        } else {
-                            "加载全局策略中…"
-                        },
-                        if is_corrupt {
-                            shell::Tone::Danger
-                        } else {
-                            shell::Tone::Neutral
-                        },
-                        cx,
-                    )
-                    .into_any_element()
-                })
-                .when(page.loaded && global_cmd_ov.is_some(), |b| {
-                    b.child(
-                        Button::new("ops-global-cmd-pol-reset")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("rotate-ccw").size(px(12.)))
-                            .tooltip("移除全局覆盖，恢复默认（严格白名单）")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.save_global_policy_field(
-                                    "ops.command_policy",
-                                    None,
-                                    "全局命令校验策略已恢复默认",
-                                    w,
-                                    cx,
-                                );
-                            })),
-                    )
-                }),
-            false,
-            cx,
-        ))
-        .child(card_row(
-            "当前作用域覆盖 · 命令校验严格度",
-            "写入当前工作区或单仓策略草稿（ops.command_policy），需「预览草稿 → 核对启用」后生效。",
+            "命令校验严格度（ops.command_policy）",
+            "作用于上方选中的全局/工作区/单仓层级；内置默认含 cargo/mvn/gradle/java/javac/npm/pnpm/go。",
             shell::segmented_bar_opt(
                 "ops-scope-cmd-pol-seg",
                 &["继承", "严格", "开发放行", "自由"],
                 scope_cmd_idx,
                 move |ix, w, cx| {
                     let _ = owner_s_cmd.update(cx, |v, cx| {
-                        v.mutate_policy(w, cx, |pol, scope| {
-                            let l = policy_layer_mut(pol, scope);
+                        v.mutate_policy(w, cx, |global, pol, scope| {
+                            let l = policy_layer_mut_from(global, pol, scope);
                             match ix {
                                 0 => {
                                     l.remove("ops.command_policy");
@@ -601,360 +607,194 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
-            "全局默认 · MCP 新增命令免激活",
-            "开启「即刻可执行」后，AI 通过 ops_command_upsert 登记的验证命令无需人工切回桌面激活即可直接运行。",
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(if global_ready {
-                    shell::segmented_bar_opt(
-                        "ops-global-act-seg",
-                        &["须桌面激活（默认）", "即刻可执行"],
-                        global_act_idx,
-                        move |ix, w, cx| {
-                            let req = ix == 0;
-                            let _ = owner_g_act.update(cx, |v, cx| {
-                                v.save_global_policy_field(
-                                    "ops.require_command_activation",
-                                    Some(Override::Set(vec![
-                                        if req { "true" } else { "false" }.into(),
-                                    ])),
-                                    "全局 MCP 命令激活策略已更新",
-                                    w,
-                                    cx,
-                                );
+            "MCP 新增命令免激活（ops.require_command_activation）",
+            if page.scope.repo().is_some() {
+                "此项仅支持全局默认或工作区级设置，不支持单仓级覆写。"
+            } else {
+                "选择「即刻可执行」后，AI 通过 ops_command_upsert 登记的验证命令无需切回桌面激活即可直接运行。"
+            },
+            if page.scope.repo().is_some() {
+                Button::new("ops-act-goto-ws")
+                    .xsmall()
+                    .outline()
+                    .label("切到工作区层修改")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.switch_policy_scope(PolicyScope::Workspace, w, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                shell::segmented_bar_opt(
+                    "ops-ws-act-seg",
+                    &["继承", "须桌面激活", "即刻可执行"],
+                    scope_act_idx,
+                    move |ix, w, cx| {
+                        let _ = owner_s_act.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                let l = policy_layer_mut_from(global, pol, scope);
+                                match ix {
+                                    0 => {
+                                        l.remove("ops.require_command_activation");
+                                    }
+                                    1 => {
+                                        l.insert(
+                                            "ops.require_command_activation".into(),
+                                            Override::Set(vec!["true".into()]),
+                                        );
+                                    }
+                                    _ => {
+                                        l.insert(
+                                            "ops.require_command_activation".into(),
+                                            Override::Set(vec!["false".into()]),
+                                        );
+                                    }
+                                }
                             });
-                        },
-                    )
-                    .into_any_element()
-                } else {
-                    shell::badge(
-                        if is_corrupt {
-                            "全局策略异常（已保护）"
-                        } else {
-                            "加载全局策略中…"
-                        },
-                        if is_corrupt {
-                            shell::Tone::Danger
-                        } else {
-                            shell::Tone::Neutral
-                        },
-                        cx,
-                    )
-                    .into_any_element()
-                })
-                .when(page.loaded && global_act_ov.is_some(), |b| {
-                    b.child(
-                        Button::new("ops-global-act-reset")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("rotate-ccw").size(px(12.)))
-                            .tooltip("移除全局覆盖，恢复默认（须桌面激活）")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.save_global_policy_field(
-                                    "ops.require_command_activation",
-                                    None,
-                                    "全局 MCP 命令激活策略已恢复默认",
-                                    w,
-                                    cx,
-                                );
-                            })),
-                    )
-                }),
+                        });
+                    },
+                )
+                .into_any_element()
+            },
+            false,
+            cx,
+        ))
+        .child(self.policy_list_row(
+            page,
+            "ops.allowed_executables",
+            "额外允许的可执行文件",
+            "按当前层级配置额外放行的可执行文件名（如 rtk, jq, docker）。",
+            &[],
+            true,
+            cx,
+        ));
+
+        let ops_prefs = self.app_prefs.ops.clone();
+        let resource_card = card(
+            "运维运行资源与超时偏好",
+            Some("全局默认值（app-prefs.json），立即作用于后续运维命令、MCP 触发与受管初始化子进程。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "命令默认超时",
+            "非交互命令及 MCP `ops_command_run` 默认超时上限。",
+            {
+                let vals = [60u64, 180, 300, 600, 1200];
+                let sel = vals
+                    .iter()
+                    .position(|&s| s == ops_prefs.default_timeout_secs);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "ops-timeout-seg",
+                    &["60s", "3m", "5m", "10m", "20m"],
+                    sel,
+                    move |ix, _, cx| {
+                        let secs = vals[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.ops.default_timeout_secs = secs;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
             false,
             cx,
         ))
         .child(card_row(
-            "工作区覆盖 · MCP 新增命令免激活",
-            if page.scope_repo.is_some() {
-                "仅支持在「工作区」作用域覆盖（ops.require_command_activation）。"
-            } else {
-                "写入工作区策略草稿，确认启用后仅覆盖本工作区。"
-            },
-            shell::segmented_bar_opt(
-                "ops-ws-act-seg",
-                &["继承", "须桌面激活", "即刻可执行"],
-                ws_act_idx,
-                move |ix, w, cx| {
-                    let _ = owner_w_act.update(cx, |v, cx| {
-                        if v.settings
-                            .as_ref()
-                            .is_some_and(|s| s.scope_repo.is_some())
-                        {
-                            if let Some(s) = &mut v.settings {
-                                s.notice = Some((
-                                    "ops.require_command_activation 仅支持工作区或全局作用域，请先切回「工作区」。".into(),
-                                    true,
-                                ));
-                                cx.notify();
-                            }
-                            return;
-                        }
-                        v.mutate_policy(w, cx, |pol, _| match ix {
-                            0 => {
-                                pol.workspace.remove("ops.require_command_activation");
-                            }
-                            1 => {
-                                pol.workspace.insert(
-                                    "ops.require_command_activation".into(),
-                                    Override::Set(vec!["true".into()]),
-                                );
-                            }
-                            _ => {
-                                pol.workspace.insert(
-                                    "ops.require_command_activation".into(),
-                                    Override::Set(vec!["false".into()]),
-                                );
-                            }
+            "Node 堆内存上限",
+            "受管初始化/构建子进程的 NODE_OPTIONS --max-old-space-size。",
+            {
+                let vals = [1024u32, 2048, 4096, 8192];
+                let sel = vals.iter().position(|&m| m == ops_prefs.node_heap_mb);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "ops-node-heap-seg",
+                    &["1 GB", "2 GB", "4 GB", "8 GB"],
+                    sel,
+                    move |ix, _, cx| {
+                        let mb = vals[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.ops.node_heap_mb = mb;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
                         });
-                    });
-                },
-            ),
+                    },
+                )
+            },
             false,
             cx,
         ))
-        .child(
-            v_flex()
-                .border_t_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .child(
-                    v_flex()
-                        .px_4()
-                        .pt_3()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().foreground)
-                                .child("全局默认 · 额外允许的可执行文件（ops.allowed_executables）"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .whitespace_normal()
-                                .child("立即写入全局策略，对所有未单独覆盖的工作区生效（内置默认已包含 cargo/mvn/gradle/java/javac/npm/pnpm/go 等标准工具；切为「开发脚本放行」额外放行 node/python/sh/rtk/docker 等）。"),
-                        ),
+        .child(card_row(
+            "JVM 堆内存上限",
+            "受管初始化/构建子进程的 MAVEN_OPTS/JAVA_TOOL_OPTIONS -Xmx。",
+            {
+                let vals = [1024u32, 2048, 4096, 8192];
+                let sel = vals.iter().position(|&m| m == ops_prefs.jvm_heap_mb);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "ops-jvm-heap-seg",
+                    &["1 GB", "2 GB", "4 GB", "8 GB"],
+                    sel,
+                    move |ix, _, cx| {
+                        let mb = vals[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.ops.jvm_heap_mb = mb;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
                 )
-                .child(div().px_4().pt_2p5().child(global_exec_chips))
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&page.inputs.ops_global_allow_exec).small()),
-                        )
-                        .child(
-                            Button::new("add-ops-global-exec")
-                                .small()
-                                .outline()
-                                .label("添加到全局")
-                                .disabled(!global_ready)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    let raw = {
-                                        let Some(s) = &v.settings else {
-                                            return;
-                                        };
-                                        s.inputs.ops_global_allow_exec.read(cx).value().to_string()
-                                    };
-                                    let tokens: Vec<String> = raw
-                                        .split(|c: char| {
-                                            c == ',' || c == '，' || c.is_whitespace()
-                                        })
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                        .collect();
-                                    if tokens.is_empty() {
-                                        return;
-                                    }
-                                    for tok in &tokens {
-                                        if !gitspace_domain::jobs::is_safe_executable_name_for_policy(
-                                            tok,
-                                            global_cmd_pol,
-                                        ) {
-                                            if let Some(s) = &mut v.settings {
-                                                s.notice = Some((
-                                                    format!(
-                                                        "「{tok}」在当前全局校验模式（{}）下不允许加入白名单，请核对名称或先切换全局校验严格度。",
-                                                        global_cmd_pol.label()
-                                                    ),
-                                                    true,
-                                                ));
-                                                cx.notify();
-                                            }
-                                            return;
-                                        }
-                                    }
-                                    let next_list = {
-                                        let Some(s) = &v.settings else {
-                                            return;
-                                        };
-                                        s.inputs
-                                            .ops_global_allow_exec
-                                            .update(cx, |i, cx| i.set_value("", w, cx));
-                                        let mut list =
-                                            match s.global_policy.get("ops.allowed_executables") {
-                                                Some(Override::Set(vs)) => vs.clone(),
-                                                _ => Vec::new(),
-                                            };
-                                        for tok in tokens {
-                                            if !list.contains(&tok) {
-                                                list.push(tok);
-                                            }
-                                        }
-                                        list
-                                    };
-                                    v.save_global_policy_field(
-                                        "ops.allowed_executables",
-                                        Some(Override::Set(next_list)),
-                                        "全局允许可执行文件已更新",
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
-        )
-        .child(
-            v_flex()
-                .border_t_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .child(
-                    h_flex()
-                        .px_4()
-                        .pt_3()
-                        .gap_2()
-                        .items_start()
-                        .justify_between()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .child("当前作用域覆盖 · 额外允许的可执行文件（ops.allowed_executables）"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .whitespace_normal()
-                                        .child("写入当前工作区或单仓策略草稿（需预览草稿并核对启用）；留空则自动继承全局列表。"),
-                                ),
-                        )
-                        .when(scope_has_exec_override, |row| {
-                            row.child(
-                                Button::new("reset-ops-scope-exec")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("恢复继承")
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.mutate_policy(w, cx, |pol, scope| {
-                                            policy_layer_mut(pol, scope)
-                                                .remove("ops.allowed_executables");
-                                        });
-                                    })),
-                            )
-                        }),
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "macOS 内存压力保护",
+            "系统内存压力升高时自动暂停启动新的重型受管步骤。",
+            Switch::new("sw-ops-vm-guard")
+                .checked(ops_prefs.vm_pressure_guard)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    let mut next = v.app_prefs.clone();
+                    next.ops.vm_pressure_guard = *on;
+                    v.save_app_prefs(next, cx);
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "日志缓冲最大行数",
+            "限制单次命令运行保存在内存中的输出行数上限。",
+            {
+                let vals = [500usize, 800, 2000, 5000];
+                let sel = vals.iter().position(|&n| n == ops_prefs.max_log_lines);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "ops-log-lines-seg",
+                    &["500 行", "800 行", "2000 行", "5000 行"],
+                    sel,
+                    move |ix, _, cx| {
+                        let lines = vals[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.ops.max_log_lines = lines;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
                 )
-                .child(div().px_4().pt_2p5().child(exec_chips))
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&page.inputs.ops_allow_exec).small()),
-                        )
-                        .child(
-                            Button::new("add-ops-exec")
-                                .small()
-                                .outline()
-                                .label("添加可执行文件")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    let raw = {
-                                        let Some(s) = &v.settings else {
-                                            return;
-                                        };
-                                        s.inputs.ops_allow_exec.read(cx).value().to_string()
-                                    };
-                                    let tokens: Vec<String> = raw
-                                        .split(|c: char| {
-                                            c == ',' || c == '，' || c.is_whitespace()
-                                        })
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                        .collect();
-                                    if tokens.is_empty() {
-                                        if let Some(s) = &mut v.settings {
-                                            s.notice = Some((
-                                                "请先输入至少一个可执行文件名（支持逗号或空格分隔）。"
-                                                    .into(),
-                                                true,
-                                            ));
-                                            cx.notify();
-                                        }
-                                        return;
-                                    }
-                                    for tok in &tokens {
-                                        if !gitspace_domain::jobs::is_safe_executable_name_for_policy(
-                                            tok,
-                                            eff_cmd_pol_val,
-                                        ) {
-                                            if let Some(s) = &mut v.settings {
-                                                s.notice = Some((
-                                                    format!(
-                                                        "「{tok}」在当前生效校验模式（{}）下不允许加入白名单，请核对名称或先切换校验严格度。",
-                                                        eff_cmd_pol_val.label()
-                                                    ),
-                                                    true,
-                                                ));
-                                                cx.notify();
-                                            }
-                                            return;
-                                        }
-                                    }
-                                    if let Some(s) = &v.settings {
-                                        s.inputs
-                                            .ops_allow_exec
-                                            .update(cx, |i, cx| i.set_value("", w, cx));
-                                    }
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        let l = policy_layer_mut(pol, scope);
-                                        let mut list = match l.get("ops.allowed_executables") {
-                                            Some(Override::Set(vs)) => vs.clone(),
-                                            _ => Vec::new(),
-                                        };
-                                        for tok in &tokens {
-                                            if !list.contains(tok) {
-                                                list.push(tok.clone());
-                                            }
-                                        }
-                                        l.insert(
-                                            "ops.allowed_executables".into(),
-                                            Override::Set(list),
-                                        );
-                                    });
-                                })),
-                        ),
-                ),
-        );
+            },
+            true,
+            cx,
+        ));
 
         let mut jobs = vec![];
         let mut services = vec![];
         let mut pipelines = vec![];
+        let mut extras = vec![];
         if let Some(l) = layer {
             for (k, v) in l {
                 let text = match v {
@@ -970,6 +810,12 @@ impl WorkspacePreview {
                     services.push((k.clone(), text));
                 } else if k.starts_with("pipeline.") {
                     pipelines.push((k.clone(), text));
+                } else if k.starts_with("needs.")
+                    || k.starts_with("port.")
+                    || k.starts_with("probe.")
+                    || k.starts_with("endpoint.")
+                {
+                    extras.push((k.clone(), text));
                 }
             }
         }
@@ -992,20 +838,40 @@ impl WorkspacePreview {
             } else {
                 let len = items.len();
                 for (i, (k, val)) in items.into_iter().enumerate() {
+                    let edit_key = k.clone();
+                    let edit_val = val.clone();
                     let rm_key = k.clone();
                     c = c.child(card_row(
                         k,
                         val,
-                        Button::new(SharedString::from(format!("rm-{tag}-{i}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("trash").size(px(13.)))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                let k = rm_key.clone();
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).remove(&k);
-                                });
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("edit-{tag}-{i}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("编辑")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_automation_entry_edit_dialog(
+                                            edit_key.clone(),
+                                            edit_val.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("rm-{tag}-{i}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("trash").size(px(13.)))
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let k = rm_key.clone();
+                                        v.mutate_policy(w, cx, |global, pol, scope| {
+                                            policy_layer_mut_from(global, pol, scope).remove(&k);
+                                        });
+                                    })),
+                            ),
                         i + 1 == len,
                         cx,
                     ));
@@ -1046,6 +912,80 @@ impl WorkspacePreview {
             None,
         );
 
+        let mut extra_card = build_list_card(
+            "依赖、端口与探针（needs.* / port.* / probe.* / endpoint.*）",
+            "声明命令前置依赖、服务监听端口、健康探针与访问地址。",
+            extras,
+            "暂无附加依赖、端口或探针规则。",
+            "extra",
+            None,
+        );
+        extra_card = extra_card.child(
+            h_flex()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .border_t_1()
+                .border_color(cx.theme().border.opacity(0.45))
+                .child(
+                    div()
+                        .w(px(220.))
+                        .child(Input::new(&page.inputs.auto_extra_key).small()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&page.inputs.auto_extra_val).small()),
+                )
+                .child(
+                    Button::new("add-auto-extra")
+                        .small()
+                        .outline()
+                        .label("+ 添加")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            let Some(s) = &v.settings else { return };
+                            let key = s.inputs.auto_extra_key.read(cx).value().trim().to_owned();
+                            let vals: Vec<String> = s
+                                .inputs
+                                .auto_extra_val
+                                .read(cx)
+                                .value()
+                                .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+                                .map(str::trim)
+                                .filter(|x| !x.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            let ok_prefix = key.starts_with("needs.")
+                                || key.starts_with("port.")
+                                || key.starts_with("probe.")
+                                || key.starts_with("endpoint.");
+                            if !ok_prefix || vals.is_empty() {
+                                if let Some(s) = &mut v.settings {
+                                    s.notice = Some((
+                                        "键名须以 needs. / port. / probe. / endpoint. 开头且取值非空。"
+                                            .into(),
+                                        true,
+                                    ));
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                policy_layer_mut_from(global, pol, scope)
+                                    .insert(key, Override::Set(vals));
+                            });
+                            if let Some(s) = &mut v.settings {
+                                s.inputs
+                                    .auto_extra_key
+                                    .update(cx, |i, cx| i.set_value("", w, cx));
+                                s.inputs
+                                    .auto_extra_val
+                                    .update(cx, |i, cx| i.set_value("", w, cx));
+                            }
+                        })),
+                ),
+        );
+
         let tpl_card = card("快速模板与新增", None, None, cx)
             .child(card_row(
                 "构建任务模板",
@@ -1059,8 +999,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("Rust")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    let l = policy_layer_mut(pol, scope);
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    let l = policy_layer_mut_from(global, pol, scope);
                                     l.insert(
                                         "job.build".into(),
                                         Override::Set(
@@ -1088,8 +1028,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("Maven")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    let l = policy_layer_mut(pol, scope);
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    let l = policy_layer_mut_from(global, pol, scope);
                                     l.insert(
                                         "job.compile".into(),
                                         Override::Set(
@@ -1117,8 +1057,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("pnpm")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    let l = policy_layer_mut(pol, scope);
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    let l = policy_layer_mut_from(global, pol, scope);
                                     l.insert(
                                         "job.build".into(),
                                         Override::Set(
@@ -1146,8 +1086,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("Go")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    let l = policy_layer_mut(pol, scope);
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    let l = policy_layer_mut_from(global, pol, scope);
                                     l.insert(
                                         "job.build".into(),
                                         Override::Set(
@@ -1184,8 +1124,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("GitHub")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).insert(
                                         "pipeline.github".into(),
                                         Override::Set(
                                             ["gh-gitspace-adapter", "owner/repo", "ci.yml", "read"]
@@ -1203,8 +1143,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("GitLab")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).insert(
                                         "pipeline.gitlab".into(),
                                         Override::Set(
                                             [
@@ -1227,8 +1167,8 @@ impl WorkspacePreview {
                             .outline()
                             .label("阿里云效")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).insert(
                                         "pipeline.yunxiao".into(),
                                         Override::Set(
                                             [
@@ -1262,7 +1202,7 @@ impl WorkspacePreview {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(200.))
+                            .min_w(px(180.))
                             .child(Input::new(&page.inputs.auto_args).small()),
                     )
                     .child(
@@ -1281,6 +1221,17 @@ impl WorkspacePreview {
                             .label("+ 服务")
                             .on_click(
                                 cx.listener(|v, _, w, cx| v.add_automation_item("service.", w, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("add-auto-term")
+                            .small()
+                            .outline()
+                            .label("+ 终端")
+                            .on_click(
+                                cx.listener(|v, _, w, cx| {
+                                    v.add_automation_item("terminal.", w, cx)
+                                }),
                             ),
                     )
                     .child(
@@ -1415,24 +1366,6 @@ impl WorkspacePreview {
             ))
         };
 
-        let stack_filter_card = card(
-            "仓库命令技术栈过滤与快捷任务",
-            Some("工作区级命令（如 pnpm / mvn / cargo / go）会按仓库实际探测到的清单文件自动过滤，避免后端仓显示前端命令。"),
-            None,
-            cx,
-        )
-        .child(card_row(
-            "自动过滤规则",
-            "按 pom.xml / package.json / Cargo.toml / go.mod 匹配；单仓显式覆写始终保留。",
-            Button::new("set-open-repo-ops")
-                .xsmall()
-                .outline()
-                .label("前往仓库命令")
-                .on_click(cx.listener(|v, _, w, cx| v.open_ops(w, cx))),
-            true,
-            cx,
-        ));
-
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1441,19 +1374,92 @@ impl WorkspacePreview {
                 vec![
                     self.scope_bar(page, cx).into_any_element(),
                     policy_card.into_any_element(),
+                    resource_card.into_any_element(),
                     jobs_card.into_any_element(),
                     svc_card.into_any_element(),
                     pipe_card.into_any_element(),
+                    extra_card.into_any_element(),
                     tpl_card.into_any_element(),
                     unified_cicd_card.into_any_element(),
-                    stack_filter_card.into_any_element(),
                 ],
                 cx,
             ))
-            .child(self.policy_footer(cx))
+            .child(self.policy_footer(page, cx))
     }
 
-    /// 添加 `job.*` / `service.*` / `pipeline.*` 结构化条目并同步到 JSON 草稿。
+    /// 原地编辑 `job.*` / `service.*` / `terminal.*` / `pipeline.*` / 探针等条目参数。
+    fn open_automation_entry_edit_dialog(
+        &mut self,
+        key: String,
+        current_args: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let seed = if matches!(current_args.as_str(), "已禁用" | "已清空" | "继承") {
+            String::new()
+        } else {
+            current_args
+        };
+        let args_in = cx.new(|cx| InputState::new(w, cx).default_value(seed));
+        let owner = cx.weak_entity();
+        let k_title = key.clone();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let a_ok = args_in.clone();
+            let o_ok = owner.clone();
+            let k_ok = key.clone();
+            dialog
+                .w(px(520.))
+                .title(format!("编辑运维条目 · {k_title}"))
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("空格分隔参数列表（点击保存后写入当前层草稿）。"),
+                        )
+                        .child(Input::new(&args_in).small()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("auto-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("auto-edit-save")
+                                .small()
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, w, cx| {
+                                    let args: Vec<String> = a_ok
+                                        .read(cx)
+                                        .value()
+                                        .split_whitespace()
+                                        .map(str::to_owned)
+                                        .collect();
+                                    if args.is_empty() {
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let k = k_ok.clone();
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        v.mutate_policy(w, cx, |global, pol, scope| {
+                                            policy_layer_mut_from(global, pol, scope)
+                                                .insert(k, Override::Set(args));
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 添加 `job.*` / `service.*` / `terminal.*` / `pipeline.*` 结构化条目并同步到草稿。
     fn add_automation_item(
         &mut self,
         prefix: &'static str,
@@ -1478,8 +1484,8 @@ impl WorkspacePreview {
             return;
         }
         let key = format!("{prefix}{id}");
-        self.mutate_policy(w, cx, |pol, scope| {
-            policy_layer_mut(pol, scope).insert(key, Override::Set(args));
+        self.mutate_policy(w, cx, |global, pol, scope| {
+            policy_layer_mut_from(global, pol, scope).insert(key, Override::Set(args));
         });
         if let Some(s) = &mut self.settings {
             s.inputs.auto_id.update(cx, |i, cx| i.set_value("", w, cx));
@@ -1487,5 +1493,71 @@ impl WorkspacePreview {
                 .auto_args
                 .update(cx, |i, cx| i.set_value("", w, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PolicyScope, narrowed_toggle_set, parent_allowed_set};
+    use gitspace_domain::{
+        discovery::{Layer, Override},
+        policy::Policy,
+    };
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn mcp_narrowing_never_widens_past_parent_layer() {
+        let universe: BTreeSet<String> = ["request", "policy", "review", "diff", "propose"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let parent: BTreeSet<String> = ["request", "review"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 未设置本层覆写时取消勾选 review，仅保留 parent 中的 request，绝不包含上层已禁的 diff/propose。
+        let res = narrowed_toggle_set(&parent, None, "review", false);
+        assert_eq!(res, BTreeSet::from(["request".to_owned()]));
+
+        // 即使强行传入 want=true 针对上层已禁项，也不得重新放开。
+        let widened = narrowed_toggle_set(&parent, None, "propose", true);
+        assert_eq!(widened, parent);
+
+        // 本层原有陈旧宽列表也必须在下次切换时被收敛至 parent 子集。
+        let stale = Override::Set(universe.into_iter().collect());
+        let cleaned = narrowed_toggle_set(&parent, Some(&stale), "review", false);
+        assert_eq!(cleaned, BTreeSet::from(["request".to_owned()]));
+    }
+
+    #[test]
+    fn parent_allowed_set_intersects_global_preset_and_workspace() {
+        let mut global = Layer::new();
+        global.insert(
+            "mcp.tools".into(),
+            Override::Set(vec!["request".into(), "review".into(), "diff".into()]),
+        );
+        let mut policy = Policy::default();
+        policy.workspace.insert(
+            "mcp.tools".into(),
+            Override::Set(vec!["request".into(), "diff".into(), "propose".into()]),
+        );
+        let universe = vec![
+            "request".into(),
+            "review".into(),
+            "diff".into(),
+            "propose".into(),
+        ];
+        let allowed = parent_allowed_set(
+            &global,
+            &policy,
+            &PolicyScope::Repo("app".into()),
+            "mcp.tools",
+            &universe,
+        );
+        assert_eq!(
+            allowed,
+            BTreeSet::from(["request".to_owned(), "diff".to_owned()])
+        );
     }
 }

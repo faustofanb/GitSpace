@@ -7,8 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// macOS 资源压力未知时也不发起新步骤。
+/// macOS 资源压力未知时也不发起新步骤（默认开启内存压力保护；可通过显式偏好关闭）。
 pub(crate) fn resources() -> io::Result<()> {
+    resources_with_prefs(&crate::OpsPrefs::default())
+}
+
+/// 按调用方传入的运维偏好检查系统内存压力（不直读宿主用户配置，确保测试与隔离工作区纯净）。
+pub(crate) fn resources_with_prefs(prefs: &crate::OpsPrefs) -> io::Result<()> {
+    if !prefs.vm_pressure_guard {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("/usr/sbin/sysctl")
@@ -23,6 +31,16 @@ pub(crate) fn resources() -> io::Result<()> {
 
 /// 只从用户已有的绝对程序目录定位。不会因 PATH 中有当前目录而执行同名仓内程序。
 pub(crate) fn command(cwd: &Path, workspace: &Path, args: &[String]) -> io::Result<Command> {
+    command_with_prefs(cwd, workspace, args, &crate::OpsPrefs::default())
+}
+
+/// 按显式传入的运维偏好构造受控初始化命令（应用 Node/JVM 堆上限与内存压力检查）。
+pub(crate) fn command_with_prefs(
+    cwd: &Path,
+    workspace: &Path,
+    args: &[String],
+    prefs: &crate::OpsPrefs,
+) -> io::Result<Command> {
     let (name, rest) = args
         .split_first()
         .ok_or_else(|| io::Error::other("缺少初始化程序"))?;
@@ -40,7 +58,7 @@ pub(crate) fn command(cwd: &Path, workspace: &Path, args: &[String]) -> io::Resu
         .map(|dir| dir.join(name))
         .find(|p| p.is_file() && p.canonicalize().is_ok_and(|f| !f.starts_with(workspace)))
         .ok_or_else(|| io::Error::other("未找到仓外工具，请核对安装路径"))?;
-    resources()?;
+    resources_with_prefs(prefs)?;
     let mut cmd = Command::new(binary);
     cmd.args(rest)
         .current_dir(cwd)
@@ -48,8 +66,11 @@ pub(crate) fn command(cwd: &Path, workspace: &Path, args: &[String]) -> io::Resu
         .env("PATH", env::join_paths(&dirs).map_err(io::Error::other)?)
         .env("CI", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("NODE_OPTIONS", "--max-old-space-size=4096")
-        .env("JAVA_TOOL_OPTIONS", "-Xmx2g")
+        .env(
+            "NODE_OPTIONS",
+            format!("--max-old-space-size={}", prefs.node_heap_mb),
+        )
+        .env("JAVA_TOOL_OPTIONS", format!("-Xmx{}m", prefs.jvm_heap_mb))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -153,14 +174,27 @@ pub(crate) fn terminate(child: &mut std::process::Child) {
     }
 }
 
-/// 安装器、编译和测试共用受控运行器，取消或压力异常均回收本次进程。
+/// 安装器、编译和测试共用受控运行器（默认偏好封装，避免直读宿主用户配置）。
+#[allow(dead_code)]
 pub(crate) fn execute(
     cwd: &Path,
     workspace: &Path,
     args: &[String],
     cancel: &AtomicBool,
 ) -> io::Result<Output> {
-    let mut cmd = command(cwd, workspace, args)?;
+    execute_with_prefs(cwd, workspace, args, cancel, &crate::OpsPrefs::default())
+}
+
+/// 按调用方传入的运维偏好执行受控任务（循环外预计算超时上限，不重复读盘）。
+pub(crate) fn execute_with_prefs(
+    cwd: &Path,
+    workspace: &Path,
+    args: &[String],
+    cancel: &AtomicBool,
+    prefs: &crate::OpsPrefs,
+) -> io::Result<Output> {
+    let mut cmd = command_with_prefs(cwd, workspace, args, prefs)?;
+    let timeout_limit = Duration::from_secs(prefs.default_timeout_secs.clamp(30, 3600));
     let start = Instant::now();
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::other("用户已中止"));
@@ -187,10 +221,12 @@ pub(crate) fn execute(
         }
         let stop = if cancel.load(Ordering::Acquire) {
             Some(State::Cancelled)
-        } else if start.elapsed() > Duration::from_secs(900) {
+        } else if start.elapsed() > timeout_limit {
             Some(State::Unknown("执行超时，请核对现场".into()))
         } else {
-            resources().err().map(|e| State::Unknown(e.to_string()))
+            resources_with_prefs(prefs)
+                .err()
+                .map(|e| State::Unknown(e.to_string()))
         };
         if let Some(s) = stop {
             terminate(&mut child);

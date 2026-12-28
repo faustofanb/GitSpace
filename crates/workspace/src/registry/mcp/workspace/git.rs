@@ -438,16 +438,26 @@ impl WorkspaceMcpHandler<'_> {
                 .map_err(|e| format!("创建隔离工作树失败 · {e}"))?;
             let _ = gitspace_git::trees::linked(&target_path, &branch)
                 .map_err(|e| format!("回读核验新工作树失败 · {e}"))?;
-            let seed_report = match gitspace_domain::trees::seed_entries(&effective) {
-                Ok(entries) => crate::registry::trees::files::sync_seeds_between(
-                    &primary_root,
-                    &target_path,
-                    &entries,
-                ),
-                Err(e) => crate::registry::trees::SeedSyncReport {
-                    warnings: vec![format!("初始化白名单解析失败，已跳过同步：{e}")],
-                    ..Default::default()
-                },
+            let auto_sync_seeds = effective.auto_sync_init_files().unwrap_or_else(|| {
+                self.db
+                    .load_app_prefs()
+                    .map(|p| p.git.auto_sync_init_files)
+                    .unwrap_or(true)
+            });
+            let seed_report = if !auto_sync_seeds {
+                crate::registry::trees::SeedSyncReport::default()
+            } else {
+                match gitspace_domain::trees::seed_entries(&effective) {
+                    Ok(entries) => crate::registry::trees::files::sync_seeds_between(
+                        &primary_root,
+                        &target_path,
+                        &entries,
+                    ),
+                    Err(e) => crate::registry::trees::SeedSyncReport {
+                        warnings: vec![format!("初始化白名单解析失败，已跳过同步：{e}")],
+                        ..Default::default()
+                    },
+                }
             };
 
             let mut payload = json!({
@@ -712,13 +722,23 @@ impl WorkspaceMcpHandler<'_> {
                 plan_digest,
             )
             .map_err(|e| format!("登记受管工作树凭据失败 · {e}"))?;
+        let auto_sync_seeds = proposed.auto_sync_init_files().unwrap_or_else(|| {
+            self.db
+                .load_app_prefs()
+                .map(|p| p.git.auto_sync_init_files)
+                .unwrap_or(true)
+        });
         // 同步 init.copy / init.link 白名单文件，但不写入 seed-* Verified 收据，
         // 以便允许用户后续按工作树自定义忽略文件而不阻断 review::open 与 delivery::inspect。
-        let seed_report = crate::registry::trees::files::sync_seeds_between(
-            primary_root,
-            &target_path,
-            &layout.files,
-        );
+        let seed_report = if auto_sync_seeds {
+            crate::registry::trees::files::sync_seeds_between(
+                primary_root,
+                &target_path,
+                &layout.files,
+            )
+        } else {
+            crate::registry::trees::SeedSyncReport::default()
+        };
         // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁推进需求生命周期状态。
         drop(_repo_lock);
         let _reg_lock = self

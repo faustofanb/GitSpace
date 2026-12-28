@@ -282,12 +282,13 @@ pub(in crate::preview) struct Patch {
     pub(super) can_unstage: bool,
     pub(super) ignore_ws: bool,
     tab_width: u8,
+    context_lines: usize,
     pub(super) note: String,
     conflict: ConflictView,
     rows: Vec<Row>,
     /// 已通过增量展开按钮打开的半开源码行区间 `[start, end)`（有序不重叠）。
     revealed: Vec<(usize, usize)>,
-    pub(super) layout: Option<(bool, bool, usize)>,
+    pub(super) layout: Option<(bool, bool, usize, usize)>,
     hunks: Vec<(usize, usize)>,
     cursor: usize,
     added: usize,
@@ -342,6 +343,7 @@ impl Default for Patch {
             can_unstage: false,
             ignore_ws: false,
             tab_width: 4,
+            context_lines: 3,
             note: String::new(),
             conflict: ConflictView::default(),
             rows: Vec::new(),
@@ -1252,8 +1254,12 @@ impl Patch {
                 .any(|c| c.index == line_idx),
             Row::Fold(..) | Row::HunkHeader { .. } => false,
         }) {
-            self.reveal_range(line_idx.saturating_sub(3), (line_idx + 4).min(total));
-            if let Some((split, full, cols)) = self.layout.take() {
+            let ctx = self.context_lines.clamp(1, 20);
+            self.reveal_range(
+                line_idx.saturating_sub(ctx),
+                (line_idx + ctx + 1).min(total),
+            );
+            if let Some((split, full, cols, _)) = self.layout.take() {
                 self.project(split, full, cols);
             } else {
                 self.project(false, false, 0);
@@ -1453,12 +1459,22 @@ impl Patch {
         had || had_fb
     }
 
+    /// 更新差异上下文行数（限 `1..=20`），若变更则清空布局缓存以触发下次重排。
+    pub(in crate::preview) fn set_context_lines(&mut self, lines: u8) {
+        let clamped = usize::from(lines.clamp(1, 20));
+        if self.context_lines != clamped {
+            self.context_lines = clamped;
+            self.layout = None;
+        }
+    }
+
     /// 先折叠相同区间，再按连续增删行配对并计算多区间词/字符级高亮。保持原 Git 顺序和各侧绝对行号。
     pub(super) fn project(&mut self, split: bool, full: bool, cols: usize) {
-        if self.layout == Some((split, full, cols)) {
+        let ctx = self.context_lines.clamp(1, 20);
+        if self.layout == Some((split, full, cols, ctx)) {
             return;
         }
-        self.layout = Some((split, full, cols));
+        self.layout = Some((split, full, cols, ctx));
         self.rows.clear();
         self.hunks.clear();
         let Some(diff) = &self.diff else { return };
@@ -1546,7 +1562,7 @@ impl Patch {
             self.cursor = self.cursor.min(self.hunks.len().saturating_sub(1));
             return;
         }
-        let mut visible = diff.visible(full);
+        let mut visible = diff.visible_with_context(full, ctx);
         if !full && !self.revealed.is_empty() {
             for &(s, e) in &self.revealed {
                 visible.extend(s..e.min(lines.len()));

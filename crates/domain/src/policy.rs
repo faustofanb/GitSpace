@@ -192,6 +192,31 @@ impl Effective {
             .and_then(|f| f.values.first())
             .map(String::as_str)
     }
+
+    /// 读取 `worktree.auto_sync_init_files` 显式策略值；未配置、禁用或冲突时返回 `None`，由调用方回退全局偏好。
+    pub fn auto_sync_init_files(&self) -> Option<bool> {
+        match self.value("worktree.auto_sync_init_files")? {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// 读取工作区 AI 协作提示词（`mcp.prompt`）；禁用、冲突或空白时返回 `None`。
+    pub fn mcp_prompt(&self) -> Option<String> {
+        self.value("mcp.prompt")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    /// 读取 MCP 会话有效时长（分钟，限定 `5..=480`），缺省/禁用/冲突时返回 `60`。
+    pub fn mcp_timeout_minutes(&self) -> u64 {
+        self.value("mcp.timeout_minutes")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (5..=480).contains(n))
+            .unwrap_or(60)
+    }
 }
 
 /// 角色 ID 可扩展，作用域固定为预设、工作区、单仓与本需求内的单仓。
@@ -223,6 +248,7 @@ fn field_supported(key: &str) -> bool {
             | "init.copy"
             | "init.link"
             | "init.command"
+            | "worktree.auto_sync_init_files"
             | "review.snapshot_bytes"
             | "mcp.audit_days"
             | "mcp.tools"

@@ -84,6 +84,21 @@ impl LocalRegistry {
         }
         .validate()
         .map_err(io::Error::other)?;
+        let resolved = Policy::default()
+            .resolve_with_global(
+                Some(layer),
+                ".",
+                None,
+                &gitspace_domain::discovery::Evidence::default(),
+                &[],
+            )
+            .map_err(io::Error::other)?;
+        if let Some((k, f)) = resolved.fields.iter().find(|(_, f)| f.conflict.is_some()) {
+            return Err(io::Error::other(format!(
+                "全局策略字段 `{k}` 取值不合法：{}",
+                f.conflict.as_deref().unwrap_or("请核对配置值")
+            )));
+        }
         if !self.directory.exists() {
             std::fs::create_dir_all(&self.directory)?;
         }
@@ -305,6 +320,47 @@ impl PolicyStore for LocalRegistry {
         if active.as_ref() != Some(audit) || &config != policy {
             return Err(io::Error::other("启用后索引不一致，请先重新加载核对"));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_global_policy_rejects_invalid_values_and_accepts_valid_ones() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(tmp.path().join("data"));
+        db.initialize()?;
+
+        let mut bad_pat = Layer::new();
+        bad_pat.insert(
+            "git.generated_files".into(),
+            gitspace_domain::discovery::Override::Set(vec!["../escape".into()]),
+        );
+        assert!(db.save_global_policy_layer_checked(&bad_pat, None).is_err());
+
+        let mut bad_num = Layer::new();
+        bad_num.insert(
+            "mcp.timeout_minutes".into(),
+            gitspace_domain::discovery::Override::Set(vec!["abc".into()]),
+        );
+        assert!(db.save_global_policy_layer_checked(&bad_num, None).is_err());
+
+        let mut good = Layer::new();
+        good.insert(
+            "mcp.timeout_minutes".into(),
+            gitspace_domain::discovery::Override::Set(vec!["120".into()]),
+        );
+        good.insert(
+            "git.generated_files".into(),
+            gitspace_domain::discovery::Override::Set(vec!["src/auto-imports.d.ts".into()]),
+        );
+        let fp = db.save_global_policy_layer_checked(&good, None)?;
+        let (loaded, loaded_fp) = db.load_global_policy_layer_with_fingerprint()?;
+        assert_eq!(fp, loaded_fp);
+        assert_eq!(loaded, good);
         Ok(())
     }
 }

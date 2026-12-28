@@ -297,6 +297,7 @@ impl WorkspacePreview {
                         layout.split = ui.git_split;
                         layout.wrap = ui.git_wrap.unwrap_or(true);
                         layout.full = ui.git_full.unwrap_or(false);
+                        layout.ignore_ws = ui.git_ignore_ws;
                         layout.bottom = ui.git_detail_bottom;
                         (
                             cx.new(|cx| {
@@ -511,7 +512,12 @@ impl WorkspacePreview {
                         graph_state,
                         mode,
                         search,
-                        detail: Details::default(),
+                        detail: {
+                            let mut d = Details::default();
+                            d.patch
+                                .set_context_lines(self.app_prefs.git.diff_context_lines);
+                            d
+                        },
                         scroll,
                         files_scroll,
                         patch_scroll,

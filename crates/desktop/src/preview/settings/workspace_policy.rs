@@ -3,9 +3,9 @@
 use super::*;
 
 impl WorkspacePreview {
-    /// 返回当前作用域下可供下拉选择的本地分支（工作区层合并各仓去重并限制前 40 项）。
+    /// 返回当前作用域下可供下拉选择的本地分支（工作区/全局层合并各仓去重并限制前 40 项）。
     fn branch_choices_for(page: &SettingsPage) -> Vec<String> {
-        if let Some(repo) = page.scope_repo.as_deref() {
+        if let Some(repo) = page.scope.repo() {
             return page.repo_branches.get(repo).cloned().unwrap_or_default();
         }
         let mut set = BTreeSet::new();
@@ -15,6 +15,112 @@ impl WorkspacePreview {
             }
         }
         set.into_iter().take(40).collect()
+    }
+
+    /// 弹出确认框后再执行一键预设覆盖，避免误触冲掉手工配置。
+    fn confirm_apply_preset(
+        &mut self,
+        kind: gitspace_workspace::PresetProfile,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let title = kind.title().to_owned();
+        w.open_alert_dialog(cx, move |d, _, _| {
+            let o = owner.clone();
+            d.width(px(440.))
+                .title(format!("确认套用预设 · {title}"))
+                .description(
+                    "将依据当前仓库技术栈重新生成 discovery.json 与 policy.json 草稿（已保存的 CI/CD 配置保留不变）。是否继续？",
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("preset-confirm-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("preset-confirm-ok")
+                                .small()
+                                .primary()
+                                .label("确认套用")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| {
+                                        v.apply_preset_profile(kind, w, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 切换文档表单开关/芯片前将文本框草稿回写模型，防止 `sync_editors_from_models` 覆盖未保存文本。
+    fn flush_doc_inputs_best_effort(page: &mut SettingsPage, cx: &App) {
+        let root = page.inputs.doc_root.read(cx).value().trim().to_owned();
+        page.docs.root = (!root.is_empty()).then_some(root);
+        let req = page.inputs.doc_req.read(cx).value().trim().to_owned();
+        if !req.is_empty() {
+            page.docs.layout.requirements = req;
+        }
+        let know = page.inputs.doc_know.read(cx).value().trim().to_owned();
+        if !know.is_empty() {
+            page.docs.layout.knowledge = know;
+        }
+        let prim = page.inputs.doc_primary.read(cx).value().trim().to_owned();
+        if !prim.is_empty() {
+            page.docs.layout.primary = prim;
+        }
+        let rev = page.inputs.doc_review.read(cx).value().trim().to_owned();
+        if !rev.is_empty() {
+            page.docs.layout.review = rev;
+        }
+        page.docs.layout.id_prefix = page.inputs.doc_prefix.read(cx).value().trim().to_owned();
+        let fld = page.inputs.doc_folder.read(cx).value().trim().to_owned();
+        if !fld.is_empty() {
+            page.docs.layout.folder_pattern = fld;
+        }
+        let arc = page.inputs.doc_archive.read(cx).value().trim().to_owned();
+        if !arc.is_empty() {
+            page.docs.layout.archive_dir = arc;
+        }
+        if let Ok(w) = page
+            .inputs
+            .doc_session_width
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u8>()
+        {
+            page.docs.layout.session_docs.number_width = w;
+        }
+        if let Ok(st) = page
+            .inputs
+            .doc_session_start
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+        {
+            page.docs.layout.session_docs.start_index = st;
+        }
+        page.docs.layout.session_docs.separator =
+            page.inputs.doc_session_sep.read(cx).value().to_string();
+        page.docs.layout.project_dirs = split_csv(&page.inputs.doc_project_dirs.read(cx).value());
+        page.docs.layout.exclude_dirs = split_csv(&page.inputs.doc_exclude_dirs.read(cx).value());
+        page.docs.layout.hidden_dirs = split_csv(&page.inputs.doc_hidden_dirs.read(cx).value());
+        page.docs.layout.script_extensions =
+            split_csv(&page.inputs.doc_script_exts.read(cx).value())
+                .into_iter()
+                .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+        page.docs.layout.requirement_template =
+            page.inputs.doc_req_tpl.read(cx).value().to_string();
+        page.docs.layout.knowledge_template = page.inputs.doc_know_tpl.read(cx).value().to_string();
     }
 
     /// 后台只读扫描本区所有已登记仓库清单与本地分支，一键生成并写入发现配置、策略草稿与本地 CI/CD 配置。
@@ -321,19 +427,32 @@ impl WorkspacePreview {
                         p.priority,
                         p.values.join(", ")
                     ),
-                    Button::new(("rm-prov", i))
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("trash").size(px(13.)))
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            if let Some(s) = &mut v.settings
-                                && i < s.discovery.providers.len()
-                            {
-                                s.discovery.providers.remove(i);
-                                Self::sync_editors_from_models(s, w, cx);
-                                cx.notify();
-                            }
-                        })),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("edit-prov", i))
+                                .xsmall()
+                                .ghost()
+                                .label("编辑")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_provider_edit_dialog(i, w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("rm-prov", i))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("trash").size(px(13.)))
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if let Some(s) = &mut v.settings
+                                        && i < s.discovery.providers.len()
+                                    {
+                                        s.discovery.providers.remove(i);
+                                        Self::sync_editors_from_models(s, w, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                     false,
                     cx,
                 ));
@@ -373,6 +492,11 @@ impl WorkspacePreview {
                                 .child(Input::new(&page.inputs.prov_val).small()),
                         )
                         .child(
+                            div()
+                                .w(px(72.))
+                                .child(Input::new(&page.inputs.prov_priority).small()),
+                        )
+                        .child(
                             Button::new("add-prov")
                                 .small()
                                 .outline()
@@ -386,13 +510,21 @@ impl WorkspacePreview {
                                         let requires =
                                             split_csv(&s.inputs.prov_req.read(cx).value());
                                         let values = split_csv(&s.inputs.prov_val.read(cx).value());
+                                        let priority = s
+                                            .inputs
+                                            .prov_priority
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<i32>()
+                                            .unwrap_or(10);
                                         if !id.is_empty() && !field.is_empty() && !values.is_empty()
                                         {
                                             s.discovery.providers.push(Provider {
                                                 id,
                                                 field,
                                                 requires,
-                                                priority: 10,
+                                                priority,
                                                 values,
                                             });
                                             for inp in [
@@ -403,6 +535,9 @@ impl WorkspacePreview {
                                             ] {
                                                 inp.update(cx, |i, cx| i.set_value("", w, cx));
                                             }
+                                            s.inputs
+                                                .prov_priority
+                                                .update(cx, |i, cx| i.set_value("10", w, cx));
                                             Self::sync_editors_from_models(s, w, cx);
                                             cx.notify();
                                         }
@@ -477,7 +612,7 @@ impl WorkspacePreview {
                                     .when(!is_rec, |b| b.outline())
                                     .label("一键套用")
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.apply_preset_profile(pk, w, cx);
+                                        v.confirm_apply_preset(pk, w, cx);
                                     })),
                             ),
                         ),
@@ -528,15 +663,122 @@ impl WorkspacePreview {
             )
     }
 
+    /// 原地编辑自定义自动装配提供方对话框。
+    fn open_provider_edit_dialog(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.discovery.providers.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        let id_in = cx.new(|cx| InputState::new(w, cx).default_value(p.id.clone()));
+        let field_in = cx.new(|cx| InputState::new(w, cx).default_value(p.field.clone()));
+        let req_in = cx.new(|cx| InputState::new(w, cx).default_value(p.requires.join(", ")));
+        let val_in = cx.new(|cx| InputState::new(w, cx).default_value(p.values.join(", ")));
+        let prio_in = cx.new(|cx| InputState::new(w, cx).default_value(p.priority.to_string()));
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let (i_ok, f_ok, r_ok, v_ok, p_ok) = (
+                id_in.clone(),
+                field_in.clone(),
+                req_in.clone(),
+                val_in.clone(),
+                prio_in.clone(),
+            );
+            let o_ok = owner.clone();
+            dialog
+                .w(px(520.))
+                .title(format!("编辑提供方 · {}", p.id))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&id_in).small()))
+                                .child(div().flex_1().child(Input::new(&field_in).small()))
+                                .child(div().w(px(80.)).child(Input::new(&prio_in).small())),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("条件文件（逗号分隔）"),
+                                )
+                                .child(Input::new(&req_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("取值（逗号分隔）"),
+                                )
+                                .child(Input::new(&val_in).small()),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("prov-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("prov-edit-save")
+                                .small()
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, w, cx| {
+                                    let id = i_ok.read(cx).value().trim().to_owned();
+                                    let field = f_ok.read(cx).value().trim().to_owned();
+                                    let requires = split_csv(&r_ok.read(cx).value());
+                                    let values = split_csv(&v_ok.read(cx).value());
+                                    let priority =
+                                        p_ok.read(cx).value().trim().parse::<i32>().unwrap_or(10);
+                                    if id.is_empty() || field.is_empty() || values.is_empty() {
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if let Some(s) = &mut v.settings
+                                            && let Some(item) = s.discovery.providers.get_mut(idx)
+                                        {
+                                            *item = Provider {
+                                                id,
+                                                field,
+                                                requires,
+                                                priority,
+                                                values,
+                                            };
+                                            Self::sync_editors_from_models(s, w, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 分支角色、模板挂载与任务工作树命名规则。
     pub(super) fn settings_worktrees(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
         let pack = page.policy.pack;
-        let layer = policy_layer(&page.policy, &page.scope_repo);
+        let layer = policy_layer_from(&page.global_policy, &page.policy, &page.scope);
         let cur_place = layer.and_then(|l| l.get("template.placement"));
         let cur_when = layer.and_then(|l| l.get("sync.when"));
         let cur_method = layer.and_then(|l| l.get("sync.method"));
+        let cur_auto_sync = layer.and_then(|l| l.get("worktree.auto_sync_init_files"));
         let cur_slug_style = layer.and_then(|l| l.get("task.slug_style"));
-        let cur_slug_max = layer.and_then(|l| l.get("task.slug_max_chars"));
 
         let preset_card = card(
             "预设与模板挂载",
@@ -548,7 +790,7 @@ impl WorkspacePreview {
                     .icon(shell::icon("rocket").size(px(12.)))
                     .label("一键装配全栈多仓预设")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        v.apply_preset_profile(
+                        v.confirm_apply_preset(
                             gitspace_workspace::PresetProfile::FullstackFixedTemplate,
                             w,
                             cx,
@@ -572,7 +814,7 @@ impl WorkspacePreview {
                     move |ix, w, cx| {
                         let pk = packs[ix];
                         let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |pol, _| pol.pack = pk);
+                            v.mutate_policy(w, cx, |_, pol, _| pol.pack = pk);
                         });
                     },
                 )
@@ -594,8 +836,8 @@ impl WorkspacePreview {
                     move |ix, w, cx| {
                         let u = vals[ix].to_owned();
                         let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope)
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                policy_layer_mut_from(global, pol, scope)
                                     .insert("template.placement".into(), Override::Use(u.clone()));
                             });
                         });
@@ -609,8 +851,9 @@ impl WorkspacePreview {
                             .icon(shell::icon("rotate-ccw").size(px(12.)))
                             .tooltip("恢复继承")
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).remove("template.placement");
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope)
+                                        .remove("template.placement");
                                 });
                             })),
                     )
@@ -629,16 +872,68 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
+            "建树自动同步初始化文件",
+            "新建或迁移工作树时自动按 init.copy / init.link 白名单同步（worktree.auto_sync_init_files）。",
+            {
+                let cur_idx = match cur_auto_sync {
+                    None | Some(Override::Inherit) => Some(0),
+                    Some(Override::Set(l)) if l.first().map(String::as_str) == Some("false") => {
+                        Some(2)
+                    }
+                    Some(Override::Set(l)) if l.first().map(String::as_str) == Some("true") => {
+                        Some(1)
+                    }
+                    Some(Override::Disable) => Some(2),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "wt-auto-sync-seg",
+                    &["继承", "开启", "关闭"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                let l = policy_layer_mut_from(global, pol, scope);
+                                match ix {
+                                    0 => {
+                                        l.remove("worktree.auto_sync_init_files");
+                                    }
+                                    1 => {
+                                        l.insert(
+                                            "worktree.auto_sync_init_files".into(),
+                                            Override::Set(vec!["true".into()]),
+                                        );
+                                    }
+                                    _ => {
+                                        l.insert(
+                                            "worktree.auto_sync_init_files".into(),
+                                            Override::Set(vec!["false".into()]),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
             "默认工作目录",
             "运维与 Git 首开时默认选中的检出目录（checkout.default）。",
             {
-                let cur_val =
-                    resolve_effective_raw(&page.policy, &page.scope_repo, "checkout.default");
-                let cur_ov = policy_layer(&page.policy, &page.scope_repo)
-                    .and_then(|l| l.get("checkout.default"));
-                let scope_repo = page.scope_repo.clone();
-                let opts = scope_repo
-                    .as_deref()
+                let cur_val = resolve_effective_raw_with_global(
+                    &page.global_policy,
+                    &page.policy,
+                    &page.scope,
+                    "checkout.default",
+                );
+                let cur_ov = layer.and_then(|l| l.get("checkout.default"));
+                let opts = page
+                    .scope
+                    .repo()
                     .and_then(|r| page.repo_checkouts.get(r))
                     .cloned()
                     .unwrap_or_default();
@@ -672,8 +967,8 @@ impl WorkspacePreview {
                                     menu.item(PopupMenuItem::new("自动（默认主检出）").on_click(
                                         move |_, w, cx| {
                                             let _ = o_auto.update(cx, |v, cx| {
-                                                v.mutate_policy(w, cx, |pol, scope| {
-                                                    policy_layer_mut(pol, scope)
+                                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                                    policy_layer_mut_from(global, pol, scope)
                                                         .remove("checkout.default");
                                                 });
                                             });
@@ -688,11 +983,12 @@ impl WorkspacePreview {
                                     menu = menu.item(PopupMenuItem::new(lbl).on_click(
                                         move |_, w, cx| {
                                             let _ = o_p.update(cx, |v, cx| {
-                                                v.mutate_policy(w, cx, |pol, scope| {
-                                                    policy_layer_mut(pol, scope).insert(
-                                                        "checkout.default".into(),
-                                                        Override::Use(v_str.clone()),
-                                                    );
+                                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                                    policy_layer_mut_from(global, pol, scope)
+                                                        .insert(
+                                                            "checkout.default".into(),
+                                                            Override::Use(v_str.clone()),
+                                                        );
                                                 });
                                             });
                                         },
@@ -712,15 +1008,21 @@ impl WorkspacePreview {
                                                 PopupMenuItem::new(format!("{label} ({rel_s})"))
                                                     .on_click(move |_, w, cx| {
                                                         let _ = o_wt.update(cx, |v, cx| {
-                                                            v.mutate_policy(w, cx, |pol, scope| {
-                                                                policy_layer_mut(pol, scope)
+                                                            v.mutate_policy(
+                                                                w,
+                                                                cx,
+                                                                |global, pol, scope| {
+                                                                    policy_layer_mut_from(
+                                                                        global, pol, scope,
+                                                                    )
                                                                     .insert(
                                                                         "checkout.default".into(),
                                                                         Override::Use(
                                                                             rel_s.clone(),
                                                                         ),
                                                                     );
-                                                            });
+                                                                },
+                                                            );
                                                         });
                                                     }),
                                             );
@@ -738,8 +1040,9 @@ impl WorkspacePreview {
                                 .icon(shell::icon("rotate-ccw").size(px(12.)))
                                 .tooltip("恢复继承")
                                 .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope).remove("checkout.default");
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("checkout.default");
                                     });
                                 })),
                         )
@@ -760,20 +1063,37 @@ impl WorkspacePreview {
                     _ => None,
                 };
                 let owner = cx.weak_entity();
-                shell::segmented_bar_opt(
-                    "wt-when-seg",
-                    &["建树前", "仅提醒", "逐仓选"],
-                    cur_idx,
-                    move |ix, w, cx| {
-                        let u = vals[ix].to_owned();
-                        let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope)
-                                    .insert("sync.when".into(), Override::Set(vec![u.clone()]));
+                h_flex()
+                    .gap_1()
+                    .child(shell::segmented_bar_opt(
+                        "wt-when-seg",
+                        &["建树前", "仅提醒", "逐仓选"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let u = vals[ix].to_owned();
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope)
+                                        .insert("sync.when".into(), Override::Set(vec![u.clone()]));
+                                });
                             });
-                        });
-                    },
-                )
+                        },
+                    ))
+                    .when(cur_when.is_some(), |b| {
+                        b.child(
+                            Button::new("wt-when-inh")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .tooltip("恢复继承")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("sync.when");
+                                    });
+                                })),
+                        )
+                    })
             },
             false,
             cx,
@@ -790,20 +1110,39 @@ impl WorkspacePreview {
                     _ => None,
                 };
                 let owner = cx.weak_entity();
-                shell::segmented_bar_opt(
-                    "wt-mth-seg",
-                    &["合并", "仅快进", "变基"],
-                    cur_idx,
-                    move |ix, w, cx| {
-                        let u = vals[ix].to_owned();
-                        let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope)
-                                    .insert("sync.method".into(), Override::Set(vec![u.clone()]));
+                h_flex()
+                    .gap_1()
+                    .child(shell::segmented_bar_opt(
+                        "wt-mth-seg",
+                        &["合并", "仅快进", "变基"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let u = vals[ix].to_owned();
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).insert(
+                                        "sync.method".into(),
+                                        Override::Set(vec![u.clone()]),
+                                    );
+                                });
                             });
-                        });
-                    },
-                )
+                        },
+                    ))
+                    .when(cur_method.is_some(), |b| {
+                        b.child(
+                            Button::new("wt-mth-inh")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .tooltip("恢复继承")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("sync.method");
+                                    });
+                                })),
+                        )
+                    })
             },
             true,
             cx,
@@ -852,8 +1191,8 @@ impl WorkspacePreview {
                     move |ix, w, cx| {
                         let u = vals[ix].to_owned();
                         let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope).insert(
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                policy_layer_mut_from(global, pol, scope).insert(
                                     "task.slug_style".into(),
                                     Override::Set(vec![u.clone()]),
                                 );
@@ -872,8 +1211,9 @@ impl WorkspacePreview {
                                 .icon(shell::icon("rotate-ccw").size(px(12.)))
                                 .tooltip("恢复继承")
                                 .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope).remove("task.slug_style");
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("task.slug_style");
                                     });
                                 })),
                         )
@@ -882,52 +1222,16 @@ impl WorkspacePreview {
             false,
             cx,
         ))
-        .child(card_row(
+        .child(self.policy_number_row(
+            page,
+            "task.slug_max_chars",
             "简述最大字数",
-            "限制工作树与分支名中 {slug} 的字数上限（policy.json 支持 4–32）。",
-            {
-                let vals = ["8", "10", "12", "16", "24"];
-                let cur_idx = match cur_slug_max {
-                    Some(Override::Set(l)) => l
-                        .first()
-                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
-                    _ => None,
-                };
-                let owner = cx.weak_entity();
-                let seg = shell::segmented_bar_opt(
-                    "wt-slug-max-seg",
-                    &["8 字", "10 字", "12 字", "16 字", "24 字"],
-                    cur_idx,
-                    move |ix, w, cx| {
-                        let u = vals[ix].to_owned();
-                        let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope).insert(
-                                    "task.slug_max_chars".into(),
-                                    Override::Set(vec![u.clone()]),
-                                );
-                            });
-                        });
-                    },
-                );
-                h_flex()
-                    .gap_1()
-                    .child(seg)
-                    .when(cur_slug_max.is_some(), |b| {
-                        b.child(
-                            Button::new("wt-slug-max-inh")
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("rotate-ccw").size(px(12.)))
-                                .tooltip("恢复继承")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope).remove("task.slug_max_chars");
-                                    });
-                                })),
-                        )
-                    })
-            },
+            "限制工作树与分支名中 {slug} 的字数上限。",
+            "字",
+            4,
+            32,
+            1,
+            &[(8, "8"), (10, "10"), (12, "12"), (16, "16"), (24, "24")],
             false,
             cx,
         ))
@@ -966,100 +1270,133 @@ impl WorkspacePreview {
             false,
             cx,
         ))
-        .child(self.policy_field_row(
+        .child(self.policy_list_row(
             page,
             "init.copy",
             "建树复制白名单",
-            "逗号分隔的相对路径。",
-            true,
+            "建树时复制的相对路径列表（如 .env.local）。",
+            &[],
             false,
             cx,
         ))
-        .child(self.policy_field_row(
+        .child(self.policy_list_row(
             page,
             "init.link",
             "建树软链白名单",
-            "逗号分隔的相对路径。",
-            true,
+            "建树时软链的相对路径列表（如 node_modules）。",
+            &[],
             false,
             cx,
         ))
-        .child(self.policy_field_row(
+        .child(self.policy_list_row(
             page,
             "installer",
             "依赖安装命令",
-            "逗号分隔程序与参数，如 pnpm, install。",
-            true,
+            "程序与参数逐项录入（如 pnpm、install）。",
+            &[],
+            false,
+            cx,
+        ))
+        .child(self.policy_list_row(
+            page,
+            "init.command",
+            "建树初始化命令",
+            "建树完成后可选执行的初始化命令与参数。",
+            &[],
             true,
             cx,
         ));
 
-        let pattern_card = card(
-            "分支角色匹配模式",
-            Some("供分支识别与工作流辅助判断。"),
+        let custom_roles: Vec<(String, String)> = layer
+            .map(|l| {
+                l.iter()
+                    .filter(|(k, _)| {
+                        (k.starts_with("role.") || k.starts_with("base."))
+                            && !matches!(
+                                k.as_str(),
+                                "role.upstream" | "role.template" | "base.template"
+                            )
+                    })
+                    .map(|(k, v)| (k.clone(), Self::format_override_preview(Some(v))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut custom_roles_card = card(
+            "自定义分支角色与派生基线（role.* / base.*）",
+            Some("扩展除 upstream / template 之外的分支角色与派生来源。"),
             None,
             cx,
-        )
-        .child(self.policy_field_row(
-            page,
-            "branch.pattern.feature",
-            "特性分支",
-            "如 feature/* 或 feat/*",
-            false,
-            false,
-            cx,
-        ))
-        .child(self.policy_field_row(
-            page,
-            "branch.pattern.release",
-            "发布分支",
-            "如 release/*",
-            false,
-            false,
-            cx,
-        ))
-        .child(self.policy_field_row(
-            page,
-            "branch.pattern.hotfix",
-            "热修分支",
-            "如 hotfix/*",
-            false,
-            true,
-            cx,
-        ));
-
-        let gen_files_list: Vec<String> = match policy_layer(&page.policy, &page.scope_repo)
-            .and_then(|l| l.get("git.generated_files"))
-        {
-            Some(Override::Set(l)) => l.clone(),
-            _ => Vec::new(),
-        };
-        let mut gen_chips = h_flex().gap_1p5().flex_wrap();
-        for (idx, pat) in gen_files_list.iter().enumerate() {
-            let rm_pat = pat.clone();
-            gen_chips = gen_chips.child(
-                Button::new(("rm-gen-file", idx))
+        );
+        for (i, (k, val)) in custom_roles.iter().enumerate() {
+            let rm_k = k.clone();
+            custom_roles_card = custom_roles_card.child(card_row(
+                k.clone(),
+                val.clone(),
+                Button::new(("rm-role-base", i))
                     .xsmall()
-                    .outline()
-                    .label(pat.clone())
-                    .icon(shell::icon("x").size(px(11.)))
+                    .ghost()
+                    .icon(shell::icon("trash").size(px(12.)))
                     .on_click(cx.listener(move |v, _, w, cx| {
-                        v.mutate_policy(w, cx, |pol, scope| {
-                            let layer = policy_layer_mut(pol, scope);
-                            let mut cur = match layer.get("git.generated_files") {
-                                Some(Override::Set(l)) => l.clone(),
-                                _ => Vec::new(),
-                            };
-                            cur.retain(|x| x != &rm_pat);
-                            if cur.is_empty() {
-                                layer.remove("git.generated_files");
-                            } else {
-                                layer.insert("git.generated_files".into(), Override::Set(cur));
-                            }
+                        let k = rm_k.clone();
+                        v.mutate_policy(w, cx, |global, pol, scope| {
+                            policy_layer_mut_from(global, pol, scope).remove(&k);
                         });
                     })),
-            );
+                false,
+                cx,
+            ));
         }
+        custom_roles_card = custom_roles_card.child(
+            h_flex()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(210.))
+                        .child(Input::new(&page.inputs.role_base_key).small()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&page.inputs.role_base_val).small()),
+                )
+                .child(
+                    Button::new("add-role-base")
+                        .small()
+                        .outline()
+                        .label("+ 添加")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            let Some(s) = &v.settings else { return };
+                            let k = s.inputs.role_base_key.read(cx).value().trim().to_owned();
+                            let val = s.inputs.role_base_val.read(cx).value().trim().to_owned();
+                            if !(k.starts_with("role.") || k.starts_with("base.")) || val.is_empty()
+                            {
+                                if let Some(s) = &mut v.settings {
+                                    s.notice = Some((
+                                        "键名须以 role. 或 base. 开头且取值非空。".into(),
+                                        true,
+                                    ));
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                policy_layer_mut_from(global, pol, scope)
+                                    .insert(k, Override::Set(vec![val]));
+                            });
+                            if let Some(s) = &mut v.settings {
+                                s.inputs
+                                    .role_base_key
+                                    .update(cx, |i, cx| i.set_value("", w, cx));
+                                s.inputs
+                                    .role_base_val
+                                    .update(cx, |i, cx| i.set_value("", w, cx));
+                            }
+                        })),
+                ),
+        );
+
         let gen_card = card(
             "构建生成文件防噪（git.generated_files）",
             Some("构建/命令后自动还原「执行前干净、执行后新变脏」的匹配文件，不改 .gitignore、不用 skip-worktree。"),
@@ -1067,10 +1404,10 @@ impl WorkspacePreview {
                 Button::new("add-gen-preset-uniapp")
                     .xsmall()
                     .outline()
-                    .label("+ UniApp 常用预设")
+                    .label("+ 常用生成文件预设")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        v.mutate_policy(w, cx, |pol, scope| {
-                            let layer = policy_layer_mut(pol, scope);
+                        v.mutate_policy(w, cx, |global, pol, scope| {
+                            let layer = policy_layer_mut_from(global, pol, scope);
                             let mut cur = match layer.get("git.generated_files") {
                                 Some(Override::Set(l)) => l.clone(),
                                 _ => Vec::new(),
@@ -1091,69 +1428,15 @@ impl WorkspacePreview {
             ),
             cx,
         )
-        .child(
-            div().px_4().py_2p5().child(if gen_files_list.is_empty() {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("尚未配置规则，点击右上预设或下方输入自定义路径/glob。")
-                    .into_any_element()
-            } else {
-                gen_chips.into_any_element()
-            }),
-        )
-        .child(
-            h_flex()
-                .px_4()
-                .pb_3()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&page.inputs.gen_file_input).small()),
-                )
-                .child(
-                    Button::new("add-gen-file")
-                        .small()
-                        .outline()
-                        .label("添加")
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            let raw = v
-                                .settings
-                                .as_ref()
-                                .map(|s| s.inputs.gen_file_input.read(cx).value().trim().to_owned())
-                                .unwrap_or_default();
-                            if !raw.is_empty() {
-                                if !gitspace_domain::policy::safe_generated_pattern(&raw) {
-                                    if let Some(s) = &mut v.settings {
-                                        s.notice = Some((
-                                            "生成文件模式不合法（禁止绝对路径或 ..）".into(),
-                                            true,
-                                        ));
-                                    }
-                                    cx.notify();
-                                    return;
-                                }
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    let layer = policy_layer_mut(pol, scope);
-                                    let mut cur = match layer.get("git.generated_files") {
-                                        Some(Override::Set(l)) => l.clone(),
-                                        _ => Vec::new(),
-                                    };
-                                    if !cur.contains(&raw) {
-                                        cur.push(raw);
-                                    }
-                                    layer.insert("git.generated_files".into(), Override::Set(cur));
-                                });
-                                if let Some(s) = &mut v.settings {
-                                    s.inputs
-                                        .gen_file_input
-                                        .update(cx, |i, cx| i.set_value("", w, cx));
-                                }
-                            }
-                        })),
-                ),
-        );
+        .child(self.policy_list_row(
+            page,
+            "git.generated_files",
+            "生成文件匹配列表",
+            "相对路径或 glob 模式（禁止绝对路径或 ..）。",
+            &[],
+            true,
+            cx,
+        ));
 
         v_flex()
             .flex_1()
@@ -1165,11 +1448,11 @@ impl WorkspacePreview {
                     preset_card.into_any_element(),
                     gen_card.into_any_element(),
                     naming_card.into_any_element(),
-                    pattern_card.into_any_element(),
+                    custom_roles_card.into_any_element(),
                 ],
                 cx,
             ))
-            .child(self.policy_footer(cx))
+            .child(self.policy_footer(page, cx))
     }
 
     /// 独立「文档与知识库」设置页：管理 `document-settings.json`、目录布局、脚本扩展名与 SQLite FTS5 索引维护。
@@ -1274,6 +1557,7 @@ impl WorkspacePreview {
                 .checked(page.docs.layout.group_by_month)
                 .on_change(cx.listener(|v, on: &bool, w, cx| {
                     if let Some(page) = &mut v.settings {
+                        Self::flush_doc_inputs_best_effort(page, cx);
                         page.docs.layout.group_by_month = *on;
                         Self::sync_editors_from_models(page, w, cx);
                     }
@@ -1297,6 +1581,7 @@ impl WorkspacePreview {
                 .checked(session_cfg.enabled)
                 .on_change(cx.listener(|v, on: &bool, w, cx| {
                     if let Some(page) = &mut v.settings {
+                        Self::flush_doc_inputs_best_effort(page, cx);
                         page.docs.layout.session_docs.enabled = *on;
                         Self::sync_editors_from_models(page, w, cx);
                     }
@@ -1312,6 +1597,7 @@ impl WorkspacePreview {
                 .checked(session_cfg.always_show_folder)
                 .on_change(cx.listener(|v, on: &bool, w, cx| {
                     if let Some(page) = &mut v.settings {
+                        Self::flush_doc_inputs_best_effort(page, cx);
                         page.docs.layout.session_docs.always_show_folder = *on;
                         Self::sync_editors_from_models(page, w, cx);
                     }
@@ -1324,32 +1610,64 @@ impl WorkspacePreview {
             "编号格式",
             "零填充位数（1–4）、起始序号（0–100）及分隔符（如 01-）。",
             h_flex()
-                .gap_1p5()
+                .gap_2()
                 .items_center()
                 .child(
-                    div()
-                        .w(px(64.))
-                        .child(Input::new(&page.inputs.doc_session_width).small()),
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(crate::themes::type_scale(cx).micro)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("位数"),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .child(Input::new(&page.inputs.doc_session_width).small()),
+                        ),
                 )
                 .child(
-                    div()
-                        .w(px(64.))
-                        .child(Input::new(&page.inputs.doc_session_start).small()),
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(crate::themes::type_scale(cx).micro)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("起始"),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .child(Input::new(&page.inputs.doc_session_start).small()),
+                        ),
                 )
                 .child(
-                    div()
-                        .w(px(64.))
-                        .child(Input::new(&page.inputs.doc_session_sep).small()),
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(crate::themes::type_scale(cx).micro)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("分隔符"),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .child(Input::new(&page.inputs.doc_session_sep).small()),
+                        ),
                 ),
             false,
             cx,
         ));
         for (idx, slot) in session_cfg.slots.iter().enumerate() {
             let auto_on = slot.auto_create;
+            let seq_desc = slot.seq.map(|n| format!(" · 序号 {n}")).unwrap_or_default();
             let desc = format!(
-                "{} · .{} · {}",
+                "{} · .{}{} · {}",
                 slot.key,
                 slot.extension,
+                seq_desc,
                 if auto_on {
                     "新建需求时自动创建"
                 } else {
@@ -1366,14 +1684,25 @@ impl WorkspacePreview {
                         Switch::new(("sw-slot-auto", idx))
                             .checked(auto_on)
                             .on_change(cx.listener(move |v, on: &bool, w, cx| {
-                                if let Some(page) = &mut v.settings
-                                    && let Some(s) =
+                                if let Some(page) = &mut v.settings {
+                                    Self::flush_doc_inputs_best_effort(page, cx);
+                                    if let Some(s) =
                                         page.docs.layout.session_docs.slots.get_mut(idx)
-                                {
-                                    s.auto_create = *on;
+                                    {
+                                        s.auto_create = *on;
+                                    }
                                     Self::sync_editors_from_models(page, w, cx);
                                 }
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("edit-doc-slot", idx))
+                            .xsmall()
+                            .ghost()
+                            .label("编辑")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_doc_slot_edit_dialog(idx, w, cx);
                             })),
                     )
                     .child(
@@ -1383,10 +1712,11 @@ impl WorkspacePreview {
                             .icon(shell::icon("trash").size(px(12.)))
                             .tooltip("移除预设槽位")
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                if let Some(page) = &mut v.settings
-                                    && idx < page.docs.layout.session_docs.slots.len()
-                                {
-                                    page.docs.layout.session_docs.slots.remove(idx);
+                                if let Some(page) = &mut v.settings {
+                                    Self::flush_doc_inputs_best_effort(page, cx);
+                                    if idx < page.docs.layout.session_docs.slots.len() {
+                                        page.docs.layout.session_docs.slots.remove(idx);
+                                    }
                                     Self::sync_editors_from_models(page, w, cx);
                                 }
                                 cx.notify();
@@ -1499,6 +1829,7 @@ impl WorkspacePreview {
                 .checked(page.docs.layout.show_project_docs)
                 .on_change(cx.listener(|v, on: &bool, w, cx| {
                     if let Some(page) = &mut v.settings {
+                        Self::flush_doc_inputs_best_effort(page, cx);
                         page.docs.layout.show_project_docs = *on;
                         Self::sync_editors_from_models(page, w, cx);
                     }
@@ -1523,6 +1854,7 @@ impl WorkspacePreview {
                 .checked(page.docs.layout.use_default_excludes)
                 .on_change(cx.listener(|v, on: &bool, w, cx| {
                     if let Some(page) = &mut v.settings {
+                        Self::flush_doc_inputs_best_effort(page, cx);
                         page.docs.layout.use_default_excludes = *on;
                         Self::sync_editors_from_models(page, w, cx);
                     }
@@ -1605,16 +1937,26 @@ impl WorkspacePreview {
                             })),
                     )
                     .child(
+                        Button::new(("edit-extra-dir", idx))
+                            .xsmall()
+                            .ghost()
+                            .label("编辑")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_extra_doc_dir_edit_dialog(idx, w, cx);
+                            })),
+                    )
+                    .child(
                         Button::new(("del-extra-dir", idx))
                             .xsmall()
                             .ghost()
                             .icon(shell::icon("trash").size(px(12.)))
                             .tooltip("移除额外目录")
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                if let Some(page) = &mut v.settings
-                                    && idx < page.docs.layout.extra_dirs.len()
-                                {
-                                    page.docs.layout.extra_dirs.remove(idx);
+                                if let Some(page) = &mut v.settings {
+                                    Self::flush_doc_inputs_best_effort(page, cx);
+                                    if idx < page.docs.layout.extra_dirs.len() {
+                                        page.docs.layout.extra_dirs.remove(idx);
+                                    }
                                     Self::sync_editors_from_models(page, w, cx);
                                 }
                                 cx.notify();
@@ -1725,6 +2067,7 @@ impl WorkspacePreview {
             btn = if on { btn.primary() } else { btn.outline() };
             ext_chips = ext_chips.child(btn.on_click(cx.listener(move |v, _, w, cx| {
                 if let Some(page) = &mut v.settings {
+                    Self::flush_doc_inputs_best_effort(page, cx);
                     let mut list = page.docs.layout.effective_script_extensions();
                     if let Some(pos) = list.iter().position(|x| x == &ext_owned) {
                         list.remove(pos);
@@ -1757,6 +2100,7 @@ impl WorkspacePreview {
                 .checked(page.docs.layout.enable_script_docs)
                 .on_change(cx.listener(|v, on: &bool, w, cx| {
                     if let Some(page) = &mut v.settings {
+                        Self::flush_doc_inputs_best_effort(page, cx);
                         page.docs.layout.enable_script_docs = *on;
                         Self::sync_editors_from_models(page, w, cx);
                     }
@@ -1883,6 +2227,231 @@ impl WorkspacePreview {
             c
         };
 
+        let templates_card = card(
+            "文档正文模板",
+            Some("新建需求主文档或知识条目时使用的 Markdown 初始模板（留空使用内置默认）。"),
+            None,
+            cx,
+        )
+        .child(
+            v_flex()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.45))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("需求正文模板（requirement_template）"),
+                )
+                .child(Textarea::new(&page.inputs.doc_req_tpl).h(px(96.))),
+        )
+        .child(
+            v_flex()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("知识正文模板（knowledge_template）"),
+                )
+                .child(Textarea::new(&page.inputs.doc_know_tpl).h(px(96.))),
+        );
+
+        let dp = self.app_prefs.documents.clone();
+        let wp = self.app_prefs.work.clone();
+        let desk_prefs_card = card(
+            "阅读、自动保存与工作台默认",
+            Some("全局默认值（app-prefs.json），即时作用于新建工作区与文档编辑自动暂存。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "默认文档视图模式",
+            "新建工作区打开文档时的初始模式。",
+            {
+                let vals = ["reading", "split", "source"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == dp.default_view_mode.as_str())
+                    .unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "doc-def-view-seg",
+                    &["阅读", "分屏", "源码"],
+                    sel,
+                    move |ix, _, cx| {
+                        let mode = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.documents.default_view_mode = mode;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "默认文档分组",
+            "文档侧栏树默认按语义、物理目录或平铺展示。",
+            {
+                let vals = ["semantic", "physical", "flat"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == dp.default_grouping.as_str())
+                    .unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "doc-def-grp-seg",
+                    &["语义", "物理目录", "平铺"],
+                    sel,
+                    move |ix, _, cx| {
+                        let grp = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.documents.default_grouping = grp;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "默认右侧抽屉页签",
+            "打开文档页时右侧检查面板默认激活页签。",
+            {
+                let vals = ["outline", "properties", "links", "health"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == dp.default_right_tab.as_str())
+                    .unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "doc-def-tab-seg",
+                    &["大纲", "属性", "关联", "体检"],
+                    sel,
+                    move |ix, _, cx| {
+                        let tab = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.documents.default_right_tab = tab;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "编辑草稿自动暂存",
+            "空闲防抖后自动保存编辑中草稿，减少切换视图丢稿风险。",
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Switch::new("sw-doc-autosave")
+                        .checked(dp.autosave_enabled)
+                        .on_change(cx.listener(|v, on: &bool, _, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.documents.autosave_enabled = *on;
+                            v.save_app_prefs(next, cx);
+                            if let Some(d) = &mut v.desk {
+                                d.autosave_enabled = *on;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child({
+                    let vals = [1u8, 2, 5, 10];
+                    let sel = vals.iter().position(|&s| s == dp.autosave_delay_secs);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "doc-autosave-delay-seg",
+                        &["1s", "2s", "5s", "10s"],
+                        sel,
+                        move |ix, _, cx| {
+                            let secs = vals[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                let mut next = v.app_prefs.clone();
+                                next.documents.autosave_delay_secs = secs;
+                                v.save_app_prefs(next, cx);
+                                if let Some(d) = &mut v.desk {
+                                    d.autosave_delay_secs = secs;
+                                }
+                                cx.notify();
+                            });
+                        },
+                    )
+                }),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "需求工作台默认视图",
+            "新建工作区打开「需求」时默认呈现方式。",
+            {
+                let vals = ["workbench", "board"];
+                let sel = usize::from(wp.default_view_mode == "board");
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "work-def-view-seg",
+                    &["工作台", "看板"],
+                    sel,
+                    move |ix, _, cx| {
+                        let mode = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.work.default_view_mode = mode;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "需求列表默认分组",
+            "新建工作区「需求」侧栏列表默认分组方式。",
+            {
+                let vals = ["directory_tree", "status", "repository", "flat"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == wp.default_group_by.as_str())
+                    .unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "work-def-grp-seg",
+                    &["目录树", "状态", "仓库", "平铺"],
+                    sel,
+                    move |ix, _, cx| {
+                        let grp = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            let mut next = v.app_prefs.clone();
+                            next.work.default_group_by = grp;
+                            v.save_app_prefs(next, cx);
+                            cx.notify();
+                        });
+                    },
+                )
+            },
+            true,
+            cx,
+        ));
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1893,6 +2462,8 @@ impl WorkspacePreview {
                     session_card.into_any_element(),
                     dirs_card.into_any_element(),
                     script_card.into_any_element(),
+                    templates_card.into_any_element(),
+                    desk_prefs_card.into_any_element(),
                     index_card.into_any_element(),
                 ],
                 cx,
@@ -1918,24 +2489,259 @@ impl WorkspacePreview {
             )
     }
 
+    /// 原地编辑会话文档预设槽位（名称、扩展名、序号、自动创建与正文模板）。
+    fn open_doc_slot_edit_dialog(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.docs.layout.session_docs.slots.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        let name_in = cx.new(|cx| InputState::new(w, cx).default_value(slot.name.clone()));
+        let ext_in = cx.new(|cx| InputState::new(w, cx).default_value(slot.extension.clone()));
+        let seq_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("可选整数序号")
+                .default_value(slot.seq.map(|n| n.to_string()).unwrap_or_default())
+        });
+        let tpl_in = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(4)
+                .placeholder("可选初始正文模板")
+                .default_value(slot.template.clone())
+        });
+        let auto_state = cx.new(|_| slot.auto_create);
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let auto_on = *auto_state.read(cx);
+            let a_cb = auto_state.clone();
+            let (n_ok, e_ok, s_ok, t_ok, a_ok) = (
+                name_in.clone(),
+                ext_in.clone(),
+                seq_in.clone(),
+                tpl_in.clone(),
+                auto_state.clone(),
+            );
+            let o_ok = owner.clone();
+            dialog
+                .w(px(520.))
+                .title(format!("编辑文档槽位 · {}", slot.name))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&name_in).small()))
+                                .child(div().w(px(80.)).child(Input::new(&ext_in).small()))
+                                .child(div().w(px(100.)).child(Input::new(&seq_in).small())),
+                        )
+                        .child(
+                            Checkbox::new("slot-edit-auto")
+                                .small()
+                                .checked(auto_on)
+                                .label("新建需求时自动创建")
+                                .on_change(move |on: &bool, _, cx| {
+                                    a_cb.update(cx, |s, cx| {
+                                        *s = *on;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(Textarea::new(&tpl_in).h(px(100.))),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("slot-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("slot-edit-save")
+                                .small()
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, w, cx| {
+                                    let name = n_ok.read(cx).value().trim().to_owned();
+                                    let ext = e_ok
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .trim_start_matches('.')
+                                        .to_ascii_lowercase();
+                                    let seq = s_ok.read(cx).value().trim().parse::<u16>().ok();
+                                    let template = t_ok.read(cx).value().to_string();
+                                    let auto_create = *a_ok.read(cx);
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if let Some(page) = &mut v.settings {
+                                            Self::flush_doc_inputs_best_effort(page, cx);
+                                            if let Some(item) =
+                                                page.docs.layout.session_docs.slots.get_mut(idx)
+                                            {
+                                                item.name = name;
+                                                item.extension =
+                                                    if ext.is_empty() { "md".into() } else { ext };
+                                                item.seq = seq;
+                                                item.auto_create = auto_create;
+                                                item.template = template;
+                                            }
+                                            Self::sync_editors_from_models(page, w, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 原地编辑额外文档挂载目录（显示名、路径、扩展名过滤、显隐与可写开关）。
+    fn open_extra_doc_dir_edit_dialog(
+        &mut self,
+        idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(extra) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.docs.layout.extra_dirs.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        let label_in = cx.new(|cx| InputState::new(w, cx).default_value(extra.label.clone()));
+        let path_in = cx.new(|cx| InputState::new(w, cx).default_value(extra.path.clone()));
+        let exts_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("留空不限，或逗号分隔如 md, sql")
+                .default_value(extra.extensions.join(", "))
+        });
+        let vis_state = cx.new(|_| extra.visible);
+        let rw_state = cx.new(|_| extra.writable);
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let vis = *vis_state.read(cx);
+            let rw = *rw_state.read(cx);
+            let v_cb = vis_state.clone();
+            let r_cb = rw_state.clone();
+            let (l_ok, p_ok, e_ok, v_ok, r_ok) = (
+                label_in.clone(),
+                path_in.clone(),
+                exts_in.clone(),
+                vis_state.clone(),
+                rw_state.clone(),
+            );
+            let o_ok = owner.clone();
+            dialog
+                .w(px(520.))
+                .title(format!("编辑额外目录 · {}", extra.label))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&label_in).small())
+                        .child(Input::new(&path_in).small())
+                        .child(Input::new(&exts_in).small())
+                        .child(
+                            h_flex()
+                                .gap_4()
+                                .child(
+                                    Checkbox::new("extra-edit-vis")
+                                        .small()
+                                        .checked(vis)
+                                        .label("侧栏显示")
+                                        .on_change(move |on: &bool, _, cx| {
+                                            v_cb.update(cx, |s, cx| {
+                                                *s = *on;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Checkbox::new("extra-edit-rw")
+                                        .small()
+                                        .checked(rw)
+                                        .label("允许编辑写入")
+                                        .on_change(move |on: &bool, _, cx| {
+                                            r_cb.update(cx, |s, cx| {
+                                                *s = *on;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("extra-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("extra-edit-save")
+                                .small()
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, w, cx| {
+                                    let label = l_ok.read(cx).value().trim().to_owned();
+                                    let path = p_ok.read(cx).value().trim().to_owned();
+                                    let extensions: Vec<String> = split_csv(&e_ok.read(cx).value())
+                                        .into_iter()
+                                        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                                        .filter(|e| !e.is_empty())
+                                        .collect();
+                                    let visible = *v_ok.read(cx);
+                                    let writable = *r_ok.read(cx);
+                                    if path.is_empty() {
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if let Some(page) = &mut v.settings {
+                                            Self::flush_doc_inputs_best_effort(page, cx);
+                                            if let Some(item) =
+                                                page.docs.layout.extra_dirs.get_mut(idx)
+                                            {
+                                                if !label.is_empty() {
+                                                    item.label = label;
+                                                }
+                                                item.path = path;
+                                                item.extensions = extensions;
+                                                item.visible = visible;
+                                                item.writable = writable;
+                                            }
+                                            Self::sync_editors_from_models(page, w, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 独立「工作流与交付」设置页：管理 `policy.json` 四级策略中的工作流与分轨交付规则。
     pub(super) fn settings_delivery(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
         let (eff_manual, eff_src) = &page.effective_manual_approval;
-        let global_ov = page
-            .global_policy
-            .get("workflow.require_manual_project_approval");
-        let global_idx = match global_ov {
-            Some(Override::Set(l)) if l.first().map(String::as_str) == Some("true") => Some(1),
-            _ => Some(0),
-        };
-        let ws_ov = page
-            .policy
-            .workspace
-            .get("workflow.require_manual_project_approval");
-        let ws_idx = match ws_ov {
+        let layer = policy_layer_from(&page.global_policy, &page.policy, &page.scope);
+        let scope_manual_ov = layer.and_then(|l| l.get("workflow.require_manual_project_approval"));
+        let scope_manual_idx = match scope_manual_ov {
+            None | Some(Override::Inherit) => Some(0),
             Some(Override::Set(l)) => match l.first().map(String::as_str) {
-                Some("false") => Some(0),
-                Some("true") => Some(1),
+                Some("false") => Some(1),
+                Some("true") => Some(2),
                 _ => None,
             },
             _ => None,
@@ -1950,8 +2756,7 @@ impl WorkspacePreview {
             ),
             Err(e) => (true, Some(e)),
         };
-        let owner_global = cx.weak_entity();
-        let owner_ws = cx.weak_entity();
+        let owner_manual = cx.weak_entity();
         let approval_card = card(
             "需求立项审核策略",
             Some("默认关闭。仅控制立项阶段是否强制人工确认，不影响 Git 提交/推送、CI/CD 审批或人工验收门禁。"),
@@ -1980,114 +2785,52 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
-            "全局默认 · 需求立项必须人工审核",
-            "立即写入全局策略文件，对所有未单独覆盖的工作区实时生效。",
-            {
-                let global_ready = page.loaded
-                    && page.global_policy_error.is_none()
-                    && page.global_policy_fp.is_some();
-                let show_reset = page.loaded
-                    && (global_ov.is_some() || page.global_policy_error.is_some());
-                let is_corrupt = page.global_policy_error.is_some();
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(if global_ready {
-                        shell::segmented_bar_opt(
-                            "deliv-global-manual-seg",
-                            &["关闭（默认）", "开启"],
-                            global_idx,
-                            move |ix, w, cx| {
-                                let _ = owner_global.update(cx, |v, cx| {
-                                    v.save_global_manual_project_approval(Some(ix == 1), w, cx);
-                                });
-                            },
-                        )
-                        .into_any_element()
-                    } else {
-                        shell::badge(
-                            if is_corrupt {
-                                "全局策略异常（已保护）"
-                            } else {
-                                "加载全局策略中…"
-                            },
-                            if is_corrupt {
-                                shell::Tone::Danger
-                            } else {
-                                shell::Tone::Neutral
-                            },
-                            cx,
-                        )
-                        .into_any_element()
-                    })
-                    .when(show_reset, |b| {
-                        b.child(
-                            Button::new("deliv-global-manual-reset")
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("rotate-ccw").size(px(12.)))
-                                .tooltip(if is_corrupt {
-                                    "重置损坏的全局策略文件为默认（关闭）"
-                                } else {
-                                    "移除全局覆盖，恢复内置默认（关闭）"
-                                })
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.save_global_manual_project_approval(None, w, cx);
-                                })),
-                        )
-                    })
-            },
-            false,
-            cx,
-        ))
-        .child(card_row(
-            "工作区覆盖 · 需求立项必须人工审核",
-            if page.scope_repo.is_some() {
+            "需求立项必须人工审核（workflow.require_manual_project_approval）",
+            if page.scope.repo().is_some() {
                 "此项仅支持全局默认与工作区级覆盖，不支持单仓级设置。"
             } else {
-                "关闭时满足条件自动立项；修改后点击底部「保存并预览」启用生效。"
+                "关闭时满足条件自动立项；修改后点击底部「保存并生效」或「保存全局默认」启用。"
             },
-            if page.scope_repo.is_some() {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("请切回「工作区默认」调整")
+            if page.scope.repo().is_some() {
+                Button::new("deliv-manual-goto-ws")
+                    .xsmall()
+                    .outline()
+                    .label("切到工作区层修改")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.switch_policy_scope(PolicyScope::Workspace, w, cx);
+                    }))
                     .into_any_element()
             } else {
-                h_flex()
-                    .gap_1()
-                    .child(shell::segmented_bar_opt(
-                        "deliv-ws-manual-seg",
-                        &["关闭", "开启"],
-                        ws_idx,
-                        move |ix, w, cx| {
-                            let val = if ix == 1 { "true" } else { "false" }.to_owned();
-                            let _ = owner_ws.update(cx, |v, cx| {
-                                v.mutate_policy(w, cx, |pol, _| {
-                                    pol.workspace.insert(
-                                        "workflow.require_manual_project_approval".into(),
-                                        Override::Set(vec![val.clone()]),
-                                    );
-                                });
+                shell::segmented_bar_opt(
+                    "deliv-ws-manual-seg",
+                    &["继承", "关闭", "开启"],
+                    scope_manual_idx,
+                    move |ix, w, cx| {
+                        let _ = owner_manual.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                let l = policy_layer_mut_from(global, pol, scope);
+                                match ix {
+                                    0 => {
+                                        l.remove("workflow.require_manual_project_approval");
+                                    }
+                                    1 => {
+                                        l.insert(
+                                            "workflow.require_manual_project_approval".into(),
+                                            Override::Set(vec!["false".into()]),
+                                        );
+                                    }
+                                    _ => {
+                                        l.insert(
+                                            "workflow.require_manual_project_approval".into(),
+                                            Override::Set(vec!["true".into()]),
+                                        );
+                                    }
+                                }
                             });
-                        },
-                    ))
-                    .when(ws_ov.is_some(), |b| {
-                        b.child(
-                            Button::new("deliv-ws-manual-inh")
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("rotate-ccw").size(px(12.)))
-                                .tooltip("恢复继承全局默认")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, _| {
-                                        pol.workspace
-                                            .remove("workflow.require_manual_project_approval");
-                                    });
-                                })),
-                        )
-                    })
-                    .into_any_element()
+                        });
+                    },
+                )
+                .into_any_element()
             },
             true,
             cx,
@@ -2099,69 +2842,36 @@ impl WorkspacePreview {
             None,
             cx,
         )
-        .child(card_row(
-            "研发工作流模式",
-            "选择标准、轻量或严格门禁。",
-            {
-                let vals = ["standard", "lite", "strict"];
-                let cur_ov = policy_layer(&page.policy, &page.scope_repo)
-                    .and_then(|l| l.get("workflow.mode"));
-                let cur_idx = match cur_ov {
-                    Some(Override::Set(l)) => l
-                        .first()
-                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
-                    _ => None,
-                };
-                let owner = cx.weak_entity();
-                h_flex()
-                    .gap_1()
-                    .child(shell::segmented_bar_opt(
-                        "deliv-wf-seg",
-                        &["标准", "轻量", "严格"],
-                        cur_idx,
-                        move |ix, w, cx| {
-                            let u = vals[ix].to_owned();
-                            let _ = owner.update(cx, |v, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
-                                        "workflow.mode".into(),
-                                        Override::Set(vec![u.clone()]),
-                                    );
-                                });
-                            });
-                        },
-                    ))
-                    .when(cur_ov.is_some(), |b| {
-                        b.child(
-                            Button::new("deliv-wf-inh")
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("rotate-ccw").size(px(12.)))
-                                .tooltip("恢复继承")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope).remove("workflow.mode");
-                                    });
-                                })),
-                        )
-                    })
-            },
-            false,
-            cx,
-        ))
         .child({
             let branches = Self::branch_choices_for(page);
-            self.policy_field_row_with_branches(
+            self.policy_list_row(
                 page,
                 "delivery.targets",
                 "发布目标分支",
-                "逗号分隔的默认目标分支短名（支持下拉勾选或点击「修改」手填）。",
-                true,
-                false,
+                "默认允许发布的目标分支短名（支持下拉勾选或点击「+ 添加」手填）。",
                 &branches,
+                false,
                 cx,
             )
         })
+        .child(self.policy_list_row(
+            page,
+            "delivery.requires",
+            "交付前置门禁",
+            "提交/结案前要求满足的门禁项（如 compile, check, test）。",
+            &[],
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.environment",
+            "默认交付环境",
+            "如 test / staging / prod（可选）。",
+            false,
+            false,
+            cx,
+        ))
         .child(self.policy_field_row(
             page,
             "delivery.business",
@@ -2189,21 +2899,21 @@ impl WorkspacePreview {
             false,
             cx,
         ))
-        .child(self.policy_field_row(
+        .child(self.policy_list_row(
             page,
             "delivery.tests",
             "测试文件路径匹配",
             "用于区分测试轨与业务轨。",
-            true,
+            &[],
             false,
             cx,
         ))
-        .child(self.policy_field_row(
+        .child(self.policy_list_row(
             page,
             "delivery.private",
             "禁止提交的私有文件",
             "命中时拦截提交。",
-            true,
+            &[],
             false,
             cx,
         ))
@@ -2212,8 +2922,7 @@ impl WorkspacePreview {
             "控制结案要求自动核验、人工验收或两者皆备。",
             {
                 let vals = ["both", "tests", "human"];
-                let cur_ov = policy_layer(&page.policy, &page.scope_repo)
-                    .and_then(|l| l.get("delivery.validation"));
+                let cur_ov = layer.and_then(|l| l.get("delivery.validation"));
                 let cur_idx = match cur_ov {
                     Some(Override::Set(l)) => l
                         .first()
@@ -2230,8 +2939,8 @@ impl WorkspacePreview {
                         move |ix, w, cx| {
                             let u = vals[ix].to_owned();
                             let _ = owner.update(cx, |v, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).insert(
                                         "delivery.validation".into(),
                                         Override::Set(vec![u.clone()]),
                                     );
@@ -2247,8 +2956,9 @@ impl WorkspacePreview {
                                 .icon(shell::icon("rotate-ccw").size(px(12.)))
                                 .tooltip("恢复继承")
                                 .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope).remove("delivery.validation");
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("delivery.validation");
                                     });
                                 })),
                         )
@@ -2262,8 +2972,7 @@ impl WorkspacePreview {
             "结案时默认保留、移除或按次选择。",
             {
                 let vals = ["retain_or_remove", "retain", "remove"];
-                let cur_ov = policy_layer(&page.policy, &page.scope_repo)
-                    .and_then(|l| l.get("delivery.cleanup"));
+                let cur_ov = layer.and_then(|l| l.get("delivery.cleanup"));
                 let cur_idx = match cur_ov {
                     Some(Override::Set(l)) => l
                         .first()
@@ -2280,8 +2989,8 @@ impl WorkspacePreview {
                         move |ix, w, cx| {
                             let u = vals[ix].to_owned();
                             let _ = owner.update(cx, |v, cx| {
-                                v.mutate_policy(w, cx, |pol, scope| {
-                                    policy_layer_mut(pol, scope).insert(
+                                v.mutate_policy(w, cx, |global, pol, scope| {
+                                    policy_layer_mut_from(global, pol, scope).insert(
                                         "delivery.cleanup".into(),
                                         Override::Set(vec![u.clone()]),
                                     );
@@ -2297,8 +3006,9 @@ impl WorkspacePreview {
                                 .icon(shell::icon("rotate-ccw").size(px(12.)))
                                 .tooltip("恢复继承")
                                 .on_click(cx.listener(|v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope).remove("delivery.cleanup");
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("delivery.cleanup");
                                     });
                                 })),
                         )
@@ -2320,6 +3030,6 @@ impl WorkspacePreview {
                 ],
                 cx,
             ))
-            .child(self.policy_footer(cx))
+            .child(self.policy_footer(page, cx))
     }
 }

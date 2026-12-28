@@ -548,6 +548,17 @@ impl WorkspacePreview {
                     });
                     let panes = cx.new(|_| ResizableState::default());
                     let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
+                    let init_group_by = match self.ui_state.work_group_by.as_str() {
+                        "status" => WorkGroupBy::Status,
+                        "repository" => WorkGroupBy::Repository,
+                        "flat" => WorkGroupBy::Flat,
+                        _ => WorkGroupBy::DirectoryTree,
+                    };
+                    let init_view_mode = if self.ui_state.work_view_mode == "board" {
+                        WorkViewMode::Board
+                    } else {
+                        WorkViewMode::Workbench
+                    };
                     Board {
                         current: data.book.selected.clone(),
                         selected_worktree: None,
@@ -558,8 +569,11 @@ impl WorkspacePreview {
                         panes,
                         list_focus: cx.focus_handle(),
                         _sizing: sizing,
-                        query: WorkQuery::default(),
-                        view_mode: WorkViewMode::Workbench,
+                        query: WorkQuery {
+                            group_by: init_group_by,
+                            ..WorkQuery::default()
+                        },
+                        view_mode: init_view_mode,
                         active_tab: WorkTab::Spec,
                         spec_doc_tab: SpecDocTab::Primary,
                         sidebar_collapsed: false,

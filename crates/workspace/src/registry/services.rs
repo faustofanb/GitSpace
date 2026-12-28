@@ -217,9 +217,14 @@ impl LocalWorkspace {
             let _ = system::stop(&it);
             return Err(e);
         }
+        let ops_prefs = self
+            .registry
+            .load_app_prefs()
+            .map(|p| p.ops)
+            .unwrap_or_default();
         let start = Instant::now();
         loop {
-            if let Err(e) = run::resources() {
+            if let Err(e) = run::resources_with_prefs(&ops_prefs) {
                 let _ = system::stop(&it);
                 return Err(e);
             }

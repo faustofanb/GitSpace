@@ -153,6 +153,7 @@ impl LocalWorkspace {
             fetch_scope,
             pull_strategy,
             push_options,
+            transfer,
             stash_options,
             rebase_messages,
             pure_git,
@@ -181,6 +182,19 @@ impl LocalWorkspace {
             )?
         };
         let action = preview.intent.action;
+        if action == Pull
+            && transfer.pull_autostash
+            && pull_strategy == PullStrategy::Rebase
+            && !shown
+                .status
+                .changes
+                .iter()
+                .any(|c| c.side == Side::Conflict)
+        {
+            preview
+                .reasons
+                .retain(|r| r != gitspace_domain::history::DIRTY_WORKTREE_REASON);
+        }
         if action == SaveStash && stash_options.include_untracked {
             let has_untracked = shown.status.changes.iter().any(|c| c.side == Side::New);
             if has_untracked {
@@ -396,6 +410,7 @@ impl LocalWorkspace {
         }
         if action == WorktreeAdd
             && !pure_git
+            && self.should_auto_sync_init_files(co)
             && let Ok((_, entries)) = self.active_seed_entries(co)
             && !entries.is_empty()
         {
@@ -512,6 +527,12 @@ impl LocalWorkspace {
                         "推送成功后将绑定上游跟踪分支 {}/{}",
                         preview.intent.parameter, branch
                     ));
+                }
+                if action == Pull
+                    && transfer.pull_autostash
+                    && pull_strategy == PullStrategy::Rebase
+                {
+                    detail.push("已开启变基拉取自动储藏（--autostash），将在拉取前暂存未提交修改并在结束后恢复".into());
                 }
                 if push_options.force_with_lease {
                     detail.push(
@@ -680,6 +701,7 @@ impl LocalWorkspace {
             &fetch_scope,
             &pull_strategy,
             &push_options,
+            &transfer,
             &stash_options,
             &rebase_messages,
             pure_git,
@@ -695,6 +717,7 @@ impl LocalWorkspace {
             fetch_scope,
             pull_strategy,
             push_options,
+            transfer,
             stash_options,
             rebase_messages,
             pure_git,
@@ -734,6 +757,7 @@ impl LocalWorkspace {
                 fetch_scope: plan.fetch_scope,
                 pull_strategy: plan.pull_strategy,
                 push_options: plan.push_options,
+                transfer: plan.transfer,
                 stash_options: plan.stash_options.clone(),
                 rebase_messages: plan.rebase_messages.clone(),
                 pure_git: plan.pure_git,
@@ -886,6 +910,7 @@ impl LocalWorkspace {
                     fetch_scope: fresh.fetch_scope,
                     pull_strategy: fresh.pull_strategy,
                     push_options: fresh.push_options,
+                    transfer: fresh.transfer,
                     stash_options: Some(&fresh.stash_options),
                     rebase_messages: Some(&fresh.rebase_messages),
                 },
@@ -921,6 +946,9 @@ impl LocalWorkspace {
             self.clear_op_provenance(co);
         }
         let after = Stamp::capture_for_action(&root, &h, old.intent.action)?;
+        let allow_pull_autostash = old.intent.action == Pull
+            && plan.transfer.pull_autostash
+            && plan.pull_strategy == PullStrategy::Rebase;
         let verified = outcome.is_ok()
             && (old.intent.action != SaveStash
                 || !plan.stash_options.keep_index
@@ -928,10 +956,18 @@ impl LocalWorkspace {
             && (!matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll)
                 || after.index != plan.stamp.index)
             && !after.conflict
-            && verify_after(&root, &plan.shown, &h, old, plan.pull_strategy)?;
+            && verify_after_with_autostash(
+                &root,
+                &plan.shown,
+                &h,
+                old,
+                plan.pull_strategy,
+                allow_pull_autostash,
+            )?;
         let verify_reason = if after.conflict {
             "存在未解决的代码冲突"
         } else if after.dirty > 0
+            && !allow_pull_autostash
             && matches!(
                 old.intent.action,
                 Switch | Pull | Merge | Revert | Rebase | DropCommit | ResetHard
@@ -964,6 +1000,7 @@ impl LocalWorkspace {
         }
         if old.intent.action == WorktreeAdd
             && !plan.pure_git
+            && self.should_auto_sync_init_files(co)
             && let Some((rel_raw, _)) = old.intent.parameter.split_once('|')
         {
             let rel_clean: PathBuf = Path::new(rel_raw.trim()).components().collect();
@@ -1021,12 +1058,25 @@ impl LocalWorkspace {
 }
 
 /// 命令退出为零仍须核对目标引用、索引冲突与不应变化的当前分支。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verify_after(
     root: &Path,
     before: &History,
     h: &History,
     p: &GitPreview,
     pull_strategy: PullStrategy,
+) -> io::Result<bool> {
+    verify_after_with_autostash(root, before, h, p, pull_strategy, false)
+}
+
+/// 命令退出为零后的后态校验，变基拉取开启 `--autostash` 时允许恢复后的非冲突脏工作区。
+pub(super) fn verify_after_with_autostash(
+    root: &Path,
+    before: &History,
+    h: &History,
+    p: &GitPreview,
+    pull_strategy: PullStrategy,
+    allow_pull_autostash: bool,
 ) -> io::Result<bool> {
     let name = &p.intent.parameter;
     let target = p.target.as_ref();
@@ -1129,7 +1179,7 @@ pub(super) fn verify_after(
                 && (p.intent.action != ResetHard || clean)
         }
         Pull => {
-            if h.head != before.head || !clean {
+            if h.head != before.head || (!allow_pull_autostash && !clean) {
                 false
             } else {
                 let remote_oid = h

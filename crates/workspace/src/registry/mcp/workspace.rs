@@ -532,6 +532,15 @@ impl WorkspaceMcpHandler<'_> {
             "requirement_counts": unified_counts,
             "document_counts": doc_counts,
         });
+        let workspace_prompt = self
+            .resolve_effective_policy(&entry, ".", None, &[])
+            .ok()
+            .and_then(|(_, eff)| eff.mcp_prompt());
+        if let Some(prompt) = workspace_prompt
+            && let Some(obj) = overview.as_object_mut()
+        {
+            obj.insert("workspace_prompt".into(), json!(prompt));
+        }
         if let Some(err) = approval_policy_error
             && let Some(obj) = overview.as_object_mut()
         {
