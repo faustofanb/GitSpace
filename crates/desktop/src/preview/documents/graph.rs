@@ -20,14 +20,15 @@ fn node_color(origin_key: &str, missing: bool, cx: &App) -> Hsla {
     }
 }
 
-/// 裁剪短标题用于图谱画布标签。
-fn short_label(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.to_owned();
-    }
-    let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
-    s.push('…');
-    s
+/// 过滤空列并为剩余非空列计算均匀居中的归一化横坐标 `(i + 0.5) / n`。
+fn compact_columns<T>(columns: Vec<Vec<T>>) -> Vec<(f32, Vec<T>)> {
+    let non_empty: Vec<Vec<T>> = columns.into_iter().filter(|c| !c.is_empty()).collect();
+    let total = non_empty.len().max(1) as f32;
+    non_empty
+        .into_iter()
+        .enumerate()
+        .map(|(idx, nodes)| ((idx as f32 + 0.5) / total, nodes))
+        .collect()
 }
 
 /// 在给定高度内均匀分布一组节点 Y 坐标（相对 `[0, height]`）。
@@ -127,32 +128,33 @@ pub(super) fn render_local_graph(
     let two_hop_active =
         hops >= 2 && (!in2_nodes.is_empty() || !bridge2_nodes.is_empty() || !out2_nodes.is_empty());
 
-    // 共享列归一化横坐标（与下方 DOM 列 `flex_1` 严格对齐）与 Y 坐标表，保证边端点精确落于节点中心。
-    let col_specs: Vec<(f32, Vec<&LocalGraphNode>)> = if two_hop_active && !bridge2_nodes.is_empty()
-    {
+    // 折叠空列并重算均匀居中横坐标（与下方 DOM 列 `flex_1` 严格对齐），避免无入链时整体偏右留白。
+    let raw_cols: Vec<Vec<&LocalGraphNode>> = if two_hop_active && !bridge2_nodes.is_empty() {
         vec![
-            (0.0833, in2_nodes.clone()),
-            (0.25, in1_nodes.clone()),
-            (0.4167, center_node.into_iter().collect()),
-            (0.5833, bridge2_nodes.clone()),
-            (0.75, out1_nodes.clone()),
-            (0.9167, out2_nodes.clone()),
+            in2_nodes.clone(),
+            in1_nodes.clone(),
+            center_node.into_iter().collect(),
+            bridge2_nodes.clone(),
+            out1_nodes.clone(),
+            out2_nodes.clone(),
         ]
     } else if two_hop_active {
         vec![
-            (0.10, in2_nodes.clone()),
-            (0.30, in1_nodes.clone()),
-            (0.50, center_node.into_iter().collect()),
-            (0.70, out1_nodes.clone()),
-            (0.90, out2_nodes.clone()),
+            in2_nodes.clone(),
+            in1_nodes.clone(),
+            center_node.into_iter().collect(),
+            out1_nodes.clone(),
+            out2_nodes.clone(),
         ]
     } else {
         vec![
-            (0.1667, in1_nodes.clone()),
-            (0.50, center_node.into_iter().collect()),
-            (0.8333, out1_nodes.clone()),
+            in1_nodes.clone(),
+            center_node.into_iter().collect(),
+            out1_nodes.clone(),
         ]
     };
+    let col_specs = compact_columns(raw_cols);
+    let col_count = col_specs.len();
 
     let mut pos_map: BTreeMap<&str, (f32, f32, bool, Hsla)> = BTreeMap::new();
     for (x_frac, col_nodes) in &col_specs {
@@ -205,7 +207,7 @@ pub(super) fn render_local_graph(
     let node_pill = |idx: usize,
                      node: &LocalGraphNode,
                      is_center: bool,
-                     compact: bool,
+                     col_count: usize,
                      cx: &Context<WorkspacePreview>|
      -> AnyElement {
         let col = node_color(node.origin_key, node.missing, cx);
@@ -216,22 +218,24 @@ pub(super) fn render_local_graph(
         } else {
             format!("{} · {}（第 {} 跳）", node.title, node.id, node.hop)
         };
-        let label = short_label(
-            &node.title,
-            if is_center {
-                9
-            } else if compact {
-                5
-            } else {
-                8
-            },
-        );
+        let label = node.title.clone();
+        // 使用不透明调和底色完全遮挡底层贝塞尔连接线，避免穿字形成“删除线”。
         let bg = if is_center {
-            t.primary.opacity(0.14)
+            crate::ui::tokens::mix_hsla(
+                t.background,
+                t.primary,
+                if t.is_dark() { 0.22 } else { 0.14 },
+            )
+            .opacity(1.0)
         } else if missing {
-            t.warning.opacity(0.08)
+            crate::ui::tokens::mix_hsla(
+                t.background,
+                t.warning,
+                if t.is_dark() { 0.18 } else { 0.10 },
+            )
+            .opacity(1.0)
         } else {
-            t.background
+            t.background.opacity(1.0)
         };
         let border_col = if is_center {
             t.primary
@@ -240,17 +244,19 @@ pub(super) fn render_local_graph(
         } else {
             t.border
         };
+        let max_pill_w = match col_count {
+            0..=2 => px(152.),
+            3 => px(112.),
+            4 => px(86.),
+            _ => px(68.),
+        };
         div()
             .id(("graph-node", idx))
-            .max_w(px(if is_center {
-                88.
-            } else if compact {
-                56.
-            } else {
-                76.
-            }))
-            .px_1()
-            .py(px(2.))
+            .max_w(max_pill_w)
+            .min_w_0()
+            .overflow_hidden()
+            .px_1p5()
+            .py(px(2.5))
             .rounded(px(10.))
             .border_1()
             .border_color(border_col)
@@ -271,7 +277,8 @@ pub(super) fn render_local_graph(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(9.5))
+                    .whitespace_nowrap()
+                    .text_size(px(10.5))
                     .when(is_center, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .child(label),
             )
@@ -365,18 +372,27 @@ pub(super) fn render_local_graph(
 
     let mut row = h_flex().relative().w_full().h_full().items_stretch();
     let mut pill_seq = 0usize;
+    let col_px = px(if col_count <= 2 {
+        10.
+    } else if col_count == 3 {
+        6.
+    } else {
+        4.
+    });
     for (_, col_nodes) in &col_specs {
         let ys = distribute_y(col_nodes.len(), height);
-        let mut col = div().relative().flex_1().h_full();
+        let mut col = div().relative().flex_1().min_w_0().h_full();
         for (n, y) in col_nodes.iter().zip(ys) {
             let is_center = n.id == center_id;
-            let el = node_pill(pill_seq, n, is_center, two_hop_active, cx);
+            let el = node_pill(pill_seq, n, is_center, col_count, cx);
             pill_seq += 1;
             col = col.child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
+                    .min_w_0()
+                    .px(col_px)
                     .top(px((y - 11.0).max(2.0)))
                     .flex()
                     .justify_center()
@@ -399,4 +415,51 @@ pub(super) fn render_local_graph(
         .child(row);
 
     wrap.child(stage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_columns;
+
+    fn assert_frac(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected x fraction {expected}, got {actual}"
+        );
+    }
+
+    /// 验证 `compact_columns` 过滤空列后为 1/2/3/5 列均匀居中计算横坐标。
+    #[::core::prelude::v1::test]
+    fn compact_columns_centers_non_empty_columns() {
+        let one = compact_columns(vec![vec![], vec!["center"], vec![]]);
+        assert_eq!(one.len(), 1);
+        assert_frac(one[0].0, 0.5);
+        assert_eq!(one[0].1, vec!["center"]);
+
+        let two = compact_columns(vec![vec![], vec!["center"], vec!["out"]]);
+        assert_eq!(two.len(), 2);
+        assert_frac(two[0].0, 0.25);
+        assert_frac(two[1].0, 0.75);
+
+        let three = compact_columns(vec![vec!["in"], vec!["center"], vec!["out"]]);
+        assert_eq!(three.len(), 3);
+        assert_frac(three[0].0, 1.0 / 6.0);
+        assert_frac(three[1].0, 0.5);
+        assert_frac(three[2].0, 5.0 / 6.0);
+
+        let five = compact_columns(vec![
+            vec!["in2"],
+            vec!["in1"],
+            vec!["center"],
+            vec![],
+            vec!["out1"],
+            vec!["out2"],
+        ]);
+        assert_eq!(five.len(), 5);
+        assert_frac(five[0].0, 0.1);
+        assert_frac(five[1].0, 0.3);
+        assert_frac(five[2].0, 0.5);
+        assert_frac(five[3].0, 0.7);
+        assert_frac(five[4].0, 0.9);
+    }
 }

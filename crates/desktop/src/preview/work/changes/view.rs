@@ -11,6 +11,21 @@ fn approve(id: &'static str, edit: Edit, disabled: bool, cx: &Context<WorkspaceP
         .on_click(cx.listener(move |v, _, w, cx| v.ask_change(edit.clone(), w, cx)))
 }
 
+/// 提取适合窄栏展示的文件名（改名项保留 `旧文件名 → 新文件名`），完整路径通过 Tooltip 展示。
+fn change_short_name(change: &Change) -> String {
+    let base = |path: &std::path::Path| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| path.display().to_string())
+    };
+    let name = base(&change.path);
+    match &change.previous {
+        Some(prev) => format!("{} → {name}", base(prev)),
+        None => name,
+    }
+}
+
 impl WorkspacePreview {
     /// 同一需求内按分工仓切换，不把一仓的选区或批注带到另一仓。
     fn review_files(&self, b: &Board, p: &Panel, cx: &Context<Self>) -> Div {
@@ -41,8 +56,9 @@ impl WorkspacePreview {
             .p_1()
             .child(repos_inner);
         let mut panel = shell::panel(cx)
-            .w(px(236.))
-            .flex_shrink_0()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(r.task.key.id.clone()))
@@ -84,7 +100,8 @@ impl WorkspacePreview {
                 range
                     .filter_map(|i| {
                         let file = r.facts.changes.get(i)?.clone();
-                        let name = crate::preview::git::change_text(&file);
+                        let full_name = crate::preview::git::change_text(&file);
+                        let short_name = change_short_name(&file);
                         let active = r.current.as_ref() == Some(&file);
                         let side = if matches!(file.side, Side::Commit { .. }) {
                             "基线 → HEAD"
@@ -120,7 +137,11 @@ impl WorkspacePreview {
                                         .flex_shrink_0()
                                         .text_color(color),
                                 )
-                                .child(shell::text(("change-name", i), name))
+                                .child(div().flex_1().min_w_0().truncate().child(short_name))
+                                .tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(full_name.clone())
+                                        .build(w, cx)
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -162,9 +183,17 @@ impl WorkspacePreview {
         .flex_1()
         .w_full()
         .min_w_0()
-        .min_h_0()
-        .px_1();
-        panel = panel.child(files);
+        .min_h_0();
+        panel = panel.child(
+            v_flex()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .px_1()
+                .overflow_hidden()
+                .child(files),
+        );
         if r.rework.is_some() {
             panel = panel.child(
                 Button::new("exit-thread")
@@ -189,9 +218,9 @@ impl WorkspacePreview {
     }
 
     /// 以未折叠的原始下标勾选。上下文行可以定位和批注，不能作为增删行暂存。
-    fn review_code(&self, p: &Panel, cx: &Context<Self>) -> Div {
+    fn review_code(&self, b: &Board, p: &Panel, docked: bool, cx: &Context<Self>) -> Div {
         let r = &p.data.review;
-        let mut panel = shell::panel(cx).flex_1().min_w_0().overflow_hidden();
+        let mut panel = shell::panel(cx).size_full().min_w_0().overflow_hidden();
         let title = if p.delta {
             "返工前 → 当前".into()
         } else {
@@ -229,6 +258,31 @@ impl WorkspacePreview {
                                 p.full = !p.full
                             }
                             p.rebuild();
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if docked {
+            let pending_notes = r
+                .comments()
+                .filter(|n| n.state != NoteState::Resolved)
+                .count();
+            let notes_label = if b.review_notes_open {
+                "收起批注".to_owned()
+            } else {
+                format!("批注 ({pending_notes})")
+            };
+            bar = bar.child(
+                Button::new("toggle-review-notes")
+                    .xsmall()
+                    .when(b.review_notes_open, |btn| btn.outline())
+                    .when(!b.review_notes_open, |btn| btn.ghost())
+                    .icon(shell::icon("message-square").size(px(12.)))
+                    .label(notes_label)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(b) = &mut v.board {
+                            b.review_notes_open = !b.review_notes_open;
                             cx.notify();
                         }
                     })),
@@ -304,94 +358,147 @@ impl WorkspacePreview {
             };
             return panel.child(shell::field(0, "差异", hint, cx));
         }
-        panel.child(
-            uniform_list(
-                "review-code",
-                p.visible.len(),
-                cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
-                    let Some(p) = v.change_panel() else {
-                        return vec![];
-                    };
-                    range
-                        .filter_map(|row| {
-                            let i = *p.visible.get(row)?;
-                            let line = p.lines()?.0.get(i)?;
-                            let color = match line.sign() {
-                                '+' => cx.theme().success,
-                                '-' => cx.theme().danger,
-                                _ => cx.theme().foreground,
-                            };
-                            let checked = !p.delta && p.selected.contains(&i);
-                            let active = !p.delta && p.target == Some(i);
-                            let number =
-                                |n: Option<usize>| n.map_or_else(String::new, |v| v.to_string());
-                            let mark = if checked {
-                                "*"
-                            } else if row > 0 && p.visible[row - 1] + 1 < i {
-                                "…"
-                            } else {
-                                " "
-                            };
-                            let row_bg = match line.sign() {
-                                '+' => cx.theme().success.opacity(0.08),
-                                '-' => cx.theme().danger.opacity(0.08),
-                                _ => transparent_black(),
-                            };
-                            let numbers = format!(
-                                "{mark}{:>5} {:>5} {}",
-                                number(line.old),
-                                number(line.new),
-                                line.sign()
-                            );
-                            let text = line
-                                .text
-                                .trim_end_matches(['\n', '\r'])
-                                .replace('\t', "    ");
-                            Some(
-                                shell::row(("review-line", i), checked, active, cx)
-                                    .h(px(22.))
-                                    .px_0()
-                                    .gap_0()
-                                    .rounded_none()
-                                    .when(!checked && !active && line.sign() != ' ', |row| {
-                                        row.bg(row_bg)
-                                    })
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(color)
-                                    .child(
-                                        div()
-                                            .w(px(124.))
-                                            .h_full()
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .flex()
-                                            .items_center()
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .border_r_1()
-                                            .border_color(cx.theme().border.opacity(0.4))
-                                            .bg(cx.theme().muted.opacity(0.28))
-                                            .font_features(shell::tabular_figures())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(numbers),
+        let code_size = cx.theme().mono_font_size;
+        let code_px = f32::from(code_size).clamp(10.0, 20.0);
+        let row_h = px((code_px * 1.65).round().max(20.0));
+        let row_min_w = px((p.widest_cols as f32 * (code_px * 0.64) + 98. + 48.).min(1_000_000.));
+        let list = uniform_list(
+            "review-code",
+            p.visible.len(),
+            cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
+                let Some(p) = v.change_panel() else {
+                    return vec![];
+                };
+                range
+                    .filter_map(|row| {
+                        let i = *p.visible.get(row)?;
+                        let line = p.lines()?.0.get(i)?;
+                        let sign = line.sign();
+                        let color = match sign {
+                            '+' => cx.theme().success,
+                            '-' => cx.theme().danger,
+                            _ => cx.theme().foreground,
+                        };
+                        let sign_color = match sign {
+                            '+' => cx.theme().success,
+                            '-' => cx.theme().danger,
+                            _ => cx.theme().muted_foreground,
+                        };
+                        let checked = !p.delta && p.selected.contains(&i);
+                        let active = !p.delta && p.target == Some(i);
+                        let old_num = line.old.map_or_else(String::new, |v| v.to_string());
+                        let new_num = line.new.map_or_else(String::new, |v| v.to_string());
+                        let mark = if checked {
+                            "*"
+                        } else if row > 0 && p.visible[row - 1] + 1 < i {
+                            "…"
+                        } else {
+                            ""
+                        };
+                        let row_bg = match sign {
+                            '+' => cx.theme().success.opacity(0.08),
+                            '-' => cx.theme().danger.opacity(0.08),
+                            _ => transparent_black(),
+                        };
+                        let text = line
+                            .text
+                            .trim_end_matches(['\n', '\r'])
+                            .replace('\t', "    ");
+                        Some(
+                            shell::row(("review-line", i), checked, active, cx)
+                                .h(row_h)
+                                .w_full()
+                                .min_w(row_min_w)
+                                .px_0()
+                                .gap_0()
+                                .rounded_none()
+                                .when(!checked && !active && sign != ' ', |row| row.bg(row_bg))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(code_size)
+                                .line_height((row_h - px(2.)).max(px(16.)))
+                                .child(
+                                    h_flex()
+                                        .w(px(98.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .items_center()
+                                        .border_r_1()
+                                        .border_color(cx.theme().border.opacity(0.4))
+                                        .bg(cx.theme().muted.opacity(0.28))
+                                        .font_features(shell::tabular_figures())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            div()
+                                                .w(px(10.))
+                                                .flex_shrink_0()
+                                                .text_center()
+                                                .child(mark),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(33.))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .child(old_num),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(33.))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .child(new_num),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.))
+                                                .flex_shrink_0()
+                                                .text_center()
+                                                .text_color(sign_color)
+                                                .child(sign.to_string()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_2()
+                                        .whitespace_nowrap()
+                                        .text_color(color)
+                                        .child(text),
+                                )
+                                .when(!p.delta && !v.busy(), |row| {
+                                    row.on_click(
+                                        cx.listener(move |v, _, w, cx| v.mark_line(i, true, w, cx)),
                                     )
-                                    .child(shell::text(("code", i), text).px_2().text_color(color))
-                                    .when(!p.delta && !v.busy(), |row| {
-                                        row.on_click(cx.listener(move |v, _, w, cx| {
-                                            v.mark_line(i, true, w, cx)
-                                        }))
-                                    }),
-                            )
-                        })
-                        .collect()
-                }),
-            )
-            .track_scroll(&p.scroll)
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0(),
+                                }),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&p.scroll)
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0();
+        panel.child(
+            v_flex()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .child(list)
+                .child(
+                    div().absolute().inset_0().child(
+                        gpui_kit::component::scroll::Scrollbar::new(&p.scroll)
+                            .id("review-code-scrollbar")
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+                ),
         )
     }
 
@@ -480,8 +587,9 @@ impl WorkspacePreview {
             list = list.child(shell::field(i + 100, "同仓路径重叠", msg.clone(), cx))
         }
         shell::panel(cx)
-            .w(px(264.))
-            .flex_shrink_0()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .child(shell::toolbar(cx).child(shell::title(format!(
                     "批注   {} 待核销",
                     r.comments()
@@ -491,7 +599,7 @@ impl WorkspacePreview {
             .child(list)
     }
 
-    /// 使用与 Git 页相同的停靠开关。切换详情不会丢弃输入或重置位置。
+    /// 使用与 Git 页相同的停靠开关并支持三栏拖拽缩放。切换详情不会丢弃输入或重置位置。
     pub(in crate::preview::work) fn changes_body(
         &self,
         b: &Board,
@@ -499,13 +607,35 @@ impl WorkspacePreview {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        h_flex()
+        let docked = self.docked(w);
+        let group = h_resizable("work-review-split")
+            .with_state(&b.review_panes)
+            .child(
+                resizable_panel()
+                    .size(px(248.))
+                    .flex_grow_0()
+                    .size_range(px(190.)..px(420.))
+                    .child(self.review_files(b, p, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(320.)..Pixels::MAX)
+                    .child(self.review_code(b, p, docked, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .visible(docked && b.review_notes_open)
+                    .size(px(248.))
+                    .flex_grow_0()
+                    .size_range(px(180.)..px(420.))
+                    .child(self.review_notes(p, cx)),
+            );
+        v_flex()
             .flex_1()
+            .w_full()
             .min_w_0()
-            .h_full()
-            .gap_2()
-            .child(self.review_files(b, p, cx))
-            .child(self.review_code(p, cx))
-            .when(self.docked(w), |body| body.child(self.review_notes(p, cx)))
+            .min_h_0()
+            .overflow_hidden()
+            .child(group)
     }
 }

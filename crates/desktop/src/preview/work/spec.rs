@@ -1556,7 +1556,7 @@ impl WorkspacePreview {
                 }
             }
             SpecDocTab::SessionDocs => {
-                if let Some(card) = self.render_session_docs_card(b, page, false, cx) {
+                if let Some(card) = self.render_session_docs_card(b, page, cx) {
                     content = content.child(card);
                 }
             }
@@ -1564,12 +1564,11 @@ impl WorkspacePreview {
         content
     }
 
-    /// 渲染「会话目录文档」卡片（右侧栏使用紧凑铺满宽度，中栏使用全宽）。
+    /// 渲染「会话目录文档」卡片（单行截断列表，不含 `assets/` 图片附件）。
     pub(super) fn render_session_docs_card(
         &self,
         b: &Board,
         page: &Page,
-        compact_sidebar: bool,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let doc = &page.document;
@@ -1579,20 +1578,18 @@ impl WorkspacePreview {
         let req_dir_md = req_dir.clone();
         let req_id_sql = doc.key.id.clone();
         let req_dir_sql = req_dir;
-        let id_prefix = if compact_sidebar { "side" } else { "work" };
+        let busy = self.busy();
         let mut card = v_flex()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex_shrink_0()
             .gap_1p5()
             .p_2p5()
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(if compact_sidebar {
-                cx.theme().background
-            } else {
-                cx.theme().muted.opacity(0.22)
-            })
+            .bg(cx.theme().muted.opacity(0.22))
             .child(
                 h_flex()
                     .items_center()
@@ -1618,12 +1615,12 @@ impl WorkspacePreview {
                             .flex_shrink_0()
                             .gap_1()
                             .child(
-                                Button::new(SharedString::from(format!("{id_prefix}-add-subdoc")))
+                                Button::new("work-add-subdoc")
                                     .xsmall()
                                     .ghost()
                                     .icon(shell::icon("file-plus").size(px(12.)))
                                     .label("+ 子文档")
-                                    .disabled(self.busy())
+                                    .disabled(busy)
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         v.open_new_session_doc_from_work(
                                             crate::preview::documents::EditorMode::Markdown,
@@ -1636,12 +1633,12 @@ impl WorkspacePreview {
                                     })),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("{id_prefix}-add-script")))
+                                Button::new("work-add-script")
                                     .xsmall()
                                     .ghost()
                                     .icon(shell::icon("file-code").size(px(12.)))
                                     .label("+ 脚本")
-                                    .disabled(self.busy())
+                                    .disabled(busy)
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         v.open_new_session_doc_from_work(
                                             crate::preview::documents::EditorMode::Script,
@@ -1655,8 +1652,20 @@ impl WorkspacePreview {
                             ),
                     ),
             );
-        if !session_docs.is_empty() {
-            let mut list = h_flex().flex_wrap().gap_1p5();
+        if session_docs.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("暂无会话文档，可点击右上角新建子文档或脚本。"),
+            );
+        } else {
+            let t = cx.theme();
+            let hover_bg = t.list_hover;
+            let mut list = v_flex().w_full().min_w_0().gap_1();
             for (idx, sub_page) in session_docs.iter().enumerate() {
                 let open_id = sub_page.document.key.id.clone();
                 let fname = sub_page
@@ -1675,17 +1684,69 @@ impl WorkspacePreview {
                     sub_page.document.format.badge_label()
                 };
                 let is_primary = open_id == doc.key.id;
+                let tip = format!("{fname} · {}", sub_page.path.display());
                 list = list.child(
-                    Button::new(SharedString::from(format!("{id_prefix}-session-doc-{idx}")))
-                        .xsmall()
-                        .outline()
-                        .when(is_primary, |btn| btn.primary())
-                        .icon(shell::icon(shell::file_icon(&sub_page.path)).size(px(12.)))
-                        .label(format!("[{badge}] {fname}"))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            v.open_document_by_id(open_id.clone(), w, cx);
-                        })),
+                    h_flex()
+                        .id(("work-session-doc", idx))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(28.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if is_primary {
+                            t.primary.opacity(0.45)
+                        } else {
+                            t.border.opacity(0.65)
+                        })
+                        .bg(if is_primary {
+                            t.primary.opacity(0.08)
+                        } else {
+                            t.background
+                        })
+                        .when(!busy, |el| {
+                            el.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .when(busy, |el| el.opacity(0.55))
+                        .child(
+                            shell::icon(shell::file_icon(&sub_page.path))
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(if is_primary {
+                                    t.primary
+                                } else {
+                                    t.muted_foreground
+                                }),
+                        )
+                        .child(shell::badge(
+                            badge,
+                            if is_primary {
+                                shell::Tone::Primary
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .when(is_primary, |el| el.font_weight(FontWeight::MEDIUM))
+                                .text_color(t.foreground)
+                                .child(fname),
+                        )
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                        })
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_document_by_id(open_id.clone(), w, cx);
+                            }))
+                        }),
                 );
             }
             card = card.child(list);

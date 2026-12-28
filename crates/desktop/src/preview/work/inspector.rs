@@ -6,22 +6,26 @@ use gpui_kit::component::tooltip::Tooltip;
 impl WorkspacePreview {
     /// 渲染右侧可折检视器（`⌘⇧D`），默认保持低噪音。
     pub(super) fn work_inspector(&self, b: &Board, cx: &Context<Self>) -> Div {
-        let mut inner = v_flex().w_full().p_2p5().gap_2p5();
+        let mut inner = v_flex().w_full().min_w_0().p_2p5().gap_2p5();
         if let Some(page) = b.page() {
             let id = &page.document.key.id;
             let artifacts = b.cached_artifacts(id);
             let summary = b.summary(id);
 
-            // 1. 滚动 Handoff 快照卡
-            let handoff_excerpt = b.cached_handoff(id).map(|raw| {
-                let first: Vec<&str> = raw
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .take(4)
-                    .collect();
-                first.join("\n")
-            });
+            // 1. 滚动 Handoff 快照卡（使用紧凑 Markdown 渲染并约束折行防右侧裁切）
+            let handoff_excerpt = b
+                .cached_handoff(id)
+                .filter(|raw| !raw.trim().is_empty())
+                .and_then(|raw| {
+                    let md_key = format!("work-handoff-{id}");
+                    let compiled = b.compiled_markdown(&md_key, raw, cx.theme().is_dark());
+                    crate::preview::documents::render_compact_markdown_excerpt(
+                        &format!("insp-handoff-{id}"),
+                        &compiled,
+                        3,
+                        cx,
+                    )
+                });
             let stale_opt = b.cached_handoff_staleness(id);
             let is_stale = stale_opt.is_some_and(|st| st.stale);
             let lines_text = if is_stale {
@@ -34,6 +38,7 @@ impl WorkspacePreview {
             };
             let h_card = v_flex()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .rounded(px(8.))
                 .border_1()
@@ -71,6 +76,8 @@ impl WorkspacePreview {
                 )
                 .child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .p_2p5()
                         .gap_1p5()
                         .when(is_stale, |el| {
@@ -79,21 +86,27 @@ impl WorkspacePreview {
                                 .unwrap_or_else(|| "交接后工作树或需求发生变化".into());
                             el.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(cx.theme().warning)
                                     .whitespace_normal()
                                     .child(format!("⚠ {first_reason}")),
                             )
                         })
-                        .child(
+                        .child(if let Some(excerpt) = handoff_excerpt {
+                            excerpt.into_any_element()
+                        } else {
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .pr_1()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .whitespace_normal()
-                                .child(handoff_excerpt.filter(|s| !s.is_empty()).unwrap_or_else(
-                                    || "暂无滚动摘要，可点击下方按钮编辑或由 MCP 压缩写入。".into(),
-                                )),
-                        )
+                                .child("暂无滚动摘要，可点击下方按钮编辑或由 MCP 压缩写入。")
+                                .into_any_element()
+                        })
                         .child(
                             Button::new("insp-open-handoff")
                                 .xsmall()
@@ -122,12 +135,7 @@ impl WorkspacePreview {
                     inner.child(self.render_template_worktrees_card(b.template_worktrees(), cx));
             }
 
-            // 3. 会话文档与附件快捷入口
-            if let Some(session_card) = self.render_session_docs_card(b, page, true, cx) {
-                inner = inner.child(session_card);
-            }
-
-            // 4. 默认折叠的元信息与双链
+            // 3. 默认折叠的元信息与双链
             let expanded = b.show_workspace_meta;
             let mut meta_box = v_flex()
                 .w_full()

@@ -12,7 +12,8 @@ use inspector::DocRightTab;
 pub(in crate::preview) use markdown::{
     CalloutToggleHandler, CompiledMarkdown, ImageResolver, LinkHandler, LinkPreviewInfo,
     LinkPreviewResolver, LinkResolvedChecker, MarkdownLink, MarkdownRenderHooks,
-    render_compiled_block_at, render_compiled_blocks, render_compiled_markdown_with_images,
+    render_compact_markdown_excerpt, render_compiled_block_at, render_compiled_blocks,
+    render_compiled_markdown_with_images,
 };
 
 use super::*;

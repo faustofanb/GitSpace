@@ -341,6 +341,7 @@ impl WorkspacePreview {
         let show_hidden = desk.show_hidden;
         let mut filter_bar = h_flex()
             .w_full()
+            .flex_wrap()
             .px_2()
             .pb_1p5()
             .gap(px(3.))
@@ -377,59 +378,57 @@ impl WorkspacePreview {
             let owner_toggle = cx.weak_entity();
             let owner_clear = cx.weak_entity();
             let owner_mode = cx.weak_entity();
-            filter_bar = filter_bar.child(h_flex().flex_1().min_w_0().justify_end().child(
-                shell::tag_filter_inline(
-                    "doc-tag-filter",
-                    disabled,
-                    &desk.available_tags,
-                    &desk.tag_filters,
-                    desk.tag_match_all,
-                    move |cx| {
-                        owner_read
-                            .upgrade()
-                            .and_then(|ent| {
-                                ent.read(cx).desk.as_ref().map(|d| {
-                                    (
-                                        d.available_tags.clone(),
-                                        d.tag_filters.clone(),
-                                        d.tag_match_all,
-                                    )
-                                })
+            filter_bar = filter_bar.child(div().flex_shrink_0().child(shell::tag_filter_inline(
+                "doc-tag-filter",
+                disabled,
+                &desk.available_tags,
+                &desk.tag_filters,
+                desk.tag_match_all,
+                move |cx| {
+                    owner_read
+                        .upgrade()
+                        .and_then(|ent| {
+                            ent.read(cx).desk.as_ref().map(|d| {
+                                (
+                                    d.available_tags.clone(),
+                                    d.tag_filters.clone(),
+                                    d.tag_match_all,
+                                )
                             })
-                            .unwrap_or_default()
-                    },
-                    move |key, _, cx| {
-                        let _ = owner_toggle.update(cx, |v, cx| {
-                            if let Some(d) = &mut v.desk {
-                                if !d.tag_filters.remove(&key) {
-                                    d.tag_filters.insert(key);
-                                }
-                                d.filter(cx);
-                                cx.notify();
+                        })
+                        .unwrap_or_default()
+                },
+                move |key, _, cx| {
+                    let _ = owner_toggle.update(cx, |v, cx| {
+                        if let Some(d) = &mut v.desk {
+                            if !d.tag_filters.remove(&key) {
+                                d.tag_filters.insert(key);
                             }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = owner_clear.update(cx, |v, cx| {
-                            if let Some(d) = &mut v.desk {
-                                d.tag_filters.clear();
-                                d.filter(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = owner_mode.update(cx, |v, cx| {
-                            if let Some(d) = &mut v.desk {
-                                d.tag_match_all = !d.tag_match_all;
-                                d.filter(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    cx,
-                ),
-            ));
+                            d.filter(cx);
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    let _ = owner_clear.update(cx, |v, cx| {
+                        if let Some(d) = &mut v.desk {
+                            d.tag_filters.clear();
+                            d.filter(cx);
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    let _ = owner_mode.update(cx, |v, cx| {
+                        if let Some(d) = &mut v.desk {
+                            d.tag_match_all = !d.tag_match_all;
+                            d.filter(cx);
+                            cx.notify();
+                        }
+                    });
+                },
+                cx,
+            )));
         }
         let list_focus = desk.list_focus.clone();
         let mut list = shell::pane(cx)

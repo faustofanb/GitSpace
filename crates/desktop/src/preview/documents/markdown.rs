@@ -932,6 +932,207 @@ pub(in crate::preview) fn render_compiled_blocks(
         .collect()
 }
 
+/// 紧凑递归渲染单个 `MarkdownBlock`（供右侧检视器 Handoff 摘要等窄栏卡片使用）。
+fn render_compact_block(block: &MarkdownBlock, rctx: &mut RenderCtx<'_>, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    match block {
+        MarkdownBlock::Heading { inline, .. } => div()
+            .w_full()
+            .min_w_0()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(px(18.))
+            .text_color(t.foreground)
+            .whitespace_normal()
+            .child(render_inline(inline, rctx, cx))
+            .into_any_element(),
+        MarkdownBlock::Paragraph { inline, .. } => div()
+            .w_full()
+            .min_w_0()
+            .text_xs()
+            .line_height(px(18.))
+            .text_color(t.muted_foreground)
+            .whitespace_normal()
+            .child(render_inline(inline, rctx, cx))
+            .into_any_element(),
+        MarkdownBlock::Quote { blocks, .. } => {
+            let mut quote = v_flex()
+                .w_full()
+                .min_w_0()
+                .pl_2()
+                .pr_1()
+                .py_1()
+                .gap_0p5()
+                .rounded_r(px(4.))
+                .border_l_2()
+                .border_color(t.primary.opacity(0.55))
+                .bg(t.muted.opacity(0.28))
+                .text_color(t.muted_foreground);
+            for inner in blocks {
+                quote = quote.child(render_compact_block(inner, rctx, cx));
+            }
+            quote.into_any_element()
+        }
+        MarkdownBlock::Callout { title, blocks, .. } => {
+            let mut box_el = v_flex()
+                .w_full()
+                .min_w_0()
+                .pl_2()
+                .pr_1()
+                .py_1()
+                .gap_0p5()
+                .rounded_r(px(4.))
+                .border_l_2()
+                .border_color(t.link)
+                .bg(t.link.opacity(0.08))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.link)
+                        .whitespace_normal()
+                        .child(title.clone()),
+                );
+            for inner in blocks.iter().take(2) {
+                box_el = box_el.child(render_compact_block(inner, rctx, cx));
+            }
+            box_el.into_any_element()
+        }
+        MarkdownBlock::List {
+            ordered,
+            start,
+            items,
+            ..
+        } => {
+            const MAX_ITEMS: usize = 3;
+            let mut list_el = v_flex().w_full().min_w_0().gap_0p5();
+            for (idx, item) in items.iter().take(MAX_ITEMS).enumerate() {
+                let marker = match item.checked {
+                    Some(true) => div().text_color(t.success).child("☑"),
+                    Some(false) => div().text_color(t.muted_foreground).child("☐"),
+                    None if *ordered => div()
+                        .text_color(t.muted_foreground)
+                        .child(format!("{}.", start.saturating_add(idx as u32))),
+                    None => div().text_color(t.muted_foreground).child("•"),
+                };
+                let mut item_body = v_flex().flex_1().min_w_0().gap_0p5();
+                for child in &item.blocks {
+                    item_body = item_body.child(render_compact_block(child, rctx, cx));
+                }
+                list_el = list_el.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .items_start()
+                        .text_xs()
+                        .line_height(px(18.))
+                        .child(marker.flex_shrink_0())
+                        .child(item_body),
+                );
+            }
+            if items.len() > MAX_ITEMS {
+                list_el = list_el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(t.muted_foreground.opacity(0.8))
+                        .child("…"),
+                );
+            }
+            list_el.into_any_element()
+        }
+        MarkdownBlock::Code { code, .. } => div()
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .bg(t.muted.opacity(0.45))
+            .overflow_hidden()
+            .font_family(t.mono_font_family.clone())
+            .text_xs()
+            .line_height(px(17.))
+            .text_color(t.muted_foreground)
+            .whitespace_normal()
+            .child(code.lines().take(3).collect::<Vec<_>>().join("\n"))
+            .into_any_element(),
+        MarkdownBlock::Table { headers, rows, .. } => {
+            let head = headers
+                .iter()
+                .map(|c| c.plain.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .bg(t.muted.opacity(0.32))
+                .text_xs()
+                .text_color(t.muted_foreground)
+                .whitespace_normal()
+                .child(format!("[表格 {} 行] {head}", rows.len()))
+                .into_any_element()
+        }
+        MarkdownBlock::Image { .. } => div().into_any_element(),
+        MarkdownBlock::ThematicBreak { .. } => div()
+            .w_full()
+            .h(px(1.))
+            .my_0p5()
+            .bg(t.border.opacity(0.6))
+            .into_any_element(),
+    }
+}
+
+/// 过滤摘要中无正文价值的块（一/二级标题、图片与分隔线）并限制最大块数。
+fn compact_excerpt_blocks(blocks: &[MarkdownBlock], max_blocks: usize) -> Vec<&MarkdownBlock> {
+    blocks
+        .iter()
+        .filter(|b| {
+            !matches!(
+                b,
+                MarkdownBlock::Heading { depth, .. } if *depth <= 2
+            ) && !matches!(
+                b,
+                MarkdownBlock::Image { .. } | MarkdownBlock::ThematicBreak { .. }
+            )
+        })
+        .take(max_blocks)
+        .collect()
+}
+
+/// 渲染紧凑 Markdown 摘录（无实质正文块时返回 `None`，供调用方回退到空态文案）。
+pub(in crate::preview) fn render_compact_markdown_excerpt(
+    id_prefix: &str,
+    compiled: &CompiledMarkdown,
+    max_blocks: usize,
+    cx: &App,
+) -> Option<Div> {
+    let selected = compact_excerpt_blocks(&compiled.doc.blocks, max_blocks);
+    if selected.is_empty() {
+        return None;
+    }
+    let hooks = MarkdownRenderHooks::default();
+    let mut rctx = RenderCtx {
+        id_prefix,
+        next_id: 0,
+        hooks: &hooks,
+        compiled,
+    };
+    let blocks: Vec<AnyElement> = selected
+        .into_iter()
+        .map(|b| render_compact_block(b, &mut rctx, cx))
+        .collect();
+    Some(v_flex().w_full().min_w_0().gap_1().pr_1().children(blocks))
+}
+
 /// 带可选安全本地图片解析器的交互式 Markdown 渲染入口（供需求详情正文与交接摘要复用）。
 pub(in crate::preview) fn render_compiled_markdown_with_images(
     id_prefix: &str,
@@ -1023,5 +1224,27 @@ mod tests {
             compiled.doc.heading_blocks.len(),
             compiled.code_highlights.len()
         );
+    }
+
+    /// 验证 `compact_excerpt_blocks` 对纯标题/图片返回空，并在混合文档中按上限截取实质块。
+    #[::core::prelude::v1::test]
+    fn compact_excerpt_blocks_filters_headings_images_and_caps() {
+        let only_noise = CompiledMarkdown::compile(
+            "# 标题\n\n## 子标题\n\n---\n\n![图](assets/a.png)\n",
+            1,
+            false,
+        );
+        assert!(compact_excerpt_blocks(&only_noise.doc.blocks, 3).is_empty());
+
+        let mixed = CompiledMarkdown::compile(
+            "# 标题\n\n![图](assets/a.png)\n\n> 引用摘要\n\n---\n\n段落一\n\n段落二\n\n段落三\n",
+            1,
+            false,
+        );
+        let picked = compact_excerpt_blocks(&mixed.doc.blocks, 3);
+        assert_eq!(picked.len(), 3);
+        assert!(matches!(picked[0], MarkdownBlock::Quote { .. }));
+        assert!(matches!(picked[1], MarkdownBlock::Paragraph { .. }));
+        assert!(matches!(picked[2], MarkdownBlock::Paragraph { .. }));
     }
 }

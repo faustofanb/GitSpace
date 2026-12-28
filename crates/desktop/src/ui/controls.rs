@@ -195,7 +195,7 @@ impl SegmentedControl {
         self
     }
 
-    /// 设置是否撑满父容器宽度并由各选项等分分配空间。
+    /// 设置是否撑满父容器宽度并按内容固有宽度分配剩余空间（超窄时横向滚动防挤压）。
     pub fn fill_width(mut self, fill: bool) -> Self {
         self.fill_width = fill;
         self
@@ -326,7 +326,7 @@ impl RenderOnce for SegmentedControl {
         let geom_track = geom.clone();
         let mut inner = h_flex()
             .relative()
-            .when(fill_width, |el| el.w_full())
+            .when(fill_width, |el| el.min_w(relative(1.)).flex_shrink_0())
             .when(!fill_width, |el| el.flex_shrink_0())
             .items_center()
             .gap(px(2.))
@@ -381,7 +381,7 @@ impl RenderOnce for SegmentedControl {
                 .id(item_id)
                 .relative()
                 .when(fill_width, |el| {
-                    el.flex_1().min_w_0().justify_center().px_1()
+                    el.flex_grow_1().flex_shrink_0().justify_center().px_1()
                 })
                 .when(!fill_width, |el| el.flex_shrink_0().px_2p5())
                 .h((ts.compact + px(11.)).max(px(23.)))
@@ -456,7 +456,7 @@ impl RenderOnce for SegmentedControl {
 
         h_flex()
             .id(seg_id)
-            .when(fill_width, |el| el.w_full())
+            .when(fill_width, |el| el.w_full().min_w_0().overflow_x_scroll())
             .when(!fill_width, |el| el.flex_shrink_0())
             .items_center()
             .p(px(2.))

@@ -11,6 +11,12 @@ pub(in crate::preview) struct Board {
     pub(in crate::preview) panes: Entity<ResizableState>,
     pub(in crate::preview) list_focus: FocusHandle,
     pub(in crate::preview) _sizing: Subscription,
+    /// 「2 变更审阅」三栏可拖拽宽度状态（跨文件切换保持不变）。
+    pub(in crate::preview) review_panes: Entity<ResizableState>,
+    /// 监听审阅三栏尺寸变更并触发重绘。
+    pub(in crate::preview) _review_sizing: Subscription,
+    /// 「2 变更审阅」右侧批注栏是否展开。
+    pub(in crate::preview) review_notes_open: bool,
     pub(in crate::preview) query: WorkQuery,
     pub(in crate::preview) view_mode: WorkViewMode,
     pub(in crate::preview) active_tab: WorkTab,

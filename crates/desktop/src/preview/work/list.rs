@@ -13,11 +13,12 @@ impl WorkspacePreview {
         let mut pills = h_flex()
             .id("work-queue-pills")
             .w_full()
+            .flex_wrap()
+            .flex_shrink_0()
             .items_center()
             .gap(px(3.))
             .px_2()
             .pb_1p5()
-            .overflow_x_scroll()
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.65));
         for (id, kind) in [
