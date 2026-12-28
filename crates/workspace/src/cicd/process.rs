@@ -195,6 +195,43 @@ pub(crate) fn summarize_command_failure(
     }
 }
 
+/// 计算构建步骤最终生效的 `NODE_OPTIONS` 及来源说明，便于区分步骤环境变量、宿主继承、步骤覆写与全局预算。
+pub(crate) fn resolve_effective_node_options(
+    resources: &CicdResources,
+    target_cfg: Option<&CicdTargetConfig>,
+    tool_env: &std::collections::BTreeMap<String, String>,
+    host_node_options: Option<&str>,
+    extra_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> (String, &'static str) {
+    if let Some(val) = extra_env.and_then(|m| m.get("NODE_OPTIONS")) {
+        return (val.clone(), "步骤环境变量 env");
+    }
+    let existing = tool_env
+        .get("NODE_OPTIONS")
+        .map(String::as_str)
+        .or(host_node_options)
+        .unwrap_or_default();
+    if existing.contains("max-old-space-size") {
+        return (existing.to_owned(), "继承工具链/宿主 NODE_OPTIONS");
+    }
+    if let Some(raw) = target_cfg.and_then(|t| t.node_heap_override_mb) {
+        let heap = raw.clamp(512, 16384);
+        return (
+            format!("{existing} --max-old-space-size={heap}")
+                .trim()
+                .to_owned(),
+            "步骤覆写 node_heap_override_mb",
+        );
+    }
+    let heap = resources.node_heap_mb.clamp(512, 16384);
+    (
+        format!("{existing} --max-old-space-size={heap}")
+            .trim()
+            .to_owned(),
+        "全局 runner.node_heap_mb",
+    )
+}
+
 /// 在 Unix 上为子进程创建独立进程组，便于中止时一次性终止整棵子进程树。
 pub(crate) fn configure_child_process_group(cmd: &mut Command) {
     #[cfg(unix)]
@@ -613,32 +650,31 @@ pub(crate) fn run_streaming_cmd_with_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if is_build {
+    let build_resource_summary = if is_build {
         let workers = target_cfg
             .and_then(|t| t.workers_override)
             .unwrap_or(resources.build_workers)
             .clamp(1, 8)
             .to_string();
-        let node_heap = target_cfg
-            .and_then(|t| t.node_heap_override_mb)
-            .unwrap_or(resources.node_heap_mb)
-            .clamp(512, 16384);
-        let existing_node = tool_env
-            .get("NODE_OPTIONS")
-            .cloned()
-            .or_else(|| std::env::var("NODE_OPTIONS").ok())
-            .unwrap_or_default();
-        let node_opts = if existing_node.contains("max-old-space-size") {
-            existing_node
+        let workers_source = if target_cfg.and_then(|t| t.workers_override).is_some() {
+            "步骤覆写"
         } else {
-            format!("{existing_node} --max-old-space-size={node_heap}")
-                .trim()
-                .to_owned()
+            "全局"
         };
-        tool_env.insert("NODE_OPTIONS".into(), node_opts);
+        let host_node_opts = std::env::var("NODE_OPTIONS").ok();
+        let (effective_node_opts, node_source) = resolve_effective_node_options(
+            resources,
+            target_cfg,
+            &tool_env,
+            host_node_opts.as_deref(),
+            extra_env,
+        );
+        if !extra_env.is_some_and(|m| m.contains_key("NODE_OPTIONS")) {
+            tool_env.insert("NODE_OPTIONS".into(), effective_node_opts.clone());
+        }
         tool_env.insert("UV_THREADPOOL_SIZE".into(), workers.clone());
         tool_env.insert("GOMAXPROCS".into(), workers.clone());
-        tool_env.insert("RAYON_NUM_THREADS".into(), workers);
+        tool_env.insert("RAYON_NUM_THREADS".into(), workers.clone());
         let existing_maven = tool_env
             .get("MAVEN_OPTS")
             .cloned()
@@ -650,13 +686,25 @@ pub(crate) fn run_streaming_cmd_with_env(
                 .to_owned();
             tool_env.insert("MAVEN_OPTS".into(), maven_opts);
         }
-    }
+        Some(scrubber.scrub(&format!(
+            "[GitSpace] 构建资源 · workers={workers}（{workers_source}）· NODE_OPTIONS={effective_node_opts}（{node_source}）"
+        )))
+    } else {
+        None
+    };
 
     tool_env.insert("PATH".into(), effective_path);
     if let Some(extras) = extra_env {
         for (k, v) in extras {
             tool_env.insert(k.clone(), v.clone());
         }
+    }
+    if let Some(env_summary) = build_resource_summary {
+        if let Some(ref mut f) = target_file {
+            let _ = writeln!(f, "{env_summary}");
+            let _ = f.flush();
+        }
+        log(env_summary);
     }
     for (k, v) in tool_env {
         cmd.env(k, v);
