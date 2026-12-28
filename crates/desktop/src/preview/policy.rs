@@ -178,6 +178,14 @@ impl WorkspacePreview {
                     .on_click(cx.listener(|view, _, window, cx| view.review_policy(window, cx))),
             );
         }
+        bar = bar.child(
+            Button::new("exit-policy-preview")
+                .small()
+                .outline()
+                .icon(shell::icon("arrow-left").size(px(12.)))
+                .label("退出预览")
+                .on_click(cx.listener(|view, _, window, cx| view.cancel(window, cx))),
+        );
         let list = uniform_list(
             "policy-repos",
             plan.repositories().len(),
@@ -908,7 +916,7 @@ fn value(field: &Resolution) -> String {
 }
 
 /// 将字段键归入 5 大业务分组并映射为精炼中文名。
-fn policy_field_meta(key: &str) -> (&'static str, String) {
+pub(super) fn policy_field_meta(key: &str) -> (&'static str, String) {
     match key {
         "template.placement" => ("branch", "模板挂载方式".into()),
         "template.path" => ("branch", "固定模板路径".into()),

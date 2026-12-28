@@ -143,6 +143,7 @@ pub struct SegmentedControl {
     options: Vec<SegmentedOption>,
     on_select: IndexCallback,
     disabled: bool,
+    fill_width: bool,
 }
 
 impl SegmentedControl {
@@ -159,6 +160,7 @@ impl SegmentedControl {
             options: Vec::new(),
             on_select: Rc::new(|_, _, _| {}),
             disabled: false,
+            fill_width: false,
         }
     }
 
@@ -190,6 +192,12 @@ impl SegmentedControl {
     /// 设置禁用态。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 设置是否撑满父容器宽度并由各选项等分分配空间。
+    pub fn fill_width(mut self, fill: bool) -> Self {
+        self.fill_width = fill;
         self
     }
 
@@ -314,10 +322,12 @@ impl RenderOnce for SegmentedControl {
             }
         };
 
+        let fill_width = self.fill_width;
         let geom_track = geom.clone();
         let mut inner = h_flex()
             .relative()
-            .flex_shrink_0()
+            .when(fill_width, |el| el.w_full())
+            .when(!fill_width, |el| el.flex_shrink_0())
             .items_center()
             .gap(px(2.))
             // 在子项之前记录无边框无内边距内层轨道的绝对 X 原点，确保滑块与子项完全同坐标系。
@@ -370,9 +380,11 @@ impl RenderOnce for SegmentedControl {
             let mut item = h_flex()
                 .id(item_id)
                 .relative()
-                .flex_shrink_0()
+                .when(fill_width, |el| {
+                    el.flex_1().min_w_0().justify_center().px_1()
+                })
+                .when(!fill_width, |el| el.flex_shrink_0().px_2p5())
                 .h((ts.compact + px(11.)).max(px(23.)))
-                .px_2p5()
                 .gap_1()
                 .items_center()
                 .rounded(radius)
@@ -444,7 +456,8 @@ impl RenderOnce for SegmentedControl {
 
         h_flex()
             .id(seg_id)
-            .flex_shrink_0()
+            .when(fill_width, |el| el.w_full())
+            .when(!fill_width, |el| el.flex_shrink_0())
             .items_center()
             .p(px(2.))
             .rounded(outer_radius)

@@ -965,6 +965,7 @@ impl WorkspacePreview {
                 path,
                 preview,
                 syntax_cache,
+                preview_image,
             } => {
                 if let Some(p) = &mut self.git
                     && p.query.checkout == checkout
@@ -972,6 +973,8 @@ impl WorkspacePreview {
                 {
                     p.repo_files.set_preview(Some(preview));
                     p.repo_files.preview_syntax = syntax_cache;
+                    p.repo_files.preview_image = preview_image;
+                    p.repo_files.preview_svg_source = false;
                     p.repo_files.selection.clear();
                     let row = p
                         .annotations

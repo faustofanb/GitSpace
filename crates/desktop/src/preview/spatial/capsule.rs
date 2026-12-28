@@ -971,10 +971,20 @@ pub(in crate::preview) fn render_notification_popover(
                                             }),
                                     )
                                     .when(
-                                        matches!(action_kind, NotifyAction::OpenCicd)
-                                            && owner_jump.is_some(),
+                                        matches!(
+                                            action_kind,
+                                            NotifyAction::OpenCicd | NotifyAction::OpenOpsServices
+                                        ) && owner_jump.is_some(),
                                         |row| {
-                                            let lbl = "打开流水线";
+                                            let is_services = matches!(
+                                                action_kind,
+                                                NotifyAction::OpenOpsServices
+                                            );
+                                            let lbl = if is_services {
+                                                "前往恢复"
+                                            } else {
+                                                "打开流水线"
+                                            };
                                             let o_j = owner_jump.clone();
                                             let sw_j = sw_action.clone();
                                             let item_ws = item.workspace;
@@ -1002,7 +1012,15 @@ pub(in crate::preview) fn render_notification_popover(
                                                             .or_else(|| o_j.clone());
                                                         if let Some(o) = target_entity {
                                                             let _ = o.update(cx, |v, cx| {
-                                                                v.open_ops_cicd(w, cx);
+                                                                if is_services {
+                                                                    v.open_ops_with_mode(
+                                                                        crate::preview::ops::Mode::Services,
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    v.open_ops_cicd(w, cx);
+                                                                }
                                                             });
                                                         }
                                                     }),

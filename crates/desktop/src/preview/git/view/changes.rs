@@ -887,43 +887,53 @@ impl WorkspacePreview {
                 ReviewFilter::Other,
             ];
             let current = categories.iter().position(|v| *v == category).unwrap_or(0);
-            container = container.child(h_flex().px_2().py_1().flex_shrink_0().child(
-                shell::segmented_bar(
-                    "change-review-category",
-                    &["全部", "排除测试", "测试", "文档", "配置", "其他"],
-                    current,
-                    move |ix, w, cx| {
-                        let Some(&category) = categories.get(ix) else {
-                            return;
-                        };
-                        let _ = owner.update(cx, |v, cx| {
-                            let Some(p) = &mut v.git else { return };
-                            p.changes.options.category = category;
-                            p.changes.reset_selection();
-                            let model = p.changes.display_model(
-                                &p.detail.files,
-                                p.detail.files_version,
-                                p.file_tree_mode,
-                                &p.generated_files,
-                                cx,
-                            );
-                            // 避免过滤后右栏仍停留在被隐藏的测试文件。
-                            if !p
-                                .detail
-                                .row
-                                .is_some_and(|i| model.visible_order.contains(&i))
-                            {
-                                if let Some(first) = model.visible_order.first() {
-                                    v.git_patch(*first, w, cx);
-                                } else {
-                                    p.detail.row = None;
-                                }
-                            }
-                            cx.notify();
-                        });
-                    },
-                ),
-            ));
+            container = container.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .child(
+                        shell::segmented_bar(
+                            "change-review-category",
+                            &["全部", "排除测试", "测试", "文档", "配置", "其他"],
+                            current,
+                            move |ix, w, cx| {
+                                let Some(&category) = categories.get(ix) else {
+                                    return;
+                                };
+                                let _ = owner.update(cx, |v, cx| {
+                                    let Some(p) = &mut v.git else { return };
+                                    p.changes.options.category = category;
+                                    p.changes.reset_selection();
+                                    let model = p.changes.display_model(
+                                        &p.detail.files,
+                                        p.detail.files_version,
+                                        p.file_tree_mode,
+                                        &p.generated_files,
+                                        cx,
+                                    );
+                                    // 避免过滤后右栏仍停留在被隐藏的测试文件。
+                                    if !p
+                                        .detail
+                                        .row
+                                        .is_some_and(|i| model.visible_order.contains(&i))
+                                    {
+                                        if let Some(first) = model.visible_order.first() {
+                                            v.git_patch(*first, w, cx);
+                                        } else {
+                                            p.detail.row = None;
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )
+                        .fill_width(true),
+                    ),
+            );
             if filtered {
                 container = container.child(
                     div()
@@ -1055,12 +1065,12 @@ impl WorkspacePreview {
         }
         if let Some(empty) = empty_body {
             container = container.child(
-                div()
+                v_flex()
                     .id("changes-sections")
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_hidden()
                     .child(empty),
             );
         } else {
@@ -2054,7 +2064,7 @@ impl WorkspacePreview {
             .w_full()
             .h(px(32.))
             .flex_shrink_0()
-            .px_2p5()
+            .px_3()
             .gap_1p5()
             .items_center()
             .border_b_1()

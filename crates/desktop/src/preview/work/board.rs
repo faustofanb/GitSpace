@@ -46,6 +46,10 @@ pub(in crate::preview) struct Board {
         std::cell::RefCell<super::documents::DocLru<Arc<super::documents::CompiledMarkdown>>>,
     /// 单槽活跃 Markdown 缓存（原文 > 512 KiB 时也复用，避免详情页每帧重编译）。
     pub(in crate::preview) active_md: ActiveMdCache,
+    /// 当前选中需求已异步预热的图片展示路径映射（键为相对引用或 `assets/<name>`）。
+    pub(in crate::preview) selected_images: BTreeMap<String, PathBuf>,
+    /// 当前图片预热对应的需求标识与主文档版本。
+    pub(in crate::preview) selected_images_key: Option<(String, String)>,
     pub(in crate::preview) repo: usize,
     pub(in crate::preview) pick_seq: u64,
     pub(in crate::preview) _pick_save: Option<Task<()>>,
@@ -157,6 +161,29 @@ impl Board {
             self.selected_ids.insert(id.to_owned());
         }
         self.last_selected_id = Some(id.to_owned());
+    }
+
+    /// 构造当前需求详情页安全本地图片解析器（仅读内存缓存，绝不在 render 读盘）。
+    pub(in crate::preview) fn image_resolver(&self) -> super::documents::ImageResolver {
+        let cache = self.selected_images.clone();
+        Rc::new(move |raw_rel: &str| cache.get(raw_rel).cloned())
+    }
+
+    /// 判断当前选中需求是否尚待异步预热 Markdown 内嵌图片与 `assets/` 缩略图。
+    pub(in crate::preview) fn needs_work_images(&self) -> bool {
+        let Some(Focus::Page(id, _)) = &self.current else {
+            return false;
+        };
+        let Some(page) = self.data.shelf.library.pages.get(id) else {
+            return false;
+        };
+        let art_len = self.cached_artifacts(id).map_or(0, |a| a.assets.len());
+        let has_handoff = self.cached_handoff(id).is_some();
+        let has_orig = self.cached_original(id).is_some();
+        let sig = format!("{}:{art_len}:{has_handoff}:{has_orig}", page.version.0);
+        self.selected_images_key
+            .as_ref()
+            .is_none_or(|(rid, s)| rid != id || s != &sig)
     }
 
     /// 只读访问当前需求库中已出现的业务标签及频次统计（频次降序）。

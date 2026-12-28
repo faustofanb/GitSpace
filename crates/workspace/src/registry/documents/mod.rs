@@ -26,13 +26,13 @@ use gitspace_domain::{
         is_project_path, is_sensitive_doc_name, parse_extra_path, strip_project_prefix,
     },
 };
-use handoff_ops::{
-    ALLOWED_IMAGE_EXTS, MAX_ASSET_BYTES, backup_recovery_copy, decode_percent_utf8_ws,
-    ext_for_path, infer_image_ext, sanitize_asset_filename,
-};
 pub use handoff_ops::{
     HandoffDigest, MAX_HANDOFF_LINES, RequirementArtifacts, format_handoff_markdown,
     inspect_requirement_dir_artifacts,
+};
+use handoff_ops::{
+    MAX_ASSET_BYTES, backup_recovery_copy, decode_percent_utf8_ws, ext_for_path, infer_image_ext,
+    sanitize_asset_filename,
 };
 pub use index::IndexStats;
 use serde::{Deserialize, Serialize};

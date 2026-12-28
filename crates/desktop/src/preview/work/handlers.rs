@@ -590,6 +590,8 @@ impl WorkspacePreview {
                             4 * 1024 * 1024,
                         )),
                         active_md: std::cell::RefCell::new(None),
+                        selected_images: BTreeMap::new(),
+                        selected_images_key: None,
                         repo: 0,
                         pick_seq: 0,
                         _pick_save: None,
@@ -2338,6 +2340,109 @@ impl WorkspacePreview {
                         }
                     }
                     cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 异步预热当前选中需求的 `需求.md`、`handoff.md`、`原始需求.md` 图片引用与 `assets/` 缩略图。
+    pub(in crate::preview) fn ensure_work_images(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dark = cx.theme().is_dark();
+        let Some(b) = &mut self.board else { return };
+        let Some(Focus::Page(id, _)) = b.current.clone() else {
+            b.selected_images.clear();
+            b.selected_images_key = None;
+            return;
+        };
+        let Some(page) = b.data.shelf.library.pages.get(&id).cloned() else {
+            return;
+        };
+        let art = b.cached_artifacts(&id).cloned();
+        let art_len = art.as_ref().map_or(0, |a| a.assets.len());
+        let handoff = b.cached_handoff(&id).map(str::to_owned);
+        let original = b.cached_original(&id).map(str::to_owned);
+        let sig = format!(
+            "{}:{art_len}:{}:{}",
+            page.version.0,
+            handoff.is_some(),
+            original.is_some()
+        );
+        let key = (id.clone(), sig);
+        if b.selected_images_key.as_ref() == Some(&key) {
+            return;
+        }
+        let mut refs: Vec<(PathBuf, String)> = Vec::new();
+        let spec_md = b.compiled_markdown(&format!("work-md-{id}"), page.body(), dark);
+        for r in spec_md.image_refs() {
+            refs.push((page.path.clone(), r));
+        }
+        if let Some(parent) = page.path.parent() {
+            if let Some(ref raw) = handoff {
+                let h_path = parent.join("handoff.md");
+                let h_md = b.compiled_markdown(&format!("work-handoff-{id}"), raw, dark);
+                for r in h_md.image_refs() {
+                    refs.push((h_path.clone(), r));
+                }
+            }
+            if let Some(ref raw) = original {
+                let o_path = parent.join("原始需求.md");
+                let o_md = b.compiled_markdown(&format!("work-orig-{id}"), raw, dark);
+                for r in o_md.image_refs() {
+                    refs.push((o_path.clone(), r));
+                }
+            }
+        }
+        let assets: Vec<(String, PathBuf)> = art
+            .map(|a| {
+                a.assets
+                    .into_iter()
+                    .map(|name| {
+                        let full = a.req_dir.join("assets").join(&name);
+                        (format!("assets/{name}"), full)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        b.selected_images_key = Some(key.clone());
+        b.selected_images.clear();
+        let vault = b.data.vault.clone();
+        let expected_ws = vault.workspace();
+        let task = cx.background_spawn(async move {
+            let mut map = BTreeMap::new();
+            for (doc_path, raw_rel) in refs {
+                if let Some(abs) = vault.resolve_local_image(&doc_path, &raw_rel) {
+                    let display = crate::preview::image_support::prepare_display_image_path(&abs);
+                    map.insert(raw_rel, display);
+                }
+            }
+            for (asset_key, full) in assets {
+                if let std::collections::btree_map::Entry::Vacant(e) = map.entry(asset_key)
+                    && full.symlink_metadata().is_ok_and(|m| m.is_file())
+                {
+                    let display = crate::preview::image_support::prepare_display_image_path(&full);
+                    e.insert(display);
+                }
+            }
+            map
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let map = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(expected_ws) {
+                        return;
+                    }
+                    if let Some(b) = &mut v.board
+                        && b.selected_images_key.as_ref() == Some(&key)
+                    {
+                        b.selected_images = map;
+                        cx.notify();
+                    }
                 });
             });
         })

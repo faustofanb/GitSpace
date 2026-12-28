@@ -411,16 +411,7 @@ impl Layout {
             &resolved_slug,
             &date,
         )?;
-        let mut seen = BTreeSet::new();
-        let mut files = vec![];
-        for (key, link) in [("init.copy", false), ("init.link", true)] {
-            for file in values(key)? {
-                if !safe_relative(file) || !seen.insert(folded(file)) {
-                    return Err("白名单路径冲突或超出边界".into());
-                }
-                files.push((PathBuf::from(file), link));
-            }
-        }
+        let files = seed_entries(policy)?;
         let command = |key: &str| -> Result<Option<Vec<String>>, String> {
             let args = values(key)?;
             if !args.is_empty() && !policy.allowed.contains(&Operation::Install) {
@@ -436,6 +427,31 @@ impl Layout {
             installer: command("installer")?,
         })
     }
+}
+
+/// 从已求值策略中解析 `init.copy` 与 `init.link` 白名单文件。
+///
+/// 返回 `(相对路径, 是否为软链)` 列表；仅在 `init.copy` / `init.link` 自身存在冲突、
+/// 路径越界或大小写/Unicode 归一化碰撞时返回错误，不受其他无关策略字段冲突影响。
+pub fn seed_entries(policy: &Effective) -> Result<Vec<(PathBuf, bool)>, String> {
+    let values = |key: &str| -> Result<&[String], String> {
+        match policy.fields.get(key) {
+            Some(f) if f.conflict.is_some() => Err(format!("{key} 配置冲突，请先核对来源")),
+            Some(f) if !f.disabled => Ok(&f.values),
+            _ => Ok(&[]),
+        }
+    };
+    let mut seen = BTreeSet::new();
+    let mut files = vec![];
+    for (key, link) in [("init.copy", false), ("init.link", true)] {
+        for file in values(key)? {
+            if !safe_relative(file) || !seen.insert(folded(file)) {
+                return Err("白名单路径冲突或超出边界".into());
+            }
+            files.push((PathBuf::from(file), link));
+        }
+    }
+    Ok(files)
 }
 
 /// 只对已经查证的本地分支求值，不接受表达式、缩写提交号或选项。

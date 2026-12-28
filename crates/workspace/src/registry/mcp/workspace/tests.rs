@@ -3386,3 +3386,323 @@ fn ops_command_policy_dev_and_no_activation_enable_immediate_automation() -> io:
     assert!(call_payload(&ok_replies[3]).is_err());
     Ok(())
 }
+
+#[test]
+fn resolve_stdio_scope_pins_by_longest_cwd_prefix_and_isolates_workspace() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_outer = temp.path().join("OuterWS");
+    let ws_nested = ws_outer.join("NestedWS");
+    let ws_other = temp.path().join("OtherWS");
+    let outside = temp.path().join("OutsideDir");
+    let wt_sub = ws_outer.join(".worktrees").join("REQ-001__demo");
+    for d in [&ws_outer, &ws_nested, &ws_other, &outside, &wt_sub] {
+        fs::create_dir_all(d)?;
+    }
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let key_outer = WorkspaceKey::fresh();
+    let key_nested = WorkspaceKey::fresh();
+    let key_other = WorkspaceKey::fresh();
+    let entry_outer = WorkspaceRef {
+        key: key_outer,
+        root: identity(&ws_outer)?,
+        version: Uuid::new_v4(),
+    };
+    let entry_nested = WorkspaceRef {
+        key: key_nested,
+        root: identity(&ws_nested)?,
+        version: Uuid::new_v4(),
+    };
+    let entry_other = WorkspaceRef {
+        key: key_other,
+        root: identity(&ws_other)?,
+        version: Uuid::new_v4(),
+    };
+    // 依次登记 3 个带真实子仓的工作区，最后将桌面端当前活动工作区设为 OtherWS，验证 cwd 自动绑定不受桌面切换干扰。
+    for (entry, ws_dir) in [
+        (entry_outer, &ws_outer),
+        (entry_nested, &ws_nested),
+        (entry_other, &ws_other),
+    ] {
+        let repo_dir = ws_dir.join("repo");
+        fs::create_dir_all(&repo_dir)?;
+        run_git(&repo_dir, &["init", "-b", "main"])?;
+        let common = identity(&repo_dir.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: entry.key,
+                common: common.clone(),
+            },
+            relative_path: PathBuf::from("repo"),
+            git_dir: common.path,
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(entry.key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry,
+                repositories: vec![co],
+            }),
+        )?;
+    }
+
+    assert_eq!(
+        resolve_stdio_scope(&db, WorkspaceMcpScope::ActiveOnly, Some(&ws_outer)),
+        WorkspaceMcpScope::PinnedByCwd(key_outer.0.to_string())
+    );
+    assert_eq!(
+        resolve_stdio_scope(&db, WorkspaceMcpScope::ActiveOnly, Some(&wt_sub)),
+        WorkspaceMcpScope::PinnedByCwd(key_outer.0.to_string())
+    );
+    assert_eq!(
+        resolve_stdio_scope(&db, WorkspaceMcpScope::ActiveOnly, Some(&ws_nested)),
+        WorkspaceMcpScope::PinnedByCwd(key_nested.0.to_string())
+    );
+    assert_eq!(
+        resolve_stdio_scope(&db, WorkspaceMcpScope::ActiveOnly, Some(&outside)),
+        WorkspaceMcpScope::ActiveOnly
+    );
+    let explicit_pin = WorkspaceMcpScope::Pinned(key_other.0.to_string());
+    assert_eq!(
+        resolve_stdio_scope(&db, explicit_pin.clone(), Some(&ws_outer)),
+        explicit_pin
+    );
+    assert_eq!(
+        resolve_stdio_scope(&db, WorkspaceMcpScope::MultiWorkspace, Some(&ws_outer)),
+        WorkspaceMcpScope::MultiWorkspace
+    );
+
+    // 通过 cwd 绑定的会话仅能看到 OuterWS，默认操作命中 OuterWS，跨区访问 OtherWS 被拒绝。
+    let scope = resolve_stdio_scope(&db, WorkspaceMcpScope::ActiveOnly, Some(&ws_outer));
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"OtherWS"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    let mut output = Vec::new();
+    serve_workspace_with_scope(&db, scope, io::Cursor::new(input.as_bytes()), &mut output)?;
+    let replies: Vec<Value> = String::from_utf8_lossy(&output)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)?;
+    let listed = call_payload(&replies[1]).map_err(io::Error::other)?;
+    assert_eq!(listed["scope_mode"], "pinned_by_cwd");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["workspaces"][0]["id"], key_outer.0.to_string());
+    let overview = call_payload(&replies[2]).map_err(io::Error::other)?;
+    assert_eq!(overview["id"], key_outer.0.to_string());
+    assert_eq!(replies[3]["result"]["isError"], true);
+    let err_text = replies[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(err_text.contains("自动隔离绑定"), "{err_text}");
+    Ok(())
+}
+
+/// 回归：轻量模式（`workflow.mode = lite`）下经 MCP `worktree_create` 建树时，
+/// 应自动复制主检出中符合安全规则的 `init.copy` 文件（含嵌套目录），并将缺失项记入 `init_files.warnings`。
+#[test]
+fn lite_worktree_create_copies_init_files_and_warns_missing() -> io::Result<()> {
+    use crate::LocalWorkspace;
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("LiteSeedWS");
+    let web_dir = ws_dir.join("web");
+    fs::create_dir_all(web_dir.join("apps/web"))?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let web_canon = ws_canon.join("web");
+    run_git(&web_canon, &["init", "-b", "main"])?;
+    fs::write(
+        web_canon.join(".gitignore"),
+        "apps/web/.env.development\napps/web/.env.missing\n",
+    )?;
+    fs::write(web_canon.join("README.md"), "ok\n")?;
+    run_git(&web_canon, &["add", "."])?;
+    run_git(&web_canon, &["commit", "-m", "init"])?;
+    fs::write(web_canon.join("apps/web/.env.development"), "API=lite\n")?;
+
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let catalog = db.load()?;
+    let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut snap = gitspace_application::preview_workspace(&reader, &ws_canon)?;
+    gitspace_application::reconcile_candidates(&db, &catalog, &mut snap)?;
+    let reg_plan = gitspace_application::prepare_registration(
+        &db,
+        &catalog,
+        &snap,
+        &[PathBuf::from("web")].into(),
+    )?;
+    let session = gitspace_application::confirm_registration(&db, &reader, reg_plan)?;
+    let profile = session
+        .profile
+        .ok_or_else(|| io::Error::other("missing profile"))?;
+    let ws_key = profile.workspace.key;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&profile.workspace)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let _vault = db.enable_vault(vplan)?;
+
+    let draft_path = db.folder(ws_key).join("policy.json");
+    fs::write(
+        &draft_path,
+        r#"{"schema_version":1,"workspace":{"workflow.mode":{"set":["lite"]}},"repositories":{"web":{"init.copy":{"set":["apps/web/.env.development","apps/web/.env.missing"]}}}}"#,
+    )?;
+    let lw_pol = LocalWorkspace::new(db.clone(), db.load()?);
+    let pol_plan = gitspace_application::policy::preview_policy(
+        &db,
+        &lw_pol,
+        &db.load()?,
+        gitspace_application::policy::Source::Draft,
+    )?;
+    gitspace_application::policy::confirm_policy(&db, &lw_pol, pol_plan)?;
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}});
+    let wt_replies = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261228-901","repo":"web","slug":"lite-seed"}}}),
+        ],
+    )?;
+    let payload = call_payload(&wt_replies[1]).map_err(io::Error::other)?;
+    assert_eq!(payload["binding_kind"], "linked_observed");
+    let wt_path = PathBuf::from(payload["path"].as_str().unwrap_or(""));
+    assert_eq!(
+        fs::read_to_string(wt_path.join("apps/web/.env.development"))?,
+        "API=lite\n"
+    );
+    assert_eq!(
+        payload["init_files"]["copied"],
+        json!(["apps/web/.env.development"])
+    );
+    let warnings = payload["init_files"]["warnings"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("expected init_files.warnings"))?;
+    assert!(
+        warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("apps/web/.env.missing") && w.contains("不存在"))
+    );
+    Ok(())
+}
+
+/// 回归：受管研发模式下经 MCP `worktree_create` 建树时应自动复制 `init.copy` 文件，
+/// 响应携带 `init_files.copied`，且 `preview_tree` 直接返回 `Step::Ready`（不写 `seed-*` Verified 收据）。
+#[test]
+fn managed_worktree_create_auto_copies_init_files_and_stays_ready() -> io::Result<()> {
+    use crate::LocalWorkspace;
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("ManagedSeedWS");
+    let web_dir = ws_dir.join("web");
+    fs::create_dir_all(web_dir.join("apps/web"))?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let web_canon = ws_canon.join("web");
+    run_git(&web_canon, &["init", "-b", "main"])?;
+    fs::write(web_canon.join(".gitignore"), "apps/web/.env.development\n")?;
+    fs::write(web_canon.join("README.md"), "ok\n")?;
+    run_git(&web_canon, &["add", "."])?;
+    run_git(&web_canon, &["commit", "-m", "init"])?;
+    fs::write(web_canon.join("apps/web/.env.development"), "API=managed\n")?;
+
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let catalog = db.load()?;
+    let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut snap = gitspace_application::preview_workspace(&reader, &ws_canon)?;
+    gitspace_application::reconcile_candidates(&db, &catalog, &mut snap)?;
+    let reg_plan = gitspace_application::prepare_registration(
+        &db,
+        &catalog,
+        &snap,
+        &[PathBuf::from("web")].into(),
+    )?;
+    let session = gitspace_application::confirm_registration(&db, &reader, reg_plan)?;
+    let profile = session
+        .profile
+        .ok_or_else(|| io::Error::other("missing profile"))?;
+    let ws_key = profile.workspace.key;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&profile.workspace)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let vault = db.enable_vault(vplan)?;
+
+    let draft_path = db.folder(ws_key).join("policy.json");
+    fs::write(
+        &draft_path,
+        r#"{"schema_version":1,"workspace":{"init.copy":{"set":["apps/web/.env.development"]},"workflow.require_manual_project_approval":{"set":["false"]}}}"#,
+    )?;
+    let lw_pol = LocalWorkspace::new(db.clone(), db.load()?);
+    let pol_plan = gitspace_application::policy::preview_policy(
+        &db,
+        &lw_pol,
+        &db.load()?,
+        gitspace_application::policy::Source::Draft,
+    )?;
+    gitspace_application::policy::confirm_policy(&db, &lw_pol, pol_plan)?;
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}});
+    let replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{
+                "title":"受管建树自动复制测试",
+                "body":"验证 MCP 受管建树直接复制白名单忽略文件并进入 Ready。",
+                "workflow":"development",
+                "repos":["web: 调整前端配置"]
+            }}}),
+        ],
+    )?;
+    let created = call_payload(&replies[1]).map_err(io::Error::other)?;
+    let req_id = created["id"].as_str().unwrap_or("").to_owned();
+    let wt_replies = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_id,"repo":"web"}}}),
+        ],
+    )?;
+    let wt_payload = call_payload(&wt_replies[1]).map_err(io::Error::other)?;
+    assert_eq!(wt_payload["binding_kind"], "managed");
+    assert_eq!(
+        wt_payload["init_files"]["copied"],
+        json!(["apps/web/.env.development"])
+    );
+    let wt_path = PathBuf::from(wt_payload["path"].as_str().unwrap_or(""));
+    assert_eq!(
+        fs::read_to_string(wt_path.join("apps/web/.env.development"))?,
+        "API=managed\n"
+    );
+
+    let page = vault.refresh(None, false)?.library.pages[&req_id].clone();
+    let port = LocalWorkspace::new(db.clone(), db.load()?);
+    let tree_plan = gitspace_application::trees::preview_tree(&port, page, "web", false)?;
+    assert_eq!(
+        tree_plan.data().step,
+        gitspace_application::trees::Step::Ready
+    );
+    assert!(
+        !tree_plan
+            .data()
+            .previous
+            .iter()
+            .any(|r| r.step.starts_with("seed-"))
+    );
+    Ok(())
+}

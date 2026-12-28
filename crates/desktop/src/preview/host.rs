@@ -179,6 +179,8 @@ pub(crate) struct AppShell {
     focus: FocusHandle,
     error: Option<String>,
     closing_window: bool,
+    allow_window_close: bool,
+    skip_quit_snapshot: bool,
     pending_window_saves: BTreeSet<WorkspaceKey>,
     tabs_seq: Arc<AtomicU64>,
     tabs_lock: Arc<Mutex<()>>,
@@ -191,6 +193,7 @@ pub(crate) struct AppShell {
     prev_focus: Option<FocusHandle>,
     prev_tab_idx: Option<usize>,
     ticket: u64,
+    _quit_sub: Subscription,
     _themes_watcher: Option<Arc<gitspace_workspace::DirChangeWatcher>>,
     _themes_watch_task: Option<Task<()>>,
 }
@@ -236,6 +239,29 @@ impl AppShell {
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let quit_sub = cx.on_app_quit(|this, cx| {
+            let save = !this.skip_quit_snapshot;
+            let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+            for tab in &this.tabs {
+                if let TabState::Active(entity) = &tab.state {
+                    entity.update(cx, |v, cx| {
+                        if save && !v.active_exit_sessions().is_empty() {
+                            v.persist_saved_bg_sessions_sync(true);
+                        }
+                        tasks.extend(v.take_all_exit_terminate_tasks(cx));
+                    });
+                }
+            }
+            async move {
+                if tasks.is_empty() {
+                    return;
+                }
+                let handles: Vec<_> = tasks.into_iter().map(std::thread::spawn).collect();
+                for h in handles {
+                    let _ = h.join();
+                }
+            }
+        });
         let mut shell = Self {
             registry: LocalRegistry::for_user().map_err(|e| e.to_string()),
             catalog: Catalog::default(),
@@ -249,6 +275,8 @@ impl AppShell {
             focus,
             error: None,
             closing_window: false,
+            allow_window_close: false,
+            skip_quit_snapshot: false,
             pending_window_saves: BTreeSet::new(),
             tabs_seq: Arc::new(AtomicU64::new(0)),
             tabs_lock: Arc::new(Mutex::new(())),
@@ -260,6 +288,7 @@ impl AppShell {
             prev_focus: None,
             prev_tab_idx: None,
             ticket: 0,
+            _quit_sub: quit_sub,
             _themes_watcher: themes_watcher,
             _themes_watch_task: themes_watch_task,
         };
@@ -975,18 +1004,27 @@ impl AppShell {
         }
         if guards.owned_services > 0 {
             lines.push(format!(
-                "有 {} 个已启动的服务或终端（关闭标签不会强制终止进程）",
+                "有 {} 个运行中的服务或后台命令（关闭标签将停止并断开连接）",
                 guards.owned_services
             ));
         }
+        if guards.open_shells > 0 {
+            lines.push(format!(
+                "有 {} 个存活的交互式终端（关闭标签将停止并断开连接）",
+                guards.open_shells
+            ));
+        }
         let has_drafts = guards.unsaved_work || guards.unsaved_docs;
+        let has_sessions = guards.owned_services + guards.open_shells > 0;
         let desc = format!(
             "关闭标签仅从当前窗口移除视图，不会删除登记或业务数据。\n{}",
             lines.join(" · ")
         );
+        let owner_save_sess = owner.clone();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let owner_keep = owner.clone();
             let owner_save = owner.clone();
+            let owner_save_sess = owner_save_sess.clone();
             let owner_close = owner.clone();
             let mut footer = DialogFooter::new().child(
                 Button::new("tab-stay")
@@ -1018,15 +1056,63 @@ impl AppShell {
                             });
                         }),
                 );
+            } else if has_sessions {
+                footer = footer.child(
+                    Button::new("tab-save-sess-close")
+                        .small()
+                        .primary()
+                        .label("保存会话并关闭")
+                        .on_click(move |_, w, cx| {
+                            w.close_dialog(cx);
+                            let _ = owner_save_sess.update(cx, |this, cx| {
+                                if let Some(tab) = this.tabs.iter().find(|t| t.entry.key == key)
+                                    && let TabState::Active(entity) = &tab.state
+                                {
+                                    entity.update(cx, |v, cx| {
+                                        v.persist_saved_bg_sessions_sync(true);
+                                        let tasks = v.take_all_exit_terminate_tasks(cx);
+                                        if !tasks.is_empty() {
+                                            std::thread::spawn(move || {
+                                                for t in tasks {
+                                                    t();
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                                this.finish_close_tab(key, w, cx);
+                            });
+                        }),
+                );
             }
             footer = footer.child(
                 Button::new("tab-force-close")
                     .small()
-                    .when(!has_drafts, ButtonVariants::primary)
-                    .label("关闭此标签")
+                    .when(!has_drafts && !has_sessions, ButtonVariants::primary)
+                    .label(if has_sessions {
+                        "直接停止并关闭"
+                    } else {
+                        "关闭此标签"
+                    })
                     .on_click(move |_, w, cx| {
                         w.close_dialog(cx);
                         let _ = owner_close.update(cx, |this, cx| {
+                            if has_sessions
+                                && let Some(tab) = this.tabs.iter().find(|t| t.entry.key == key)
+                                && let TabState::Active(entity) = &tab.state
+                            {
+                                entity.update(cx, |v, cx| {
+                                    v.persist_saved_bg_sessions_sync(false);
+                                    let tasks = v.take_all_exit_terminate_tasks(cx);
+                                    if !tasks.is_empty() {
+                                        std::thread::spawn(move || {
+                                            for t in tasks {
+                                                t();
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                             this.finish_close_tab(key, w, cx);
                         });
                     }),
@@ -1152,6 +1238,8 @@ impl AppShell {
         if close_window {
             self.pending_window_saves.remove(&key);
             if self.closing_window && self.pending_window_saves.is_empty() {
+                self.allow_window_close = true;
+                self.persist_tabs(cx);
                 window.remove_window();
             }
             return;
@@ -1159,8 +1247,198 @@ impl AppShell {
         self.finish_close_tab(key, window, cx);
     }
 
-    /// 关闭整个窗口前检查所有已打开工作区的写入与草稿，确保无数据丢失。
+    /// 处理 `Cmd+Q` 与应用菜单「退出 GitSpace」，复用窗口关闭拦截流程。
+    fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_window_close(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    /// 退出前展示运行中的服务与终端清单，供用户选择保存会话快照或直接停止退出。
+    fn open_exit_services_dialog(
+        &mut self,
+        sessions: Vec<(String, Vec<bg_jobs::ExitSessionSummary>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total: usize = sessions.iter().map(|(_, items)| items.len()).sum();
+        let owner = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let mut rows = v_flex()
+                .id("exit-sessions-list")
+                .w_full()
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted.opacity(0.28));
+            let mut shown = 0usize;
+            for (ws_name, items) in &sessions {
+                for item in items {
+                    if shown >= 8 {
+                        break;
+                    }
+                    rows = rows.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .when(shown > 0, |r| {
+                                r.border_t_1().border_color(cx.theme().border.opacity(0.5))
+                            })
+                            .child(
+                                shell::icon(if item.is_shell { "terminal" } else { "play" })
+                                    .size(px(12.))
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .child(format!(
+                                        "{ws_name} / {} · {}",
+                                        item.checkout_label, item.title
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(200.))
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(crate::themes::type_scale(cx).caption)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if item.is_managed {
+                                        item.display_cmd.clone()
+                                    } else if item.is_shell {
+                                        "交互终端".into()
+                                    } else {
+                                        format!("$ {}", item.display_cmd)
+                                    }),
+                            ),
+                    );
+                    shown += 1;
+                }
+            }
+            if total > shown {
+                rows = rows.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.5))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("…及其他 {} 项会话", total - shown)),
+                );
+            }
+            let o_drop = owner.clone();
+            let o_save = owner.clone();
+            dialog
+                .width(px(560.))
+                .title(format!("仍有 {total} 项服务或终端正在运行"))
+                .description(
+                    "内置终端与服务运行在 GitSpace 进程内，直接退出会断开终端连接。你可以保存会话快照并优雅停止后退出（下次打开可在「运维 → 服务与终端」一键恢复），或直接停止后退出。",
+                )
+                .child(rows)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("exit-stay")
+                                .small()
+                                .label("留在 GitSpace")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("exit-stop-only")
+                                .small()
+                                .outline()
+                                .label("直接停止并退出")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o_drop.update(cx, |this, cx| {
+                                        this.finish_exit_with_sessions(false, w, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("exit-save-stop")
+                                .small()
+                                .primary()
+                                .label("保存会话并停止退出")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o_save.update(cx, |this, cx| {
+                                        this.finish_exit_with_sessions(true, w, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 持久化或清空会话快照，在后台并行优雅终止全部 PTY 子进程树后再执行草稿暂存与关窗。
+    fn finish_exit_with_sessions(
+        &mut self,
+        save_sessions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.skip_quit_snapshot = true;
+        let mut tasks = Vec::new();
+        for tab in &self.tabs {
+            if let TabState::Active(entity) = &tab.state {
+                entity.update(cx, |v, cx| {
+                    v.persist_saved_bg_sessions_sync(save_sessions);
+                    tasks.extend(v.take_all_exit_terminate_tasks(cx));
+                });
+            }
+        }
+        let task_bg = cx.background_spawn(async move {
+            let handles: Vec<_> = tasks.into_iter().map(std::thread::spawn).collect();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        cx.spawn_in(window, async move |owner, cx| {
+            task_bg.await;
+            let _ = cx.update(|window, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    let mut needs_save = vec![];
+                    for tab in &this.tabs {
+                        if let TabState::Active(entity) = &tab.state {
+                            let g = entity.read(cx).close_guards();
+                            if g.unsaved_work || g.unsaved_docs {
+                                needs_save.push((tab.entry.key, entity.clone()));
+                            }
+                        }
+                    }
+                    if !needs_save.is_empty() {
+                        this.closing_window = true;
+                        this.pending_window_saves = needs_save.iter().map(|(k, _)| *k).collect();
+                        for (_, entity) in needs_save {
+                            entity.update(cx, |v, cx| v.save_drafts_for_close(true, window, cx));
+                        }
+                        return;
+                    }
+                    this.allow_window_close = true;
+                    this.persist_tabs(cx);
+                    window.remove_window();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 关闭整个窗口前检查所有已打开工作区的写入、运行中服务/终端与草稿，确保无数据或连接静默丢失。
     fn handle_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.allow_window_close {
+            return true;
+        }
         if self.closing_window && self.pending_window_saves.is_empty() {
             return true;
         }
@@ -1184,6 +1462,21 @@ impl AppShell {
                     return false;
                 }
             }
+        }
+        let mut active_sessions = Vec::new();
+        for tab in &self.tabs {
+            if let TabState::Active(entity) = &tab.state {
+                let items = entity.read(cx).active_exit_sessions();
+                if !items.is_empty() {
+                    active_sessions.push((short_name(&tab.entry.root.path), items));
+                }
+            }
+        }
+        if !active_sessions.is_empty() {
+            if !window.has_active_dialog(cx) {
+                self.open_exit_services_dialog(active_sessions, window, cx);
+            }
+            return false;
         }
         let mut needs_save = vec![];
         for tab in &self.tabs {
@@ -2258,7 +2551,8 @@ impl AppShell {
                                 bar.child(
                                     Button::new("header-cancel")
                                         .xsmall()
-                                        .ghost()
+                                        .outline()
+                                        .icon(shell::icon("x").size(px(11.)))
                                         .label(if is_scanning {
                                             "取消扫描"
                                         } else {
@@ -2736,6 +3030,7 @@ impl Render for AppShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ChooseRoot, w, cx| this.choose_root(w, cx)))
+            .on_action(cx.listener(|this, _: &QuitApp, w, cx| this.request_quit_app(w, cx)))
             .on_action(cx.listener(|this, _: &OpenCommandCenter, w, cx| {
                 this.open_command_center(false, w, cx)
             }))

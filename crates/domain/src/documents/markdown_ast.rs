@@ -269,7 +269,7 @@ fn is_image_ext(target: &str) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg"
     )
 }
 

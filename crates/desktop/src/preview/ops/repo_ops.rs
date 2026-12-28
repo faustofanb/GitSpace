@@ -405,6 +405,8 @@ impl WorkspacePreview {
                                         || name.contains("::")
                                     {
                                         Err("标识不能为空且不能包含 . 或 ::".into())
+                                    } else if kind != "service" && name == "install" {
+                                        Err("标识「install」为保留字段（job.install），请改用其他标识（如 deps）或在「工具链」中配置 installer".into())
                                     } else {
                                         match &parsed_args {
                                             Ok(args) => validate_command_with_policy(
@@ -1901,6 +1903,7 @@ impl WorkspacePreview {
                     }
                 }
                 let total_cmds = repo.commands.len();
+                let has_any_repo_ov = repo.commands.iter().any(|cmd| cmd.repo_override);
                 let render_cmd_card = |ci: usize, cmd: &RepoCommand| -> AnyElement {
                     let selected = state.selected_key.as_deref() == Some(cmd.key.as_str());
                     let manual_blocked = ops.manual && !cmd.allowed_under_manual();
@@ -2197,27 +2200,43 @@ impl WorkspacePreview {
                             }
                             menu
                         })
-                        .when(is_repo_ov, |row| {
+                        .child(grip)
+                        .when(has_any_repo_ov, |row| {
                             row.child(
-                                Checkbox::new(("ops-check", ci))
-                                    .checked(checked)
-                                    .on_click(move |value, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = owner_check.update(cx, |v, cx| {
-                                            if let Some(ops) = &mut v.ops {
-                                                if *value {
-                                                    ops.repo_ops.checked.insert(check_key.clone());
-                                                } else {
-                                                    ops.repo_ops.checked.remove(&check_key);
-                                                }
-                                                cx.notify();
-                                            }
-                                        });
+                                h_flex()
+                                    .w(px(16.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .items_center()
+                                    .when(is_repo_ov, |slot| {
+                                        slot.child(
+                                            Checkbox::new(("ops-check", ci))
+                                                .checked(checked)
+                                                .on_click(move |value, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = owner_check.update(cx, |v, cx| {
+                                                        if let Some(ops) = &mut v.ops {
+                                                            if *value {
+                                                                ops.repo_ops
+                                                                    .checked
+                                                                    .insert(check_key.clone());
+                                                            } else {
+                                                                ops.repo_ops
+                                                                    .checked
+                                                                    .remove(&check_key);
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
                                     }),
                             )
                         })
-                        .child(grip)
-                        .child(shell::badge(cmd.kind_label(), repo_cmd_kind_tone(cmd), cx))
+                        .child(
+                            shell::badge(cmd.kind_label(), repo_cmd_kind_tone(cmd), cx)
+                                .min_w(px(42.)),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -2617,6 +2636,26 @@ impl WorkspacePreview {
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     scroll_term.update(cx, |t, cx| t.scroll_to_bottom(cx));
                                 })),
+                        )
+                        .child(
+                            shell::tool(
+                                "ops-rcmd-nowrap",
+                                if self.ui_state.terminal_nowrap {
+                                    "move-horizontal"
+                                } else {
+                                    "text-wrap"
+                                },
+                                if self.ui_state.terminal_nowrap {
+                                    "当前不换行（点击切换自动换行）"
+                                } else {
+                                    "切换终端不换行水平滚动（触控板左右滑或 Shift+滚轮）"
+                                },
+                            )
+                            .xsmall()
+                            .when(self.ui_state.terminal_nowrap, Button::primary)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.toggle_terminal_nowrap(cx);
+                            })),
                         )
                         .child(
                             shell::tool(

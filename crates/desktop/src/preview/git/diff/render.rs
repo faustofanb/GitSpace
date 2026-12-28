@@ -294,6 +294,10 @@ impl WorkspacePreview {
         let reveal_rel_path = file.path.clone();
         let is_deleted = file.code == 'D';
         let count = patch.hunks.len();
+        let has_images = patch.image_before.is_some() || patch.image_after.is_some();
+        let is_svg_img = has_images && crate::preview::image_support::is_svg_path(&file.path);
+        let show_image_diff =
+            has_images && (patch.diff.is_none() || (is_svg_img && !patch.show_svg_diff));
         let loading_diff = self.is_loading(Lane::GitDiff);
         let loading_blame = self.is_loading(Lane::GitBlame);
         let bar = shell::toolbar(cx)
@@ -359,18 +363,40 @@ impl WorkspacePreview {
                         }
                     })),
             )
-            .when(patch.diff.is_none() && patch.has_full_copy_text(), |bar| {
+            .when(is_svg_img && patch.diff.is_some(), |bar| {
+                let show_src = patch.show_svg_diff;
                 bar.child(
-                    Button::new("diff-fallback-copy-all")
+                    Button::new("diff-svg-toggle")
                         .xsmall()
-                        .ghost()
-                        .icon(shell::icon("clipboard-copy"))
-                        .label("全部复制")
-                        .tooltip("复制当前全部文本内容")
-                        .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
+                        .outline()
+                        .label(if show_src {
+                            "图片预览"
+                        } else {
+                            "源码差异"
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(p) = &mut v.git {
+                                p.detail.patch.show_svg_diff = !p.detail.patch.show_svg_diff;
+                                cx.notify();
+                            }
+                        })),
                 )
             })
-            .when(patch.diff.is_some(), |bar| {
+            .when(
+                !show_image_diff && patch.diff.is_none() && patch.has_full_copy_text(),
+                |bar| {
+                    bar.child(
+                        Button::new("diff-fallback-copy-all")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("clipboard-copy"))
+                            .label("全部复制")
+                            .tooltip("复制当前全部文本内容")
+                            .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
+                    )
+                },
+            )
+            .when(!show_image_diff && patch.diff.is_some(), |bar| {
                 bar.child(
                     div()
                         .flex_shrink_0()
@@ -490,6 +516,78 @@ impl WorkspacePreview {
                             .child("未合并 · 只读"),
                     ),
             );
+        }
+        if show_image_diff {
+            let t = cx.theme();
+            let render_card = |label: &'static str, tone: shell::Tone, path: PathBuf| {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.muted.opacity(0.16))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(shell::badge(label, tone, cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_center()
+                            .justify_center()
+                            .p_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(t.border.opacity(0.65))
+                            .bg(t.background)
+                            .overflow_hidden()
+                            .child(
+                                img(path)
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+            };
+            let content = match (patch.image_before.clone(), patch.image_after.clone()) {
+                (Some(before), Some(after)) => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap_3()
+                    .p_4()
+                    .overflow_hidden()
+                    .child(render_card("变更前", shell::Tone::Danger, before))
+                    .child(render_card("变更后", shell::Tone::Success, after))
+                    .into_any_element(),
+                (None, Some(after)) => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_4()
+                    .overflow_hidden()
+                    .child(render_card("新增图片", shell::Tone::Success, after))
+                    .into_any_element(),
+                (Some(before), None) => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_4()
+                    .overflow_hidden()
+                    .child(render_card("已删除图片", shell::Tone::Danger, before))
+                    .into_any_element(),
+                (None, None) => div().into_any_element(),
+            };
+            return panel.child(content);
         }
         if patch.diff.is_none() {
             let fb_lines = patch.fallback_raw_lines_cached();
@@ -829,7 +927,7 @@ impl WorkspacePreview {
         let owner_more = cx.weak_entity();
         panel = panel.child(
             h_flex()
-                .px_2()
+                .px_3()
                 .h(px(30.))
                 .flex_shrink_0()
                 .gap_1()
@@ -1325,7 +1423,7 @@ impl WorkspacePreview {
         } else {
             0.
         };
-        let chk_w = if show_gutter_check { 18. } else { 0. };
+        let chk_w = if show_gutter_check { 22. } else { 0. };
         let width = px(
             ((patch.widest as f32 * (code_px * 0.64) + 220. + blame_w + chk_w)
                 * if split { 2. } else { 1. })
@@ -1517,8 +1615,8 @@ impl WorkspacePreview {
                                         h_flex()
                                             .id(("fold-bar", i))
                                             .size_full()
-                                            .px_3()
-                                            .gap_2()
+                                            .px_2()
+                                            .gap_1()
                                             .items_center()
                                             .bg(cx.theme().muted.opacity(0.7))
                                             .border_y_1()
@@ -1706,6 +1804,11 @@ impl WorkspacePreview {
                                     cx.theme().border
                                 })
                             })
+                            .when(
+                                selected.is_none()
+                                    && matches!(patch.rows.get(i), Some(Row::Code(..))),
+                                |row| row.border_l_2().border_color(transparent_black()),
+                            )
                             .when(line_target.is_some(), |row| {
                                 row.cursor_pointer()
                                     .on_click(cx.listener(move |v, _, _, cx| {

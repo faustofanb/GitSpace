@@ -281,7 +281,7 @@ impl WorkspacePreview {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭）；不开放自动提交、推送或绕过验收门禁。"),
+                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时将自动按客户端启动目录（cwd）隔离绑定到所属工作区，多项目并行时桌面切换页签互不干扰。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭）；不开放自动提交、推送或绕过验收门禁。"),
                     ),
             )
             .child(

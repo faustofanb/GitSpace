@@ -1209,15 +1209,40 @@ impl WorkspacePreview {
                 "CLI 模式自动继承交互式登录 Shell 与 mise 工具链环境且不经过 shell；API 支持 OpenAI Chat / Responses 与 Anthropic Messages，本机保存强制 0600 权限且绝不回显。",
             ),
             Some(
-                Button::new("ai-import-local")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("download").size(px(12.)))
-                    .label("导入本机配置")
-                    .tooltip(
-                        "只读识别 ~/.codex/config.toml 与 ~/.claude/settings.json，绝不修改原文件",
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Button::new("ai-redetect")
+                            .xsmall()
+                            .outline()
+                            .disabled(page.probing_agents)
+                            .icon(shell::icon("refresh-cw").size(px(12.)))
+                            .label(if page.probing_agents {
+                                "探测中…"
+                            } else {
+                                "重新探测"
+                            })
+                            .tooltip("清空探测缓存并重新扫描 PATH 与系统已安装桌面端内置 CLI")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                if let Some(s) = &mut v.settings {
+                                    s.notice = Some(("正在重新探测本机 AI Agent CLI…".into(), false));
+                                }
+                                v.refresh_settings_ai_agents_cache(true, w, cx);
+                                cx.notify();
+                            })),
                     )
-                    .on_click(cx.listener(|v, _, w, cx| v.import_local_ai_agents(w, cx)))
+                    .child(
+                        Button::new("ai-import-local")
+                            .xsmall()
+                            .outline()
+                            .icon(shell::icon("download").size(px(12.)))
+                            .label("导入本机配置")
+                            .tooltip(
+                                "只读识别 ~/.codex/config.toml 与 ~/.claude/settings.json，绝不修改原文件",
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| v.import_local_ai_agents(w, cx))),
+                    )
                     .into_any_element(),
             ),
             cx,

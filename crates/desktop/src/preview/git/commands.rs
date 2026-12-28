@@ -1445,6 +1445,8 @@ impl WorkspacePreview {
             let owner_wt = cx.weak_entity();
             let wt_count = worktree_items.len();
             let wt_menu_items = worktree_items.clone();
+            let is_linked_wt = p.snapshot.checkout.git_dir != p.snapshot.checkout.repo.common.path;
+            let pure_git = self.git_pure_mode();
             let wt_primary_rel = self
                 .session
                 .profile
@@ -1609,7 +1611,9 @@ impl WorkspacePreview {
                         }
                         let o_pick = owner_wt.clone();
                         let o_add = owner_wt.clone();
-                        menu.separator()
+                        let o_sync = owner_wt.clone();
+                        let mut menu = menu
+                            .separator()
                             .item(
                                 PopupMenuItem::new("切换其他仓库…")
                                     .icon(shell::menu_icon("git-branch"))
@@ -1635,9 +1639,19 @@ impl WorkspacePreview {
                                             );
                                         });
                                     }),
-                            )
-                            .scrollable(true)
-                            .max_h(px(380.))
+                            );
+                        if is_linked_wt && !pure_git {
+                            menu = menu.item(
+                                PopupMenuItem::new("同步初始化配置文件")
+                                    .icon(shell::menu_icon("copy"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_sync.update(cx, |v, cx| {
+                                            v.sync_worktree_init_files(w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu.scrollable(true).max_h(px(380.))
                     }),
             );
         }
@@ -2027,7 +2041,7 @@ impl WorkspacePreview {
             .h(px(38.))
             .w_full()
             .min_w_0()
-            .px_2p5()
+            .px_3()
             .gap_2()
             .flex_shrink_0()
             .items_center()

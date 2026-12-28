@@ -71,7 +71,7 @@ pub(super) enum Mode {
 
 /// 本区任务和当前选择。展开日志不影响左侧筛选。
 pub(super) struct Ops {
-    live: Vec<gitspace_application::services::View>,
+    pub(super) live: Vec<gitspace_application::services::View>,
     pub(super) mode: Mode,
     key: WorkspaceKey,
     groups: Vec<Group>,
@@ -1292,14 +1292,54 @@ impl WorkspacePreview {
             .into_iter()
             .map(|(id, label, mode)| {
                 shell::segmented_item(id, effective_mode == mode, cx)
+                    .gap_1p5()
                     .child(label)
                     .when(mode == Mode::Services && svc_live > 0, |el| {
-                        el.child(shell::pulse_dot("ops-svc-tab-dot", cx.theme().success))
-                            .child(shell::count_badge(svc_live, cx))
+                        let success = cx.theme().success;
+                        el.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .h(px(16.))
+                                .px(px(5.))
+                                .gap(px(4.))
+                                .items_center()
+                                .rounded_full()
+                                .bg(success.opacity(0.15))
+                                .border_1()
+                                .border_color(success.opacity(0.28))
+                                .child(shell::pulse_dot("ops-svc-tab-dot", success))
+                                .child(
+                                    div()
+                                        .font_features(shell::tabular_figures())
+                                        .text_size(crate::themes::type_scale(cx).micro)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(success)
+                                        .child(svc_live.to_string()),
+                                ),
+                        )
                     })
                     .when(
                         mode == Mode::Services && svc_live == 0 && svc_total > 0,
-                        |el| el.child(shell::count_badge(svc_total, cx)),
+                        |el| {
+                            let t = cx.theme();
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(16.))
+                                    .min_w(px(16.))
+                                    .px(px(4.5))
+                                    .rounded_full()
+                                    .bg(t.muted.opacity(0.9))
+                                    .font_features(shell::tabular_figures())
+                                    .text_size(crate::themes::type_scale(cx).micro)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.muted_foreground)
+                                    .child(svc_total.to_string()),
+                            )
+                        },
                     )
                     .when(mode == Mode::Pipelines && ops.cicd.running, |el| {
                         el.child(shell::pulse_dot("ops-cicd-tab-dot", cx.theme().primary))

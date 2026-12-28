@@ -409,7 +409,7 @@ impl WorkspacePreview {
         let is_script = m.mode == "script"
             || before
                 .as_ref()
-                .is_some_and(|p| !p.document.format.is_markdown());
+                .is_some_and(|p| p.document.format.is_script());
         let mode = if is_script {
             EditorMode::Script
         } else {
