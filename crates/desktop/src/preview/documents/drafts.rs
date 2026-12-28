@@ -97,14 +97,21 @@ impl Desk {
         }
     }
 
-    /// 安排 2 秒空闲静默自动暂存：仅更新 `editor-drafts.json`，不修改原文或 Git 树。
+    /// 按全局偏好安排空闲静默自动暂存：仅更新 `editor-drafts.json`，不修改原文或 Git 树。
     pub(super) fn schedule_autosave(&mut self, cx: &mut Context<WorkspacePreview>) {
         self.autosave_task = None;
         self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        if !self.autosave_enabled {
+            self.autosave_status = Some("未保存修改（自动暂存已关闭）".into());
+            return;
+        }
+        let delay_secs = u64::from(self.autosave_delay_secs.clamp(1, 30));
         self.autosave_status = Some("未保存修改（待自动暂存…）".into());
         let expected_ws = self.opened.vault.workspace();
         self.autosave_task = Some(cx.spawn(async move |owner, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs(delay_secs))
+                .await;
             let payload = owner
                 .update(cx, |view, cx| {
                     if view.workspace_key() != Some(expected_ws) {

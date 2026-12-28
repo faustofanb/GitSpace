@@ -350,13 +350,19 @@ impl Comparison {
 
     /// 保留实际两侧行号，折叠无变更区间。批注可定位到未改动的上下文。
     pub fn visible(&self, full: bool) -> Vec<usize> {
+        self.visible_with_context(full, 3)
+    }
+
+    /// 按指定上下文行数（限 `1..=20`）返回可见差异行下标。
+    pub fn visible_with_context(&self, full: bool, context: usize) -> Vec<usize> {
         if full {
             return (0..self.0.len()).collect();
         }
+        let ctx = context.clamp(1, 20);
         let mut rows = vec![];
         for (i, _) in self.0.iter().enumerate().filter(|(_, l)| l.hunk.is_some()) {
-            let start = rows.last().map_or(0, |i| i + 1).max(i.saturating_sub(3));
-            rows.extend(start..(i + 4).min(self.0.len()));
+            let start = rows.last().map_or(0, |i| i + 1).max(i.saturating_sub(ctx));
+            rows.extend(start..(i + ctx + 1).min(self.0.len()));
         }
         rows
     }

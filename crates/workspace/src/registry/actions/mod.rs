@@ -12,7 +12,7 @@ use gitspace_domain::{
     CheckoutIdentity, Head,
     history::{
         Change, FetchScope, GitAction::*, History, Intent, NO_TRACKED_STASH_REASON, Oid,
-        PullStrategy, PushOptions, Side, StashOptions,
+        PullStrategy, PushOptions, RemoteTransferOptions, Side, StashOptions,
     },
     review::{Comparison, Selection, stage_allowed},
 };
@@ -54,6 +54,7 @@ pub struct ActionPlan {
     fetch_scope: FetchScope,
     pull_strategy: PullStrategy,
     push_options: PushOptions,
+    transfer: RemoteTransferOptions,
     stash_options: StashOptions,
     rebase_messages: BTreeMap<Oid, String>,
     pure_git: bool,
@@ -338,6 +339,8 @@ pub struct ActionPlanOptions {
     pub pull_strategy: PullStrategy,
     /// 推送扩展选项。
     pub push_options: PushOptions,
+    /// 远端获取/拉取/推送附加开关。
+    pub transfer: RemoteTransferOptions,
     /// 储藏选项。
     pub stash_options: StashOptions,
     /// 交互式变基逐笔说明覆盖。

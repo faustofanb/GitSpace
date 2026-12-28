@@ -261,6 +261,8 @@ pub(super) enum WorkspaceEvent {
     },
     /// 全局策略文件（`global-policy.json`）已变更，通知其余打开的工作区标签即时同步。
     GlobalPolicyChanged,
+    /// 全局应用偏好（`app-prefs.json`）已保存，通知其余已打开标签页重新加载。
+    AppPrefsChanged,
 }
 
 /// 顶栏标签页显示用的轻量状态摘要。
@@ -717,6 +719,7 @@ pub(super) struct WorkspacePreview {
     pub(super) runtime: runtime::WorkspaceEventBus,
     watch: WorkspaceWatchState,
     commit_hub: CommitJobHub,
+    pub(super) app_prefs: gitspace_workspace::AppPrefsConfig,
     pending_initial_mode: Option<(gitspace_domain::CheckoutIdentity, git::GitMode)>,
     ticket: u64,
     /// 需求面板内联保存/预填/版本记录的独立代次，避免无关写入打断并卡死 `inline_saving`。
@@ -832,7 +835,16 @@ impl WorkspacePreview {
             active: Some(key),
             workspaces: vec![profile.workspace.clone()],
         });
-        let active_view = PrimaryView::from_str(&ui_state.view);
+        let app_prefs = registry.load_app_prefs().unwrap_or_default();
+        let default_commit_template = registry
+            .load_ai_agents()
+            .map(|c| c.default_commit_template)
+            .unwrap_or_default();
+        let active_view = if app_prefs.shell.startup_view_mode == "default_view" {
+            PrimaryView::from_str(&ui_state.default_view)
+        } else {
+            PrimaryView::from_str(&ui_state.view)
+        };
         let focus = cx.focus_handle();
         let ops_panes = cx.new(|_| ResizableState::default());
         let mcp_panes = cx.new(|_| ResizableState::default());
@@ -902,12 +914,27 @@ impl WorkspacePreview {
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             watch: WorkspaceWatchState::new(last_refresh_seq),
-            commit_hub: CommitJobHub::default(),
+            commit_hub: {
+                let mut hub = CommitJobHub::default();
+                hub.commit_template = default_commit_template;
+                hub
+            },
+            app_prefs,
             pending_initial_mode: None,
             ticket: 0,
             inline_op_seq: 0,
             loaded: true,
         };
+        if view.app_prefs.shell.auto_restore_bg_sessions
+            && !view.ui_state.saved_bg_sessions.is_empty()
+        {
+            cx.spawn_in(window, async move |owner, cx| {
+                let _ = owner.update_in(cx, |this, w, cx| {
+                    this.restore_all_saved_bg_sessions(w, cx);
+                });
+            })
+            .detach();
+        }
         view.focus_if_active(window, cx);
         view.ensure_anchor_watcher(window, cx);
         view.watch.window_activation =
@@ -956,6 +983,7 @@ impl WorkspacePreview {
         let ops_panes = cx.new(|_| ResizableState::default());
         let mcp_panes = cx.new(|_| ResizableState::default());
         let git_term_split = cx.new(|_| ResizableState::default());
+        let app_prefs = registry.load_app_prefs().unwrap_or_default();
         let mut view = Self {
             registry: Ok(registry),
             global_catalog: catalog.clone(),
@@ -1018,6 +1046,7 @@ impl WorkspacePreview {
             runtime: runtime::WorkspaceEventBus::default(),
             watch: WorkspaceWatchState::new(0),
             commit_hub: CommitJobHub::default(),
+            app_prefs,
             pending_initial_mode: None,
             ticket: 0,
             inline_op_seq: 0,
@@ -1229,6 +1258,7 @@ impl WorkspacePreview {
         if let Some(s) = &mut self.settings {
             match db.load_global_policy_layer_with_fingerprint() {
                 Ok((layer, fp)) => {
+                    s.global_policy_baseline = layer.clone();
                     s.global_policy = layer;
                     s.global_policy_fp = Some(fp);
                     s.global_policy_error = None;
@@ -1836,6 +1866,62 @@ impl WorkspacePreview {
         }
     }
 
+    /// 持久化全局应用偏好并即时同步至当前打开的文档工作台、Git 差异与终端偏好（严禁使用受限工作区句柄）。
+    pub(super) fn save_app_prefs(
+        &mut self,
+        mut next: gitspace_workspace::AppPrefsConfig,
+        cx: &mut Context<Self>,
+    ) {
+        next.normalize();
+        let db = match self.registry.as_ref() {
+            Ok(db) => db.clone(),
+            Err(e) => {
+                self.error = Some(format!("保存全局应用偏好失败 · {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(e) = db.save_app_prefs(&next) {
+            self.error = Some(format!("保存全局应用偏好失败 · {e}"));
+            cx.notify();
+            return;
+        }
+        if let Some(desk) = &mut self.desk {
+            desk.autosave_enabled = next.documents.autosave_enabled;
+            desk.autosave_delay_secs = next.documents.autosave_delay_secs;
+        }
+        if let Some(git) = &mut self.git {
+            git.detail
+                .patch
+                .set_context_lines(next.git.diff_context_lines);
+        }
+        self.app_prefs = next;
+        cx.emit(WorkspaceEvent::AppPrefsChanged);
+        cx.notify();
+    }
+
+    /// 收到其他工作区标签页广播后从磁盘刷新本标签内存中的全局应用偏好。
+    pub(super) fn sync_app_prefs_from_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Ok(db) = self.registry.as_ref() else {
+            return;
+        };
+        let Ok(next) = db.load_app_prefs() else {
+            return;
+        };
+        if let Some(desk) = &mut self.desk {
+            desk.autosave_enabled = next.documents.autosave_enabled;
+            desk.autosave_delay_secs = next.documents.autosave_delay_secs;
+        }
+        if let Some(git) = &mut self.git {
+            git.detail
+                .patch
+                .set_context_lines(next.git.diff_context_lines);
+        }
+        self.app_prefs = next.clone();
+        self.sync_terminal_pref_inputs(&next.terminal, w, cx);
+        cx.notify();
+    }
+
     /// 将当前布局与 Git 页签选择发往壳层异步落盘。
     pub(super) fn persist_ui_state(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.workspace_key() else {
@@ -2211,6 +2297,7 @@ impl WorkspacePreview {
                         s.policy = pol;
                         match db.load_global_policy_layer_with_fingerprint() {
                             Ok((layer, fp)) => {
+                                s.global_policy_baseline = layer.clone();
                                 s.global_policy = layer;
                                 s.global_policy_fp = Some(fp);
                                 s.global_policy_error = None;

@@ -156,6 +156,23 @@ pub struct WorkspaceUiState {
     /// 嵌入式终端是否启用不换行水平滚动模式。
     #[serde(default)]
     pub terminal_nowrap: bool,
+    /// Git 差异视图是否忽略空白字符变更（`-w`）。
+    #[serde(default)]
+    pub git_ignore_ws: bool,
+    /// 需求工作台默认视图模式：`workbench` | `board`。
+    #[serde(default = "default_work_view_mode")]
+    pub work_view_mode: String,
+    /// 需求工作台默认分组：`directory_tree` | `status` | `repository` | `flat`。
+    #[serde(default = "default_work_group_by")]
+    pub work_group_by: String,
+}
+
+fn default_work_view_mode() -> String {
+    "workbench".into()
+}
+
+fn default_work_group_by() -> String {
+    "directory_tree".into()
 }
 
 fn default_doc_tree_grouping() -> String {
@@ -257,6 +274,30 @@ impl Default for WorkspaceUiState {
             doc_view_mode: default_doc_view_mode(),
             saved_bg_sessions: Vec::new(),
             terminal_nowrap: false,
+            git_ignore_ws: false,
+            work_view_mode: default_work_view_mode(),
+            work_group_by: default_work_group_by(),
+        }
+    }
+}
+
+impl WorkspaceUiState {
+    /// 基于全局应用偏好生成新建工作区的初始界面偏好。
+    pub fn from_global_prefs(prefs: &super::AppPrefsConfig) -> Self {
+        Self {
+            default_view: prefs.shell.default_view.clone(),
+            git_ignore_ws: prefs.git.diff_ignore_whitespace,
+            git_pure_mode: prefs.git.default_pure_mode,
+            git_page_size: prefs.git.default_page_size,
+            git_tab_width: prefs.git.default_tab_width,
+            git_pull_strategy: prefs.git.default_pull_strategy,
+            doc_view_mode: prefs.documents.default_view_mode.clone(),
+            doc_tree_grouping: prefs.documents.default_grouping.clone(),
+            doc_right_tab: prefs.documents.default_right_tab.clone(),
+            work_view_mode: prefs.work.default_view_mode.clone(),
+            work_group_by: prefs.work.default_group_by.clone(),
+            terminal_nowrap: prefs.terminal.default_nowrap,
+            ..Self::default()
         }
     }
 }
@@ -269,12 +310,16 @@ impl LocalRegistry {
         }
         let dir = self.folder(key);
         if require_directory(&dir).is_err() {
-            return Ok(WorkspaceUiState::default());
+            let prefs = self.load_app_prefs().unwrap_or_default();
+            return Ok(WorkspaceUiState::from_global_prefs(&prefs));
         }
         let path = dir.join("ui-state.json");
         match read_json::<WorkspaceUiState>(&path) {
             Ok(state) if state.schema_version == 1 => Ok(state),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorkspaceUiState::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let prefs = self.load_app_prefs().unwrap_or_default();
+                Ok(WorkspaceUiState::from_global_prefs(&prefs))
+            }
             Ok(_) => {
                 super::backup_corrupt_json(&path);
                 Ok(WorkspaceUiState::default())

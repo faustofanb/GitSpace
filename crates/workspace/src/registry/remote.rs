@@ -152,10 +152,16 @@ impl LocalWorkspace {
         if self.bound_root(&task.primary, &now.tree.checkout)? != row.cwd {
             return Err(io::Error::other("工作目录已变化"));
         }
-        let cmd = run::command(
+        let ops_prefs = self
+            .registry
+            .load_app_prefs()
+            .map(|p| p.ops)
+            .unwrap_or_default();
+        let cmd = run::command_with_prefs(
             &row.cwd,
             workspace,
             std::slice::from_ref(&row.adapter.program),
+            &ops_prefs,
         )?;
         let path = PathBuf::from(cmd.get_program()).canonicalize()?;
         let digest = Fingerprint::bytes(&read_regular(&path, 128 * 1024 * 1024)?);

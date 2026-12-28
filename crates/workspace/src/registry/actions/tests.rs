@@ -853,6 +853,7 @@ fn migrate_dirty_to_worktree_stash_options_and_conflict_three_way() -> io::Resul
             fetch_scope: FetchScope::CurrentBranch,
             pull_strategy: PullStrategy::Rebase,
             push_options: PushOptions::default(),
+            transfer: gitspace_domain::history::RemoteTransferOptions::default(),
             stash_options: StashOptions {
                 message: "wip-untracked".into(),
                 include_untracked: true,

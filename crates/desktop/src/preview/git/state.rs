@@ -788,6 +788,7 @@ impl GitPage {
         state.git_split = self.layout.split;
         state.git_wrap = Some(self.layout.wrap);
         state.git_full = Some(self.layout.full);
+        state.git_ignore_ws = self.layout.ignore_ws;
         state.git_file_tree = self.file_tree_mode;
         state.git_detail_bottom = self.layout.bottom;
     }

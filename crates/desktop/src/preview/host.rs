@@ -528,6 +528,20 @@ impl AppShell {
                         target.update(cx, |v, cx| v.sync_global_policy_from_disk(window, cx));
                     }
                 }
+                WorkspaceEvent::AppPrefsChanged => {
+                    let source_id = emitter.entity_id();
+                    let targets: Vec<_> = this
+                        .tabs
+                        .iter()
+                        .filter_map(|t| match &t.state {
+                            TabState::Active(e) if e.entity_id() != source_id => Some(e.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    for target in targets {
+                        target.update(cx, |v, cx| v.sync_app_prefs_from_disk(window, cx));
+                    }
+                }
             },
         )
     }
@@ -560,9 +574,23 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let autohide_secs = shell::capsule_style(cx).duration_secs;
-        let (_id, generation, secs) =
-            self.notifications
-                .push(level, title, message, action, autohide_secs, workspace);
+        let (use_local, max_items) = self
+            .registry
+            .as_ref()
+            .ok()
+            .and_then(|db| db.load_app_prefs().ok())
+            .map(|p| (p.shell.notify_use_local_time, p.shell.notify_max_items))
+            .unwrap_or((true, 60));
+        let (_id, generation, secs) = self.notifications.push_with_prefs(
+            level,
+            title,
+            message,
+            action,
+            autohide_secs,
+            workspace,
+            use_local,
+            max_items,
+        );
         if secs > 0 {
             cx.spawn_in(window, async move |owner, cx| {
                 cx.background_executor()
@@ -1473,10 +1501,29 @@ impl AppShell {
             }
         }
         if !active_sessions.is_empty() {
-            if !window.has_active_dialog(cx) {
-                self.open_exit_services_dialog(active_sessions, window, cx);
+            let quit_mode = self
+                .registry
+                .as_ref()
+                .ok()
+                .and_then(|db| db.load_app_prefs().ok())
+                .map(|p| p.shell.quit_with_active_sessions)
+                .unwrap_or_else(|| "ask".into());
+            match quit_mode.as_str() {
+                "save_and_stop" => {
+                    self.finish_exit_with_sessions(true, window, cx);
+                    return false;
+                }
+                "stop_only" => {
+                    self.finish_exit_with_sessions(false, window, cx);
+                    return false;
+                }
+                _ => {
+                    if !window.has_active_dialog(cx) {
+                        self.open_exit_services_dialog(active_sessions, window, cx);
+                    }
+                    return false;
+                }
             }
-            return false;
         }
         let mut needs_save = vec![];
         for tab in &self.tabs {

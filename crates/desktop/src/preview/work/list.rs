@@ -277,6 +277,14 @@ impl WorkspacePreview {
                                                 b.query.group_by = grp;
                                                 b.folded_dirs.clear();
                                                 b.rebuild_tree(cx);
+                                                v.ui_state.work_group_by = match grp {
+                                                    WorkGroupBy::Status => "status",
+                                                    WorkGroupBy::Repository => "repository",
+                                                    WorkGroupBy::Flat => "flat",
+                                                    WorkGroupBy::DirectoryTree => "directory_tree",
+                                                }
+                                                .into();
+                                                v.persist_ui_state(cx);
                                                 cx.notify();
                                             }
                                         });
@@ -343,6 +351,12 @@ impl WorkspacePreview {
                                         WorkViewMode::Workbench => WorkViewMode::Board,
                                         WorkViewMode::Board => WorkViewMode::Workbench,
                                     };
+                                    v.ui_state.work_view_mode = match b.view_mode {
+                                        WorkViewMode::Board => "board",
+                                        WorkViewMode::Workbench => "workbench",
+                                    }
+                                    .into();
+                                    v.persist_ui_state(cx);
                                     cx.notify();
                                 }
                             })),

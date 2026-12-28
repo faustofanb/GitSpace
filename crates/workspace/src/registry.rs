@@ -2,6 +2,7 @@
 
 pub(crate) mod actions;
 mod annotations;
+mod app_prefs;
 pub(crate) mod checkpoints;
 mod delivery;
 pub(crate) mod documents;
@@ -21,6 +22,10 @@ mod ui_state;
 mod validation;
 
 pub use annotations::{AnnotationSyncState, GitLineAnnotation};
+pub use app_prefs::{
+    AppPrefsConfig, DocumentsPrefs, GitGlobalPrefs, McpPrefs, OpsPrefs, ShellPrefs, TerminalPrefs,
+    WorkPrefs, format_now_hms,
+};
 pub use refresh_signal::WorkspaceRefreshSignal;
 pub use ui_state::{SavedBgSession, WorkspaceUiState};
 

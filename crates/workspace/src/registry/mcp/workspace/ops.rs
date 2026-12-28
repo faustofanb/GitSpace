@@ -498,11 +498,17 @@ impl WorkspaceMcpHandler<'_> {
     pub(super) fn tool_ops_command_run(&self, client: Uuid, args: &Value) -> Result<Value, String> {
         let started = Instant::now();
         let raw_key = req_str(args, "key")?.trim();
+        let default_timeout = self
+            .db
+            .load_app_prefs()
+            .ok()
+            .map(|p| p.ops.default_timeout_secs)
+            .unwrap_or(DEFAULT_OPS_TIMEOUT_SECS);
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_OPS_TIMEOUT_SECS)
-            .clamp(1, 600);
+            .unwrap_or(default_timeout)
+            .clamp(10, 3600);
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
             let profile = self.read_profile(&entry)?;

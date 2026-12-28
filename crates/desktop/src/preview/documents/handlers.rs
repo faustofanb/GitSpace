@@ -1311,6 +1311,8 @@ impl WorkspacePreview {
                     draft_buffers: BTreeMap::new(),
                     autosave_task: None,
                     autosave_status: None,
+                    autosave_enabled: self.app_prefs.documents.autosave_enabled,
+                    autosave_delay_secs: self.app_prefs.documents.autosave_delay_secs,
                     autosave_in_flight: false,
                     autosave_own_revision: false,
                     autosave_gen: 0,
@@ -2141,7 +2143,13 @@ impl WorkspacePreview {
                     {
                         let effective = inputs
                             .active
-                            .resolve(".", &Evidence::default(), None, &[])
+                            .resolve_with_global(
+                                Some(&inputs.global),
+                                ".",
+                                None,
+                                &Evidence::default(),
+                                &[],
+                            )
                             .map_err(io::Error::other)?;
                         let (style, max_chars) = slug_policy(&effective)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

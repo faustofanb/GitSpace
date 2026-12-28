@@ -83,6 +83,15 @@ pub struct AiAgentProfile {
     /// 单次调用超时时间（秒）。
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// HTTP 采样温度百分数（如 `20` 表示 `0.20`，有效范围 `0..=200`；`None` 使用默认值 `0.2`）。
+    #[serde(default)]
+    pub temperature_x100: Option<u16>,
+    /// HTTP 最大输出 Token 数（有效范围 `128..=8192`；`None` 使用默认值 `1024`）。
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Codex CLI 推理力度（`low` | `medium` | `high` | `xhigh`；`None` 使用默认值 `low`）。
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// 是否为用户自定义条目。
     #[serde(default)]
     pub custom: bool,
@@ -103,6 +112,9 @@ impl std::fmt::Debug for AiAgentProfile {
             .field("api_key", &if self.api_key.is_empty() { "" } else { "***" })
             .field("extra_env_keys", &self.extra_env.keys().collect::<Vec<_>>())
             .field("timeout_secs", &self.timeout_secs)
+            .field("temperature_x100", &self.temperature_x100)
+            .field("max_tokens", &self.max_tokens)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("custom", &self.custom)
             .finish()
     }
@@ -142,6 +154,9 @@ pub struct AiAgentsConfig {
     /// 自定义提交说明生成提示词。
     #[serde(default = "default_commit_prompt")]
     pub commit_prompt: String,
+    /// 默认提交说明生成模板预设。
+    #[serde(default)]
+    pub default_commit_template: CommitTemplate,
     /// 用户自定义或覆写的 Agent 列表。
     #[serde(default)]
     pub agents: Vec<AiAgentProfile>,
@@ -154,6 +169,7 @@ impl Default for AiAgentsConfig {
             schema_version: 1,
             default_agent: None,
             commit_prompt: default_commit_prompt(),
+            default_commit_template: CommitTemplate::default(),
             agents: Vec::new(),
         }
     }
@@ -683,6 +699,9 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
                 api_key: String::new(),
                 extra_env: BTreeMap::new(),
                 timeout_secs: default_timeout(),
+                temperature_x100: None,
+                max_tokens: None,
+                reasoning_effort: None,
                 custom: false,
             });
         }
@@ -797,6 +816,9 @@ pub fn infer_cli_agent_from_path(path: &Path) -> AiAgentProfile {
         api_key: String::new(),
         extra_env: BTreeMap::new(),
         timeout_secs: default_timeout(),
+        temperature_x100: None,
+        max_tokens: None,
+        reasoning_effort: None,
         custom: true,
     }
 }
@@ -921,6 +943,9 @@ fn import_agents_from_dirs(codex_dir: &Path, claude_dir: &Path) -> Vec<AiAgentPr
                 api_key,
                 extra_env: BTreeMap::new(),
                 timeout_secs: default_timeout(),
+                temperature_x100: None,
+                max_tokens: None,
+                reasoning_effort: None,
                 custom: true,
             });
         }
@@ -1036,6 +1061,9 @@ fn import_agents_from_dirs(codex_dir: &Path, claude_dir: &Path) -> Vec<AiAgentPr
                 api_key,
                 extra_env: BTreeMap::new(),
                 timeout_secs: default_timeout(),
+                temperature_x100: None,
+                max_tokens: None,
+                reasoning_effort: None,
                 custom: true,
             });
         }
@@ -2180,6 +2208,29 @@ fn invoke_cli_once(
         args.push(s);
     }
     maybe_inject_model_flag(&mut args, &agent.model);
+    if let Some(effort) = agent
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
+    {
+        let mut replaced = false;
+        for a in &mut args {
+            if a.starts_with("model_reasoning_effort=") {
+                *a = format!("model_reasoning_effort=\"{effort}\"");
+                replaced = true;
+            }
+        }
+        let is_codex = Path::new(&resolved_prog)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("codex"));
+        if !replaced && is_codex {
+            let pos = args.iter().position(|a| a == "exec").map_or(0, |i| i + 1);
+            args.insert(pos, "-c".to_owned());
+            args.insert(pos + 1, format!("model_reasoning_effort=\"{effort}\""));
+        }
+    }
 
     let mut cmd = Command::new(&resolved_prog);
     if cwd.is_dir() {
@@ -2474,6 +2525,8 @@ fn invoke_http_api(
         agent.api_key.clone()
     };
 
+    let temperature = f64::from(agent.temperature_x100.unwrap_or(20).clamp(0, 200)) / 100.0;
+    let max_tokens = agent.max_tokens.unwrap_or(1024).clamp(128, 8192);
     let (url, payload, is_anthropic) = match agent.kind {
         AiAgentKind::OpenAiCompat => {
             let u = if base.ends_with("/chat/completions") {
@@ -2484,7 +2537,8 @@ fn invoke_http_api(
             let p = serde_json::json!({
                 "model": model,
                 "messages": [{ "role": "user", "content": prompt }],
-                "temperature": 0.2,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
             });
             (u, p, false)
         }
@@ -2494,10 +2548,20 @@ fn invoke_http_api(
             } else {
                 format!("{base}/responses")
             };
-            let p = serde_json::json!({
+            let mut p = serde_json::json!({
                 "model": model,
                 "input": prompt,
+                "temperature": temperature,
+                "max_output_tokens": max_tokens,
             });
+            if let Some(effort) = agent
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                p["reasoning"] = serde_json::json!({ "effort": effort });
+            }
             (u, p, false)
         }
         AiAgentKind::AnthropicMessages => {
@@ -2510,7 +2574,8 @@ fn invoke_http_api(
             };
             let p = serde_json::json!({
                 "model": model,
-                "max_tokens": 1024,
+                "max_tokens": max_tokens,
+                "temperature": temperature.min(1.0),
                 "messages": [{ "role": "user", "content": prompt }],
             });
             (u, p, true)
@@ -2885,6 +2950,9 @@ env_key = "RELAY_API_KEY"
             api_key: String::new(),
             extra_env,
             timeout_secs: 15,
+            temperature_x100: None,
+            max_tokens: None,
+            reasoning_effort: None,
             custom: true,
         };
         let out = invoke_ai_agent(&profile, "hello", tmp.path())?;
@@ -3008,6 +3076,9 @@ diff --git a/src/main.rs b/src/main.rs
             api_key: String::new(),
             extra_env: BTreeMap::new(),
             timeout_secs: 15,
+            temperature_x100: None,
+            max_tokens: None,
+            reasoning_effort: None,
             custom: true,
         };
         let mut chunks = Vec::new();
@@ -3154,6 +3225,9 @@ diff --git a/src/main.rs b/src/main.rs
             api_key: "sk-good\r\nX-Injected: evil".into(),
             extra_env: BTreeMap::new(),
             timeout_secs: 5,
+            temperature_x100: None,
+            max_tokens: None,
+            reasoning_effort: None,
             custom: true,
         };
         let Err(err) = invoke_http_api(&agent, "hello", Duration::from_secs(5), None) else {
@@ -3215,6 +3289,9 @@ diff --git a/src/main.rs b/src/main.rs
             api_key: String::new(),
             extra_env: BTreeMap::new(),
             timeout_secs: 30,
+            temperature_x100: None,
+            max_tokens: None,
+            reasoning_effort: None,
             custom: false,
         };
         assert!(should_retry_codex_without_user_config(&base, chatgpt_err));
@@ -3287,6 +3364,9 @@ diff --git a/src/main.rs b/src/main.rs
             api_key: String::new(),
             extra_env: BTreeMap::new(),
             timeout_secs: 15,
+            temperature_x100: None,
+            max_tokens: None,
+            reasoning_effort: None,
             custom: false,
         };
         let out = invoke_cli_with_newer_codex(
@@ -3324,6 +3404,9 @@ diff --git a/src/main.rs b/src/main.rs
             api_key: String::new(),
             extra_env: BTreeMap::new(),
             timeout_secs: 15,
+            temperature_x100: None,
+            max_tokens: None,
+            reasoning_effort: None,
             custom: false,
         };
         let out = invoke_cli_with_newer_codex(

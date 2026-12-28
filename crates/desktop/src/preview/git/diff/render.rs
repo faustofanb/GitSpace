@@ -1113,6 +1113,7 @@ impl WorkspacePreview {
                                 p.detail.patch.gutter_selected.clear();
                                 p.detail.patch.gutter_last_line = None;
                             }
+                            v.persist_ui_state(cx);
                             let cur_conflict = v
                                 .git
                                 .as_ref()

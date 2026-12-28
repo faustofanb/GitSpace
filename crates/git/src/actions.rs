@@ -3,8 +3,8 @@ use super::{delivery::checked_command_with_path, query};
 use gitspace_domain::{
     Head,
     history::{
-        FetchScope, GitAction, History, Intent, Oid, PullStrategy, PushOptions, StashOptions,
-        blockers,
+        FetchScope, GitAction, History, Intent, Oid, PullStrategy, PushOptions,
+        RemoteTransferOptions, StashOptions, blockers,
     },
     policy::branch_name,
 };
@@ -201,6 +201,7 @@ fn transmit(
     fetch_scope: FetchScope,
     pull_strategy: PullStrategy,
     push_options: PushOptions,
+    transfer: RemoteTransferOptions,
 ) -> io::Result<()> {
     let remote = i.parameter.as_str();
     let push = i.action == GitAction::Push;
@@ -219,13 +220,23 @@ fn transmit(
         };
         let refspec = fetch_refspec(remote, branch.as_deref(), fetch_scope)?;
         let mut fetch_cmd = checked_command_with_path(root, true, true, extra_path)?;
+        let tags_flag = if transfer.fetch_tags {
+            "--tags"
+        } else {
+            "--no-tags"
+        };
+        let prune_flag = if transfer.fetch_prune {
+            "--prune"
+        } else {
+            "--no-prune"
+        };
         fetch_cmd
             .env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
             .args(net_args)
             .args([
                 "fetch",
-                "--no-tags",
-                "--no-prune",
+                tags_flag,
+                prune_flag,
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
                 "--refmap=",
@@ -260,7 +271,13 @@ fn transmit(
                 "拉取过程中本地分支或工作区状态发生变化，已中止整合并保留现场",
             ));
         }
-        return integrate_fetched_oid(root, oid.as_str(), pull_strategy, extra_path);
+        return integrate_fetched_oid_with_autostash(
+            root,
+            oid.as_str(),
+            pull_strategy,
+            extra_path,
+            transfer.pull_autostash,
+        );
     }
     let branch = remote_branch(h, i)?;
     let oid = h
@@ -278,6 +295,11 @@ fn transmit(
     cmd.env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
         .args(net_args)
         .arg("push");
+    let follow_tags_flag = if transfer.push_follow_tags {
+        "--follow-tags"
+    } else {
+        "--no-follow-tags"
+    };
     if push_options.set_upstream {
         let local_check = query(
             root,
@@ -294,7 +316,7 @@ fn transmit(
         cmd.args([
             "-u",
             force_flag,
-            "--no-follow-tags",
+            follow_tags_flag,
             "--recurse-submodules=no",
             "--",
             remote,
@@ -303,7 +325,7 @@ fn transmit(
     } else {
         cmd.args([
             force_flag,
-            "--no-follow-tags",
+            follow_tags_flag,
             "--recurse-submodules=no",
             "--",
             remote,
@@ -330,12 +352,23 @@ fn transmit(
     Ok(())
 }
 
-/// 按指定策略（变基或合并）将已获取的远端提交整合到当前分支（冲突则中止保留现场）。
+/// 按指定策略（变基或合并）将已获取的远端提交整合到当前分支（默认关闭自动储藏）。
 pub(crate) fn integrate_fetched_oid(
     root: &Path,
     oid: &str,
     strategy: PullStrategy,
     extra_path: Option<&str>,
+) -> io::Result<()> {
+    integrate_fetched_oid_with_autostash(root, oid, strategy, extra_path, false)
+}
+
+/// 按指定策略将已获取的远端提交整合到当前分支，变基模式可按配置开启 `--autostash`。
+pub(crate) fn integrate_fetched_oid_with_autostash(
+    root: &Path,
+    oid: &str,
+    strategy: PullStrategy,
+    extra_path: Option<&str>,
+    autostash: bool,
 ) -> io::Result<()> {
     let mut cmd = checked_command_with_path(root, true, true, extra_path)?;
     match strategy {
@@ -343,13 +376,18 @@ pub(crate) fn integrate_fetched_oid(
             perform(cmd.args(["merge", "--no-overwrite-ignore", "--no-edit", oid]))
         }
         PullStrategy::Rebase => {
+            let stash_flag = if autostash {
+                "--autostash"
+            } else {
+                "--no-autostash"
+            };
             cmd.env("GIT_EDITOR", "true");
             perform(cmd.args([
                 "-c",
                 "core.editor=true",
                 "rebase",
                 "--no-autosquash",
-                "--no-autostash",
+                stash_flag,
                 "--no-update-refs",
                 "--no-rebase-merges",
                 oid,
@@ -887,6 +925,8 @@ pub struct ExecuteOptions<'a> {
     pub pull_strategy: PullStrategy,
     /// 推送扩展选项。
     pub push_options: PushOptions,
+    /// 远端传输开关（`--prune` / `--tags` / `--autostash` / `--follow-tags`）。
+    pub transfer: RemoteTransferOptions,
     /// 储藏选项。
     pub stash_options: Option<&'a StashOptions>,
     /// 交互式变基逐笔说明覆盖。
@@ -1047,6 +1087,7 @@ pub fn execute_with(
                 fetch_scope,
                 pull_strategy,
                 push_options,
+                opts.transfer,
             );
         }
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
@@ -3323,6 +3364,22 @@ mod tests {
                 &c_local_before,
                 &new_head
             )?);
+
+            // 3. autostash=true 时允许带未提交修改执行变基并在结束后保留修改内容
+            std::fs::write(base.join("base.txt"), "dirty-autostash\n")?;
+            let before_autostash = run_git(&["rev-parse", "HEAD"])?;
+            integrate_fetched_oid_with_autostash(
+                &canon,
+                &c_remote,
+                PullStrategy::Rebase,
+                None,
+                true,
+            )?;
+            assert_eq!(run_git(&["rev-parse", "HEAD"])?, before_autostash);
+            assert_eq!(
+                std::fs::read_to_string(base.join("base.txt"))?,
+                "dirty-autostash\n"
+            );
             assert_eq!(
                 std::fs::read_to_string(canon.join("remote.txt"))?,
                 "remote\n"

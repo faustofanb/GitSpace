@@ -750,7 +750,7 @@ impl Effective {
                             Err(format!("产物路径「{value}」须为安全的相对路径"))
                         }
                     }
-                    "cicd.extra_requires_primary" => {
+                    "cicd.extra_requires_primary" | "worktree.auto_sync_init_files" => {
                         if matches!(value.as_str(), "true" | "false" | "0" | "1") {
                             Ok(())
                         } else {
