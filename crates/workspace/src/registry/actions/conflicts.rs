@@ -132,13 +132,25 @@ impl LocalWorkspace {
         content: &str,
         mark_resolved: bool,
     ) -> io::Result<()> {
+        self.save_conflict_file_with_mode(co, rel_path, content, mark_resolved, false)
+    }
+
+    /// 写入手工编辑后的冲突文件，支持纯净 Git 模式跳过策略与人工验收保护。
+    pub fn save_conflict_file_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        rel_path: &Path,
+        content: &str,
+        mark_resolved: bool,
+        pure_git: bool,
+    ) -> io::Result<()> {
         if !gitspace_domain::history::work_path(rel_path) {
             return Err(io::Error::other("冲突文件路径越界"));
         }
         if content.len() > 2 * 1024 * 1024 {
             return Err(io::Error::other("内容超过 2 MiB 上限"));
         }
-        self.check_conflict_write_policy(co)?;
+        self.check_conflict_write_policy_with_mode(co, pure_git)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
         self.check_conflict_op_ownership(co)?;
@@ -245,10 +257,20 @@ impl LocalWorkspace {
         co: &gitspace_domain::CheckoutIdentity,
         rel_path: &Path,
     ) -> io::Result<()> {
+        self.resolve_conflict_delete_with_mode(co, rel_path, false)
+    }
+
+    /// 删除/修改冲突中一键删除文件并标记已解决，支持纯净 Git 模式跳过策略与人工验收保护。
+    pub fn resolve_conflict_delete_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        rel_path: &Path,
+        pure_git: bool,
+    ) -> io::Result<()> {
         if !gitspace_domain::history::work_path(rel_path) {
             return Err(io::Error::other("冲突文件路径越界"));
         }
-        self.check_conflict_write_policy(co)?;
+        self.check_conflict_write_policy_with_mode(co, pure_git)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
         self.check_conflict_op_ownership(co)?;
@@ -262,10 +284,21 @@ impl LocalWorkspace {
         rel_path: &Path,
         side: &str,
     ) -> io::Result<()> {
+        self.resolve_conflict_side_with_mode(co, rel_path, side, false)
+    }
+
+    /// 采用冲突文件的当前侧或对方侧并暂存标记已解决，支持纯净 Git 模式跳过策略与人工验收保护。
+    pub fn resolve_conflict_side_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        rel_path: &Path,
+        side: &str,
+        pure_git: bool,
+    ) -> io::Result<()> {
         if !gitspace_domain::history::work_path(rel_path) {
             return Err(io::Error::other("冲突文件路径越界"));
         }
-        self.check_conflict_write_policy(co)?;
+        self.check_conflict_write_policy_with_mode(co, pure_git)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
         self.check_conflict_op_ownership(co)?;
@@ -280,15 +313,37 @@ impl LocalWorkspace {
         expected_head: Option<&Oid>,
         expected_source: Option<&Oid>,
     ) -> io::Result<gitspace_domain::history::Status> {
+        self.takeover_git_operation_with_mode(
+            co,
+            expected_kind,
+            expected_head,
+            expected_source,
+            false,
+        )
+    }
+
+    /// 用户确认后安全接管外部未完成 Git 操作，支持纯净 Git 模式跳过策略与人工验收保护。
+    pub fn takeover_git_operation_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        expected_kind: gitspace_domain::history::GitOperationKind,
+        expected_head: Option<&Oid>,
+        expected_source: Option<&Oid>,
+        pure_git: bool,
+    ) -> io::Result<gitspace_domain::history::Status> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
-        if self.registry.manual(co.repo.workspace)? {
-            return Err(io::Error::other(
-                "当前工作区处于人工验收保护期，已阻止接管外部 Git 操作",
-            ));
-        }
-        let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
+        let policy_ctx = if pure_git {
+            None
+        } else {
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止接管外部 Git 操作",
+                ));
+            }
+            Some(self.checkout_policy_context(co)?)
+        };
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
         if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
@@ -309,10 +364,12 @@ impl LocalWorkspace {
                 actual_kind.label()
             )));
         }
-        let mapped = operation_kind_to_git_action(&co.git_dir, actual_kind);
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, mapped)
-            .map_err(io::Error::other)?;
+        if let Some((primary_name, global_layer, active_policy)) = &policy_ctx {
+            let mapped = operation_kind_to_git_action(&co.git_dir, actual_kind);
+            active_policy
+                .allows_git_action_with_global(Some(global_layer), primary_name, mapped)
+                .map_err(io::Error::other)?;
+        }
         let live_head = gitspace_git::head_status(&root)?
             .1
             .and_then(|s| Oid::parse(&s));
@@ -352,15 +409,30 @@ impl LocalWorkspace {
         action: actions::OperationAction,
         toolchain: Option<&crate::CicdToolchainConfig>,
     ) -> io::Result<String> {
+        self.control_git_operation_with_mode(co, action, toolchain, false)
+    }
+
+    /// 受控执行进行中 Git 操作的控制动作，支持纯净 Git 模式跳过策略与人工验收保护。
+    pub fn control_git_operation_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        action: actions::OperationAction,
+        toolchain: Option<&crate::CicdToolchainConfig>,
+        pure_git: bool,
+    ) -> io::Result<String> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
-        if self.registry.manual(co.repo.workspace)? {
-            return Err(io::Error::other(
-                "当前工作区处于人工验收保护期，已阻止变更仓库操作状态",
-            ));
-        }
-        let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
+        let policy_ctx = if pure_git {
+            None
+        } else {
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止变更仓库操作状态",
+                ));
+            }
+            Some(self.checkout_policy_context(co)?)
+        };
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
         if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
@@ -379,15 +451,17 @@ impl LocalWorkspace {
                 kind.label()
             )));
         }
-        if matches!(
-            action,
-            actions::OperationAction::Continue
-                | actions::OperationAction::ContinueAllowEmpty
-                | actions::OperationAction::Skip
-        ) {
+        if let Some((primary_name, global_layer, active_policy)) = &policy_ctx
+            && matches!(
+                action,
+                actions::OperationAction::Continue
+                    | actions::OperationAction::ContinueAllowEmpty
+                    | actions::OperationAction::Skip
+            )
+        {
             let mapped = operation_kind_to_git_action(&co.git_dir, kind);
             active_policy
-                .allows_git_action_with_global(Some(&global_layer), &primary_name, mapped)
+                .allows_git_action_with_global(Some(global_layer), primary_name, mapped)
                 .map_err(io::Error::other)?;
         }
         let extra_path = if matches!(

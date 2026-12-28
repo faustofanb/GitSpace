@@ -95,6 +95,21 @@ impl LocalWorkspace {
         selection: Selection,
         displayed: Fingerprint,
     ) -> io::Result<ActionPlan> {
+        self.prepare_index_with_mode(shown, tips, limit, change, selection, displayed, false)
+    }
+
+    /// 从当前变更行发起索引变更预检，支持显式选择纯净 Git 模式。
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_index_with_mode(
+        &self,
+        shown: std::sync::Arc<History>,
+        tips: Vec<Oid>,
+        limit: usize,
+        change: &Change,
+        selection: Selection,
+        displayed: Fingerprint,
+        pure_git: bool,
+    ) -> io::Result<ActionPlan> {
         if !shown.status.changes.contains(change) {
             return Err(io::Error::other("所选变更尚未刷新"));
         }
@@ -117,11 +132,14 @@ impl LocalWorkspace {
             limit,
             intent,
             Some((selection, displayed)),
-            ActionPlanOptions::default(),
+            ActionPlanOptions {
+                pure_git,
+                ..ActionPlanOptions::default()
+            },
         )
     }
 
-    /// 所有单仓变更共享同一权限、占用检查和失效策略。
+    /// 所有单仓变更共享同一权限、占用检查和失效策略（纯净 Git 模式跳过策略、任务与人工验收保护）。
     pub(super) fn build_plan(
         &self,
         shown: std::sync::Arc<History>,
@@ -137,18 +155,31 @@ impl LocalWorkspace {
             push_options,
             stash_options,
             rebase_messages,
+            pure_git,
         } = options;
         let co = &shown.checkout;
         let root = self.checkout_root(co)?;
-        let mut preview = preview_git_tips(
-            &self.registry,
-            self,
-            &self.catalog,
-            &shown,
-            &tips,
-            limit,
-            intent,
-        )?;
+        let mut preview = if pure_git {
+            preview_git_tips_pure(
+                &self.registry,
+                self,
+                &self.catalog,
+                &shown,
+                &tips,
+                limit,
+                intent,
+            )?
+        } else {
+            preview_git_tips(
+                &self.registry,
+                self,
+                &self.catalog,
+                &shown,
+                &tips,
+                limit,
+                intent,
+            )?
+        };
         let action = preview.intent.action;
         if action == SaveStash && stash_options.include_untracked {
             let has_untracked = shown.status.changes.iter().any(|c| c.side == Side::New);
@@ -164,31 +195,34 @@ impl LocalWorkspace {
                     .push("储藏说明不能包含控制字符且最多 200 字节".into());
             }
         }
-        let primary_co = self
-            .catalog
-            .find(co.repo.workspace)
-            .ok()
-            .and_then(|entry| self.registry.read(entry).ok())
-            .and_then(|profile| profile.repositories.into_iter().find(|r| r.repo == co.repo))
-            .unwrap_or_else(|| co.clone());
-        let journal = self.journal(&primary_co)?;
-        if journal
-            .steps
-            .iter()
-            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-            || (action == DeleteBranch
-                && journal
-                    .bindings
-                    .iter()
-                    .any(|b| preview.intent.parameter == b.branch))
-        {
-            preview
-                .reasons
-                .push("当前或目标分支存在进行中任务或绑定，请核对后再操作".into());
-        }
-        if self.registry.manual(co.repo.workspace)? {
-            preview.reasons.push("本区人工验收保护中".into())
-        }
+        let journal = if pure_git {
+            None
+        } else {
+            let primary_co = self
+                .catalog
+                .find(co.repo.workspace)
+                .ok()
+                .and_then(|entry| self.registry.read(entry).ok())
+                .and_then(|profile| profile.repositories.into_iter().find(|r| r.repo == co.repo))
+                .unwrap_or_else(|| co.clone());
+            let j = self.journal(&primary_co)?;
+            if j.steps
+                .iter()
+                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+                || (action == DeleteBranch
+                    && j.bindings
+                        .iter()
+                        .any(|b| preview.intent.parameter == b.branch))
+            {
+                preview
+                    .reasons
+                    .push("当前或目标分支存在进行中任务或绑定，请核对后再操作".into());
+            }
+            if self.registry.manual(co.repo.workspace)? {
+                preview.reasons.push("本区人工验收保护中".into())
+            }
+            Some(j)
+        };
         let hooks = delivery::hooks_with_common(&root, &co.repo.common.path)?;
         let config = settings(&co.repo.common.path, &[hooks.clone(), hooks.clone()])?;
         let stamp = Stamp::capture_for_action(&root, &shown, action)?;
@@ -623,11 +657,12 @@ impl LocalWorkspace {
             &journal,
             &detail,
             &worktree_dirty,
-            fetch_scope,
-            pull_strategy,
-            push_options,
+            &fetch_scope,
+            &pull_strategy,
+            &push_options,
             &stash_options,
             &rebase_messages,
+            pure_git,
         ))?;
         Ok(ActionPlan {
             index,
@@ -642,6 +677,7 @@ impl LocalWorkspace {
             push_options,
             stash_options,
             rebase_messages,
+            pure_git,
             tips,
             limit,
             shown,
@@ -680,6 +716,7 @@ impl LocalWorkspace {
                 push_options: plan.push_options,
                 stash_options: plan.stash_options.clone(),
                 rebase_messages: plan.rebase_messages.clone(),
+                pure_git: plan.pure_git,
             },
         )?;
         if plan.issued.elapsed() >= Duration::from_secs(300) {

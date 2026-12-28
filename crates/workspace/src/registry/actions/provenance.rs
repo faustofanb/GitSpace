@@ -282,10 +282,17 @@ impl LocalWorkspace {
         Ok((primary_name, inputs.global, inputs.active))
     }
 
-    /// 冲突写入锁前安全守卫：活动区、人工验收保护与 `git.actions` 策略校验。
-    pub(super) fn check_conflict_write_policy(&self, co: &CheckoutIdentity) -> io::Result<()> {
+    /// 冲突写入锁内归属守卫：必须在持有 `repo_lock` 后核对外部锁与进行中操作归属。
+    pub(super) fn check_conflict_write_policy_with_mode(
+        &self,
+        co: &CheckoutIdentity,
+        pure_git: bool,
+    ) -> io::Result<()> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        if pure_git {
+            return Ok(());
         }
         if self.registry.manual(co.repo.workspace)? {
             return Err(io::Error::other(

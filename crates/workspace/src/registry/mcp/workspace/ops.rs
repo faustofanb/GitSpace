@@ -10,8 +10,8 @@ use crate::{
     repo_ops::{
         CommandOrigin, RepoCommand, RepoCommandMetaPatch, SaveRepoCommandRequest,
         assemble_repo_commands, assemble_repo_commands_full,
-        normalize_repo_command_spec_with_allowlist, read_ops_policy,
-        run_repo_command_blocking_with_allowlist, save_repo_command, upsert_repo_command_policy,
+        normalize_repo_command_spec_with_policy, read_ops_policy,
+        run_repo_command_blocking_with_policy, save_repo_command, upsert_repo_command_policy,
     },
 };
 use gitspace_application::{Registry, WorkspaceRef};
@@ -228,12 +228,26 @@ impl WorkspaceMcpHandler<'_> {
                 None,
                 &[Operation::McpEdit],
             )?;
-            if active_eff.conflicted() || !active_eff.allowed.contains(&Operation::McpEdit) {
+            let perms_conflicted = active_eff
+                .fields
+                .get("permissions")
+                .is_some_and(|f| f.conflict.is_some());
+            if perms_conflicted || !active_eff.allowed.contains(&Operation::McpEdit) {
                 return Err("当前已激活策略不允许通过 MCP 修改仓库命令（需 mcp_edit 权限）".into());
             }
+            let cmd_policy = active_eff.command_policy();
             let extra_allowed = Self::active_extra_executables(&active_eff);
-            let (policy_key, _) =
-                normalize_repo_command_spec_with_allowlist(name, kind, &cmd_args, &extra_allowed)?;
+            let (policy_key, _) = normalize_repo_command_spec_with_policy(
+                name,
+                kind,
+                &cmd_args,
+                cmd_policy,
+                &extra_allowed,
+            )?;
+            let (require_activation, _) = self
+                .db
+                .effective_ops_require_command_activation(entry.key)
+                .map_err(|e| format!("读取命令激活策略失败 · {e}"))?;
             // 未声明用途的旧客户端只把全新命令视为临时，编辑现有命令不改变其归属。
             let policy = self.load_ops_policy(&entry)?;
             let layer = if is_repo_scope {
@@ -318,7 +332,7 @@ impl WorkspaceMcpHandler<'_> {
                 "temporary": temporary,
                 "requirement_id": requirement_id,
                 "purpose": purpose,
-                "requires_policy_activation": true,
+                "requires_policy_activation": require_activation,
                 "command": command,
             }))
         })();
@@ -386,7 +400,11 @@ impl WorkspaceMcpHandler<'_> {
                 None,
                 &[Operation::McpEdit],
             )?;
-            if active_eff.conflicted() || !active_eff.allowed.contains(&Operation::McpEdit) {
+            let perms_conflicted = active_eff
+                .fields
+                .get("permissions")
+                .is_some_and(|f| f.conflict.is_some());
+            if perms_conflicted || !active_eff.allowed.contains(&Operation::McpEdit) {
                 return Err(
                     "当前已激活策略不允许通过 MCP 修改仓库命令状态（需 mcp_edit 权限）".into(),
                 );
@@ -494,8 +512,16 @@ impl WorkspaceMcpHandler<'_> {
                 opt_str(args, "repo"),
                 opt_str(args, "worktree_path"),
             )?;
-            // 安全边界：MCP 执行命令严格基于已激活策略，绝不直接执行未激活 policy.json 草稿中的新增命令。
-            let policy = self.load_active_ops_policy(&entry)?;
+            let (require_activation, _) = self
+                .db
+                .effective_ops_require_command_activation(entry.key)
+                .map_err(|e| format!("读取命令激活策略失败 · {e}"))?;
+            // 按配置决定是否允许直接执行草稿新增命令；但权限上限与命令校验策略始终严格取自已激活策略与全局层。
+            let policy = if require_activation {
+                self.load_active_ops_policy(&entry)?
+            } else {
+                self.load_ops_policy(&entry)?
+            };
             let (commands, _) =
                 assemble_repo_commands_full(self.db, entry.key, &target_dir, &repo_rel, &policy);
             let cmd = if let Some(exact) = commands.iter().find(|c| c.key == raw_key) {
@@ -506,9 +532,13 @@ impl WorkspaceMcpHandler<'_> {
                 match by_name.as_slice() {
                     [only] => *only,
                     [] => {
-                        return Err(format!(
-                            "仓库 {repo_rel} 的已激活策略中未找到命令：{raw_key}（草稿新增命令须先在桌面端预览并激活策略）"
-                        ));
+                        return Err(if require_activation {
+                            format!(
+                                "仓库 {repo_rel} 的已激活策略中未找到命令：{raw_key}（可在「设置 → 运维与自动化」关闭“MCP 新增命令须先激活策略”，或在桌面端预览并激活策略）"
+                            )
+                        } else {
+                            format!("仓库 {repo_rel} 中未找到命令：{raw_key}")
+                        });
                     }
                     _ => {
                         return Err(format!(
@@ -534,20 +564,37 @@ impl WorkspaceMcpHandler<'_> {
             })?;
             let (_, active_eff) =
                 self.resolve_effective_policy(&entry, &repo_rel, None, &[required_op])?;
-            if active_eff.conflicted() || !active_eff.allowed.contains(&required_op) {
+            let perms_conflicted = active_eff
+                .fields
+                .get("permissions")
+                .is_some_and(|f| f.conflict.is_some());
+            if perms_conflicted || !active_eff.allowed.contains(&required_op) {
                 return Err(format!(
                     "当前已激活策略不允许执行 {}（需 {} 权限）",
                     cmd.key,
                     required_op.key()
                 ));
             }
-            let extra_allowed = Self::active_extra_executables(&active_eff);
-            if !gitspace_domain::jobs::command_with_allowlist(&cmd.args, &extra_allowed) {
-                return Err(format!(
-                    "命令 {} 的可执行程序不在受允许的构建工具白名单内，已拒绝执行",
-                    cmd.key
-                ));
+            if require_activation
+                && active_eff
+                    .fields
+                    .get(&cmd.key)
+                    .is_some_and(|f| f.conflict.is_some())
+            {
+                let reason = active_eff.fields[&cmd.key]
+                    .conflict
+                    .as_deref()
+                    .unwrap_or("策略存在冲突");
+                return Err(format!("命令 {} 当前存在冲突，无法执行：{reason}", cmd.key));
             }
+            let cmd_policy = active_eff.command_policy();
+            let extra_allowed = Self::active_extra_executables(&active_eff);
+            gitspace_domain::jobs::validate_command_with_policy(
+                &cmd.args,
+                cmd_policy,
+                &extra_allowed,
+            )
+            .map_err(|reason| format!("命令 {} 校验未通过 · {reason}", cmd.key))?;
             let manual_protected = self
                 .db
                 .manual(entry.key)
@@ -563,13 +610,14 @@ impl WorkspaceMcpHandler<'_> {
                 .load_cicd_config(entry.key)
                 .map(|c| c.toolchain)
                 .unwrap_or_default();
-            let out = run_repo_command_blocking_with_allowlist(
+            let out = run_repo_command_blocking_with_policy(
                 &target_dir,
                 &cmd.args,
                 &toolchain,
                 Some(Duration::from_secs(timeout_secs)),
                 None,
                 None,
+                cmd_policy,
                 &extra_allowed,
             )
             .map_err(|e| format!("启动或执行命令失败 · {e}"))?;

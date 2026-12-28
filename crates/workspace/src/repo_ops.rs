@@ -789,6 +789,23 @@ pub fn normalize_repo_command_spec_with_allowlist(
     args: &[String],
     extra_allowed: &[String],
 ) -> Result<(String, Vec<String>), String> {
+    normalize_repo_command_spec_with_policy(
+        name,
+        kind,
+        args,
+        gitspace_domain::jobs::CommandPolicy::Strict,
+        extra_allowed,
+    )
+}
+
+/// 按指定命令校验策略与额外白名单校验并规范化仓库命令配置。
+pub fn normalize_repo_command_spec_with_policy(
+    name: &str,
+    kind: &str,
+    args: &[String],
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> Result<(String, Vec<String>), String> {
     let kind = kind.trim();
     if !matches!(kind, "compile" | "check" | "test" | "package" | "service") {
         return Err(format!(
@@ -817,12 +834,7 @@ pub fn normalize_repo_command_spec_with_allowlist(
             "命令标识须为 1..=64 位 ASCII 字母、数字、连字符或下划线（不含 . 或 ::）".into(),
         );
     }
-    if args.is_empty() || !gitspace_domain::jobs::command_with_allowlist(args, extra_allowed) {
-        return Err(
-            "命令与参数不能为空，首项须为受允许的构建工具名（禁止路径、shell/解释器、curl/rm/sudo/git/ssh）"
-                .into(),
-        );
-    }
+    gitspace_domain::jobs::validate_command_with_policy(args, policy, extra_allowed)?;
     let (policy_key, values) = if kind == "service" {
         (format!("service.{short}"), args.to_vec())
     } else {
@@ -1412,27 +1424,31 @@ pub fn save_repo_command(
     req: SaveRepoCommandRequest,
 ) -> Result<SaveRepoCommandOutcome, String> {
     let pol = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
-    let extra_allowed: Vec<String> = pol
-        .workspace
-        .get("ops.allowed_executables")
-        .or_else(|| pol.preset.get("ops.allowed_executables"))
-        .and_then(|ov| match ov {
-            Override::Set(vs) => Some(vs.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let repo_extra: Vec<String> = pol
-        .repositories
-        .get(&req.repo_rel)
-        .and_then(|l| l.get("ops.allowed_executables"))
-        .and_then(|ov| match ov {
-            Override::Set(vs) => Some(vs.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let merged_extra: Vec<String> = extra_allowed.into_iter().chain(repo_extra).collect();
-    let (new_key, values) =
-        normalize_repo_command_spec_with_allowlist(&req.name, &req.kind, &req.args, &merged_extra)?;
+    let global = db.load_global_policy_layer().ok();
+    let (cmd_policy, _) = pol
+        .effective_ops_command_policy(global.as_ref(), &req.repo_rel)
+        .unwrap_or((gitspace_domain::jobs::CommandPolicy::Strict, "默认".into()));
+    let mut merged_extra: Vec<String> = Vec::new();
+    for layer in [
+        global.as_ref(),
+        Some(&pol.preset),
+        Some(&pol.workspace),
+        pol.repositories.get(&req.repo_rel),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(Override::Set(vs)) = layer.get("ops.allowed_executables") {
+            merged_extra.extend(vs.iter().cloned());
+        }
+    }
+    let (new_key, values) = normalize_repo_command_spec_with_policy(
+        &req.name,
+        &req.kind,
+        &req.args,
+        cmd_policy,
+        &merged_extra,
+    )?;
     let target_layer_has = |repo_scope: bool, key: &str| {
         if repo_scope {
             pol.repositories
@@ -2252,7 +2268,7 @@ pub fn run_repo_command_streaming(
     )
 }
 
-/// 在指定工作目录内受控执行命令，允许传入已激活策略声明的额外安全可执行文件白名单。
+/// 在指定工作目录内受控执行命令，允许传入已激活策略声明的额外安全可执行文件白名单（严格模式）。
 pub fn run_repo_command_blocking_with_allowlist(
     cwd: &Path,
     args: &[String],
@@ -2262,7 +2278,31 @@ pub fn run_repo_command_blocking_with_allowlist(
     live: Option<&Arc<LiveLogBuffer>>,
     extra_allowed: &[String],
 ) -> io::Result<RepoCommandOutput> {
-    run_repo_command_with_stdin_and_allowlist(
+    run_repo_command_blocking_with_policy(
+        cwd,
+        args,
+        toolchain_cfg,
+        timeout,
+        cancel,
+        live,
+        gitspace_domain::jobs::CommandPolicy::Strict,
+        extra_allowed,
+    )
+}
+
+/// 在指定工作目录内按指定命令校验策略受控执行命令。
+#[allow(clippy::too_many_arguments)]
+pub fn run_repo_command_blocking_with_policy(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> io::Result<RepoCommandOutput> {
+    run_repo_command_with_stdin_and_policy(
         cwd,
         args,
         toolchain_cfg,
@@ -2270,6 +2310,7 @@ pub fn run_repo_command_blocking_with_allowlist(
         cancel,
         live,
         None,
+        policy,
         extra_allowed,
     )
 }
@@ -2297,7 +2338,7 @@ pub fn run_repo_command_with_stdin(
     )
 }
 
-/// 在指定工作目录内受控执行命令（支持实时日志、标准输入及已激活策略的额外可执行文件白名单）。
+/// 在指定工作目录内受控执行命令（支持实时日志、标准输入及已激活策略的额外可执行文件白名单，严格模式）。
 #[allow(clippy::too_many_arguments)]
 pub fn run_repo_command_with_stdin_and_allowlist(
     cwd: &Path,
@@ -2309,12 +2350,34 @@ pub fn run_repo_command_with_stdin_and_allowlist(
     live_stdin: Option<&Arc<LiveStdinHandle>>,
     extra_allowed: &[String],
 ) -> io::Result<RepoCommandOutput> {
-    if !gitspace_domain::jobs::command_with_allowlist(args, extra_allowed) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "命令未通过可执行程序白名单校验",
-        ));
-    }
+    run_repo_command_with_stdin_and_policy(
+        cwd,
+        args,
+        toolchain_cfg,
+        timeout,
+        cancel,
+        live,
+        live_stdin,
+        gitspace_domain::jobs::CommandPolicy::Strict,
+        extra_allowed,
+    )
+}
+
+/// 在指定工作目录内按指定命令校验策略受控执行命令（支持实时日志与标准输入）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_repo_command_with_stdin_and_policy(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> io::Result<RepoCommandOutput> {
+    gitspace_domain::jobs::validate_command_with_policy(args, policy, extra_allowed)
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     if !cwd.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

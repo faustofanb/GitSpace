@@ -1291,6 +1291,11 @@ impl WorkspacePreview {
         self.ui_state.git_pull_strategy
     }
 
+    /// 当前工作区是否启用了「纯净 Git 模式」（跳过仓库策略、人工验收保护与需求锁定）。
+    pub(in crate::preview) fn git_pure_mode(&self) -> bool {
+        self.ui_state.git_pure_mode
+    }
+
     /// 切换推送弹窗中的选项开关后，以保留的 `push_options` 重新发起预检。
     pub(in crate::preview) fn repreview_push_action(
         &mut self,
@@ -1324,11 +1329,12 @@ impl WorkspacePreview {
             p.action_modal.push_options.force_with_lease = false;
         }
         let Some(p) = &self.git else { return };
-        let h = p.snapshot.clone();
+        let h = p.snapshot_with_status();
         let q = p.query.clone();
         let catalog = self.session.catalog.clone();
         let fetch_scope = self.fetch_scope();
         let pull_strategy = self.pull_strategy();
+        let pure_git = self.git_pure_mode();
         let push_options = p.action_modal.push_options;
         let stash_options = p.action_modal.stash_options.clone();
         let rebase_messages = p.action_modal.rebase_messages.clone();
@@ -1352,22 +1358,98 @@ impl WorkspacePreview {
                 .or_else(|| p.detail.commit.map(|i| h.commits[i].oid.clone())),
         };
         let co_write = q.checkout.clone();
+        let co_for_bg = co_write.clone();
         self.run_repo_write(&co_write, "复核引用和权限", w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            let plan = reader.prepare_action_with(
-                h,
-                q.tips(),
+            let options = gitspace_workspace::ActionPlanOptions {
+                fetch_scope,
+                pull_strategy,
+                push_options,
+                stash_options,
+                rebase_messages,
+                pure_git,
+            };
+            let tips = q.tips();
+            match reader.prepare_action_with(
+                h.clone(),
+                tips.clone(),
                 q.limit,
-                intent,
-                gitspace_workspace::ActionPlanOptions {
-                    fetch_scope,
-                    pull_strategy,
-                    push_options,
-                    stash_options,
-                    rebase_messages,
-                },
-            )?;
-            Ok(Response::Impact(Box::new(plan)).outcome())
+                intent.clone(),
+                options.clone(),
+            ) {
+                Ok(plan) => Ok(Response::Impact(Box::new(plan)).outcome()),
+                Err(e)
+                    if e.to_string()
+                        .contains("仓库状态或引用已变化，请先刷新再预览") =>
+                {
+                    let fresh = reader.history_tips(&co_for_bg, &tips, q.limit)?;
+                    let same_core =
+                        fresh.head == h.head && fresh.oid == h.oid && fresh.status == h.status;
+                    let ref_target_changed = match intent.action {
+                        GitAction::DeleteBranch | GitAction::Switch => {
+                            let name = format!("refs/heads/{}", intent.parameter);
+                            let old_r = h.refs.iter().find(|r| r.name == name).map(|r| &r.oid);
+                            let new_r = fresh.refs.iter().find(|r| r.name == name).map(|r| &r.oid);
+                            old_r != new_r
+                        }
+                        GitAction::DeleteTag => {
+                            let name = format!("refs/tags/{}", intent.parameter);
+                            let old_r = h.refs.iter().find(|r| r.name == name).map(|r| &r.oid);
+                            let new_r = fresh.refs.iter().find(|r| r.name == name).map(|r| &r.oid);
+                            old_r != new_r
+                        }
+                        GitAction::ApplyStash | GitAction::PopStash | GitAction::DropStash => {
+                            let old_s = h
+                                .stashes
+                                .iter()
+                                .find(|s| s.selector == intent.parameter)
+                                .map(|s| &s.oid);
+                            let new_s = fresh
+                                .stashes
+                                .iter()
+                                .find(|s| s.selector == intent.parameter)
+                                .map(|s| &s.oid);
+                            old_s != new_s
+                        }
+                        GitAction::Pull => {
+                            let old_u = h.status.upstream.as_ref().and_then(|up| {
+                                h.refs
+                                    .iter()
+                                    .find(|r| r.name == format!("refs/remotes/{up}"))
+                                    .map(|r| &r.oid)
+                            });
+                            let new_u = fresh.status.upstream.as_ref().and_then(|up| {
+                                fresh
+                                    .refs
+                                    .iter()
+                                    .find(|r| r.name == format!("refs/remotes/{up}"))
+                                    .map(|r| &r.oid)
+                            });
+                            old_u != new_u
+                        }
+                        _ => false,
+                    };
+                    if same_core && !ref_target_changed {
+                        let plan = reader.prepare_action_with(
+                            Arc::new(fresh),
+                            tips,
+                            q.limit,
+                            intent,
+                            options,
+                        )?;
+                        Ok(Response::Impact(Box::new(plan)).outcome())
+                    } else {
+                        Ok(Response::SnapshotStaleRefresh {
+                            checkout: co_for_bg,
+                            message:
+                                "检测到仓库状态或引用已变化，已自动刷新，请核对最新变更后再操作"
+                                    .into(),
+                        }
+                        .outcome())
+                    }
+                }
+                Err(e) => Err(e),
+            }
         });
     }
 
@@ -1482,6 +1564,7 @@ impl WorkspacePreview {
         let catalog = self.session.catalog.clone();
         let fetch_scope = self.fetch_scope();
         let pull_strategy = self.pull_strategy();
+        let pure_git = self.git_pure_mode();
         let co_write = co.clone();
         self.run_repo_write(
             &co_write,
@@ -1490,13 +1573,14 @@ impl WorkspacePreview {
             cx,
             move |db| {
                 let reader = LocalWorkspace::new(db, catalog);
-                match reader.discard_all_and_pull_with_options(
+                match reader.discard_all_and_pull_with_mode(
                     &co,
                     &remote,
                     &tips,
                     limit,
                     fetch_scope,
                     pull_strategy,
+                    pure_git,
                 ) {
                     Ok(msg) => Ok(Response::Executed {
                         checkout: co,
@@ -1527,16 +1611,18 @@ impl WorkspacePreview {
         let catalog = self.session.catalog.clone();
         let fetch_scope = self.fetch_scope();
         let pull_strategy = self.pull_strategy();
+        let pure_git = self.git_pure_mode();
         let co_write = co.clone();
         self.run_repo_write(&co_write, "自动储藏并拉取", w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            match reader.auto_stash_and_pull_with_options(
+            match reader.auto_stash_and_pull_with_mode(
                 &co,
                 &remote,
                 &tips,
                 limit,
                 fetch_scope,
                 pull_strategy,
+                pure_git,
             ) {
                 Ok(msg) => Ok(Response::Executed {
                     checkout: co,
@@ -2007,11 +2093,12 @@ impl WorkspacePreview {
                                             return;
                                         }
                                         let catalog = v.session.catalog.clone();
+                                        let pure_git = v.git_pure_mode();
                                         let co_write = co_run.clone();
                                         let rel_path = PathBuf::from(rel);
                                         v.run_repo_write(&co_write, "迁移变更至新工作树", w, cx, move |db| {
                                             let res = LocalWorkspace::new(db, catalog)
-                                                .migrate_dirty_to_worktree(&co_run, &br, &rel_path)?;
+                                                .migrate_dirty_to_worktree_with_mode(&co_run, &br, &rel_path, pure_git)?;
                                             Ok(Response::WorktreeMigrated {
                                                 checkout: res.checkout,
                                                 message: res.message,
@@ -2042,8 +2129,10 @@ impl WorkspacePreview {
             "采用对方侧解决冲突"
         };
         let co_write = co.clone();
+        let pure_git = self.git_pure_mode();
         self.run_repo_write(&co_write, label, w, cx, move |db| {
-            LocalWorkspace::new(db, catalog).resolve_conflict_side(&co, &path, side)?;
+            LocalWorkspace::new(db, catalog)
+                .resolve_conflict_side_with_mode(&co, &path, side, pure_git)?;
             Ok(Response::Executed {
                 checkout: co,
                 result: Ok(format!(
@@ -2086,9 +2175,10 @@ impl WorkspacePreview {
             gitspace_workspace::OperationAction::Quit => "清理 Git 操作状态标记",
         };
         let co_write = co.clone();
+        let pure_git = self.git_pure_mode();
         self.run_repo_write(&co_write, label, w, cx, move |db| {
             let res = LocalWorkspace::new(db, catalog)
-                .control_git_operation(&co, action, Some(&toolchain))
+                .control_git_operation_with_mode(&co, action, Some(&toolchain), pure_git)
                 .map_err(|e| e.to_string());
             Ok(Response::Executed {
                 checkout: co,
@@ -2109,13 +2199,15 @@ impl WorkspacePreview {
         let co = p.snapshot.checkout.clone();
         let catalog = self.session.catalog.clone();
         let co_write = co.clone();
+        let pure_git = self.git_pure_mode();
         self.run_repo_write(
             &co_write,
             "删除冲突文件并标记已解决",
             w,
             cx,
             move |db| {
-                LocalWorkspace::new(db, catalog).resolve_conflict_delete(&co, &path)?;
+                LocalWorkspace::new(db, catalog)
+                    .resolve_conflict_delete_with_mode(&co, &path, pure_git)?;
                 Ok(Response::Executed {
                     checkout: co,
                     result: Ok(format!("已删除并标记已解决 {}", path.display())),
@@ -2660,9 +2752,10 @@ impl WorkspacePreview {
                                             return;
                                         }
                                         let cat = v.session.catalog.clone();
+                                        let pure_git = v.git_pure_mode();
                                         let co_write = co1.clone();
                                         v.run_repo_write(&co_write, "保存冲突文件", w, cx, move |db| {
-                                            LocalWorkspace::new(db, cat).save_conflict_file(&co1, &p1, &text, false)?;
+                                            LocalWorkspace::new(db, cat).save_conflict_file_with_mode(&co1, &p1, &text, false, pure_git)?;
                                             Ok(Response::Executed {
                                                 checkout: co1,
                                                 result: Ok(format!("已保存 {}", p1.display())),
@@ -2698,9 +2791,10 @@ impl WorkspacePreview {
                                             return;
                                         }
                                         let cat = v.session.catalog.clone();
+                                        let pure_git = v.git_pure_mode();
                                         let co_write = co2.clone();
                                         v.run_repo_write(&co_write, "保存并暂存冲突文件", w, cx, move |db| {
-                                            LocalWorkspace::new(db, cat).save_conflict_file(&co2, &p2, &text, true)?;
+                                            LocalWorkspace::new(db, cat).save_conflict_file_with_mode(&co2, &p2, &text, true, pure_git)?;
                                             Ok(Response::Executed {
                                                 checkout: co2,
                                                 result: Ok(format!("已解决并暂存 {}", p2.display())),

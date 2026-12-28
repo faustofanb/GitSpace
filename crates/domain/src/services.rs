@@ -56,6 +56,7 @@ pub fn endpoint(value: &str) -> Option<(&str, &str)> {
 
 /// 服务、终端共用特征装配和来源记录，空配置不猜测任何启动程序。
 pub fn specs(repo: &str, e: &Effective) -> Result<Vec<Spec>, String> {
+    let cmd_policy = e.command_policy();
     let extra_allowed = e.extra_allowed_executables();
     let mut items = vec![];
     for (key, f) in &e.fields {
@@ -69,9 +70,11 @@ pub fn specs(repo: &str, e: &Effective) -> Result<Vec<Spec>, String> {
         if f.disabled || f.values.is_empty() {
             continue;
         }
-        if f.conflict.is_some() || !crate::jobs::command_with_allowlist(&f.values, &extra_allowed) {
-            return Err(format!("{key} 指令无效"));
+        if f.conflict.is_some() {
+            return Err(format!("{key} 指令存在冲突"));
         }
+        crate::jobs::validate_command_with_policy(&f.values, cmd_policy, &extra_allowed)
+            .map_err(|reason| format!("{key} · {reason}"))?;
         let get = |field: &str| -> Result<&[String], String> {
             match e.fields.get(&format!("{field}.{name}")) {
                 Some(r) if r.conflict.is_some() => Err(format!("{field}.{name} · 规则冲突")),

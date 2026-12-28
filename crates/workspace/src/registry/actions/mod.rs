@@ -3,7 +3,7 @@ use super::{delivery::settings, read_json, read_regular, review::work_stamp, wri
 use crate::LocalWorkspace;
 use gitspace_application::{
     Registry,
-    history::{GitPreview, HistoryReader, preview_git_tips},
+    history::{GitPreview, HistoryReader, preview_git_tips, preview_git_tips_pure},
     policy::{Fingerprint, PolicyStore, Source},
     review::ReviewPort,
     trees::TreePort,
@@ -56,6 +56,7 @@ pub struct ActionPlan {
     push_options: PushOptions,
     stash_options: StashOptions,
     rebase_messages: BTreeMap<Oid, String>,
+    pure_git: bool,
     order: Vec<Oid>,
     detail: Vec<String>,
     worktree_dirty: Vec<Change>,
@@ -102,6 +103,10 @@ impl ActionPlan {
     /// 交互式变基绑定的逐提交自定义说明覆盖表。
     pub fn rebase_messages(&self) -> &BTreeMap<Oid, String> {
         &self.rebase_messages
+    }
+    /// 是否为纯净 Git 模式（跳过仓库策略、人工验收保护与需求锁定）。
+    pub fn pure_git(&self) -> bool {
+        self.pure_git
     }
 }
 
@@ -337,6 +342,8 @@ pub struct ActionPlanOptions {
     pub stash_options: StashOptions,
     /// 交互式变基逐笔说明覆盖。
     pub rebase_messages: BTreeMap<Oid, String>,
+    /// 纯净 Git 模式：跳过仓库策略、人工验收保护与需求锁定，仅按 Git 实况核验。
+    pub pure_git: bool,
 }
 
 impl LocalWorkspace {

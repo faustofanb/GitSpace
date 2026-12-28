@@ -35,8 +35,13 @@ impl WorkspacePreview {
                 let unchanged_silent = silent
                     && self.git.as_ref().is_some_and(|p| {
                         Self::same_checkout(&p.query.checkout, &query.checkout)
+                            && p.snapshot.head == snapshot.head
                             && p.snapshot.oid == snapshot.oid
+                            && p.snapshot.remotes == snapshot.remotes
+                            && p.snapshot.occupied == snapshot.occupied
                             && p.snapshot.refs == snapshot.refs
+                            && p.snapshot.stashes == snapshot.stashes
+                            && p.snapshot.reflog == snapshot.reflog
                             && p.status == snapshot.status
                             && p.snapshot.commits.len() <= snapshot.commits.len()
                     });
@@ -61,13 +66,18 @@ impl WorkspacePreview {
                                 p.annotations.req_review_notes.clear();
                             }
                         }
-                        if snapshot.commits.len() > p.snapshot.commits.len() {
+                        if snapshot.commits.len() > p.snapshot.commits.len()
+                            || p.snapshot.status != snapshot.status
+                        {
+                            let grew = snapshot.commits.len() > p.snapshot.commits.len();
                             p.snapshot = snapshot;
-                            p.graph = graph;
-                            p.graph_state = graph_state;
-                            p.authors = authors;
-                            p.max_lane = max_lane;
-                            p.filter(cx);
+                            if grew {
+                                p.graph = graph;
+                                p.graph_state = graph_state;
+                                p.authors = authors;
+                                p.max_lane = max_lane;
+                                p.filter(cx);
+                            }
                         }
                         let snap_for_bus = p.snapshot.clone();
                         let status_for_bus = p.status.clone();
@@ -996,6 +1006,15 @@ impl WorkspacePreview {
                 self.open_or_switch_git(q, w, cx);
             }
             Response::Impact(plan) => self.impact(*plan, w, cx),
+            Response::SnapshotStaleRefresh { checkout, message } => {
+                if let Some(page) = &self.git
+                    && Self::same_checkout(&page.query.checkout, &checkout)
+                {
+                    let q = page.query.for_refresh();
+                    self.receipt = Some(message);
+                    self.open_git(q, w, cx);
+                }
+            }
             Response::StatusRefreshed {
                 checkout,
                 status,

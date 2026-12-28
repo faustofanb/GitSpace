@@ -49,6 +49,7 @@ fn joint_identity_and_linked_marker() -> io::Result<()> {
 struct Memory {
     catalog: RefCell<Catalog>,
     profiles: RefCell<BTreeMap<WorkspaceKey, Registration>>,
+    active: RefCell<Policy>,
     draft: RefCell<Policy>,
     audits: RefCell<Vec<Audit>>,
 }
@@ -56,7 +57,7 @@ struct Memory {
 impl PolicyStore for Memory {
     /// 在内存中区分写前的已生效值与候选。
     fn inputs(&self, _: WorkspaceKey, source: Source) -> io::Result<Inputs> {
-        let active = Policy::default();
+        let active = self.active.borrow().clone();
         let candidate = if source == Source::Draft {
             self.draft.borrow().clone()
         } else {
@@ -607,5 +608,178 @@ fn git_policy_uses_selected_inspect_only() -> io::Result<()> {
         plan.repositories()[0].checkout.relative_path,
         PathBuf::from("backend")
     );
+    Ok(())
+}
+
+#[test]
+fn unrelated_job_conflict_does_not_block_git_preview_and_pure_mode_ignores_policy() -> io::Result<()>
+{
+    struct StubHistoryReader {
+        preview: Preview,
+    }
+    impl WorkspaceReader for StubHistoryReader {
+        fn inspect(&self, _: &Path) -> io::Result<Preview> {
+            Ok(self.preview.clone())
+        }
+        fn inspect_selected(&self, _: &Path, selected: &[PathBuf]) -> io::Result<Preview> {
+            let mut p = self.preview.clone();
+            p.entries
+                .retain(|e| selected.iter().any(|s| s == &e.relative_path));
+            Ok(p)
+        }
+    }
+    impl crate::history::HistoryReader for StubHistoryReader {
+        fn history(
+            &self,
+            co: &CheckoutIdentity,
+            _: Option<&gitspace_domain::history::Oid>,
+            _: usize,
+        ) -> io::Result<gitspace_domain::history::History> {
+            Ok(gitspace_domain::history::History {
+                checkout: co.clone(),
+                head: Head::Branch("开发/示例".into()),
+                oid: None,
+                remotes: vec![],
+                occupied: vec![],
+                refs: vec![],
+                stashes: vec![],
+                reflog: vec![],
+                commits: vec![],
+                has_more: false,
+                status: gitspace_domain::history::Status::default(),
+            })
+        }
+        fn changed(
+            &self,
+            _: &CheckoutIdentity,
+            _: &gitspace_domain::history::Commit,
+            _: usize,
+        ) -> io::Result<Vec<gitspace_domain::history::Change>> {
+            Ok(vec![])
+        }
+        fn diff(
+            &self,
+            _: &CheckoutIdentity,
+            _: &gitspace_domain::history::Change,
+        ) -> io::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        fn ancestor(
+            &self,
+            _: &CheckoutIdentity,
+            _: &gitspace_domain::history::Oid,
+            _: &gitspace_domain::history::Oid,
+        ) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let db = Memory::default();
+    let base = customer("/甲", false).0;
+    let reader = StubHistoryReader {
+        preview: base.clone(),
+    };
+    let catalog = db.load()?;
+    let reg_plan =
+        prepare_registration(&db, &catalog, &base, &["backend"].map(PathBuf::from).into())?;
+    let session = confirm_registration(&db, &reader, reg_plan)?;
+    let prof = session.profile.as_ref().expect("已登记工作区");
+    let ws = prof.workspace.key;
+    let co = prof.repositories[0].clone();
+
+    // 1. 仅存在无关 job.bad 冲突时，受管预览仍允许新建分支（不被连坐阻断）
+    let mut job_conflict = Policy::default();
+    job_conflict
+        .repositories
+        .entry("backend".into())
+        .or_default()
+        .insert(
+            "job.bad".into(),
+            Override::Set(vec!["check".into(), "node".into(), "-e".into(), "1".into()]),
+        );
+    *db.draft.borrow_mut() = job_conflict.clone();
+    let pol_plan = policy::preview_policy(&db, &reader, &session.catalog, policy::Source::Draft)?;
+    assert!(!pol_plan.can_apply());
+    // 直接激活一个含 job.bad 冲突的 active 策略以模拟升级前遗留现场
+    *db.active.borrow_mut() = job_conflict;
+    let _ = ws;
+    let shown = crate::history::HistoryReader::history(&reader, &co, None, 10)?;
+    let gov_job_conflict = crate::history::preview_git_tips(
+        &db,
+        &reader,
+        &session.catalog,
+        &shown,
+        &[],
+        10,
+        gitspace_domain::history::Intent {
+            action: gitspace_domain::history::GitAction::NewBranch,
+            parameter: "feat".into(),
+            commit: None,
+        },
+    )?;
+    assert!(
+        !gov_job_conflict
+            .reasons
+            .iter()
+            .any(|r| r.contains("当前项目或仓库策略不允许该操作")),
+        "unexpected block from unrelated job.* conflict: {:?}",
+        gov_job_conflict.reasons
+    );
+
+    // 2. 禁用 git.actions 时，受管预览阻断，而纯净 Git 预览不受影响
+    let mut deny_git = Policy::default();
+    deny_git
+        .repositories
+        .entry("backend".into())
+        .or_default()
+        .insert("git.actions".into(), Override::Disable);
+    deny_git
+        .repositories
+        .entry("backend".into())
+        .or_default()
+        .insert(
+            "job.bad".into(),
+            Override::Set(vec!["check".into(), "node".into(), "-e".into(), "1".into()]),
+        );
+    *db.active.borrow_mut() = deny_git;
+    let gov_denied = crate::history::preview_git_tips(
+        &db,
+        &reader,
+        &session.catalog,
+        &shown,
+        &[],
+        10,
+        gitspace_domain::history::Intent {
+            action: gitspace_domain::history::GitAction::NewBranch,
+            parameter: "feat".into(),
+            commit: None,
+        },
+    )?;
+    assert!(
+        gov_denied
+            .reasons
+            .iter()
+            .any(|r| r.contains("当前项目或仓库策略不允许该操作"))
+    );
+    let pure_ok = crate::history::preview_git_tips_pure(
+        &db,
+        &reader,
+        &session.catalog,
+        &shown,
+        &[],
+        10,
+        gitspace_domain::history::Intent {
+            action: gitspace_domain::history::GitAction::NewBranch,
+            parameter: "feat".into(),
+            commit: None,
+        },
+    )?;
+    assert!(
+        !pure_ok
+            .reasons
+            .iter()
+            .any(|r| r.contains("当前项目或仓库策略不允许该操作"))
+    );
+    assert!(pure_ok.trace.iter().any(|t| t.contains("纯净 Git 模式")));
     Ok(())
 }

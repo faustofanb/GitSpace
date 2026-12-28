@@ -364,6 +364,19 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
+            "纯净 Git 模式（不受仓库策略与需求锁定影响）",
+            "开启后单仓 Git 操作跳过仓库策略、构建生成文件过滤、人工验收保护与需求锁定；不影响需求交付与 MCP 权限边界。",
+            Switch::new("sw-git-pure-mode")
+                .checked(self.ui_state.git_pure_mode)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    v.ui_state.git_pure_mode = *on;
+                    v.persist_ui_state(cx);
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
             "分支排序方式",
             "控制本地/远端/标签分支同级顺序。",
             {

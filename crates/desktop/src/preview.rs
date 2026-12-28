@@ -1188,6 +1188,17 @@ impl WorkspacePreview {
             Ok(pair) => pair,
             Err(e) => (true, format!("策略异常（已保护）：{e}")),
         };
+        let cmd_policy_pair = match db.effective_ops_command_policy(key, ".") {
+            Ok(pair) => pair,
+            Err(e) => (
+                gitspace_domain::jobs::CommandPolicy::Strict,
+                format!("策略异常：{e}"),
+            ),
+        };
+        let cmd_act_pair = match db.effective_ops_require_command_activation(key) {
+            Ok(pair) => pair,
+            Err(e) => (true, format!("策略异常（已保护）：{e}")),
+        };
         if let Some(b) = &mut self.board {
             b.set_approval_policy(approval_pair.0, approval_pair.1.clone());
         }
@@ -1204,6 +1215,8 @@ impl WorkspacePreview {
                 }
             }
             s.effective_manual_approval = approval_pair;
+            s.effective_ops_command_policy = cmd_policy_pair;
+            s.effective_ops_require_activation = cmd_act_pair;
         }
         if had_settings {
             self.refresh_settings_preview(window, cx);
@@ -2157,6 +2170,17 @@ impl WorkspacePreview {
                         Ok(pair) => pair,
                         Err(e) => (true, format!("策略异常（已保护）：{e}")),
                     };
+                    let cmd_policy_pair = match db.effective_ops_command_policy(key, ".") {
+                        Ok(pair) => pair,
+                        Err(e) => (
+                            gitspace_domain::jobs::CommandPolicy::Strict,
+                            format!("策略异常：{e}"),
+                        ),
+                    };
+                    let cmd_act_pair = match db.effective_ops_require_command_activation(key) {
+                        Ok(pair) => pair,
+                        Err(e) => (true, format!("策略异常（已保护）：{e}")),
+                    };
                     if let Some(s) = &mut self.settings {
                         s.policy_baseline = Some(pol.clone());
                         s.policy = pol;
@@ -2171,6 +2195,8 @@ impl WorkspacePreview {
                             }
                         }
                         s.effective_manual_approval = approval_pair.clone();
+                        s.effective_ops_command_policy = cmd_policy_pair;
+                        s.effective_ops_require_activation = cmd_act_pair;
                     }
                     if let Some(b) = &mut self.board {
                         b.set_approval_policy(approval_pair.0, approval_pair.1);

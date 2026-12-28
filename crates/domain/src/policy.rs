@@ -11,7 +11,8 @@ use crate::discovery::{
 };
 pub use parameters::{
     Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
-    require_manual_project_approval, resolved_default_checkout,
+    ops_command_policy_from_effective, require_manual_project_approval,
+    require_ops_command_activation, resolved_default_checkout,
     resolved_default_checkout_with_global, resolved_generated_files,
     resolved_generated_files_with_global, resolved_template_path,
     resolved_template_path_with_global, safe_default_checkout, safe_generated_pattern,
@@ -245,6 +246,8 @@ fn field_supported(key: &str) -> bool {
             | "open.terminal"
             | "open.apps"
             | "ops.allowed_executables"
+            | "ops.command_policy"
+            | "ops.require_command_activation"
             | "cicd.build"
             | "cicd.artifact"
             | "cicd.extra_build"
@@ -318,6 +321,14 @@ impl Policy {
         {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
         }
+        if self.preset.contains_key("ops.require_command_activation")
+            || self
+                .repositories
+                .values()
+                .any(|l| l.contains_key("ops.require_command_activation"))
+        {
+            return Err("ops.require_command_activation 仅支持全局或工作区级配置".into());
+        }
         Ok(())
     }
 
@@ -328,6 +339,25 @@ impl Policy {
     ) -> Result<(bool, String), String> {
         let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
         require_manual_project_approval(&eff)
+    }
+
+    /// 基于全局默认层、工作区层与仓库层求值运维命令校验策略（`ops.command_policy`）及来源标签。
+    pub fn effective_ops_command_policy(
+        &self,
+        global: Option<&Layer>,
+        repo: &str,
+    ) -> Result<(crate::jobs::CommandPolicy, String), String> {
+        let eff = self.resolve_with_global(global, repo, None, &Evidence::default(), &[])?;
+        ops_command_policy_from_effective(&eff)
+    }
+
+    /// 基于全局默认层与工作区层求值「MCP 新增命令须先激活策略」（`ops.require_command_activation`）及来源标签。
+    pub fn effective_ops_require_command_activation(
+        &self,
+        global: Option<&Layer>,
+    ) -> Result<(bool, String), String> {
+        let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
+        require_ops_command_activation(&eff)
     }
 
     /// 对本次仓身份对应的相对路径求值（不含全局层，兼容既有调用方）。
@@ -359,6 +389,9 @@ impl Policy {
         }
         if requirement.is_some_and(|l| l.contains_key("workflow.require_manual_project_approval")) {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
+        }
+        if requirement.is_some_and(|l| l.contains_key("ops.require_command_activation")) {
+            return Err("ops.require_command_activation 仅支持全局或工作区级配置".into());
         }
         let defaults = defaults::providers();
         let patch = defaults::patch(self.pack);

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::preview::settings::SettingsSection;
-use gitspace_domain::{discovery::Override, jobs::command_with_allowlist};
+use gitspace_domain::{discovery::Override, jobs::validate_command_with_policy};
 pub(in crate::preview) use gitspace_workspace::RepoCommand;
 use gitspace_workspace::{CommandOrigin, apply_repo_command_order, upsert_repo_command_policy};
 use gpui_kit::component::{
@@ -175,7 +175,7 @@ impl WorkspacePreview {
         let initial_id = existing.as_ref().map_or("", |c| c.name.as_str()).to_owned();
         let initial_args = existing
             .as_ref()
-            .map(|c| c.args.join(" "))
+            .map(|c| gitspace_workspace::repo_ops::format_command_args_input(&c.args))
             .unwrap_or_default();
         let initial_kind = existing
             .as_ref()
@@ -197,11 +197,14 @@ impl WorkspacePreview {
         });
         let kind_state = cx.new(|_| initial_kind);
         let scope_state = cx.new(|_| initial_scope_repo);
+        let error_state = cx.new(|_| Option::<String>::None);
         let owner = cx.weak_entity();
         w.open_dialog(cx, move |dialog, _, cx| {
             let cur_kind = kind_state.read(cx).clone();
             let cur_repo_scope = *scope_state.read(cx);
+            let cur_error = error_state.read(cx).clone();
             let scope_state_cb = scope_state.clone();
+            let err_scope_cb = error_state.clone();
             let scope_seg = shell::segmented_bar(
                 "rcd-scope-seg",
                 &["仅当前仓", "工作区默认"],
@@ -211,11 +214,17 @@ impl WorkspacePreview {
                         *v = ix == 0;
                         cx.notify();
                     });
+                    err_scope_cb.update(cx, |e, cx| {
+                        if e.take().is_some() {
+                            cx.notify();
+                        }
+                    });
                 },
             );
             let kinds = ["compile", "check", "test", "package", "service"];
             let kind_idx = kinds.iter().position(|&k| k == cur_kind).unwrap_or(0);
             let kind_state_cb = kind_state.clone();
+            let err_kind_cb = error_state.clone();
             let kind_seg = shell::segmented_bar(
                 "rcd-kind-seg",
                 &["构建", "检查", "测试", "打包", "服务"],
@@ -225,12 +234,18 @@ impl WorkspacePreview {
                         *v = kinds[ix].to_owned();
                         cx.notify();
                     });
+                    err_kind_cb.update(cx, |e, cx| {
+                        if e.take().is_some() {
+                            cx.notify();
+                        }
+                    });
                 },
             );
             let id_save = id_input.clone();
             let args_save = args_input.clone();
             let kind_save = kind_state.clone();
             let scope_save = scope_state.clone();
+            let err_save = error_state.clone();
             let o_save = owner.clone();
             let repo_save = repo_rel.clone();
             dialog
@@ -287,10 +302,28 @@ impl WorkspacePreview {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("可执行程序与参数（空格分隔，不支持 shell 包装）"),
+                                        .child(
+                                            "可执行程序与参数（支持引号分组，不支持 shell 包装）",
+                                        ),
                                 )
                                 .child(Input::new(&args_input).small()),
-                        ),
+                        )
+                        .when_some(cur_error, |col, msg| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(cx.theme().danger.opacity(0.45))
+                                    .bg(cx.theme().danger.opacity(0.08))
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .whitespace_normal()
+                                    .child(msg),
+                            )
+                        }),
                 )
                 .footer(
                     DialogFooter::new()
@@ -307,28 +340,51 @@ impl WorkspacePreview {
                                 .primary()
                                 .label("保存并刷新")
                                 .on_click(move |_, w, cx| {
+                                    err_save.update(cx, |e, cx| {
+                                        if e.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    });
                                     let name = id_save.read(cx).value().trim().to_owned();
-                                    let args: Vec<String> = args_save
-                                        .read(cx)
-                                        .value()
-                                        .split_whitespace()
-                                        .map(str::to_owned)
-                                        .collect();
+                                    let parsed_args =
+                                        gitspace_workspace::repo_ops::parse_command_args_input(
+                                            args_save.read(cx).value().as_str(),
+                                        );
                                     let kind = kind_save.read(cx).clone();
                                     let is_repo_scope = *scope_save.read(cx);
-                                    let extra_allowed: Vec<String> = o_save
+                                    let (cmd_policy, extra_allowed) = o_save
                                         .update(cx, |v, _| {
                                             let key = v.workspace_key()?;
                                             let db = v.workspace_db().ok()?;
-                                            let pol = gitspace_workspace::repo_ops::read_ops_policy(
-                                                &db, key,
-                                            )
-                                            .ok()?;
+                                            let pol =
+                                                gitspace_workspace::repo_ops::read_ops_policy(
+                                                    &db, key,
+                                                )
+                                                .ok()?;
+                                            let global = db.load_global_policy_layer().ok();
+                                            let scope_repo = if is_repo_scope {
+                                                repo_save.as_str()
+                                            } else {
+                                                ""
+                                            };
+                                            let (cmd_pol, _) = pol
+                                                .effective_ops_command_policy(
+                                                    global.as_ref(),
+                                                    scope_repo,
+                                                )
+                                                .unwrap_or((
+                                                    gitspace_domain::jobs::CommandPolicy::Strict,
+                                                    "默认".into(),
+                                                ));
                                             let mut extra = Vec::new();
+                                            let repo_layer = is_repo_scope
+                                                .then(|| pol.repositories.get(&repo_save))
+                                                .flatten();
                                             for layer in [
+                                                global.as_ref(),
                                                 Some(&pol.preset),
                                                 Some(&pol.workspace),
-                                                pol.repositories.get(&repo_save),
+                                                repo_layer,
                                             ]
                                             .into_iter()
                                             .flatten()
@@ -339,25 +395,34 @@ impl WorkspacePreview {
                                                     extra.extend(vs.iter().cloned());
                                                 }
                                             }
-                                            Some(extra)
+                                            Some((cmd_pol, extra))
                                         })
                                         .ok()
                                         .flatten()
                                         .unwrap_or_default();
-                                    if name.is_empty()
+                                    let validate_res = if name.is_empty()
                                         || name.contains('.')
                                         || name.contains("::")
-                                        || args.is_empty()
-                                        || !command_with_allowlist(&args, &extra_allowed)
                                     {
-                                        let _ = o_save.update(cx, |v, cx| {
-                                            v.error = Some(
-                                                "标识不能为空（不含 . 或 ::），且首项须为受允许的可执行程序名。".into(),
-                                            );
+                                        Err("标识不能为空且不能包含 . 或 ::".into())
+                                    } else {
+                                        match &parsed_args {
+                                            Ok(args) => validate_command_with_policy(
+                                                args,
+                                                cmd_policy,
+                                                &extra_allowed,
+                                            ),
+                                            Err(err) => Err(err.clone()),
+                                        }
+                                    };
+                                    if let Err(reason) = validate_res {
+                                        err_save.update(cx, |e, cx| {
+                                            *e = Some(reason);
                                             cx.notify();
                                         });
                                         return;
                                     }
+                                    let args = parsed_args.unwrap_or_default();
                                     let policy_key = if kind == "service" {
                                         format!("service.{name}")
                                     } else {

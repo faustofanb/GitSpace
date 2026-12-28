@@ -155,6 +155,8 @@ struct FormInputs {
     doc_script_exts: Entity<InputState>,
     auto_id: Entity<InputState>,
     auto_args: Entity<InputState>,
+    ops_global_allow_exec: Entity<InputState>,
+    ops_allow_exec: Entity<InputState>,
     app_args: Entity<InputState>,
     ai_cli_args: Entity<InputState>,
     ai_api_name: Entity<InputState>,
@@ -210,6 +212,15 @@ impl FormInputs {
             auto_id: cx.new(|cx| InputState::new(w, cx).placeholder("标识，如 build 或 ci")),
             auto_args: cx.new(|cx| {
                 InputState::new(w, cx).placeholder("参数，空格分隔（如 test cargo test）")
+            }),
+            ops_global_allow_exec: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder("全局额外允许的可执行文件名，支持逗号或空格分隔（如 rtk, jq）")
+            }),
+            ops_allow_exec: cx.new(|cx| {
+                InputState::new(w, cx).placeholder(
+                    "当前作用域额外允许的可执行文件名，支持逗号或空格分隔（如 rtk, jq）",
+                )
             }),
             app_args: cx.new(|cx| {
                 InputState::new(w, cx).placeholder("可选参数模板（支持 {dir} {repo} {branch}）")
@@ -298,6 +309,8 @@ pub(super) struct SettingsPage {
     pub(super) global_policy_error: Option<String>,
     pub(super) global_save_seq: u64,
     pub(super) effective_manual_approval: (bool, String),
+    pub(super) effective_ops_command_policy: (gitspace_domain::jobs::CommandPolicy, String),
+    pub(super) effective_ops_require_activation: (bool, String),
     docs: DocSettingsDraft,
     doc_index_stats: Option<IndexStats>,
     external_apps: gitspace_workspace::ExternalAppsConfig,
@@ -898,6 +911,11 @@ impl WorkspacePreview {
                 global_policy_error: None,
                 global_save_seq: 0,
                 effective_manual_approval: (false, "默认".into()),
+                effective_ops_command_policy: (
+                    gitspace_domain::jobs::CommandPolicy::Strict,
+                    "默认".into(),
+                ),
+                effective_ops_require_activation: (true, "默认".into()),
                 docs: DocSettingsDraft::default(),
                 doc_index_stats: None,
                 external_apps: self
@@ -1538,6 +1556,17 @@ impl WorkspacePreview {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
             };
+            let effective_cmd_policy = match db.effective_ops_command_policy(key, ".") {
+                Ok(pair) => pair,
+                Err(e) => (
+                    gitspace_domain::jobs::CommandPolicy::Strict,
+                    format!("策略异常：{e}"),
+                ),
+            };
+            let effective_cmd_activation = match db.effective_ops_require_command_activation(key) {
+                Ok(pair) => pair,
+                Err(e) => (true, format!("策略异常（已保护）：{e}")),
+            };
             let idx_stats = match entry {
                 Some(entry) => match db.inspect_vault(&entry) {
                     Ok(VaultStatus::Ready(v)) => Some(v.index_stats()),
@@ -1551,6 +1580,8 @@ impl WorkspacePreview {
                 documents,
                 global_loaded.map_err(|e| e.to_string()),
                 effective_manual,
+                effective_cmd_policy,
+                effective_cmd_activation,
                 idx_stats,
             ))
         });
@@ -1563,7 +1594,16 @@ impl WorkspacePreview {
                     }
                     if let Some(page) = &mut v.settings {
                         match result {
-                            Ok((d, p, doc, global_loaded, effective_manual, idx_stats)) => {
+                            Ok((
+                                d,
+                                p,
+                                doc,
+                                global_loaded,
+                                effective_manual,
+                                effective_cmd_policy,
+                                effective_cmd_activation,
+                                idx_stats,
+                            )) => {
                                 page.doc_index_stats = idx_stats;
                                 match global_loaded {
                                     Ok((layer, fp)) => {
@@ -1580,6 +1620,8 @@ impl WorkspacePreview {
                                     }
                                 }
                                 page.effective_manual_approval = effective_manual.clone();
+                                page.effective_ops_command_policy = effective_cmd_policy;
+                                page.effective_ops_require_activation = effective_cmd_activation;
                                 if let Some(b) = &mut v.board {
                                     b.set_approval_policy(effective_manual.0, effective_manual.1);
                                 }
@@ -1836,6 +1878,25 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ov = value.map(|flag| Override::Set(vec![if flag { "true" } else { "false" }.into()]));
+        self.save_global_policy_field(
+            "workflow.require_manual_project_approval",
+            ov,
+            "全局默认立项审核",
+            w,
+            cx,
+        );
+    }
+
+    /// 通用全局策略字段写入入口（CAS 校验 + 广播 `WorkspaceEvent::GlobalPolicyChanged`）。
+    pub(super) fn save_global_policy_field(
+        &mut self,
+        field: &'static str,
+        value: Option<Override>,
+        label: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(key) = self.workspace_key() else {
             return;
         };
@@ -1879,25 +1940,39 @@ impl WorkspacePreview {
             page.global_policy.clone()
         };
         match value {
-            Some(flag) => {
-                next.insert(
-                    "workflow.require_manual_project_approval".into(),
-                    Override::Set(vec![if flag { "true" } else { "false" }.into()]),
-                );
+            Some(ov) => {
+                next.insert(field.into(), ov);
             }
             None => {
-                next.remove("workflow.require_manual_project_approval");
+                next.remove(field);
             }
         }
         let next_bg = next.clone();
         let task = cx.background_spawn(async move {
             let new_fp =
                 global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
-            let eff = match global_db.effective_manual_project_approval(key) {
+            let eff_manual = match global_db.effective_manual_project_approval(key) {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
             };
-            Ok::<_, io::Error>((next_bg, new_fp, eff))
+            let eff_cmd_policy = match global_db.effective_ops_command_policy(key, ".") {
+                Ok(pair) => pair,
+                Err(e) => (
+                    gitspace_domain::jobs::CommandPolicy::Strict,
+                    format!("策略异常：{e}"),
+                ),
+            };
+            let eff_cmd_activation = match global_db.effective_ops_require_command_activation(key) {
+                Ok(pair) => pair,
+                Err(e) => (true, format!("策略异常（已保护）：{e}")),
+            };
+            Ok::<_, io::Error>((
+                next_bg,
+                new_fp,
+                eff_manual,
+                eff_cmd_policy,
+                eff_cmd_activation,
+            ))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -1918,23 +1993,42 @@ impl WorkspacePreview {
                         return;
                     }
                     match res {
-                        Ok((saved, new_fp, eff)) => {
+                        Ok((saved, new_fp, eff_manual, eff_cmd_policy, eff_cmd_activation)) => {
                             if let Some(page) = &mut v.settings {
                                 page.global_policy = saved;
                                 page.global_policy_fp = Some(new_fp);
                                 page.global_policy_error = None;
-                                page.effective_manual_approval = eff.clone();
-                                page.notice = Some((
-                                    format!(
-                                        "全局默认立项审核已更新（当前工作区生效：{} · 来源：{}）",
-                                        if eff.0 { "开启" } else { "关闭" },
-                                        eff.1
+                                page.effective_manual_approval = eff_manual.clone();
+                                page.effective_ops_command_policy = eff_cmd_policy.clone();
+                                page.effective_ops_require_activation = eff_cmd_activation.clone();
+                                let detail = match field {
+                                    "ops.command_policy" => format!(
+                                        "{}（当前工作区生效：{} · 来源：{}）",
+                                        label,
+                                        eff_cmd_policy.0.label(),
+                                        eff_cmd_policy.1
                                     ),
-                                    false,
-                                ));
+                                    "ops.require_command_activation" => format!(
+                                        "{}（当前工作区生效：{} · 来源：{}）",
+                                        label,
+                                        if eff_cmd_activation.0 {
+                                            "须桌面激活"
+                                        } else {
+                                            "即刻可执行"
+                                        },
+                                        eff_cmd_activation.1
+                                    ),
+                                    _ => format!(
+                                        "{}已更新（当前工作区生效：{} · 来源：{}）",
+                                        label,
+                                        if eff_manual.0 { "开启" } else { "关闭" },
+                                        eff_manual.1
+                                    ),
+                                };
+                                page.notice = Some((detail, false));
                             }
                             if let Some(b) = &mut v.board {
-                                b.set_approval_policy(eff.0, eff.1);
+                                b.set_approval_policy(eff_manual.0, eff_manual.1);
                             }
                             v.refresh_settings_preview(w, cx);
                         }

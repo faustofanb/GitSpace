@@ -13,12 +13,7 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
-        let has_conflict = p
-            .snapshot
-            .status
-            .changes
-            .iter()
-            .any(|c| c.side == Side::Conflict);
+        let has_conflict = p.status.changes.iter().any(|c| c.side == Side::Conflict);
         let active_op = p.status.operation.clone();
         let total_changes = p.status.changes.len();
         let is_dirty_only_pull = plan.intent.action == GitAction::Pull
@@ -45,14 +40,12 @@ impl WorkspacePreview {
         let is_linked_wt = p.snapshot.checkout.git_dir != p.snapshot.checkout.repo.common.path;
         let branch_label = head(&p.snapshot.head);
         let staged_n = p
-            .snapshot
             .status
             .changes
             .iter()
             .filter(|c| c.side == Side::Index)
             .count();
         let unstaged_n = p
-            .snapshot
             .status
             .changes
             .iter()
@@ -189,6 +182,14 @@ impl WorkspacePreview {
         let is_fetch_or_pull = matches!(plan.intent.action, GitAction::Fetch | GitAction::Pull);
         let cur_fetch_scope = action.fetch_scope();
         let cur_pull_strategy = action.pull_strategy();
+        let is_pure_git = action.pure_git();
+        let can_retry_pure = !is_pure_git
+            && plan.reasons.iter().any(|r| {
+                r.contains("当前项目或仓库策略不允许该操作")
+                    || r.contains("改写未推送本地历史超出当前执行权限")
+                    || r.contains("本区人工验收保护中")
+                    || r.contains("当前或目标分支存在进行中任务或绑定")
+            });
         let show_tech = cx.new(|_| false);
         w.open_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
@@ -239,6 +240,9 @@ impl WorkspacePreview {
                         )
                         .when(is_linked_wt, |r| {
                             r.child(shell::badge("工作树", shell::Tone::Neutral, cx))
+                        })
+                        .when(is_pure_git, |r| {
+                            r.child(shell::badge("纯净 Git", shell::Tone::Primary, cx))
                         })
                         .child(shell::badge(head_short.clone(), shell::Tone::Neutral, cx)),
                 )
@@ -642,6 +646,29 @@ impl WorkspacePreview {
                                     .whitespace_normal()
                                     .child(msg.clone()),
                             ),
+                    );
+                }
+                if can_retry_pure {
+                    let o_pure = owner.clone();
+                    warn = warn.child(
+                        h_flex().pt_1().child(
+                            Button::new("impact-enable-pure-git")
+                                .xsmall()
+                                .primary()
+                                .icon(shell::icon("shield-off").size(px(12.)))
+                                .label("开启纯净 Git 模式并重新预检")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o_pure.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        v.ui_state.git_pure_mode = true;
+                                        v.persist_ui_state(cx);
+                                        v.preview_action(w, cx);
+                                    });
+                                }),
+                        ),
                     );
                 }
                 data = data.child(warn);
@@ -1165,73 +1192,82 @@ impl WorkspacePreview {
         let unstaged_n = changes.iter().filter(|c| c.side == Side::Working).count();
         let untracked_n = changes.iter().filter(|c| c.side == Side::New).count();
 
-        let discard_block_reason: Option<String> = (|| {
-            let db = self.workspace_db().ok()?;
-            let ws_key = p.query.checkout.repo.workspace;
-            match db.manual(ws_key) {
-                Ok(true) => {
-                    return Some("当前工作区处于人工验收保护期，已禁止自动丢弃变更".into());
+        let pure_git = self.git_pure_mode();
+        let discard_block_reason: Option<String> = if pure_git {
+            None
+        } else {
+            (|| {
+                let db = self.workspace_db().ok()?;
+                let ws_key = p.query.checkout.repo.workspace;
+                match db.manual(ws_key) {
+                    Ok(true) => {
+                        return Some("当前工作区处于人工验收保护期，已禁止自动丢弃变更".into());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        return Some(format!("无法确认人工验收保护状态，已阻断丢弃变更：{e}"));
+                    }
                 }
-                Ok(false) => {}
-                Err(e) => {
-                    return Some(format!("无法确认人工验收保护状态，已阻断丢弃变更：{e}"));
+                let profile = self.session.profile.as_ref()?;
+                let primary_name = profile
+                    .repositories
+                    .iter()
+                    .find(|r| r.repo == p.query.checkout.repo)
+                    .and_then(|r| r.relative_path.to_str())?;
+                let inputs = db.inputs(ws_key, Source::Active).ok()?;
+                inputs
+                    .active
+                    .allows_git_action_with_global(
+                        Some(&inputs.global),
+                        primary_name,
+                        GitAction::DiscardFile,
+                    )
+                    .err()
+                    .map(|e| format!("策略不允许丢弃变更：{e}"))
+            })()
+        };
+
+        let auto_stash_block_reason: Option<String> = if pure_git {
+            None
+        } else {
+            (|| {
+                let db = self.workspace_db().ok()?;
+                let ws_key = p.query.checkout.repo.workspace;
+                match db.manual(ws_key) {
+                    Ok(true) => {
+                        return Some("当前工作区处于人工验收保护期，已禁止自动储藏并拉取".into());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        return Some(format!(
+                            "无法确认人工验收保护状态，已阻断自动储藏并拉取：{e}"
+                        ));
+                    }
                 }
-            }
-            let profile = self.session.profile.as_ref()?;
-            let primary_name = profile
-                .repositories
-                .iter()
-                .find(|r| r.repo == p.query.checkout.repo)
-                .and_then(|r| r.relative_path.to_str())?;
-            let inputs = db.inputs(ws_key, Source::Active).ok()?;
-            inputs
-                .active
-                .allows_git_action_with_global(
+                let profile = self.session.profile.as_ref()?;
+                let primary_name = profile
+                    .repositories
+                    .iter()
+                    .find(|r| r.repo == p.query.checkout.repo)
+                    .and_then(|r| r.relative_path.to_str())?;
+                let inputs = db.inputs(ws_key, Source::Active).ok()?;
+                if let Err(e) = inputs.active.allows_git_action_with_global(
                     Some(&inputs.global),
                     primary_name,
-                    GitAction::DiscardFile,
-                )
-                .err()
-                .map(|e| format!("策略不允许丢弃变更：{e}"))
-        })();
-
-        let auto_stash_block_reason: Option<String> = (|| {
-            let db = self.workspace_db().ok()?;
-            let ws_key = p.query.checkout.repo.workspace;
-            match db.manual(ws_key) {
-                Ok(true) => {
-                    return Some("当前工作区处于人工验收保护期，已禁止自动储藏并拉取".into());
+                    GitAction::SaveStash,
+                ) {
+                    return Some(format!("策略不允许创建储藏：{e}"));
                 }
-                Ok(false) => {}
-                Err(e) => {
-                    return Some(format!(
-                        "无法确认人工验收保护状态，已阻断自动储藏并拉取：{e}"
-                    ));
+                if let Err(e) = inputs.active.allows_git_action_with_global(
+                    Some(&inputs.global),
+                    primary_name,
+                    GitAction::PopStash,
+                ) {
+                    return Some(format!("策略不允许弹出储藏：{e}"));
                 }
-            }
-            let profile = self.session.profile.as_ref()?;
-            let primary_name = profile
-                .repositories
-                .iter()
-                .find(|r| r.repo == p.query.checkout.repo)
-                .and_then(|r| r.relative_path.to_str())?;
-            let inputs = db.inputs(ws_key, Source::Active).ok()?;
-            if let Err(e) = inputs.active.allows_git_action_with_global(
-                Some(&inputs.global),
-                primary_name,
-                GitAction::SaveStash,
-            ) {
-                return Some(format!("策略不允许创建储藏：{e}"));
-            }
-            if let Err(e) = inputs.active.allows_git_action_with_global(
-                Some(&inputs.global),
-                primary_name,
-                GitAction::PopStash,
-            ) {
-                return Some(format!("策略不允许弹出储藏：{e}"));
-            }
-            None
-        })();
+                None
+            })()
+        };
         let ticket = self.ticket;
         let all_branches_state = cx.new(|_| self.ui_state.git_pull_all_branches);
         let pull_strategy_state = cx.new(|_| self.ui_state.git_pull_strategy);
