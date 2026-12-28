@@ -56,6 +56,11 @@ pub(in crate::preview) struct Desk {
     pub(in crate::preview) selected_images: BTreeMap<String, PathBuf>,
     pub(in crate::preview) selected_disk_path: Option<PathBuf>,
     pub(in crate::preview) selected_meta_key: Option<(String, String)>,
+    pub(in crate::preview) selected_image_preview: Option<PathBuf>,
+    pub(in crate::preview) selected_image_bytes: Option<u64>,
+    pub(in crate::preview) selected_svg_source: Option<Arc<str>>,
+    pub(in crate::preview) image_actual_size: bool,
+    pub(in crate::preview) image_show_svg_source: bool,
     pub(in crate::preview) desk_generation: u64,
     pub(in crate::preview) last_synced_line: usize,
     pub(in crate::preview) panes: Entity<ResizableState>,
@@ -472,7 +477,7 @@ impl Desk {
         };
         if page.document.format.is_markdown() {
             let _ = self.compiled_for_page(&page, dark);
-        } else {
+        } else if page.document.format.is_script() {
             let _ = self.script_lines_for_page(&page, dark);
         }
     }
@@ -1007,9 +1012,13 @@ impl Desk {
                     DocFilter::Requirements => Some(Kind::Requirement),
                     DocFilter::Knowledge => Some(Kind::Knowledge),
                     DocFilter::Project => Some(Kind::Project),
-                    DocFilter::All | DocFilter::Scripts => None,
+                    DocFilter::All | DocFilter::Scripts | DocFilter::Images => None,
                 },
-                format: (filter == DocFilter::Scripts).then(|| "script".into()),
+                format: match filter {
+                    DocFilter::Scripts => Some("script".into()),
+                    DocFilter::Images => Some("image".into()),
+                    _ => None,
+                },
                 tag: tag_filter,
                 section_mode: true,
                 limit: 80,

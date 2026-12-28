@@ -304,6 +304,8 @@ pub(in crate::preview) struct RepoFilesState {
     pub(in crate::preview) preview: Option<gitspace_workspace::RepoFilePreview>,
     pub(in crate::preview) preview_lines: Arc<Vec<String>>,
     pub(in crate::preview) preview_syntax: Option<(syntax::Lang, u8, Arc<Vec<syntax::LineTokens>>)>,
+    pub(in crate::preview) preview_image: Option<PathBuf>,
+    pub(in crate::preview) preview_svg_source: bool,
     pub(in crate::preview) preview_scroll: UniformListScrollHandle,
     pub(in crate::preview) selection: diff_selection::PlainSelectionState,
     pub(in crate::preview) loaded_oid: Option<Oid>,
@@ -329,6 +331,8 @@ impl RepoFilesState {
             preview: None,
             preview_lines: Arc::new(vec![]),
             preview_syntax: None,
+            preview_image: None,
+            preview_svg_source: false,
             preview_scroll: UniformListScrollHandle::new(),
             selection: diff_selection::PlainSelectionState::default(),
             loaded_oid: None,
@@ -382,6 +386,8 @@ impl RepoFilesState {
                 .unwrap_or_default(),
         );
         self.preview_syntax = None;
+        self.preview_image = None;
+        self.preview_svg_source = false;
         self.preview = preview;
     }
 
@@ -1173,6 +1179,7 @@ pub(in crate::preview) enum Response {
         path: PathBuf,
         preview: gitspace_workspace::RepoFilePreview,
         syntax_cache: Option<(syntax::Lang, u8, Arc<Vec<syntax::LineTokens>>)>,
+        preview_image: Option<PathBuf>,
     },
     WorktreeResolved(CheckoutIdentity),
     /// 主检出未提交变更迁移至新工作树完成后，弹出提示并自动切至新工作树页签的「工作区变更」视图。

@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// 上次退出时保存的后台命令或交互终端恢复条目（仅记录目录、检出相对路径与命令参数，不含环境变量或密钥）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedBgSession {
+    /// 简短展示标题（如 `dev`、`zsh`）。
+    pub title: String,
+    /// 展示命令行。
+    pub display_cmd: String,
+    /// 检出相对路径（相对于工作区根）。
+    pub checkout_rel: String,
+    /// 实际工作目录绝对路径。
+    pub cwd: String,
+    /// 是否为交互式 Shell 会话。
+    pub is_shell: bool,
+    /// 可重放的参数向量（交互式 Shell 为 `None`）。
+    #[serde(default)]
+    pub replay_argv: Option<Vec<String>>,
+}
+
 /// 单工作区可持久化的界面布局与视图偏好，严格隔离存储于 `<workspace_uid>/ui-state.json`，不含审批或正文。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +150,12 @@ pub struct WorkspaceUiState {
     /// 文档默认视图模式：`reading` | `split` | `source`。
     #[serde(default = "default_doc_view_mode")]
     pub doc_view_mode: String,
+    /// 上次退出时用户选择保留恢复的后台服务与交互终端快照列表。
+    #[serde(default)]
+    pub saved_bg_sessions: Vec<SavedBgSession>,
+    /// 嵌入式终端是否启用不换行水平滚动模式。
+    #[serde(default)]
+    pub terminal_nowrap: bool,
 }
 
 fn default_doc_tree_grouping() -> String {
@@ -230,6 +255,8 @@ impl Default for WorkspaceUiState {
             doc_right_tab: default_doc_right_tab(),
             doc_sidebar_visible: None,
             doc_view_mode: default_doc_view_mode(),
+            saved_bg_sessions: Vec::new(),
+            terminal_nowrap: false,
         }
     }
 }
@@ -281,5 +308,45 @@ impl LocalRegistry {
         }
         let _lock = self.lock_ui_state(key)?;
         self.save_ui_state_unlocked(key, state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_state_saved_bg_sessions_and_nowrap_round_trip_and_legacy_compat()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "view": "ops",
+            "pinned": null,
+            "git_tabs": [],
+            "git_active": null,
+            "git_refs_visible": null,
+            "git_split": null,
+            "git_wrap": true,
+            "git_full": null,
+            "git_file_tree": false
+        });
+        let parsed: WorkspaceUiState = serde_json::from_value(legacy)?;
+        assert!(parsed.saved_bg_sessions.is_empty());
+        assert!(!parsed.terminal_nowrap);
+
+        let mut next = parsed;
+        next.terminal_nowrap = true;
+        next.saved_bg_sessions.push(SavedBgSession {
+            title: "dev".into(),
+            display_cmd: "pnpm dev".into(),
+            checkout_rel: "web".into(),
+            cwd: "/tmp/ws/web".into(),
+            is_shell: false,
+            replay_argv: Some(vec!["pnpm".into(), "dev".into()]),
+        });
+        let raw = serde_json::to_string(&next)?;
+        let round: WorkspaceUiState = serde_json::from_str(&raw)?;
+        assert_eq!(round, next);
+        Ok(())
     }
 }

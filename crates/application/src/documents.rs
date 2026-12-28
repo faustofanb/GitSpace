@@ -47,6 +47,25 @@ impl Page {
         })
     }
 
+    /// 构造纯图片只读文档页（零二进制正文驻留，基于路径/字节数/修改时间生成版本指纹）。
+    pub fn parse_image(
+        key: WorkspaceKey,
+        layout: &Layout,
+        path: PathBuf,
+        size: u64,
+        modified_ns: i128,
+    ) -> Result<Self, String> {
+        let document = Document::parse(key, layout, &path, "")?;
+        let version =
+            Fingerprint::bytes(format!("img:{}:{size}:{modified_ns}", path.display()).as_bytes());
+        Ok(Self {
+            path,
+            version,
+            document,
+            raw: Arc::from(""),
+        })
+    }
+
     /// 不含 Frontmatter 的原始 Markdown。
     pub fn body(&self) -> &str {
         &self.raw[self.document.body_start..]
@@ -225,10 +244,10 @@ impl SearchQuery {
         if let Some(ref want_fmt) = self.format {
             let trimmed = want_fmt.trim().to_ascii_lowercase();
             if !trimmed.is_empty() {
-                let actual = if page.document.format.is_markdown() {
-                    "markdown"
-                } else {
-                    "script"
+                let actual = match page.document.format {
+                    gitspace_domain::documents::DocFormat::Markdown => "markdown",
+                    gitspace_domain::documents::DocFormat::Script(_) => "script",
+                    gitspace_domain::documents::DocFormat::Image(_) => "image",
                 };
                 if actual != trimmed {
                     return false;

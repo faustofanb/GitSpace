@@ -52,6 +52,9 @@ pub const DEFAULT_SCRIPT_EXTENSIONS: &[&str] = &[
     "sql", "sh", "bash", "zsh", "py", "yaml", "yml", "toml", "http",
 ];
 
+/// 支持作为一等只读预览文档识别与安全解析的纯图片扩展名（小写、无点）。
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"];
+
 /// 设置页供用户按需勾选的额外脚本/文本扩展名预设（默认不自动启用，避免误索引工程源码与配置）。
 pub const EXTRA_SCRIPT_EXTENSION_PRESETS: &[&str] = &[
     "json",
@@ -253,7 +256,7 @@ pub struct ExtraDocDir {
     pub extensions: Vec<String>,
 }
 
-/// 文档内容格式：区分 Markdown 与各类脚本/配置文本。
+/// 文档内容格式：区分 Markdown、脚本/配置文本与只读纯图片。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocFormat {
     /// 标准 Markdown 文档。
@@ -261,6 +264,8 @@ pub enum DocFormat {
     Markdown,
     /// 脚本或结构化文本文件（携带小写无点扩展名，如 `sql`、`sh`）。
     Script(String),
+    /// 纯图片文件（携带小写无点扩展名，如 `png`、`svg`），仅支持只读预览。
+    Image(String),
 }
 
 impl DocFormat {
@@ -269,19 +274,37 @@ impl DocFormat {
         matches!(self, Self::Markdown)
     }
 
+    /// 是否为脚本/文本格式。
+    pub fn is_script(&self) -> bool {
+        matches!(self, Self::Script(_))
+    }
+
+    /// 是否为纯图片格式。
+    pub fn is_image(&self) -> bool {
+        matches!(self, Self::Image(_))
+    }
+
     /// 返回脚本文档的小写扩展名。
     pub fn script_ext(&self) -> Option<&str> {
         match self {
-            Self::Markdown => None,
             Self::Script(ext) => Some(ext.as_str()),
+            Self::Markdown | Self::Image(_) => None,
         }
     }
 
-    /// 返回文件对应的展示短标签（如 `SQL`、`SH`、`JSON`）。
+    /// 返回纯图片文档的小写扩展名。
+    pub fn image_ext(&self) -> Option<&str> {
+        match self {
+            Self::Image(ext) => Some(ext.as_str()),
+            Self::Markdown | Self::Script(_) => None,
+        }
+    }
+
+    /// 返回文件对应的展示短标签（如 `SQL`、`SH`、`PNG`、`SVG`）。
     pub fn badge_label(&self) -> String {
         match self {
             Self::Markdown => "MD".into(),
-            Self::Script(ext) => ext.to_ascii_uppercase(),
+            Self::Script(ext) | Self::Image(ext) => ext.to_ascii_uppercase(),
         }
     }
 }
@@ -433,6 +456,8 @@ pub enum ReadOnlyReason {
     NonMarkdownMetadata,
     /// 原始诉求在需求会话中仅可通过专用接口追加。
     OriginalArchive,
+    /// 纯图片文件仅提供只读预览，不支持文本编辑。
+    ImageAsset,
 }
 
 /// 受管需求文档处于冻结状态的具体原因。
@@ -484,6 +509,7 @@ impl WritePolicy {
             Self::ReadOnly(ReadOnlyReason::NonMarkdownMetadata) => {
                 "非 Markdown 脚本文档不支持写入 Frontmatter 属性"
             }
+            Self::ReadOnly(ReadOnlyReason::ImageAsset) => "图片文件为只读预览，不支持文本编辑",
             Self::Frozen(FrozenReason::ManagedRequirementDone) => {
                 "已完成轮次已冻结，不能用通用文档编辑覆盖"
             }
@@ -922,7 +948,7 @@ impl Layout {
         self.extra_dirs.iter().find(|d| d.id == id)
     }
 
-    /// 根据逻辑路径判断文档格式（Markdown 或启用的脚本），敏感文件名始终返回 `None`。
+    /// 根据逻辑路径判断文档格式（Markdown、只读图片或启用的脚本），敏感文件名始终返回 `None`。
     pub fn doc_format(&self, path: &Path) -> Option<DocFormat> {
         if is_sensitive_doc_name(path) {
             return None;
@@ -930,6 +956,19 @@ impl Layout {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         if matches!(ext.as_str(), "md" | "markdown") {
             return Some(DocFormat::Markdown);
+        }
+        if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            if let Some((extra_id, _)) = parse_extra_path(path) {
+                let dir = self.extra_dir(extra_id)?;
+                if !dir.extensions.is_empty() {
+                    let allowed = dir
+                        .extensions
+                        .iter()
+                        .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext));
+                    return allowed.then_some(DocFormat::Image(ext));
+                }
+            }
+            return Some(DocFormat::Image(ext));
         }
         if is_project_path(path) {
             return None;
@@ -1137,7 +1176,8 @@ impl Layout {
             return None;
         }
         if parts.first().copied() == Some(PROJECT_PREFIX) {
-            return (parts.len() >= 2 && format.is_markdown()).then_some(Kind::Project);
+            return (parts.len() >= 2 && (format.is_markdown() || format.is_image()))
+                .then_some(Kind::Project);
         }
         if let Some((extra_id, _)) = parse_extra_path(path) {
             let dir = self.extra_dir(extra_id)?;
@@ -1236,6 +1276,9 @@ impl Layout {
         project: Option<&Project>,
         state: Option<&str>,
     ) -> WritePolicy {
+        if self.doc_format(path).is_some_and(|f| f.is_image()) {
+            return WritePolicy::ReadOnly(ReadOnlyReason::ImageAsset);
+        }
         if is_project_path(path) {
             return WritePolicy::ReadOnly(ReadOnlyReason::ProjectDiscovery);
         }
@@ -1878,39 +1921,45 @@ impl Document {
         local: &str,
         layout: &Layout,
     ) -> Result<(), String> {
-        if let Some(DocFormat::Script(_)) = layout.doc_format(path) {
-            if crate::editor::unresolved(local) {
-                return Err("尚有未处理的合并标记".into());
+        match layout.doc_format(path) {
+            Some(DocFormat::Script(_)) => {
+                if crate::editor::unresolved(local) {
+                    return Err("尚有未处理的合并标记".into());
+                }
+                Ok(())
             }
-            return Ok(());
+            Some(DocFormat::Image(_)) => Err("图片文件不支持文本编辑".into()),
+            _ => Self::check_edit(original, local, layout),
         }
-        Self::check_edit(original, local, layout)
     }
 
-    /// 按文档路径与格式应用局部编辑；脚本文档仅替换全文并保持原换行风格。
+    /// 按文档路径与格式应用局部编辑；脚本文档仅替换全文并保持原换行风格，图片拒绝编辑。
     pub fn edit_for(
         path: &Path,
         source: &str,
         layout: &Layout,
         changes: &Changes,
     ) -> Result<String, String> {
-        if let Some(DocFormat::Script(_)) = layout.doc_format(path) {
-            if let Some(body) = &changes.body {
-                let normalized = body.replace("\r\n", "\n");
-                if normalized != source.replace("\r\n", "\n") {
-                    if source.contains("\r\n") && source.replace("\r\n", "").contains('\n') {
-                        return Err("脚本含混合换行，请先在外部编辑器核对".into());
+        match layout.doc_format(path) {
+            Some(DocFormat::Script(_)) => {
+                if let Some(body) = &changes.body {
+                    let normalized = body.replace("\r\n", "\n");
+                    if normalized != source.replace("\r\n", "\n") {
+                        if source.contains("\r\n") && source.replace("\r\n", "").contains('\n') {
+                            return Err("脚本含混合换行，请先在外部编辑器核对".into());
+                        }
+                        return Ok(if source.contains("\r\n") {
+                            normalized.replace('\n', "\r\n")
+                        } else {
+                            normalized
+                        });
                     }
-                    return Ok(if source.contains("\r\n") {
-                        normalized.replace('\n', "\r\n")
-                    } else {
-                        normalized
-                    });
                 }
+                Ok(source.to_owned())
             }
-            return Ok(source.to_owned());
+            Some(DocFormat::Image(_)) => Err("图片文件不支持文本编辑".into()),
+            _ => Self::edit(source, layout, changes),
         }
-        Self::edit(source, layout, changes)
     }
 
     /// 编辑正文时沿用原文的换行格式，混合换行的全文编辑交回编辑器处理。

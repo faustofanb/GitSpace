@@ -12,7 +12,7 @@ use inspector::DocRightTab;
 pub(in crate::preview) use markdown::{
     CalloutToggleHandler, CompiledMarkdown, ImageResolver, LinkHandler, LinkPreviewInfo,
     LinkPreviewResolver, LinkResolvedChecker, MarkdownLink, MarkdownRenderHooks,
-    render_compiled_block_at, render_compiled_blocks, render_compiled_markdown_interactive,
+    render_compiled_block_at, render_compiled_blocks, render_compiled_markdown_with_images,
 };
 
 use super::*;
@@ -118,6 +118,7 @@ pub(super) enum DocFilter {
     Requirements,
     Knowledge,
     Scripts,
+    Images,
     Project,
 }
 
@@ -129,6 +130,7 @@ impl DocFilter {
             Self::Requirements => "需求",
             Self::Knowledge => "知识",
             Self::Scripts => "脚本",
+            Self::Images => "图片",
             Self::Project => "项目",
         }
     }
@@ -143,7 +145,8 @@ impl DocFilter {
             Self::Knowledge => {
                 page.document.kind == Kind::Knowledge && page.document.format.is_markdown()
             }
-            Self::Scripts => !page.document.format.is_markdown(),
+            Self::Scripts => page.document.format.is_script(),
+            Self::Images => page.document.format.is_image(),
             Self::Project => page.document.kind == Kind::Project,
         }
     }

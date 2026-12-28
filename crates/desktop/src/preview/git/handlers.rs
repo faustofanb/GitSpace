@@ -649,6 +649,34 @@ impl WorkspacePreview {
             move |db, cancel| {
                 let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
                 let preview = reader.read_repo_file(&checkout, oid.as_ref(), &path)?;
+                let preview_image = if crate::preview::image_support::is_preview_image_path(&path) {
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    reader
+                        .read_repo_file_bytes(
+                            &checkout,
+                            oid.as_ref(),
+                            &path,
+                            crate::preview::image_support::MAX_PREVIEW_IMAGE_BYTES as usize,
+                        )
+                        .ok()
+                        .and_then(|bytes| {
+                            let seed = format!(
+                                "rf:{}:{}:{}",
+                                checkout.git_dir.display(),
+                                oid.as_ref().map_or("working", Oid::as_str),
+                                path.display()
+                            );
+                            crate::preview::image_support::prepare_git_blob_image(
+                                &seed, &ext, &bytes,
+                            )
+                        })
+                } else {
+                    None
+                };
                 let syntax_cache = if syntax_on {
                     let lang = syntax::Lang::from_path(&path);
                     if lang != syntax::Lang::Plain
@@ -674,6 +702,7 @@ impl WorkspacePreview {
                     path,
                     preview,
                     syntax_cache,
+                    preview_image,
                 }
                 .outcome())
             },
@@ -2109,6 +2138,33 @@ impl WorkspacePreview {
                                 }),
                         ),
                 )
+        });
+    }
+
+    /// 为当前隔离工作树按已激活策略补齐 `init.copy` / `init.link` 初始化配置文件（不覆盖已有文件）。
+    pub(in crate::preview) fn sync_worktree_init_files(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.git else { return };
+        let co = p.snapshot.checkout.clone();
+        let catalog = self.session.catalog.clone();
+        let co_write = co.clone();
+        self.run_repo_write(&co_write, "同步初始化配置文件", w, cx, move |db| {
+            let report = LocalWorkspace::new(db, catalog).sync_worktree_init_files(&co)?;
+            let msg = if report.is_empty() {
+                "当前仓库未配置初始化复制/软链白名单（init.copy / init.link），可在「设置 → 分支与工作树」中配置".to_owned()
+            } else {
+                report
+                    .summary()
+                    .unwrap_or_else(|| "已完成初始化配置文件检查".to_owned())
+            };
+            Ok(Response::Executed {
+                checkout: co,
+                result: Ok(msg),
+            }
+            .outcome())
         });
     }
 

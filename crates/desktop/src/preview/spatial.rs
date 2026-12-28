@@ -43,6 +43,8 @@ pub(crate) enum NotifyAction {
     None,
     /// 跳转到当前工作区 CI/CD 流水线。
     OpenCicd,
+    /// 跳转到当前工作区运维「服务与终端」。
+    OpenOpsServices,
 }
 
 /// 单条应用级通知记录（驻留于 `AppShell::notifications` 环形队列）。

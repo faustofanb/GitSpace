@@ -1,9 +1,10 @@
 //! 受管工作树的文件系统证据、锁和原子步骤记录。不会导入任何旧树。
 
-mod files;
+pub(crate) mod files;
 pub(super) mod run;
 use super::{LocalRegistry, read_json, read_regular, write_json};
 use crate::{LocalVault, LocalWorkspace, VaultStatus, history::CheckoutOption, identity};
+pub use files::SeedSyncReport;
 use gitspace_application::{
     Catalog, Registry,
     documents::{Library, Page},

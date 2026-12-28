@@ -630,7 +630,8 @@ impl LocalWorkspace {
             relative_path: target_clean.clone(),
             git_dir: wt_git_dir,
         };
-        let (popped_cleanly, message) = match actions::stash_pop_by_oid(&target_abs, &stash_oid) {
+        let (popped_cleanly, mut message) = match actions::stash_pop_by_oid(&target_abs, &stash_oid)
+        {
             Ok(()) => (
                 true,
                 format!(
@@ -647,6 +648,24 @@ impl LocalWorkspace {
                 ),
             ),
         };
+        if !pure_git {
+            match self.active_seed_entries(co) {
+                Ok((_, entries)) if !entries.is_empty() => {
+                    let report = crate::registry::trees::files::sync_seeds_between(
+                        &root,
+                        &target_abs,
+                        &entries,
+                    );
+                    if let Some(summary) = report.summary() {
+                        message.push_str(&format!("；{summary}"));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    message.push_str(&format!("；跳过初始化文件同步（{e}）"));
+                }
+            }
+        }
         Ok(MigrateWorktreeResult {
             checkout: new_co,
             popped_cleanly,

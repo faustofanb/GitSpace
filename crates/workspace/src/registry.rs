@@ -22,7 +22,7 @@ mod validation;
 
 pub use annotations::{AnnotationSyncState, GitLineAnnotation};
 pub use refresh_signal::WorkspaceRefreshSignal;
-pub use ui_state::WorkspaceUiState;
+pub use ui_state::{SavedBgSession, WorkspaceUiState};
 
 use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
 use gitspace_domain::{WorkspaceKey, discovery::DiscoveryConfig};

@@ -342,74 +342,153 @@ fn probe_cli_output(bin: &Path, args: &[&str], timeout: Duration) -> Option<Stri
     }
 }
 
-/// 进程级缓存：动态探测本机最新版本的 `codex` 可执行文件（同时检查 PATH 与桌面端内置 CLI，无硬编码个人路径）。
+/// 按优先级从桌面端应用包内提取首个存在的 `codex` 可执行文件。
+fn extract_codex_binary_from_bundle(bundle: &Path) -> Option<PathBuf> {
+    for rel in [
+        "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        "Contents/Resources/codex-cli/bin/codex",
+        "Contents/Resources/codex",
+    ] {
+        let bin = bundle.join(rel);
+        if bin.is_file() {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+/// 在 macOS 上通过 LaunchServices（不依赖 Spotlight、不拉起应用、无弹窗）与 `mdfind` 补充发现桌面端应用包。
+#[cfg(target_os = "macos")]
+fn discover_codex_app_bundles_macos() -> Vec<PathBuf> {
+    const JXA_SCRIPT: &str = r#"
+ObjC.import("AppKit");
+const ws = $.NSWorkspace.sharedWorkspace;
+const out = [];
+for (const bid of ["com.openai.codex", "com.openai.chat"]) {
+  try {
+    if (ws.respondsToSelector("URLsForApplicationsWithBundleIdentifier:")) {
+      const urls = ws.URLsForApplicationsWithBundleIdentifier(bid);
+      for (let i = 0; i < urls.count; i++) {
+        const p = ObjC.unwrap(urls.objectAtIndex(i).path);
+        if (p) out.push(p);
+      }
+    } else {
+      const u = ws.URLForApplicationWithBundleIdentifier(bid);
+      if (u && !u.isNil()) {
+        const p = ObjC.unwrap(u.path);
+        if (p) out.push(p);
+      }
+    }
+  } catch (_) {}
+}
+out.join("\n");
+"#;
+    let mut bundles = Vec::new();
+    if let Some(out) = probe_cli_output(
+        Path::new("/usr/bin/osascript"),
+        &["-l", "JavaScript", "-e", JXA_SCRIPT],
+        Duration::from_millis(1500),
+    ) {
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && trimmed.ends_with(".app") {
+                bundles.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Some(out) = probe_cli_output(
+        Path::new("/usr/bin/mdfind"),
+        &[
+            "kMDItemCFBundleIdentifier == 'com.openai.chat' || kMDItemCFBundleIdentifier == 'com.openai.codex'",
+        ],
+        Duration::from_millis(1500),
+    ) {
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && trimmed.ends_with(".app") {
+                bundles.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    bundles
+}
+
+/// 实际扫描 PATH 与桌面端应用包，选出本机语义化版本最新的 `codex` 可执行文件（无硬编码个人路径）。
+fn probe_newest_codex_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Some(p) = find_cli_binary("codex") {
+        candidates.push(p);
+    }
+    let mut app_bundles = std::collections::BTreeSet::<PathBuf>::new();
+    for app in ["ChatGPT.app", "Codex.app"] {
+        app_bundles.insert(PathBuf::from("/Applications").join(app));
+        if let Some(home) = dirs::home_dir() {
+            app_bundles.insert(home.join("Applications").join(app));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for bundle in discover_codex_app_bundles_macos() {
+            app_bundles.insert(bundle);
+        }
+    }
+    for bundle in app_bundles {
+        if let Some(bin) = extract_codex_binary_from_bundle(&bundle) {
+            candidates.push(bin);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+    let mut unique = Vec::new();
+    for c in candidates {
+        let key = std::fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
+        if seen.insert(key) {
+            unique.push(c);
+        }
+    }
+    if unique.len() <= 1 {
+        return unique.into_iter().next();
+    }
+    let mut best: Option<(Option<CliSemver>, PathBuf)> = None;
+    for cand in unique {
+        let ver = probe_cli_output(&cand, &["--version"], Duration::from_millis(1500))
+            .and_then(|s| parse_cli_semver(&s));
+        let replace = match &best {
+            None => true,
+            Some((cur_ver, _)) => ver > *cur_ver,
+        };
+        if replace {
+            best = Some((ver, cand));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+type NewestCodexCache = Mutex<Option<(Instant, Option<PathBuf>)>>;
+
+fn newest_codex_binary_cache() -> &'static NewestCodexCache {
+    static CACHE: OnceLock<NewestCodexCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 按 TTL 单飞缓存探测本机最新 `codex` 可执行文件；`force_refresh` 为真时跳过缓存重新扫描。
+fn find_newest_codex_binary_with_refresh(force_refresh: bool) -> Option<PathBuf> {
+    if let Ok(mut guard) = newest_codex_binary_cache().lock() {
+        if !force_refresh
+            && let Some((ts, cached)) = guard.as_ref()
+            && ts.elapsed() < DETECT_CLI_AGENTS_TTL
+        {
+            return cached.clone();
+        }
+        let found = probe_newest_codex_binary();
+        *guard = Some((Instant::now(), found.clone()));
+        return found;
+    }
+    probe_newest_codex_binary()
+}
+
+/// 获取当前缓存（或刷新后）的本机最新版本 `codex` 可执行文件。
 fn find_newest_codex_binary() -> Option<PathBuf> {
-    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let mut candidates = Vec::<PathBuf>::new();
-            if let Some(p) = find_cli_binary("codex") {
-                candidates.push(p);
-            }
-            let mut app_bundles = Vec::<PathBuf>::new();
-            for app in ["ChatGPT.app", "Codex.app"] {
-                app_bundles.push(PathBuf::from("/Applications").join(app));
-                if let Some(home) = dirs::home_dir() {
-                    app_bundles.push(home.join("Applications").join(app));
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(out) = probe_cli_output(
-                    Path::new("/usr/bin/mdfind"),
-                    &["kMDItemCFBundleIdentifier == 'com.openai.chat' || kMDItemCFBundleIdentifier == 'com.openai.codex'"],
-                    Duration::from_millis(1500),
-                ) {
-                    for line in out.lines() {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && trimmed.ends_with(".app") {
-                            app_bundles.push(PathBuf::from(trimmed));
-                        }
-                    }
-                }
-            }
-            for bundle in app_bundles {
-                for rel in [
-                    "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-                    "Contents/Resources/codex",
-                ] {
-                    let bin = bundle.join(rel);
-                    if bin.is_file() {
-                        candidates.push(bin);
-                    }
-                }
-            }
-            let mut seen = std::collections::BTreeSet::<PathBuf>::new();
-            let mut unique = Vec::new();
-            for c in candidates {
-                let key = std::fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
-                if seen.insert(key) {
-                    unique.push(c);
-                }
-            }
-            if unique.len() <= 1 {
-                return unique.into_iter().next();
-            }
-            let mut best: Option<(Option<CliSemver>, PathBuf)> = None;
-            for cand in unique {
-                let ver = probe_cli_output(&cand, &["--version"], Duration::from_millis(1500))
-                    .and_then(|s| parse_cli_semver(&s));
-                let replace = match &best {
-                    None => true,
-                    Some((cur_ver, _)) => ver > *cur_ver,
-                };
-                if replace {
-                    best = Some((ver, cand));
-                }
-            }
-            best.map(|(_, p)| p)
-        })
-        .clone()
+    find_newest_codex_binary_with_refresh(false)
 }
 
 /// 从 CLI 的 `stderr`/`stdout` 中完整提取错误原因（跳过 `rmcp::transport::worker` 等 MCP 噪音，不截断）。
@@ -505,9 +584,12 @@ fn detected_cli_agents_cache() -> &'static CliAgentsCache {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// 主动失效本机 AI Agent CLI 探测缓存（保存配置或用户手动刷新时调用）。
+/// 主动失效本机 AI Agent CLI 探测缓存与最新 Codex 路径缓存（保存配置或用户手动刷新时调用）。
 pub fn invalidate_cli_agents_cache() {
     if let Ok(mut guard) = detected_cli_agents_cache().lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = newest_codex_binary_cache().lock() {
         *guard = None;
     }
 }
@@ -1868,8 +1950,84 @@ fn maybe_inject_model_flag(args: &mut Vec<String>, model: &str) {
     args.insert(insert_at, "-m".to_owned());
 }
 
+/// 判断可执行路径或命令名是否为 `codex`。
+fn is_codex_command(prog: &str) -> bool {
+    Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("codex"))
+}
+
+/// 判断 CLI 错误信息是否指向模型不被支持或缺失。
+fn is_codex_model_unsupported_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("model_not_found") || lower.contains("not supported")
+}
+
+/// 检查 CLI 参数中是否已显式指定模型（`-m`、`--model` 或 `-c/--config model=...`）。
+fn cli_args_pin_model(args: &[String]) -> bool {
+    let is_model_assignment = |s: &str| {
+        s.trim_start()
+            .strip_prefix("model")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-m" || arg == "--model" || arg.starts_with("--model=") {
+            return true;
+        }
+        if (arg == "-c" || arg == "--config")
+            && let Some(val) = iter.next()
+            && is_model_assignment(val)
+        {
+            return true;
+        }
+        if let Some(val) = arg.strip_prefix("--config=")
+            && is_model_assignment(val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断是否应追加 `--ignore-user-config` 重试一次 `codex exec`（仅针对未显式钉死模型且因 ChatGPT 账号不支持配置默认模型报错的场景）。
+fn should_retry_codex_without_user_config(profile: &AiAgentProfile, err_msg: &str) -> bool {
+    if !profile.model.trim().is_empty() || cli_args_pin_model(&profile.args) {
+        return false;
+    }
+    if profile.args.first().map(String::as_str) != Some("exec")
+        || profile.args.iter().any(|a| a == "--ignore-user-config")
+    {
+        return false;
+    }
+    err_msg
+        .to_ascii_lowercase()
+        .contains("not supported when using codex with a chatgpt account")
+}
+
+/// 构造在 `exec` 子命令后插入 `--ignore-user-config` 的回退档案。
+fn build_codex_ignore_user_config_profile(profile: &AiAgentProfile) -> AiAgentProfile {
+    let mut fallback = profile.clone();
+    if fallback.args.first().map(String::as_str) == Some("exec") {
+        fallback.args.insert(1, "--ignore-user-config".to_owned());
+    }
+    fallback
+}
+
+/// 判断两个可执行路径是否指向同一文件（仅在两端规范化均成功时按规范路径比较，避免双 `None` 误判相等）。
+fn is_same_executable(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// 通过结构化 `Command` 调用本机 CLI Agent（绝不拼接 shell）。
-/// 若配置的旧版 `codex` 因模型不受支持而失败，会自动回退至探测到的最新版本重试一次。
+/// 若配置的旧版 `codex` 因模型不受支持而失败，会自动重新探测新版重试，必要时忽略 `~/.codex/config.toml` 默认模型兜底重试一次。
 fn invoke_cli(
     agent: &AiAgentProfile,
     prompt: &str,
@@ -1878,34 +2036,74 @@ fn invoke_cli(
     cancel: Option<&gitspace_git::CancelToken>,
     on_chunk: &mut dyn FnMut(&str),
 ) -> io::Result<String> {
+    invoke_cli_with_newer_codex(agent, prompt, cwd, timeout, cancel, on_chunk, || {
+        find_newest_codex_binary_with_refresh(true)
+    })
+}
+
+/// 可注入新版 `codex` 探测闭包的 CLI 调用实现（便于单元测试校验回退顺序）。
+fn invoke_cli_with_newer_codex<F>(
+    agent: &AiAgentProfile,
+    prompt: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: Option<&gitspace_git::CancelToken>,
+    on_chunk: &mut dyn FnMut(&str),
+    resolve_newer_codex: F,
+) -> io::Result<String>
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
     let first = invoke_cli_once(agent, prompt, cwd, timeout, cancel, on_chunk);
-    let Err(err) = first else {
+    let Err(mut last_err) = first else {
         return first;
     };
-    if err.kind() == io::ErrorKind::Interrupted {
-        return Err(err);
+    if last_err.kind() == io::ErrorKind::Interrupted {
+        return Err(last_err);
     }
     let prog = agent.command.trim();
-    let is_codex = Path::new(prog)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("codex"));
-    let lower_err = err.to_string().to_ascii_lowercase();
-    let model_unsupported =
-        lower_err.contains("model_not_found") || lower_err.contains("not supported");
-    if is_codex
-        && model_unsupported
-        && let Some(newer) = find_newest_codex_binary()
-    {
-        let same = std::fs::canonicalize(&newer).ok() == std::fs::canonicalize(prog).ok()
-            || newer == Path::new(prog);
-        if !same {
+    if is_codex_command(prog) && is_codex_model_unsupported_error(&last_err.to_string()) {
+        let mut last_profile = agent.clone();
+        // 重试 1：刷新并切换至本机探测到的最新版本 Codex 二进制。
+        if let Some(newer) = resolve_newer_codex()
+            && !is_same_executable(&newer, Path::new(prog))
+        {
             let mut retry_profile = agent.clone();
             retry_profile.command = newer.display().to_string();
-            return invoke_cli_once(&retry_profile, prompt, cwd, timeout, cancel, on_chunk);
+            match invoke_cli_once(&retry_profile, prompt, cwd, timeout, cancel, on_chunk) {
+                Ok(out) => return Ok(out),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => {
+                    last_err = e;
+                    last_profile = retry_profile;
+                }
+            }
+        }
+        // 重试 2：若仍因 ChatGPT 账号不支持配置默认模型失败，临时跳过用户 config.toml 重试一次。
+        if should_retry_codex_without_user_config(&last_profile, &last_err.to_string()) {
+            let fallback_profile = build_codex_ignore_user_config_profile(&last_profile);
+            match invoke_cli_once(&fallback_profile, prompt, cwd, timeout, cancel, on_chunk) {
+                Ok(out) => return Ok(out),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => {
+                    let lower = e.to_string().to_ascii_lowercase();
+                    if !lower.contains("unexpected argument") && !lower.contains("unknown option") {
+                        last_err = e;
+                    }
+                }
+            }
+        }
+        let msg = last_err.to_string();
+        if is_codex_model_unsupported_error(&msg) {
+            return Err(io::Error::new(
+                last_err.kind(),
+                format!(
+                    "{msg}（可在「设置 → 第三方 AI Agent」点击「重新探测」识别新版 Codex，或核对 ~/.codex/config.toml 中的 model 配置）"
+                ),
+            ));
         }
     }
-    Err(err)
+    Err(last_err)
 }
 
 /// 单次结构化 `Command` 调用本机 CLI Agent。
@@ -2962,5 +3160,190 @@ diff --git a/src/main.rs b/src/main.rs
             panic!("must reject CR/LF in API key");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn extract_codex_binary_from_bundle_prefers_native_app_then_entrypoint_then_legacy()
+    -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let bundle = tmp.path().join("FakeDesktop.app");
+        let native = bundle.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+        let entry = bundle.join("Contents/Resources/codex-cli/bin/codex");
+        let legacy = bundle.join("Contents/Resources/codex");
+
+        assert!(extract_codex_binary_from_bundle(&bundle).is_none());
+
+        if let Some(parent) = legacy.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&legacy, b"legacy")?;
+        assert_eq!(extract_codex_binary_from_bundle(&bundle), Some(legacy));
+
+        if let Some(parent) = entry.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&entry, b"entry")?;
+        assert_eq!(extract_codex_binary_from_bundle(&bundle), Some(entry));
+
+        if let Some(parent) = native.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&native, b"native")?;
+        assert_eq!(extract_codex_binary_from_bundle(&bundle), Some(native));
+        Ok(())
+    }
+
+    #[test]
+    fn should_retry_codex_without_user_config_respects_explicit_model_and_error_scope() {
+        let chatgpt_err =
+            "The 'sample-model' model is not supported when using Codex with a ChatGPT account.";
+        let base = AiAgentProfile {
+            id: "codex".into(),
+            name: "Codex CLI".into(),
+            kind: AiAgentKind::Cli,
+            command: "/tmp/codex".into(),
+            args: vec![
+                "exec".into(),
+                "--ephemeral".into(),
+                "-c".into(),
+                "model_reasoning_effort=\"low\"".into(),
+            ],
+            pass_via_stdin: true,
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            extra_env: BTreeMap::new(),
+            timeout_secs: 30,
+            custom: false,
+        };
+        assert!(should_retry_codex_without_user_config(&base, chatgpt_err));
+        assert!(!should_retry_codex_without_user_config(
+            &base,
+            "model_not_found on custom relay provider"
+        ));
+
+        let mut with_profile_model = base.clone();
+        with_profile_model.model = "custom-model".into();
+        assert!(!should_retry_codex_without_user_config(
+            &with_profile_model,
+            chatgpt_err
+        ));
+
+        for extra_args in [
+            vec!["-m", "custom-model"],
+            vec!["--model", "custom-model"],
+            vec!["--model=custom-model"],
+            vec!["-c", "model=\"custom-model\""],
+            vec!["--config", " model = \"custom-model\""],
+            vec!["--config=model=\"custom-model\""],
+            vec!["--ignore-user-config"],
+        ] {
+            let mut p = base.clone();
+            p.args.extend(extra_args.into_iter().map(str::to_owned));
+            assert!(
+                !should_retry_codex_without_user_config(&p, chatgpt_err),
+                "unexpected retry for args: {:?}",
+                p.args
+            );
+        }
+
+        let mut non_exec = base;
+        non_exec.args = vec!["--ephemeral".into()];
+        assert!(!should_retry_codex_without_user_config(
+            &non_exec,
+            chatgpt_err
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invoke_cli_retries_codex_with_newer_binary_before_ignore_user_config() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let old_dir = tmp.path().join("old");
+        let new_dir = tmp.path().join("new");
+        std::fs::create_dir_all(&old_dir)?;
+        std::fs::create_dir_all(&new_dir)?;
+        let old_bin = write_exec_script(
+            &old_dir,
+            "codex",
+            "#!/bin/sh\necho \"The 'sample-model' model is not supported when using Codex with a ChatGPT account.\" >&2\nexit 1\n",
+        )?;
+        let new_bin = write_exec_script(
+            &new_dir,
+            "codex",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--ignore-user-config\" ]; then\n    echo 'should not ignore config when newer codex succeeds' >&2\n    exit 9\n  fi\ndone\necho 'feat: newer codex ok'\n",
+        )?;
+        let profile = AiAgentProfile {
+            id: "codex".into(),
+            name: "Codex CLI".into(),
+            kind: AiAgentKind::Cli,
+            command: old_bin.display().to_string(),
+            args: vec!["exec".into(), "--ephemeral".into()],
+            pass_via_stdin: false,
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            extra_env: BTreeMap::new(),
+            timeout_secs: 15,
+            custom: false,
+        };
+        let out = invoke_cli_with_newer_codex(
+            &profile,
+            "",
+            tmp.path(),
+            Duration::from_secs(15),
+            None,
+            &mut |_| {},
+            || Some(new_bin),
+        )?;
+        assert_eq!(out, "feat: newer codex ok");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invoke_cli_retries_codex_with_ignore_user_config_on_chatgpt_model_error() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let bin = write_exec_script(
+            tmp.path(),
+            "codex",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--ignore-user-config\" ]; then\n    echo 'feat: ignore config ok'\n    exit 0\n  fi\ndone\necho \"The 'sample-model' model is not supported when using Codex with a ChatGPT account.\" >&2\nexit 1\n",
+        )?;
+        let profile = AiAgentProfile {
+            id: "codex".into(),
+            name: "Codex CLI".into(),
+            kind: AiAgentKind::Cli,
+            command: bin.display().to_string(),
+            args: vec!["exec".into(), "--ephemeral".into()],
+            pass_via_stdin: false,
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            extra_env: BTreeMap::new(),
+            timeout_secs: 15,
+            custom: false,
+        };
+        let out = invoke_cli_with_newer_codex(
+            &profile,
+            "",
+            tmp.path(),
+            Duration::from_secs(15),
+            None,
+            &mut |_| {},
+            || None,
+        )?;
+        assert_eq!(out, "feat: ignore config ok");
+        Ok(())
+    }
+
+    #[test]
+    fn is_same_executable_does_not_treat_two_missing_paths_as_equal() {
+        let a = Path::new("/nonexistent-gitspace-test-a/codex");
+        let b = Path::new("/nonexistent-gitspace-test-b/codex");
+        assert!(!is_same_executable(a, b));
+        assert!(is_same_executable(a, a));
     }
 }

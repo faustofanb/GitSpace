@@ -512,6 +512,31 @@ impl LocalWorkspace {
         })
     }
 
+    /// 只读读取指定提交或工作区的单个仓内普通文件原始字节（供图片预览安全复用）。
+    pub fn read_repo_file_bytes(
+        &self,
+        checkout: &CheckoutIdentity,
+        oid: Option<&Oid>,
+        path: &Path,
+        max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        self.with_checkout(checkout, |root| {
+            history::read_file_bytes_cancellable(root, oid, path, max_bytes, Some(&self.cancel))
+        })
+    }
+
+    /// 按 Git 对象规格（如 `HEAD:a.png`、`:a.png`、`<oid>^:old.png`）只读读取原始字节。
+    pub fn read_repo_object_bytes(
+        &self,
+        checkout: &CheckoutIdentity,
+        spec: &str,
+        max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        self.with_checkout(checkout, |root| {
+            history::read_object_bytes_cancellable(root, spec, max_bytes, Some(&self.cancel))
+        })
+    }
+
     /// 增量分页加载后续拓扑提交，不重读引用、状态或前序已载入记录。
     pub fn history_page(
         &self,

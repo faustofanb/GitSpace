@@ -1941,6 +1941,81 @@ fn utf8_prefix(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
     }
 }
 
+/// 只读读取指定提交（或工作区/索引引用 `rev_spec`）的单个仓内普通文件原始字节（用于图片预览等二进制安全读取）。
+pub fn read_file_bytes_cancellable(
+    root: &Path,
+    oid: Option<&Oid>,
+    path: &Path,
+    max_bytes: usize,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<u8>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    if !work_path(path) {
+        return Err(io::Error::other("文件路径越界"));
+    }
+    match oid {
+        Some(id) => {
+            let rel = path
+                .to_str()
+                .filter(|s| !s.contains('\0') && !s.contains('\n'))
+                .ok_or_else(|| io::Error::other("文件路径包含不支持的字符"))?;
+            let spec = format!("{}:{rel}", id.as_str());
+            read_object_bytes_cancellable(root, &spec, max_bytes, cancel)
+        }
+        None => {
+            let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let full = root_canon.join(path);
+            let meta = full.symlink_metadata()?;
+            if !meta.is_file() || !full.canonicalize()?.starts_with(&root_canon) {
+                return Err(io::Error::other("目标不是仓内普通文件"));
+            }
+            if meta.len() > max_bytes as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "文件超过预览大小上限",
+                ));
+            }
+            let mut file = std::fs::File::open(&full)?;
+            let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+            file.by_ref()
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "文件超过预览大小上限",
+                ));
+            }
+            Ok(buf)
+        }
+    }
+}
+
+/// 按任意 Git 对象规格（如 `HEAD:a.png`、`:a.png`、`<oid>^:old.png`）只读读取原始字节并执行大小上限保护。
+pub fn read_object_bytes_cancellable(
+    root: &Path,
+    spec: &str,
+    max_bytes: usize,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<u8>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    if spec.is_empty() || spec.contains('\0') || spec.contains('\n') {
+        return Err(io::Error::other("对象规格包含不支持的字符"));
+    }
+    let out = run_cancellable(root, &["show", spec], &[], false, cancel)?;
+    if out.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "文件超过预览大小上限",
+        ));
+    }
+    Ok(out)
+}
+
 /// 只读读取指定提交或工作区的单个仓内普通文件（上限 512 KiB）。
 pub fn read_file_cancellable(
     root: &Path,

@@ -394,6 +394,26 @@ impl LocalWorkspace {
                 ));
             }
         }
+        if action == WorktreeAdd
+            && !pure_git
+            && let Ok((_, entries)) = self.active_seed_entries(co)
+            && !entries.is_empty()
+        {
+            let names: Vec<String> = entries
+                .iter()
+                .map(|(p, link)| {
+                    if *link {
+                        format!("{}（软链）", p.display())
+                    } else {
+                        p.display().to_string()
+                    }
+                })
+                .collect();
+            detail.push(format!(
+                "建树后将自动同步初始化白名单（仅限主检出已忽略文件，不覆盖已有目标）：{}",
+                names.join("、")
+            ));
+        }
         if matches!(
             action,
             Merge | Pick | Rebase | DropCommit | Revert | Pull | Push | CommitIndex | AmendCommit
@@ -941,6 +961,38 @@ impl LocalWorkspace {
             return Err(io::Error::other(format!(
                 "后态待核（{verify_reason}），请先核对现场且勿自动重试 · {result}"
             )));
+        }
+        if old.intent.action == WorktreeAdd
+            && !plan.pure_git
+            && let Some((rel_raw, _)) = old.intent.parameter.split_once('|')
+        {
+            let rel_clean: PathBuf = Path::new(rel_raw.trim()).components().collect();
+            let target_wt = root.join(&rel_clean);
+            if target_wt.is_dir() {
+                match self.active_seed_entries(co) {
+                    Ok((primary_co, entries)) if !entries.is_empty() => {
+                        match self.checkout_root(&primary_co) {
+                            Ok(primary_root) => {
+                                let report = crate::registry::trees::files::sync_seeds_between(
+                                    &primary_root,
+                                    &target_wt,
+                                    &entries,
+                                );
+                                if let Some(summary) = report.summary() {
+                                    return Ok((format!("{result} · {summary}"), h));
+                                }
+                            }
+                            Err(e) => {
+                                return Ok((format!("{result} · 跳过初始化文件同步（{e}）"), h));
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Ok((format!("{result} · 跳过初始化文件同步（{e}）"), h));
+                    }
+                }
+            }
         }
         if old.intent.action == WorktreeRemove {
             let target_wt = Path::new(old.intent.parameter.trim());

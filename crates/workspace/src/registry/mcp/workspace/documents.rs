@@ -211,6 +211,31 @@ impl WorkspaceMcpHandler<'_> {
         let (vault, library) = self.open_vault_and_library(&entry)?;
         let page = find_doc_page(&library, entry.key, target)
             .ok_or_else(|| format!("未找到文档：{target}"))?;
+        if page.document.format.is_image() {
+            let ext = page
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": page.document.key.id,
+                "kind": kind_name(page.document.kind),
+                "origin": page.document.origin.key(),
+                "format": format_name(&page.document.format),
+                "extension": ext,
+                "owner_requirement": page.document.owner_requirement,
+                "title": page.document.title,
+                "version": page.version.0,
+                "path": page.path.display().to_string(),
+                "disk_path": vault.disk_path(page).display().to_string(),
+                "wiki_link": page.wiki(),
+                "readonly": true,
+                "write_policy": page.document.write_policy,
+                "note": "图片文件仅提供元信息与路径，不包含文本正文",
+            }));
+        }
         if page.document.kind == Kind::Project
             || is_extra_path(&page.path)
             || !page.document.format.is_markdown()
@@ -247,6 +272,31 @@ impl WorkspaceMcpHandler<'_> {
         } else {
             page.body().to_owned()
         };
+        if page.document.format.is_image() {
+            let ext = page
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": page.document.key.id,
+                "kind": kind_name(page.document.kind),
+                "origin": page.document.origin.key(),
+                "format": format_name(&page.document.format),
+                "extension": ext,
+                "owner_requirement": page.document.owner_requirement,
+                "title": page.document.title,
+                "version": page.version.0,
+                "path": page.path.display().to_string(),
+                "disk_path": vault.disk_path(page).display().to_string(),
+                "wiki_link": page.wiki(),
+                "readonly": true,
+                "write_policy": page.document.write_policy,
+                "note": "图片文件仅提供元信息与路径，不包含文本正文",
+            }));
+        }
         if page.document.kind == Kind::Project
             || is_extra_path(&page.path)
             || !page.document.format.is_markdown()
@@ -450,7 +500,7 @@ impl WorkspaceMcpHandler<'_> {
                             p.path == rel_path
                         } else {
                             p.path == rel_path
-                                || (!p.document.format.is_markdown() && p.document.key.id == id)
+                                || (p.document.format.is_script() && p.document.key.id == id)
                         }
                     })
                     .cloned()

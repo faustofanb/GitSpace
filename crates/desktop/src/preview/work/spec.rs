@@ -1202,11 +1202,13 @@ impl WorkspacePreview {
                     }
                     let md_key = format!("work-md-{id}");
                     let compiled = b.compiled_markdown(&md_key, page.body(), cx.theme().is_dark());
+                    let img_res = b.image_resolver();
                     content = content.child(div().w_full().max_w(px(780.)).child(
-                        crate::preview::documents::render_compiled_markdown_interactive(
+                        crate::preview::documents::render_compiled_markdown_with_images(
                             &md_key,
                             &compiled,
                             link_handler,
+                            Some(&img_res),
                             cx,
                         ),
                     ));
@@ -1421,11 +1423,13 @@ impl WorkspacePreview {
                     if let Some(raw) = b.cached_handoff(id) {
                         let md_key = format!("work-handoff-{id}");
                         let compiled = b.compiled_markdown(&md_key, raw, cx.theme().is_dark());
+                        let img_res = b.image_resolver();
                         content = content.child(div().w_full().max_w(px(780.)).child(
-                            crate::preview::documents::render_compiled_markdown_interactive(
+                            crate::preview::documents::render_compiled_markdown_with_images(
                                 &md_key,
                                 &compiled,
                                 link_handler,
+                                Some(&img_res),
                                 cx,
                             ),
                         ));
@@ -1458,11 +1462,13 @@ impl WorkspacePreview {
                 if let Some(orig) = b.cached_original(id) {
                     let md_key = format!("work-orig-{id}");
                     let compiled = b.compiled_markdown(&md_key, orig, cx.theme().is_dark());
+                    let img_res = b.image_resolver();
                     content = content.child(div().w_full().max_w(px(780.)).child(
-                        crate::preview::documents::render_compiled_markdown_interactive(
+                        crate::preview::documents::render_compiled_markdown_with_images(
                             &md_key,
                             &compiled,
                             link_handler,
+                            Some(&img_res),
                             cx,
                         ),
                     ));
@@ -1490,6 +1496,7 @@ impl WorkspacePreview {
                         ));
                     for (ai, asset) in art.assets.iter().enumerate() {
                         let open_path = art.req_dir.join("assets").join(asset);
+                        let thumb_path = b.selected_images.get(&format!("assets/{asset}")).cloned();
                         list = list.child(
                             h_flex()
                                 .px_3()
@@ -1499,7 +1506,26 @@ impl WorkspacePreview {
                                 .when(ai > 0, |r| {
                                     r.border_t_1().border_color(cx.theme().border.opacity(0.45))
                                 })
-                                .child(shell::icon("image").size(px(13.)))
+                                .child(if let Some(tp) = thumb_path {
+                                    div()
+                                        .w(px(48.))
+                                        .h(px(36.))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().background)
+                                        .overflow_hidden()
+                                        .child(
+                                            img(tp)
+                                                .w_full()
+                                                .h_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    shell::icon("image").size(px(13.)).into_any_element()
+                                })
                                 .child(
                                     div()
                                         .flex_1()

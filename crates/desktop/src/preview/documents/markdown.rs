@@ -656,15 +656,16 @@ fn render_image_block(raw_path: &str, alt: &str, rctx: &mut RenderCtx<'_>, cx: &
             .child(
                 div()
                     .max_w_full()
+                    .p_1p5()
                     .rounded(px(8.))
                     .border_1()
                     .border_color(t.border)
                     .overflow_hidden()
-                    .bg(t.muted.opacity(0.15))
+                    .bg(t.background)
                     .child(
                         img(abs_path)
                             .max_w_full()
-                            .max_h(px(460.))
+                            .max_h(px(520.))
                             .object_fit(ObjectFit::Contain),
                     ),
             )
@@ -931,14 +932,17 @@ pub(in crate::preview) fn render_compiled_blocks(
         .collect()
 }
 
-pub(in crate::preview) fn render_compiled_markdown_interactive(
+/// 带可选安全本地图片解析器的交互式 Markdown 渲染入口（供需求详情正文与交接摘要复用）。
+pub(in crate::preview) fn render_compiled_markdown_with_images(
     id_prefix: &str,
     compiled: &CompiledMarkdown,
     on_link: LinkHandler,
+    image_resolver: Option<&ImageResolver>,
     cx: &App,
 ) -> Div {
     let hooks = MarkdownRenderHooks {
         on_link: Some(&on_link),
+        image_resolver,
         ..MarkdownRenderHooks::default()
     };
     v_flex()

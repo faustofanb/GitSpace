@@ -144,6 +144,8 @@ const SCROLLBACK_LINES: usize = 2_000;
 const DEFAULT_ROWS: u16 = 24;
 /// 默认初始终端列数。
 const DEFAULT_COLS: u16 = 100;
+/// 不换行水平滚动模式下分配给 PTY 的宽列数，避免长日志被提前硬折行。
+const NOWRAP_COLS: u16 = 512;
 /// 终端水平内边距（像素）。
 const TERM_PAD_X: f32 = 14.0;
 /// 终端垂直内边距（像素）。
@@ -575,6 +577,8 @@ pub(super) struct TerminalSpawnConfig {
     )>,
     /// 非 Shell 命令的构建生成文件基线采集参数（在子进程启动前于后台线程执行）。
     pub(super) gen_files_spec: Option<TerminalGenFilesSpec>,
+    /// 是否启用不换行水平滚动模式。
+    pub(super) nowrap: bool,
 }
 
 /// 构建生成文件基线采集规格。
@@ -611,6 +615,10 @@ pub(super) struct TerminalView {
     cached_cell_w: Option<(SharedString, u32, f32)>,
     row_shape_cache: Arc<Mutex<RowShapeCache>>,
     last_bounds: Bounds<Pixels>,
+    nowrap: bool,
+    scroll_x: f32,
+    viewport_w: f32,
+    max_content_cols: Arc<std::sync::atomic::AtomicUsize>,
     marked_text: Option<String>,
     dragging: bool,
     _poller: Task<()>,
@@ -625,6 +633,7 @@ impl TerminalView {
             argv,
             toolchain_source,
             gen_files_spec,
+            nowrap,
         } = config;
         let focus_handle = cx.focus_handle();
         let rev = Arc::new(AtomicU64::new(1));
@@ -642,9 +651,10 @@ impl TerminalView {
         let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         let pgid: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
         let resize_seq = Arc::new(AtomicU64::new(0));
+        let initial_cols = if nowrap { NOWRAP_COLS } else { DEFAULT_COLS };
         let desired_size = Arc::new(Mutex::new(PtySize {
             rows: DEFAULT_ROWS,
-            cols: DEFAULT_COLS,
+            cols: initial_cols,
             pixel_width: 0,
             pixel_height: 0,
         }));
@@ -655,7 +665,7 @@ impl TerminalView {
             ..TermConfig::default()
         };
         let dims = TermDims {
-            cols: usize::from(DEFAULT_COLS),
+            cols: usize::from(initial_cols),
             rows: usize::from(DEFAULT_ROWS),
         };
         let proxy = TermEventProxy {
@@ -944,6 +954,10 @@ impl TerminalView {
                 usize::from(DEFAULT_ROWS),
             ))),
             last_bounds: Bounds::default(),
+            nowrap,
+            scroll_x: 0.0,
+            viewport_w: 0.0,
+            max_content_cols: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             marked_text: None,
             dragging: false,
             _poller: poller,
@@ -1077,6 +1091,54 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// 切换不换行水平滚动模式；关闭时自动复位水平偏移并按视口宽度重排。
+    pub(super) fn set_nowrap(&mut self, nowrap: bool, cx: &mut Context<Self>) {
+        if self.nowrap == nowrap {
+            return;
+        }
+        self.nowrap = nowrap;
+        self.scroll_x = 0.0;
+        if f32::from(self.last_bounds.size.width) > 1.0 && self.metrics.cell_w > 0.5 {
+            self.resize_to_bounds(
+                self.last_bounds,
+                self.metrics.cell_w,
+                self.metrics.cell_h,
+                cx,
+            );
+        }
+        self.rev.fetch_add(1, Ordering::Relaxed);
+        self.wake.notify();
+        cx.notify();
+    }
+
+    /// 计算当前不换行模式下允许的最大水平滚动像素偏移。
+    fn max_scroll_x(&self) -> f32 {
+        if !self.nowrap {
+            return 0.0;
+        }
+        let max_cols = self.max_content_cols.load(Ordering::Relaxed);
+        let content_w = max_cols as f32 * self.metrics.cell_w.max(6.0) + TERM_PAD_X * 2.0;
+        (content_w - self.viewport_w).max(0.0)
+    }
+
+    /// 提取一次性同步终止闭包（供退出应用/关闭标签时并发等待子进程树回收，与 `Drop` 去重）。
+    pub(super) fn take_terminate_task(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.terminating.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.cancelled.store(true, Ordering::Relaxed);
+        let pid_val = self.child_pid.lock().ok().and_then(|g| *g);
+        let pgid_val = self.pgid.lock().ok().and_then(|g| *g);
+        let writer_tx = Arc::clone(&self.writer_tx);
+        let killer = Arc::clone(&self.killer);
+        Some(Box::new(move || {
+            terminate_pty_tree(pid_val, pgid_val, writer_tx, killer, true);
+        }))
+    }
+
     /// 请求安全中止终端进程及其所有子孙进程组（与 `Drop` 去重，避免重复杀进程）。
     pub(super) fn terminate(&mut self, cx: &mut Context<Self>) {
         if !self.running.load(Ordering::Acquire) {
@@ -1111,9 +1173,23 @@ impl TerminalView {
     ) {
         let usable_w = (f32::from(bounds.size.width) - TERM_PAD_X * 2.0).max(cell_w * 20.0);
         let usable_h = (f32::from(bounds.size.height) - TERM_PAD_Y * 2.0).max(cell_h * 4.0);
-        let new_cols = (usable_w / cell_w).floor().clamp(20.0, 500.0) as u16;
+        let viewport_cols = (usable_w / cell_w).floor().clamp(20.0, 500.0) as u16;
+        let new_cols = if self.nowrap {
+            viewport_cols.max(NOWRAP_COLS)
+        } else {
+            viewport_cols
+        };
         let new_rows = (usable_h / cell_h).floor().clamp(4.0, 200.0) as u16;
         self.last_bounds = bounds;
+        self.viewport_w = f32::from(bounds.size.width);
+        if !self.nowrap {
+            self.scroll_x = 0.0;
+        } else {
+            let max_sx = self.max_scroll_x();
+            if self.scroll_x > max_sx {
+                self.scroll_x = max_sx;
+            }
+        }
         self.metrics.cell_w = cell_w;
         self.metrics.cell_h = cell_h;
         self.metrics.origin_x = f32::from(bounds.origin.x) + TERM_PAD_X;
@@ -1163,7 +1239,7 @@ impl TerminalView {
 
     /// 将屏幕像素坐标换算为终端网格点与左右半格侧。
     fn pixel_to_point(&self, pos: Point<Pixels>) -> (TermPoint, TermSide) {
-        let rel_x = (f32::from(pos.x) - self.metrics.origin_x).max(0.0);
+        let rel_x = (f32::from(pos.x) - self.metrics.origin_x + self.scroll_x).max(0.0);
         let rel_y = (f32::from(pos.y) - self.metrics.origin_y).max(0.0);
         let max_col = usize::from(self.metrics.cols.saturating_sub(1));
         let max_row = i32::from(self.metrics.rows.saturating_sub(1));
@@ -1444,6 +1520,9 @@ impl Render for TerminalView {
         let bg = palette.bg;
         let is_running = self.is_running();
         let scroll_off = self.scroll_offset();
+        let nowrap = self.nowrap;
+        let scroll_x = if nowrap { self.scroll_x } else { 0.0 };
+        let max_content_cols = Arc::clone(&self.max_content_cols);
         let border_col = cx.theme().border;
         let fg_col_btn = cx.theme().foreground;
         let bg_col_btn = cx.theme().background;
@@ -1495,13 +1574,45 @@ impl Render for TerminalView {
                 }),
             )
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                let cell_w = v.metrics.cell_w.max(6.0);
+                let cell_h = v.metrics.cell_h.max(1.0);
+                let shift = ev.modifiers.shift;
+                if v.nowrap {
+                    let dx_px = match ev.delta {
+                        ScrollDelta::Pixels(p) => {
+                            let x = f32::from(p.x);
+                            if shift && x.abs() < 0.01 {
+                                f32::from(p.y)
+                            } else {
+                                x
+                            }
+                        }
+                        ScrollDelta::Lines(p) => {
+                            if shift && p.x.abs() < 0.01 {
+                                p.y * cell_w * 3.0
+                            } else {
+                                p.x * cell_w * 3.0
+                            }
+                        }
+                    };
+                    if dx_px.abs() > 0.1 {
+                        let max_sx = v.max_scroll_x();
+                        let next_sx = (v.scroll_x - dx_px).clamp(0.0, max_sx);
+                        if (next_sx - v.scroll_x).abs() > 0.1 {
+                            v.scroll_x = next_sx;
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        if shift {
+                            return;
+                        }
+                    }
+                }
                 let delta_lines = match ev.delta {
                     ScrollDelta::Lines(p) => p.y.round() as i32,
-                    ScrollDelta::Pixels(p) => {
-                        (f32::from(p.y) / v.metrics.cell_h.max(1.0)).round() as i32
-                    }
+                    ScrollDelta::Pixels(p) => (f32::from(p.y) / cell_h).round() as i32,
                 };
-                if delta_lines != 0 {
+                if !shift && delta_lines != 0 {
                     v.term.lock().scroll_display(Scroll::Delta(delta_lines));
                     cx.notify();
                     cx.stop_propagation();
@@ -1559,332 +1670,378 @@ impl Render for TerminalView {
                         let input_handler = ElementInputHandler::new(bounds, view_entity.clone());
                         window.handle_input(&focus_handle, input_handler, cx);
 
-                        let origin_x = f32::from(bounds.origin.x) + TERM_PAD_X;
+                        let origin_x = f32::from(bounds.origin.x) + TERM_PAD_X - scroll_x;
                         let origin_y = f32::from(bounds.origin.y) + TERM_PAD_Y;
 
                         // 终端背景底色
                         window.paint_quad(fill(bounds, palette.bg));
 
-                        let (
-                            cols,
-                            rows,
-                            display_offset,
-                            display_offset_usize,
-                            history_size,
-                            cursor,
-                            row_texts,
-                            row_runs,
-                            bg_quads,
-                            sel_quads,
-                        ) = {
-                            let term = term_arc.lock();
-                            let content = term.renderable_content();
-                            let cols = term.columns();
-                            let rows = term.screen_lines();
-                            let display_offset_usize = content.display_offset;
-                            let display_offset = display_offset_usize as i32;
-                            let history_size = term.grid().history_size();
-                            let selection = content.selection;
-                            let cursor = content.cursor;
-                            let colors = content.colors;
+                        let (max_trimmed_cols, rows, display_offset_usize, history_size) = window
+                            .with_content_mask(Some(ContentMask { bounds }), |window| {
+                                let (
+                                    cols,
+                                    rows,
+                                    display_offset,
+                                    display_offset_usize,
+                                    history_size,
+                                    cursor,
+                                    row_texts,
+                                    row_runs,
+                                    bg_quads,
+                                    sel_quads,
+                                ) = {
+                                    let term = term_arc.lock();
+                                    let content = term.renderable_content();
+                                    let cols = term.columns();
+                                    let rows = term.screen_lines();
+                                    let display_offset_usize = content.display_offset;
+                                    let display_offset = display_offset_usize as i32;
+                                    let history_size = term.grid().history_size();
+                                    let selection = content.selection;
+                                    let cursor = content.cursor;
+                                    let colors = content.colors;
 
-                            let mut row_texts = vec![String::with_capacity(cols); rows];
-                            let mut row_runs: Vec<Vec<TextRun>> = vec![Vec::new(); rows];
+                                    let mut row_texts = vec![String::with_capacity(cols); rows];
+                                    let mut row_runs: Vec<Vec<TextRun>> = vec![Vec::new(); rows];
 
-                            let mut bg_quads: Vec<(f32, f32, f32, Hsla)> = Vec::new();
-                            let mut sel_quads: Vec<(f32, f32, f32)> = Vec::new();
+                                    let mut bg_quads: Vec<(f32, f32, f32, Hsla)> = Vec::new();
+                                    let mut sel_quads: Vec<(f32, f32, f32)> = Vec::new();
 
-                            for indexed in content.display_iter {
-                                let r_i32 = indexed.point.line.0 + display_offset;
-                                if r_i32 < 0 || (r_i32 as usize) >= rows {
-                                    continue;
-                                }
-                                let r = r_i32 as usize;
-                                let c = indexed.point.column.0;
-                                let cell = indexed.cell;
-                                let flags = cell.flags;
+                                    for indexed in content.display_iter {
+                                        let r_i32 = indexed.point.line.0 + display_offset;
+                                        if r_i32 < 0 || (r_i32 as usize) >= rows {
+                                            continue;
+                                        }
+                                        let r = r_i32 as usize;
+                                        let c = indexed.point.column.0;
+                                        let cell = indexed.cell;
+                                        let flags = cell.flags;
 
-                                if selection.is_some_and(|s| s.contains(indexed.point)) {
-                                    let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
-                                        2.0
-                                    } else {
-                                        1.0
-                                    };
-                                    let qx = origin_x + c as f32 * cell_w;
-                                    let qy = origin_y + r as f32 * cell_h;
-                                    let qw = cell_w * w_mul;
-                                    if let Some(last) = sel_quads.last_mut()
-                                        && (last.1 - qy).abs() < 0.1
-                                        && (last.0 + last.2 - qx).abs() < 0.5
-                                    {
-                                        last.2 += qw;
-                                    } else {
-                                        sel_quads.push((qx, qy, qw));
-                                    }
-                                }
+                                        if selection.is_some_and(|s| s.contains(indexed.point)) {
+                                            let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
+                                                2.0
+                                            } else {
+                                                1.0
+                                            };
+                                            let qx = origin_x + c as f32 * cell_w;
+                                            let qy = origin_y + r as f32 * cell_h;
+                                            let qw = cell_w * w_mul;
+                                            if let Some(last) = sel_quads.last_mut()
+                                                && (last.1 - qy).abs() < 0.1
+                                                && (last.0 + last.2 - qx).abs() < 0.5
+                                            {
+                                                last.2 += qw;
+                                            } else {
+                                                sel_quads.push((qx, qy, qw));
+                                            }
+                                        }
 
-                                let is_bold = flags.contains(CellFlags::BOLD);
-                                let mut fg_col = palette.resolve(cell.fg, colors, is_bold);
-                                let mut bg_col = palette.resolve(cell.bg, colors, false);
-                                if flags.contains(CellFlags::INVERSE) {
-                                    std::mem::swap(&mut fg_col, &mut bg_col);
-                                }
-                                if flags.contains(CellFlags::DIM) {
-                                    fg_col = fg_col.opacity(palette.dim_factor);
-                                }
+                                        let is_bold = flags.contains(CellFlags::BOLD);
+                                        let mut fg_col = palette.resolve(cell.fg, colors, is_bold);
+                                        let mut bg_col = palette.resolve(cell.bg, colors, false);
+                                        if flags.contains(CellFlags::INVERSE) {
+                                            std::mem::swap(&mut fg_col, &mut bg_col);
+                                        }
+                                        if flags.contains(CellFlags::DIM) {
+                                            fg_col = fg_col.opacity(palette.dim_factor);
+                                        }
 
-                                let has_bg = bg_col != palette.bg;
-                                if has_bg {
-                                    let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
-                                        2.0
-                                    } else {
-                                        1.0
-                                    };
-                                    let qx = origin_x + c as f32 * cell_w;
-                                    let qy = origin_y + r as f32 * cell_h;
-                                    let qw = cell_w * w_mul;
-                                    if let Some(last) = bg_quads.last_mut()
-                                        && (last.1 - qy).abs() < 0.1
-                                        && (last.0 + last.2 - qx).abs() < 0.5
-                                        && last.3 == bg_col
-                                    {
-                                        last.2 += qw;
-                                    } else {
-                                        bg_quads.push((qx, qy, qw, bg_col));
-                                    }
-                                }
+                                        let has_bg = bg_col != palette.bg;
+                                        if has_bg {
+                                            let w_mul = if flags.contains(CellFlags::WIDE_CHAR) {
+                                                2.0
+                                            } else {
+                                                1.0
+                                            };
+                                            let qx = origin_x + c as f32 * cell_w;
+                                            let qy = origin_y + r as f32 * cell_h;
+                                            let qw = cell_w * w_mul;
+                                            if let Some(last) = bg_quads.last_mut()
+                                                && (last.1 - qy).abs() < 0.1
+                                                && (last.0 + last.2 - qx).abs() < 0.5
+                                                && last.3 == bg_col
+                                            {
+                                                last.2 += qw;
+                                            } else {
+                                                bg_quads.push((qx, qy, qw, bg_col));
+                                            }
+                                        }
 
-                                if flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                                    continue;
-                                }
+                                        if flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                                            continue;
+                                        }
 
-                                let ch = if flags.contains(CellFlags::HIDDEN) {
-                                    ' '
-                                } else {
-                                    cell.c
-                                };
-                                let byte_len = ch.len_utf8();
-                                row_texts[r].push(ch);
-
-                                let style = if flags.contains(CellFlags::ITALIC) {
-                                    FontStyle::Italic
-                                } else {
-                                    FontStyle::Normal
-                                };
-                                let weight = if is_bold {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                };
-                                let underline = flags.contains(CellFlags::UNDERLINE).then_some(
-                                    UnderlineStyle {
-                                        thickness: px(1.0),
-                                        color: Some(fg_col),
-                                        wavy: false,
-                                    },
-                                );
-
-                                let runs = &mut row_runs[r];
-                                if let Some(last) = runs.last_mut()
-                                    && last.color == fg_col
-                                    && last.font.weight == weight
-                                    && last.font.style == style
-                                    && last.underline == underline
-                                {
-                                    last.len += byte_len;
-                                } else {
-                                    runs.push(TextRun {
-                                        len: byte_len,
-                                        font: Font {
-                                            family: font_family.clone(),
-                                            features: Default::default(),
-                                            fallbacks: None,
-                                            weight,
-                                            style,
-                                        },
-                                        color: fg_col,
-                                        background_color: None,
-                                        underline,
-                                        strikethrough: None,
-                                    });
-                                }
-                            }
-                            drop(term);
-                            (
-                                cols,
-                                rows,
-                                display_offset,
-                                display_offset_usize,
-                                history_size,
-                                cursor,
-                                row_texts,
-                                row_runs,
-                                bg_quads,
-                                sel_quads,
-                            )
-                        };
-
-                        // 先画已合并的同色背景色块与选区高亮，再画文字
-                        for (x, y, w, color) in bg_quads {
-                            window.paint_quad(fill(
-                                Bounds::new(point(px(x), px(y)), size(px(w + 0.5), px(cell_h))),
-                                color,
-                            ));
-                        }
-                        for (x, y, w) in sel_quads {
-                            window.paint_quad(fill(
-                                Bounds::new(point(px(x), px(y)), size(px(w + 0.5), px(cell_h))),
-                                palette.selection,
-                            ));
-                        }
-
-                        if let Ok(mut cache) = row_shape_cache.lock() {
-                            cache.ensure_meta(&font_family, font_size_bits, cols, rows);
-                            for (r, (mut text, mut runs)) in
-                                row_texts.into_iter().zip(row_runs).enumerate()
-                            {
-                                // 裁掉行尾纯空白，避免对空行或尾随空格调用 `shape_line`。
-                                let trimmed_len = text.trim_end_matches(' ').len();
-                                if trimmed_len == 0 {
-                                    cache.rows[r] = None;
-                                    continue;
-                                }
-                                if trimmed_len < text.len() {
-                                    let mut drop_bytes = text.len() - trimmed_len;
-                                    text.truncate(trimmed_len);
-                                    while drop_bytes > 0
-                                        && let Some(last) = runs.last_mut()
-                                    {
-                                        if last.len <= drop_bytes {
-                                            drop_bytes -= last.len;
-                                            runs.pop();
+                                        let ch = if flags.contains(CellFlags::HIDDEN) {
+                                            ' '
                                         } else {
-                                            last.len -= drop_bytes;
-                                            drop_bytes = 0;
+                                            cell.c
+                                        };
+                                        let byte_len = ch.len_utf8();
+                                        row_texts[r].push(ch);
+
+                                        let style = if flags.contains(CellFlags::ITALIC) {
+                                            FontStyle::Italic
+                                        } else {
+                                            FontStyle::Normal
+                                        };
+                                        let weight = if is_bold {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        };
+                                        let underline = flags
+                                            .contains(CellFlags::UNDERLINE)
+                                            .then_some(UnderlineStyle {
+                                                thickness: px(1.0),
+                                                color: Some(fg_col),
+                                                wavy: false,
+                                            });
+
+                                        let runs = &mut row_runs[r];
+                                        if let Some(last) = runs.last_mut()
+                                            && last.color == fg_col
+                                            && last.font.weight == weight
+                                            && last.font.style == style
+                                            && last.underline == underline
+                                        {
+                                            last.len += byte_len;
+                                        } else {
+                                            runs.push(TextRun {
+                                                len: byte_len,
+                                                font: Font {
+                                                    family: font_family.clone(),
+                                                    features: Default::default(),
+                                                    fallbacks: None,
+                                                    weight,
+                                                    style,
+                                                },
+                                                color: fg_col,
+                                                background_color: None,
+                                                underline,
+                                                strikethrough: None,
+                                            });
                                         }
                                     }
+                                    drop(term);
+                                    (
+                                        cols,
+                                        rows,
+                                        display_offset,
+                                        display_offset_usize,
+                                        history_size,
+                                        cursor,
+                                        row_texts,
+                                        row_runs,
+                                        bg_quads,
+                                        sel_quads,
+                                    )
+                                };
+
+                                // 先画已合并的同色背景色块与选区高亮，再画文字
+                                for (x, y, w, color) in bg_quads {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(x), px(y)),
+                                            size(px(w + 0.5), px(cell_h)),
+                                        ),
+                                        color,
+                                    ));
                                 }
-                                if runs.is_empty() {
-                                    cache.rows[r] = None;
-                                    continue;
+                                for (x, y, w) in sel_quads {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(x), px(y)),
+                                            size(px(w + 0.5), px(cell_h)),
+                                        ),
+                                        palette.selection,
+                                    ));
                                 }
-                                let mut hasher = DefaultHasher::new();
-                                text.hash(&mut hasher);
-                                for run in &runs {
-                                    run.len.hash(&mut hasher);
-                                    run.color.h.to_bits().hash(&mut hasher);
-                                    run.color.s.to_bits().hash(&mut hasher);
-                                    run.color.l.to_bits().hash(&mut hasher);
-                                    run.color.a.to_bits().hash(&mut hasher);
-                                    run.font.weight.0.to_bits().hash(&mut hasher);
-                                    match run.font.style {
-                                        FontStyle::Normal => 0u8.hash(&mut hasher),
-                                        FontStyle::Italic => 1u8.hash(&mut hasher),
-                                        FontStyle::Oblique => 2u8.hash(&mut hasher),
+
+                                let mut max_trimmed_cols = 0usize;
+                                if let Ok(mut cache) = row_shape_cache.lock() {
+                                    cache.ensure_meta(&font_family, font_size_bits, cols, rows);
+                                    for (r, (mut text, mut runs)) in
+                                        row_texts.into_iter().zip(row_runs).enumerate()
+                                    {
+                                        // 裁掉行尾纯空白，避免对空行或尾随空格调用 `shape_line`。
+                                        let trimmed_len = text.trim_end_matches(' ').len();
+                                        if trimmed_len == 0 {
+                                            cache.rows[r] = None;
+                                            continue;
+                                        }
+                                        let visual_cols = text[..trimmed_len]
+                                            .chars()
+                                            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                                            .sum::<usize>();
+                                        if visual_cols > max_trimmed_cols {
+                                            max_trimmed_cols = visual_cols;
+                                        }
+                                        if trimmed_len < text.len() {
+                                            let mut drop_bytes = text.len() - trimmed_len;
+                                            text.truncate(trimmed_len);
+                                            while drop_bytes > 0
+                                                && let Some(last) = runs.last_mut()
+                                            {
+                                                if last.len <= drop_bytes {
+                                                    drop_bytes -= last.len;
+                                                    runs.pop();
+                                                } else {
+                                                    last.len -= drop_bytes;
+                                                    drop_bytes = 0;
+                                                }
+                                            }
+                                        }
+                                        if runs.is_empty() {
+                                            cache.rows[r] = None;
+                                            continue;
+                                        }
+                                        let mut hasher = DefaultHasher::new();
+                                        text.hash(&mut hasher);
+                                        for run in &runs {
+                                            run.len.hash(&mut hasher);
+                                            run.color.h.to_bits().hash(&mut hasher);
+                                            run.color.s.to_bits().hash(&mut hasher);
+                                            run.color.l.to_bits().hash(&mut hasher);
+                                            run.color.a.to_bits().hash(&mut hasher);
+                                            run.font.weight.0.to_bits().hash(&mut hasher);
+                                            match run.font.style {
+                                                FontStyle::Normal => 0u8.hash(&mut hasher),
+                                                FontStyle::Italic => 1u8.hash(&mut hasher),
+                                                FontStyle::Oblique => 2u8.hash(&mut hasher),
+                                            }
+                                            run.underline.is_some().hash(&mut hasher);
+                                        }
+                                        let row_hash = hasher.finish();
+                                        let shaped = match cache.rows[r].as_ref() {
+                                            Some((h, line)) if *h == row_hash => line.clone(),
+                                            _ => {
+                                                let built = window.text_system().shape_line(
+                                                    SharedString::from(text),
+                                                    font_size,
+                                                    &runs,
+                                                    None,
+                                                );
+                                                cache.rows[r] = Some((row_hash, built.clone()));
+                                                built
+                                            }
+                                        };
+                                        let _ = shaped.paint(
+                                            point(px(origin_x), px(origin_y + r as f32 * cell_h)),
+                                            line_height,
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
                                     }
-                                    run.underline.is_some().hash(&mut hasher);
                                 }
-                                let row_hash = hasher.finish();
-                                let shaped = match cache.rows[r].as_ref() {
-                                    Some((h, line)) if *h == row_hash => line.clone(),
-                                    _ => {
-                                        let built = window.text_system().shape_line(
-                                            SharedString::from(text),
+
+                                // 光标渲染（仅运行中会话绘制；聚焦实心/按形状，未聚焦柔和空心框）
+                                let cur_r = cursor.point.line.0 + display_offset;
+                                if is_running
+                                    && cur_r >= 0
+                                    && (cur_r as usize) < rows
+                                    && cursor.shape != CursorShape::Hidden
+                                {
+                                    let cur_x = origin_x + cursor.point.column.0 as f32 * cell_w;
+                                    let cur_y = origin_y + cur_r as f32 * cell_h;
+                                    let cur_bounds = match cursor.shape {
+                                        CursorShape::Beam => Bounds::new(
+                                            point(px(cur_x), px(cur_y)),
+                                            size(px(2.0), px(cell_h)),
+                                        ),
+                                        CursorShape::Underline => Bounds::new(
+                                            point(px(cur_x), px(cur_y + cell_h - 2.0)),
+                                            size(px(cell_w), px(2.0)),
+                                        ),
+                                        _ => Bounds::new(
+                                            point(px(cur_x), px(cur_y)),
+                                            size(px(cell_w), px(cell_h)),
+                                        ),
+                                    };
+                                    if is_focused {
+                                        window.paint_quad(fill(
+                                            cur_bounds,
+                                            palette.cursor.opacity(0.45),
+                                        ));
+                                    } else {
+                                        window.paint_quad(outline(
+                                            cur_bounds,
+                                            palette.cursor.opacity(0.40),
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+
+                                    // 中文 IME 组合输入预编辑下划线浮层
+                                    if let Some(preedit) = marked_text
+                                        && !preedit.is_empty()
+                                    {
+                                        let ime_run = TextRun {
+                                            len: preedit.len(),
+                                            font: Font {
+                                                family: font_family.clone(),
+                                                features: Default::default(),
+                                                fallbacks: None,
+                                                weight: FontWeight::NORMAL,
+                                                style: FontStyle::Normal,
+                                            },
+                                            color: palette.fg,
+                                            background_color: None,
+                                            underline: Some(UnderlineStyle {
+                                                thickness: px(1.5),
+                                                color: Some(palette.cursor),
+                                                wavy: false,
+                                            }),
+                                            strikethrough: None,
+                                        };
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(preedit),
                                             font_size,
-                                            &runs,
+                                            &[ime_run],
                                             None,
                                         );
-                                        cache.rows[r] = Some((row_hash, built.clone()));
-                                        built
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(cur_x), px(cur_y)),
+                                                size(shaped.width + px(2.0), px(cell_h)),
+                                            ),
+                                            palette.bg,
+                                        ));
+                                        let _ = shaped.paint(
+                                            point(px(cur_x), px(cur_y)),
+                                            line_height,
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
                                     }
-                                };
-                                let _ = shaped.paint(
-                                    point(px(origin_x), px(origin_y + r as f32 * cell_h)),
-                                    line_height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
+                                }
+                                (max_trimmed_cols, rows, display_offset_usize, history_size)
+                            }); // end with_content_mask
 
-                        // 光标渲染（仅运行中会话绘制；聚焦实心/按形状，未聚焦柔和空心框）
-                        let cur_r = cursor.point.line.0 + display_offset;
-                        if is_running
-                            && cur_r >= 0
-                            && (cur_r as usize) < rows
-                            && cursor.shape != CursorShape::Hidden
-                        {
-                            let cur_x = origin_x + cursor.point.column.0 as f32 * cell_w;
-                            let cur_y = origin_y + cur_r as f32 * cell_h;
-                            let cur_bounds = match cursor.shape {
-                                CursorShape::Beam => Bounds::new(
-                                    point(px(cur_x), px(cur_y)),
-                                    size(px(2.0), px(cell_h)),
-                                ),
-                                CursorShape::Underline => Bounds::new(
-                                    point(px(cur_x), px(cur_y + cell_h - 2.0)),
-                                    size(px(cell_w), px(2.0)),
-                                ),
-                                _ => Bounds::new(
-                                    point(px(cur_x), px(cur_y)),
-                                    size(px(cell_w), px(cell_h)),
-                                ),
-                            };
-                            if is_focused {
-                                window.paint_quad(fill(cur_bounds, palette.cursor.opacity(0.45)));
-                            } else {
-                                window.paint_quad(outline(
-                                    cur_bounds,
-                                    palette.cursor.opacity(0.40),
-                                    BorderStyle::Solid,
-                                ));
-                            }
-
-                            // 中文 IME 组合输入预编辑下划线浮层
-                            if let Some(preedit) = marked_text
-                                && !preedit.is_empty()
-                            {
-                                let ime_run = TextRun {
-                                    len: preedit.len(),
-                                    font: Font {
-                                        family: font_family.clone(),
-                                        features: Default::default(),
-                                        fallbacks: None,
-                                        weight: FontWeight::NORMAL,
-                                        style: FontStyle::Normal,
-                                    },
-                                    color: palette.fg,
-                                    background_color: None,
-                                    underline: Some(UnderlineStyle {
-                                        thickness: px(1.5),
-                                        color: Some(palette.cursor),
-                                        wavy: false,
-                                    }),
-                                    strikethrough: None,
-                                };
-                                let shaped = window.text_system().shape_line(
-                                    SharedString::from(preedit),
-                                    font_size,
-                                    &[ime_run],
-                                    None,
-                                );
+                        max_content_cols.store(max_trimmed_cols, Ordering::Relaxed);
+                        if nowrap {
+                            let content_w = max_trimmed_cols as f32 * cell_w + TERM_PAD_X * 2.0;
+                            let max_sx = (content_w - f32::from(bounds.size.width)).max(0.0);
+                            if max_sx > 1.0 && content_w > 1.0 {
+                                let track_w = (f32::from(bounds.size.width) - 16.0).max(24.0);
+                                let thumb_w = (track_w
+                                    * (f32::from(bounds.size.width) / content_w))
+                                    .clamp(24.0, track_w);
+                                let ratio = (scroll_x / max_sx).clamp(0.0, 1.0);
+                                let thumb_x =
+                                    f32::from(bounds.origin.x) + 4.0 + (track_w - thumb_w) * ratio;
+                                let thumb_y = f32::from(bounds.origin.y)
+                                    + f32::from(bounds.size.height)
+                                    - 7.0;
                                 window.paint_quad(fill(
                                     Bounds::new(
-                                        point(px(cur_x), px(cur_y)),
-                                        size(shaped.width + px(2.0), px(cell_h)),
+                                        point(px(thumb_x), px(thumb_y)),
+                                        size(px(thumb_w), px(4.0)),
                                     ),
-                                    palette.bg,
+                                    muted_fg.opacity(if scroll_x > 1.0 { 0.55 } else { 0.28 }),
                                 ));
-                                let _ = shaped.paint(
-                                    point(px(cur_x), px(cur_y)),
-                                    line_height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
                             }
                         }
 
@@ -1917,35 +2074,70 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .when(scroll_off > 0, |root| {
+            .when(scroll_off > 0 || (nowrap && scroll_x > 24.0), |root| {
                 root.child(
                     gpui_kit::component::h_flex()
-                        .id("tm-scroll-bottom")
                         .absolute()
                         .bottom_2()
                         .right_3()
-                        .h(px(24.))
-                        .px_2()
-                        .gap_1()
-                        .items_center()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(border_col)
-                        .bg(bg_col_btn.opacity(0.92))
-                        .shadow_sm()
-                        .cursor_pointer()
-                        .text_size(crate::themes::type_scale(cx).caption)
-                        .text_color(fg_col_btn)
-                        .hover(|s| s.opacity(1.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, cx| {
-                                cx.stop_propagation();
-                                v.scroll_to_bottom(cx);
-                            }),
-                        )
-                        .child(crate::shell::icon("arrow-down").size(px(11.)))
-                        .child("回到底部"),
+                        .gap_1p5()
+                        .when(nowrap && scroll_x > 24.0, |row| {
+                            row.child(
+                                gpui_kit::component::h_flex()
+                                    .id("tm-scroll-home")
+                                    .h(px(24.))
+                                    .px_2()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .bg(bg_col_btn.opacity(0.92))
+                                    .shadow_sm()
+                                    .cursor_pointer()
+                                    .text_size(crate::themes::type_scale(cx).caption)
+                                    .text_color(fg_col_btn)
+                                    .hover(|s| s.opacity(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            v.scroll_x = 0.0;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(crate::shell::icon("arrow-left").size(px(11.)))
+                                    .child("回到行首"),
+                            )
+                        })
+                        .when(scroll_off > 0, |row| {
+                            row.child(
+                                gpui_kit::component::h_flex()
+                                    .id("tm-scroll-bottom")
+                                    .h(px(24.))
+                                    .px_2()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .bg(bg_col_btn.opacity(0.92))
+                                    .shadow_sm()
+                                    .cursor_pointer()
+                                    .text_size(crate::themes::type_scale(cx).caption)
+                                    .text_color(fg_col_btn)
+                                    .hover(|s| s.opacity(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            v.scroll_to_bottom(cx);
+                                        }),
+                                    )
+                                    .child(crate::shell::icon("arrow-down").size(px(11.)))
+                                    .child("回到底部"),
+                            )
+                        }),
                 )
             })
     }

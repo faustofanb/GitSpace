@@ -1,8 +1,189 @@
 //! 目标目录与逐文件初始化。不遍历旧树，也不把文件原文写入计划。
 
 use super::*;
-use gitspace_domain::{discovery::MANIFESTS, trees::folded};
+use gitspace_application::policy::{PolicyStore, Source};
+use gitspace_domain::{
+    discovery::{Evidence, MANIFESTS},
+    trees::{folded, seed_entries},
+};
+use serde::Serialize;
 use std::{fs, io::Write};
+
+/// 工作树初始化白名单文件（`init.copy` / `init.link`）的同步结果摘要。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct SeedSyncReport {
+    /// 已从主检出复制至目标工作树的相对路径列表。
+    pub copied: Vec<String>,
+    /// 已在目标工作树创建并指向主检出的相对路径列表。
+    pub linked: Vec<String>,
+    /// 因目标工作树已存在而安全跳过（未覆盖）的相对路径列表。
+    pub skipped_existing: Vec<String>,
+    /// 单项未同步的告警说明（不阻断其余文件或已创建的工作树）。
+    pub warnings: Vec<String>,
+}
+
+impl SeedSyncReport {
+    /// 是否未产生任何同步操作、跳过或告警记录。
+    pub fn is_empty(&self) -> bool {
+        self.copied.is_empty()
+            && self.linked.is_empty()
+            && self.skipped_existing.is_empty()
+            && self.warnings.is_empty()
+    }
+
+    /// 生成面向用户与操作回执的简洁中文摘要；全空时返回 `None`。
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.copied.is_empty() {
+            parts.push(format!(
+                "已复制 {} 项（{}）",
+                self.copied.len(),
+                self.copied.join("、")
+            ));
+        }
+        if !self.linked.is_empty() {
+            parts.push(format!(
+                "已软链 {} 项（{}）",
+                self.linked.len(),
+                self.linked.join("、")
+            ));
+        }
+        if !self.skipped_existing.is_empty() {
+            parts.push(format!(
+                "已跳过已存在 {} 项（{}）",
+                self.skipped_existing.len(),
+                self.skipped_existing.join("、")
+            ));
+        }
+        if !self.warnings.is_empty() {
+            parts.push(format!(
+                "未同步 {} 项（{}）",
+                self.warnings.len(),
+                self.warnings.join("；")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("；"))
+    }
+}
+
+/// 将主检出内符合安全与忽略校验的白名单文件同步至目标工作树，单项失败仅记录告警不中断其余项。
+pub(crate) fn sync_seeds_between(
+    source_root: &Path,
+    target_root: &Path,
+    entries: &[(PathBuf, bool)],
+) -> SeedSyncReport {
+    let mut report = SeedSyncReport::default();
+    if entries.is_empty() {
+        return report;
+    }
+    let source = match source_root.canonicalize() {
+        Ok(p) => p,
+        Err(e) => {
+            report
+                .warnings
+                .push(format!("主检出目录解析失败，已跳过初始化文件同步：{e}"));
+            return report;
+        }
+    };
+    let target = match target_root.canonicalize() {
+        Ok(p) => p,
+        Err(e) => {
+            report
+                .warnings
+                .push(format!("目标工作树目录解析失败，已跳过初始化文件同步：{e}"));
+            return report;
+        }
+    };
+    if source == target {
+        return report;
+    }
+    for (rel, link) in entries {
+        let label = rel.display().to_string();
+        let src_path = source.join(rel);
+        match src_path.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                report
+                    .warnings
+                    .push(format!("{label}：主检出中不存在该文件，已跳过"));
+                continue;
+            }
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("{label}：读取来源失败（{e}）"));
+                continue;
+            }
+        }
+        let bytes = match read_seed(&source, rel) {
+            Ok(data) => data,
+            Err(e) => {
+                report.warnings.push(format!("{label}：{e}"));
+                continue;
+            }
+        };
+        if let Err(e) = git::ignored(&target, rel) {
+            report
+                .warnings
+                .push(format!("{label}：目标工作树校验未通过（{e}）"));
+            continue;
+        }
+        match inspect_destination(&target, rel, false) {
+            Ok((_, true)) => {
+                report.skipped_existing.push(label);
+                continue;
+            }
+            Ok((_, false)) => {}
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("{label}：目标路径检查未通过（{e}）"));
+                continue;
+            }
+        }
+        let file = match destination(&target, rel, true) {
+            Ok(p) => p,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("{label}：创建目标目录失败（{e}）"));
+                continue;
+            }
+        };
+        if *link {
+            let link_res = (|| -> io::Result<()> {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&src_path, &file)?;
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(&src_path, &file)?;
+                if fs::read_link(&file)? != src_path {
+                    return Err(io::Error::other("软链回读目标不一致"));
+                }
+                Ok(())
+            })();
+            match link_res {
+                Ok(()) => report.linked.push(label),
+                Err(e) => report
+                    .warnings
+                    .push(format!("{label}：创建软链失败（{e}）")),
+            }
+        } else {
+            let copy_res = (|| -> io::Result<()> {
+                let dir = file.parent().ok_or_else(|| io::Error::other("缺少目录"))?;
+                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                temp.write_all(&bytes)?;
+                temp.as_file().sync_all()?;
+                temp.persist_noclobber(&file).map_err(|e| e.error)?;
+                Ok(())
+            })();
+            match copy_res {
+                Ok(()) => report.copied.push(label),
+                Err(e) => report.warnings.push(format!("{label}：复制失败（{e}）")),
+            }
+        }
+    }
+    report
+}
 
 /// 每个父目录先验路径、同名异形项和嵌套仓，确认执行前绝不补目录。
 /// 返回 `(目标绝对路径, 目标末级路径是否已存在)`。
@@ -84,6 +265,55 @@ fn read_seed(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl LocalWorkspace {
+    /// 从当前工作区已激活策略（叠加全局默认层）读取指定仓库的 `init.copy` / `init.link` 白名单。
+    pub(crate) fn active_seed_entries(
+        &self,
+        co: &CheckoutIdentity,
+    ) -> io::Result<(CheckoutIdentity, Vec<(PathBuf, bool)>)> {
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("所选仓尚未在本区登记"))?;
+        let primary_name = primary_co
+            .relative_path
+            .to_str()
+            .ok_or_else(|| io::Error::other("仓名无法表示"))?;
+        let inputs = self.registry.inputs(co.repo.workspace, Source::Active)?;
+        let effective = inputs
+            .active
+            .resolve_with_global(
+                Some(&inputs.global),
+                primary_name,
+                None,
+                &Evidence::default(),
+                &[],
+            )
+            .map_err(io::Error::other)?;
+        let entries = seed_entries(&effective).map_err(io::Error::other)?;
+        Ok((primary_co, entries))
+    }
+
+    /// 为已有工作树安全补齐缺失的 `init.copy` / `init.link` 初始化文件（不覆盖已有目标）。
+    pub fn sync_worktree_init_files(&self, co: &CheckoutIdentity) -> io::Result<SeedSyncReport> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        if co.git_dir == co.repo.common.path {
+            return Err(io::Error::other("当前为主检出目录，无需同步初始化配置文件"));
+        }
+        let _repo = self.repo_lock(co)?;
+        let (primary_co, entries) = self.active_seed_entries(co)?;
+        if entries.is_empty() {
+            return Ok(SeedSyncReport::default());
+        }
+        let primary_root = self.checkout_root(&primary_co)?;
+        let target_root = self.checkout_root(co)?;
+        Ok(sync_seeds_between(&primary_root, &target_root, &entries))
+    }
+
     /// 核对白名单初始化文件。
     /// - `done == true`：要求与主仓原文件一致或软链仍指向原文件，否则阻断。
     /// - `done == false`：目标不存在时返回 `Pending`；目标已存在且通过安全/忽略校验时返回 `Satisfied`（不覆盖）。
@@ -482,6 +712,271 @@ mod tests {
                 .is_err()
             );
         }
+        Ok(())
+    }
+
+    /// 验证 `sync_seeds_between` 与 `sync_worktree_init_files` 支持嵌套目录复制、软链、
+    /// 已存在文件跳过不覆盖、异常项仅告警不阻断其余项，并拒绝在主检出执行补齐。
+    #[test]
+    fn sync_seeds_between_copies_links_skips_existing_and_warns_safely() -> io::Result<()> {
+        use crate::{LocalRegistry, identity};
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey, WorkspaceKey};
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir()?;
+        let ws_root = tmp.path().join("ws");
+        let repo = ws_root.join("web");
+        let wt = ws_root.join(".worktrees/task/web");
+        fs::create_dir_all(repo.join("apps/web"))?;
+        fs::create_dir_all(wt.parent().ok_or_else(|| io::Error::other("no parent"))?)?;
+        let git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let _ = git(&repo, &["init", "-b", "main"])?;
+        fs::write(
+            repo.join(".gitignore"),
+            "apps/web/.env.development\n.existing.local\n.link.local\n.missing.local\n.srclink.local\n",
+        )?;
+        fs::write(repo.join("tracked.txt"), "TRACKED=1\n")?;
+        let _ = git(&repo, &["add", "."])?;
+        let _ = git(&repo, &["commit", "-m", "init"])?;
+        let base_oid = git(&repo, &["rev-parse", "HEAD"])?;
+        let _ = git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                "task/sync-seed-test",
+                wt.to_str().ok_or_else(|| io::Error::other("non-utf8"))?,
+                &base_oid,
+            ],
+        )?;
+
+        fs::write(repo.join("apps/web/.env.development"), "API=main\n")?;
+        fs::write(repo.join(".existing.local"), "SRC=1\n")?;
+        fs::write(repo.join(".link.local"), "LINK=1\n")?;
+        fs::write(wt.join(".existing.local"), "KEEP=2\n")?;
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.env");
+            fs::write(&outside, "OUT=1\n")?;
+            std::os::unix::fs::symlink(&outside, repo.join(".srclink.local"))?;
+        }
+
+        let mut entries = vec![
+            (PathBuf::from("apps/web/.env.development"), false),
+            (PathBuf::from(".existing.local"), false),
+            (PathBuf::from(".missing.local"), false),
+            (PathBuf::from("tracked.txt"), false),
+        ];
+        #[cfg(unix)]
+        {
+            entries.push((PathBuf::from(".link.local"), true));
+            entries.push((PathBuf::from(".srclink.local"), false));
+        }
+        let report = sync_seeds_between(&repo, &wt, &entries);
+        assert_eq!(report.copied, vec!["apps/web/.env.development"]);
+        assert_eq!(report.skipped_existing, vec![".existing.local"]);
+        assert_eq!(
+            fs::read_to_string(wt.join("apps/web/.env.development"))?,
+            "API=main\n"
+        );
+        assert_eq!(fs::read_to_string(wt.join(".existing.local"))?, "KEEP=2\n");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains(".missing.local") && w.contains("不存在"))
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("tracked.txt")));
+        #[cfg(unix)]
+        {
+            assert_eq!(report.linked, vec![".link.local"]);
+            assert_eq!(
+                fs::read_link(wt.join(".link.local"))?,
+                repo.canonicalize()?.join(".link.local")
+            );
+            assert!(report.warnings.iter().any(|w| w.contains(".srclink.local")));
+        }
+        assert!(report.summary().is_some());
+
+        // 通过 `sync_worktree_init_files` 补齐已有工作树，并拒绝主检出调用。
+        let db = LocalRegistry::at(tmp.path().join("data"));
+        db.initialize()?;
+        let ws_id = identity(&ws_root)?;
+        let common_id = identity(&repo.join(".git"))?;
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let primary = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id.clone(),
+            },
+            relative_path: PathBuf::from("web"),
+            git_dir: common_id.path,
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: ws_id,
+            version: Uuid::new_v4(),
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        let profile = Registration {
+            workspace: entry,
+            repositories: vec![primary.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        fs::write(
+            db.folder(ws_key).join("policy.json"),
+            r#"{"schema_version":1,"repositories":{"web":{"init.copy":{"set":["apps/web/.env.development"]}}}}"#,
+        )?;
+        let lw = LocalWorkspace::new(db.clone(), catalog);
+        let pol_plan = gitspace_application::policy::preview_policy(
+            &db,
+            &lw,
+            &db.load()?,
+            gitspace_application::policy::Source::Draft,
+        )?;
+        gitspace_application::policy::confirm_policy(&db, &lw, pol_plan)?;
+        assert!(lw.sync_worktree_init_files(&primary).is_err());
+
+        fs::remove_file(wt.join("apps/web/.env.development"))?;
+        let wt_canon = wt.canonicalize()?;
+        let (_, wt_git_dir) = gitspace_git::inspect_linked(&wt_canon)?;
+        let wt_co = CheckoutIdentity {
+            repo: primary.repo.clone(),
+            relative_path: PathBuf::from(".worktrees/task/web"),
+            git_dir: wt_git_dir,
+        };
+        let synced = lw.sync_worktree_init_files(&wt_co)?;
+        assert_eq!(synced.copied, vec!["apps/web/.env.development"]);
+        assert_eq!(
+            fs::read_to_string(wt_canon.join("apps/web/.env.development"))?,
+            "API=main\n"
+        );
+        Ok(())
+    }
+
+    /// 验证迁移未提交变更至新工作树时：普通模式自动复制 `init.copy` 文件，
+    /// 纯净 Git 模式跳过策略不复制初始化白名单文件。
+    #[test]
+    fn migrate_dirty_to_worktree_syncs_init_files_only_outside_pure_git() -> io::Result<()> {
+        use crate::{LocalRegistry, identity};
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey, WorkspaceKey};
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir()?;
+        let ws_root = tmp.path().join("ws");
+        let repo = ws_root.join("web");
+        fs::create_dir_all(repo.join("apps/web"))?;
+        let git = |cwd: &Path, args: &[&str]| -> io::Result<()> {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(())
+        };
+        git(&repo, &["init", "-b", "main"])?;
+        fs::write(repo.join(".gitignore"), "apps/web/.env.development\n")?;
+        fs::write(repo.join("README.md"), "base\n")?;
+        git(&repo, &["add", "."])?;
+        git(&repo, &["commit", "-m", "init"])?;
+        fs::write(repo.join("apps/web/.env.development"), "API=migrate\n")?;
+
+        let db = LocalRegistry::at(tmp.path().join("data"));
+        db.initialize()?;
+        let ws_id = identity(&ws_root)?;
+        let common_id = identity(&repo.join(".git"))?;
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let primary = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id.clone(),
+            },
+            relative_path: PathBuf::from("web"),
+            git_dir: common_id.path,
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: ws_id,
+            version: Uuid::new_v4(),
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        let profile = Registration {
+            workspace: entry,
+            repositories: vec![primary.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        fs::write(
+            db.folder(ws_key).join("policy.json"),
+            r#"{"schema_version":1,"repositories":{"web":{"init.copy":{"set":["apps/web/.env.development"]}}}}"#,
+        )?;
+        let lw = LocalWorkspace::new(db.clone(), catalog);
+        let pol_plan = gitspace_application::policy::preview_policy(
+            &db,
+            &lw,
+            &db.load()?,
+            gitspace_application::policy::Source::Draft,
+        )?;
+        gitspace_application::policy::confirm_policy(&db, &lw, pol_plan)?;
+
+        // 1. 普通模式迁移：应自动复制 init.copy 白名单文件。
+        fs::write(repo.join("README.md"), "dirty-normal\n")?;
+        let normal_rel = Path::new(".worktrees/mig-normal/web");
+        let normal =
+            lw.migrate_dirty_to_worktree_with_mode(&primary, "feat/mig-normal", normal_rel, false)?;
+        assert!(normal.popped_cleanly);
+        assert!(normal.message.contains("apps/web/.env.development"));
+        assert_eq!(
+            fs::read_to_string(ws_root.join(normal_rel).join("apps/web/.env.development"))?,
+            "API=migrate\n"
+        );
+
+        // 2. 纯净 Git 模式迁移：跳过策略，不自动复制 init.copy 文件。
+        fs::write(repo.join("README.md"), "dirty-pure\n")?;
+        let pure_rel = Path::new(".worktrees/mig-pure/web");
+        let pure =
+            lw.migrate_dirty_to_worktree_with_mode(&primary, "feat/mig-pure", pure_rel, true)?;
+        assert!(pure.popped_cleanly);
+        assert!(
+            !ws_root
+                .join(pure_rel)
+                .join("apps/web/.env.development")
+                .exists()
+        );
         Ok(())
     }
 }

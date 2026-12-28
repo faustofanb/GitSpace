@@ -19,8 +19,11 @@ impl Editor {
     /// YAML 里的未知字段与注释必须在表单往返后原样保留；脚本文档或源码模式直接返回原始缓冲。
     pub(super) fn local(&self, desk: &Desk, cx: &App) -> Result<String, String> {
         let original = self.before.as_ref().ok_or("无文档原文")?;
-        if self.mode == EditorMode::Script || !original.document.format.is_markdown() {
+        if self.mode == EditorMode::Script || original.document.format.is_script() {
             return Ok(self.raw.read(cx).value().to_string());
+        }
+        if original.document.format.is_image() {
+            return Err("图片文件不支持文本编辑".into());
         }
         let layout = desk.opened.vault.layout();
         let raw = preserve(&original.raw, &self.raw.read(cx).value())?;

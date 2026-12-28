@@ -98,6 +98,7 @@ pub(super) fn format_name(format: &DocFormat) -> &'static str {
     match format {
         DocFormat::Markdown => "markdown",
         DocFormat::Script(_) => "script",
+        DocFormat::Image(_) => "image",
     }
 }
 

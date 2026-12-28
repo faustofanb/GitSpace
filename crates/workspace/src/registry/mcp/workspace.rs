@@ -56,8 +56,66 @@ pub enum WorkspaceMcpScope {
     ActiveOnly,
     /// 钉死单一工作区（支持 UUID、根路径或唯一目录名）。
     Pinned(String),
+    /// 按客户端启动目录（cwd）自动隔离绑定到所属工作区。
+    PinnedByCwd(String),
     /// 显式多工作区兼容模式（仅 `--allow-multi-workspace` 开启）。
     MultiWorkspace,
+}
+
+impl WorkspaceMcpScope {
+    /// 返回面向工具返回体与诊断的稳定作用域名称。
+    pub fn mode_name(&self) -> &'static str {
+        match self {
+            Self::ActiveOnly => "active_only",
+            Self::Pinned(_) => "pinned",
+            Self::PinnedByCwd(_) => "pinned_by_cwd",
+            Self::MultiWorkspace => "multi_workspace",
+        }
+    }
+
+    /// 若当前为单区钉死模式（显式或按 cwd 自动绑定），返回目标表达式。
+    fn pinned_target(&self) -> Option<&str> {
+        match self {
+            Self::Pinned(target) | Self::PinnedByCwd(target) => Some(target.as_str()),
+            Self::ActiveOnly | Self::MultiWorkspace => None,
+        }
+    }
+}
+
+/// 根据启动目录匹配所属已登记工作区（按规范化路径最长前缀匹配，兼容子目录与 `.worktrees/`）。
+pub fn detect_workspace_from_cwd(db: &LocalRegistry, cwd: &Path) -> Option<String> {
+    let catalog = db.load().ok()?;
+    let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    catalog
+        .workspaces
+        .iter()
+        .filter_map(|entry| {
+            let root_canon = entry
+                .root
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| entry.root.path.clone());
+            cwd_canon
+                .starts_with(&root_canon)
+                .then_some((root_canon.as_os_str().len(), entry.key.0.to_string()))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, id)| id)
+}
+
+/// 解析 stdio 常驻 MCP 的生效作用域：仅在默认 `ActiveOnly` 且 `cwd` 命中已登记工作区时自动收窄为 `PinnedByCwd`。
+pub fn resolve_stdio_scope(
+    db: &LocalRegistry,
+    requested: WorkspaceMcpScope,
+    cwd: Option<&Path>,
+) -> WorkspaceMcpScope {
+    if requested == WorkspaceMcpScope::ActiveOnly
+        && let Some(dir) = cwd
+        && let Some(id) = detect_workspace_from_cwd(db, dir)
+    {
+        return WorkspaceMcpScope::PinnedByCwd(id);
+    }
+    requested
 }
 
 /// 基于 `LocalRegistry` 的工作区级工具分派实现。
@@ -111,11 +169,18 @@ impl WorkspaceMcpHandler<'_> {
                     Err("超出当前 MCP 会话钉死的工作区范围，跨客户访问已拒绝".into())
                 }
             }
+            WorkspaceMcpScope::PinnedByCwd(target) => {
+                if Self::matches_scope_target(entry, target) {
+                    Ok(())
+                } else {
+                    Err("当前 MCP 会话已按客户端工作目录自动隔离绑定到所属工作区，跨工作区访问已拒绝（如需跨区请在目标工作区启动或使用 --allow-multi-workspace）".into())
+                }
+            }
             WorkspaceMcpScope::ActiveOnly => {
                 if active == Some(entry.key) || (active.is_none() && total_workspaces == 1) {
                     Ok(())
                 } else {
-                    Err("当前 MCP 会话处于单活动工作区隔离模式（如需跨区请使用 --workspace-key 或 --allow-multi-workspace）".into())
+                    Err("当前 MCP 会话处于单活动工作区隔离模式（进程工作目录未命中已登记工作区，已跟随桌面端当前活动工作区；在目标工作区目录内启动客户端可自动隔离绑定，或使用 --workspace-key / --allow-multi-workspace）".into())
                 }
             }
         }
@@ -136,7 +201,7 @@ impl WorkspaceMcpHandler<'_> {
         let total = catalog.workspaces.len();
         let query = spec.map(str::trim).filter(|s| !s.is_empty());
         let Some(q) = query else {
-            if let WorkspaceMcpScope::Pinned(target) = &self.scope {
+            if let Some(target) = self.scope.pinned_target() {
                 let matched: Vec<&WorkspaceRef> = catalog
                     .workspaces
                     .iter()
@@ -346,7 +411,11 @@ impl WorkspaceMcpHandler<'_> {
                 "vault_ready": vault_ready,
             }));
         }
-        Ok(json!({ "workspaces": items, "total": items.len() }))
+        Ok(json!({
+            "workspaces": items,
+            "total": items.len(),
+            "scope_mode": self.scope.mode_name(),
+        }))
     }
 
     pub(super) fn tool_workspace_overview(&self, args: &Value) -> Result<Value, String> {
@@ -961,10 +1030,12 @@ pub fn workspace_stdio() -> io::Result<()> {
     workspace_stdio_with_scope(WorkspaceMcpScope::ActiveOnly)
 }
 
-/// 按指定作用域启动无窗口工作区级 MCP 标准输入输出入口。
+/// 按指定作用域启动无窗口工作区级 MCP 标准输入输出入口（默认 `ActiveOnly` 时自动按进程 `cwd` 隔离绑定）。
 pub fn workspace_stdio_with_scope(scope: WorkspaceMcpScope) -> io::Result<()> {
     let db = LocalRegistry::for_user()?;
+    let cwd = std::env::current_dir().ok();
+    let effective_scope = resolve_stdio_scope(&db, scope, cwd.as_deref());
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_workspace_with_scope(&db, scope, BufReader::new(stdin.lock()), stdout)
+    serve_workspace_with_scope(&db, effective_scope, BufReader::new(stdin.lock()), stdout)
 }

@@ -10,6 +10,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type GenFilesSlot =
     Arc<std::sync::Mutex<Option<(PathBuf, Vec<String>, std::collections::BTreeSet<String>)>>>;
 
+/// 退出或关闭标签确认弹窗展示的活跃会话摘要。
+#[derive(Clone, Debug)]
+pub(super) struct ExitSessionSummary {
+    /// 简短显示名（如 `dev`、`zsh`、`api`）。
+    pub(super) title: String,
+    /// 所属仓库或检出短名。
+    pub(super) checkout_label: String,
+    /// 展示命令或类型说明。
+    pub(super) display_cmd: String,
+    /// 是否为交互式 Shell 或受管交互终端。
+    pub(super) is_shell: bool,
+    /// 是否为受管需求服务实例。
+    pub(super) is_managed: bool,
+}
+
 /// 最多保留的已结束后台会话数（运行中任务永不裁剪）。
 const MAX_FINISHED_BG_RUNS: usize = 16;
 
@@ -119,6 +134,7 @@ impl WorkspacePreview {
 
         let term_cwd = cwd.clone();
         let toolchain_source = self.workspace_db().ok().zip(self.workspace_key());
+        let nowrap = self.ui_state.terminal_nowrap;
         let terminal = cx.new(|cx| {
             terminal::TerminalView::spawn(
                 terminal::TerminalSpawnConfig {
@@ -126,6 +142,7 @@ impl WorkspacePreview {
                     argv: None,
                     toolchain_source,
                     gen_files_spec: None,
+                    nowrap,
                 },
                 cx,
             )
@@ -265,6 +282,7 @@ impl WorkspacePreview {
                 Arc::clone(&gen_slot),
             )
         });
+        let nowrap = self.ui_state.terminal_nowrap;
         let terminal = cx.new(|cx| {
             terminal::TerminalView::spawn(
                 terminal::TerminalSpawnConfig {
@@ -272,6 +290,7 @@ impl WorkspacePreview {
                     argv: Some(spawn_argv),
                     toolchain_source,
                     gen_files_spec,
+                    nowrap,
                 },
                 cx,
             )
@@ -518,6 +537,310 @@ impl WorkspacePreview {
     pub(super) fn clear_bg_run_lines(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(term) = self.bg_run_by_id(id).map(|r| r.terminal.clone()) {
             term.update(cx, |t, cx| t.clear_screen(cx));
+        }
+    }
+
+    /// 切换本工作区所有嵌入式终端的不换行水平滚动模式并持久化偏好。
+    pub(super) fn toggle_terminal_nowrap(&mut self, cx: &mut Context<Self>) {
+        let next = !self.ui_state.terminal_nowrap;
+        self.ui_state.terminal_nowrap = next;
+        let terms: Vec<_> = self.bg_runs.iter().map(|r| r.terminal.clone()).collect();
+        for term in terms {
+            term.update(cx, |t, cx| t.set_nowrap(next, cx));
+        }
+        self.persist_ui_state(cx);
+        self.receipt = Some(if next {
+            "终端已切换为不换行模式（触控板左右滑或 Shift+滚轮横向查看）".into()
+        } else {
+            "终端已切换为自动换行模式".into()
+        });
+        cx.notify();
+    }
+
+    /// 汇总当前工作区退出/关闭标签时会受影响的活跃会话（运行中命令、交互式 Shell 与受管服务实例）。
+    pub(super) fn active_exit_sessions(&self) -> Vec<ExitSessionSummary> {
+        let mut out = Vec::new();
+        for r in &self.bg_runs {
+            if r.is_running() {
+                out.push(ExitSessionSummary {
+                    title: r.title.clone(),
+                    checkout_label: r.checkout_label.clone(),
+                    display_cmd: r.display_cmd.clone(),
+                    is_shell: r.is_shell,
+                    is_managed: false,
+                });
+            }
+        }
+        if let Some(ops) = &self.ops {
+            for v in &ops.live {
+                if !v.instance.ended {
+                    out.push(ExitSessionSummary {
+                        title: v.instance.owner.key.id.clone(),
+                        checkout_label: v.instance.owner.repo.clone(),
+                        display_cmd: if v.instance.terminal {
+                            "受管交互终端".into()
+                        } else {
+                            "受管常驻服务".into()
+                        },
+                        is_shell: v.instance.terminal,
+                        is_managed: true,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// 将当前运行中的后台命令与交互式 Shell 转换为可持久化的恢复快照（按会话特征去重）。
+    pub(super) fn snapshot_bg_sessions_for_exit(&self) -> Vec<gitspace_workspace::SavedBgSession> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut saved = Vec::new();
+        for r in &self.bg_runs {
+            if !r.is_running() {
+                continue;
+            }
+            let cwd_str = r.cwd.display().to_string();
+            let dedup_key = (r.is_shell, cwd_str.clone(), r.display_cmd.clone());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            saved.push(gitspace_workspace::SavedBgSession {
+                title: r.title.clone(),
+                display_cmd: r.display_cmd.clone(),
+                checkout_rel: r.checkout.relative_path.display().to_string(),
+                cwd: cwd_str,
+                is_shell: r.is_shell,
+                replay_argv: r.replay_argv.clone(),
+            });
+        }
+        saved
+    }
+
+    /// 退出或关闭前同步落盘（或清空）`saved_bg_sessions`，避免异步任务在进程结束前未写完。
+    pub(super) fn persist_saved_bg_sessions_sync(&mut self, save: bool) {
+        self.ui_state.saved_bg_sessions = if save {
+            self.snapshot_bg_sessions_for_exit()
+        } else {
+            Vec::new()
+        };
+        if let (Some(key), Ok(db)) = (self.workspace_key(), self.workspace_db()) {
+            let _ = db.save_ui_state(key, &self.ui_state);
+        }
+    }
+
+    /// 收集当前工作区全部运行中 PTY 的同步终止任务，并取消 CI/CD 及请求停止受管服务实例。
+    pub(super) fn take_all_exit_terminate_tasks(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<Box<dyn FnOnce() + Send>> {
+        self.cancel_cicd_if_running();
+        let mut tasks = Vec::new();
+        for r in &self.bg_runs {
+            if let Some(t) = r.terminal.read(cx).take_terminate_task() {
+                tasks.push(t);
+            }
+        }
+        if let (Some(ops), Some(key), Ok(db)) =
+            (&self.ops, self.workspace_key(), self.workspace_db())
+        {
+            let mut seen_owners = std::collections::BTreeSet::new();
+            let mut plans = Vec::new();
+            for v in &ops.live {
+                if v.instance.ended {
+                    continue;
+                }
+                let owner_key = (v.instance.owner.key.clone(), v.instance.owner.round);
+                if seen_owners.insert(owner_key) {
+                    let plan = gitspace_application::services::Stop::plan(
+                        &ops.live,
+                        &v.instance,
+                        true,
+                        false,
+                    );
+                    if !plan.selected().is_empty() {
+                        plans.push(plan);
+                    }
+                }
+            }
+            if !plans.is_empty() {
+                tasks.push(Box::new(move || {
+                    for plan in plans {
+                        let _ = db.stop_instances(key, &plan);
+                    }
+                }));
+            }
+        }
+        tasks
+    }
+
+    /// 根据保存的会话条目恢复工作目录与 `CheckoutIdentity`，仅允许落在当前工作区根内。
+    fn resolve_saved_session_checkout(
+        &self,
+        item: &gitspace_workspace::SavedBgSession,
+    ) -> Option<(CheckoutIdentity, PathBuf)> {
+        let prof = self.session.profile.as_ref()?;
+        let ws_root = prof.workspace.root.path.canonicalize().ok()?;
+        let raw_cwd = PathBuf::from(&item.cwd);
+        let cwd = if raw_cwd.is_absolute() {
+            raw_cwd
+        } else {
+            prof.workspace.root.path.join(&item.checkout_rel)
+        };
+        let cwd_canon = cwd.canonicalize().ok()?;
+        if !cwd_canon.starts_with(&ws_root) || !cwd_canon.is_dir() {
+            return None;
+        }
+        let rel = cwd_canon
+            .strip_prefix(&ws_root)
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(&item.checkout_rel));
+        if let Some(existing) = prof
+            .repositories
+            .iter()
+            .find(|co| co.relative_path == rel || co.relative_path == Path::new(&item.checkout_rel))
+        {
+            return Some((existing.clone(), cwd_canon));
+        }
+        let git_dir = gitspace_workspace::resolve_git_dir(&cwd_canon).ok()?;
+        let matching_repo = prof
+            .repositories
+            .iter()
+            .find(|co| {
+                cwd_canon.starts_with(prof.workspace.root.path.join(&co.relative_path))
+                    || git_dir
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|gd| gd == co.repo.common.path)
+            })
+            .or_else(|| {
+                prof.repositories
+                    .iter()
+                    .find(|co| rel.starts_with(&co.relative_path))
+            })?;
+        Some((
+            CheckoutIdentity {
+                repo: matching_repo.repo.clone(),
+                relative_path: rel,
+                git_dir,
+            },
+            cwd_canon,
+        ))
+    }
+
+    /// 恢复单条保存的服务或终端会话并从待恢复列表中移除。
+    pub(super) fn restore_saved_bg_session(
+        &mut self,
+        idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.ui_state.saved_bg_sessions.get(idx).cloned() else {
+            return;
+        };
+        let Some((checkout, cwd)) = self.resolve_saved_session_checkout(&item) else {
+            self.error = Some(format!(
+                "无法恢复「{}」：原目录不存在或超出当前工作区范围（{}）",
+                item.title, item.cwd
+            ));
+            cx.notify();
+            return;
+        };
+        let id = if item.is_shell {
+            self.start_terminal_session(checkout, cwd, w, cx)
+        } else {
+            let arg = match item.replay_argv.clone() {
+                Some(argv) if !argv.is_empty() => Ok(argv),
+                _ => Err(item.display_cmd.clone()),
+            };
+            self.start_background_run(
+                Some(item.title.clone()),
+                item.display_cmd,
+                checkout,
+                cwd,
+                arg,
+                w,
+                cx,
+            )
+        };
+        self.ui_state.saved_bg_sessions.remove(idx);
+        self.persist_ui_state(cx);
+        if let Some(ops) = &mut self.ops {
+            ops.selected_bg_run = Some(id);
+            ops.repo_ops.active_bg_run = Some(id);
+        }
+        self.receipt = Some(format!("已恢复会话 · {}", item.title));
+        cx.notify();
+    }
+
+    /// 一键恢复全部保存的服务与终端会话，跳过已失效目录并保留错误提示。
+    pub(super) fn restore_all_saved_bg_sessions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let items = std::mem::take(&mut self.ui_state.saved_bg_sessions);
+        if items.is_empty() {
+            return;
+        }
+        let mut restored = 0usize;
+        let mut failed = Vec::new();
+        let mut last_id = None;
+        for item in items {
+            let Some((checkout, cwd)) = self.resolve_saved_session_checkout(&item) else {
+                failed.push(item.title.clone());
+                self.ui_state.saved_bg_sessions.push(item);
+                continue;
+            };
+            let id = if item.is_shell {
+                self.start_terminal_session(checkout, cwd, w, cx)
+            } else {
+                let arg = match item.replay_argv.clone() {
+                    Some(argv) if !argv.is_empty() => Ok(argv),
+                    _ => Err(item.display_cmd.clone()),
+                };
+                self.start_background_run(
+                    Some(item.title.clone()),
+                    item.display_cmd,
+                    checkout,
+                    cwd,
+                    arg,
+                    w,
+                    cx,
+                )
+            };
+            restored += 1;
+            last_id = Some(id);
+        }
+        self.persist_ui_state(cx);
+        if let (Some(id), Some(ops)) = (last_id, &mut self.ops) {
+            ops.selected_bg_run = Some(id);
+            ops.repo_ops.active_bg_run = Some(id);
+        }
+        if !failed.is_empty() {
+            self.error = Some(format!(
+                "已恢复 {restored} 项，{} 项因目录失效未恢复：{}",
+                failed.len(),
+                failed.join("、")
+            ));
+        } else if restored > 0 {
+            self.receipt = Some(format!("已恢复全部 {restored} 项服务与终端会话"));
+        }
+        cx.notify();
+    }
+
+    /// 移除单条待恢复会话快照。
+    pub(super) fn dismiss_saved_bg_session(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.ui_state.saved_bg_sessions.len() {
+            self.ui_state.saved_bg_sessions.remove(idx);
+            self.persist_ui_state(cx);
+            cx.notify();
+        }
+    }
+
+    /// 清空全部待恢复会话快照。
+    pub(super) fn clear_saved_bg_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.saved_bg_sessions.is_empty() {
+            self.ui_state.saved_bg_sessions.clear();
+            self.persist_ui_state(cx);
+            cx.notify();
         }
     }
 

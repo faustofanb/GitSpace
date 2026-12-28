@@ -85,10 +85,10 @@ pub use registry::handoff::HandoffCompactV2Request;
 pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
-pub use registry::trees::validation_policy_for_workspace;
+pub use registry::trees::{SeedSyncReport, validation_policy_for_workspace};
 pub use registry::{
     AnnotationSyncState, AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry,
-    WindowTabs, WorkspaceRefreshSignal, WorkspaceUiState,
+    SavedBgSession, WindowTabs, WorkspaceRefreshSignal, WorkspaceUiState,
 };
 pub use registry::{is_valid_theme_id, normalize_theme_id, read_regular_file, write_atomic_json};
 pub use repo_ops::{

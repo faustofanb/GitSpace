@@ -165,6 +165,64 @@ fn names_and_explicit_initializer() -> Result<(), String> {
     Ok(())
 }
 
+/// `seed_entries` 合并复制/软链白名单，忽略禁用项并拦截冲突、碰撞与越界路径。
+#[test]
+fn seed_entries_parses_copy_link_and_rejects_conflicts() -> Result<(), String> {
+    let mut cfg = Policy::default();
+    cfg.workspace.insert(
+        "init.copy".into(),
+        Override::Set(vec!["apps/web/.env.development".into()]),
+    );
+    cfg.workspace
+        .insert("init.link".into(), Override::Set(vec![".local.yml".into()]));
+    let entries = seed_entries(&resolve(&cfg)?)?;
+    assert_eq!(
+        entries,
+        vec![
+            (PathBuf::from("apps/web/.env.development"), false),
+            (PathBuf::from(".local.yml"), true),
+        ]
+    );
+
+    // 禁用 `init.link` 后仅保留复制项；冲突或无关字段冲突分别处理。
+    cfg.workspace.insert("init.link".into(), Override::Disable);
+    assert_eq!(
+        seed_entries(&resolve(&cfg)?)?,
+        vec![(PathBuf::from("apps/web/.env.development"), false)]
+    );
+
+    let mut eff = resolve(&cfg)?;
+    eff.fields.entry("init.copy".into()).or_default().conflict = Some("来源冲突".into());
+    let err = seed_entries(&eff)
+        .err()
+        .ok_or_else(|| "预期 init.copy 冲突报错".to_owned())?;
+    assert!(err.contains("init.copy"), "{err}");
+
+    let mut unrelated_conflict = resolve(&cfg)?;
+    unrelated_conflict
+        .fields
+        .entry("job.custom".into())
+        .or_default()
+        .conflict = Some("无关冲突".into());
+    assert_eq!(
+        seed_entries(&unrelated_conflict)?,
+        vec![(PathBuf::from("apps/web/.env.development"), false)]
+    );
+
+    // 大小写碰撞与越界路径均拒绝。
+    cfg.workspace.insert(
+        "init.link".into(),
+        Override::Set(vec!["APPS/web/.env.development".into()]),
+    );
+    assert!(seed_entries(&resolve(&cfg)?).is_err());
+
+    cfg.workspace.insert("init.link".into(), Override::Disable);
+    cfg.workspace
+        .insert("init.copy".into(), Override::Set(vec!["../secret".into()]));
+    assert!(seed_entries(&resolve(&cfg)?).is_err());
+    Ok(())
+}
+
 /// 分支前缀、大小写和 Unicode 归一化碰撞均保留原分支。
 #[test]
 fn prevent_branch_and_directory_aliases() -> Result<(), String> {

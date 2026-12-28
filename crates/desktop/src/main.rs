@@ -93,6 +93,14 @@ fn main() {
                 .with_move_transition(true)
                 .install(cx);
             preview::register_actions(cx);
+            cx.set_menus(vec![gpui_kit::Menu {
+                name: "GitSpace".into(),
+                items: vec![gpui_kit::MenuItem::action(
+                    "退出 GitSpace",
+                    preview::QuitApp,
+                )],
+                disabled: false,
+            }]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

@@ -5,6 +5,7 @@ mod cache;
 mod documents;
 mod git;
 mod host;
+mod image_support;
 mod mcp;
 mod openers;
 mod ops;
@@ -117,6 +118,8 @@ gpui_kit::actions!(
         DocNavBack,
         /// 文档视图：阅读历史前进（`⌘]`）。
         DocNavForward,
+        /// 请求退出应用（拦截并提示运行中服务与终端）。
+        QuitApp,
         /// 已解绑或被覆写的快捷键占位动作（无副作用）。
         UnboundShortcut
     ]
@@ -157,6 +160,7 @@ pub(super) fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-n", DocNew, Some("GitSpace")),
         KeyBinding::new("cmd-[", DocNavBack, Some("GitSpace")),
         KeyBinding::new("cmd-]", DocNavForward, Some("GitSpace")),
+        KeyBinding::new("cmd-q", QuitApp, Some("GitSpace")),
     ]);
 }
 
@@ -287,8 +291,10 @@ pub(super) struct CloseGuards {
     pub(super) mcp_servers: usize,
     /// 当前工作区待人工审批的 MCP 请求数。
     pub(super) pending_approvals: usize,
-    /// 当前工作区由本机托管且仍在运行的服务/终端数。
+    /// 当前工作区由本机托管且仍在运行的服务/后台命令数。
     pub(super) owned_services: usize,
+    /// 当前工作区打开的存活交互式 Shell 终端数。
+    pub(super) open_shells: usize,
 }
 
 impl CloseGuards {
@@ -301,6 +307,7 @@ impl CloseGuards {
             && self.mcp_servers == 0
             && self.pending_approvals == 0
             && self.owned_services == 0
+            && self.open_shells == 0
     }
 
     /// 存在需先完成或明确确认的警告项。
@@ -916,6 +923,22 @@ impl WorkspacePreview {
             PrimaryView::Documents => view.open_documents(window, cx),
             PrimaryView::Mcp => view.open_mcp(window, cx),
             PrimaryView::Settings => view.open_settings(window, cx),
+        }
+        if !view.ui_state.saved_bg_sessions.is_empty() {
+            let count = view.ui_state.saved_bg_sessions.len();
+            let weak = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |_, cx| {
+                    cx.emit(WorkspaceEvent::Notify {
+                        level: spatial::NotifyLevel::Info,
+                        title: "可恢复上次运行的服务与终端".into(),
+                        message: format!(
+                            "检测到 {count} 项上次退出前保存的后台服务或交互终端，可前往「运维 → 服务与终端」一键恢复。"
+                        ),
+                        action: spatial::NotifyAction::OpenOpsServices,
+                    });
+                });
+            });
         }
         view
     }
@@ -1737,6 +1760,7 @@ impl WorkspacePreview {
             .unwrap_or(0);
         let owned_services =
             self.ops.as_ref().map(|o| o.owned_count()).unwrap_or(0) + self.running_bg_count();
+        let open_shells = self.open_shell_count();
         CloseGuards {
             writing: self.tasks.write_label(),
             running_job: self
@@ -1748,6 +1772,7 @@ impl WorkspacePreview {
             mcp_servers,
             pending_approvals: self.pending_approvals_count(),
             owned_services,
+            open_shells,
         }
     }
 
@@ -3463,6 +3488,14 @@ impl Render for WorkspacePreview {
                 .is_some_and(documents::Desk::needs_selected_assets)
         {
             self.ensure_selected_assets(window, cx);
+        }
+        if self.active_view == PrimaryView::Work
+            && self
+                .board
+                .as_ref()
+                .is_some_and(work::Board::needs_work_images)
+        {
+            self.ensure_work_images(window, cx);
         }
         let body = if self.selection.is_some() {
             self.repositories(window, cx)

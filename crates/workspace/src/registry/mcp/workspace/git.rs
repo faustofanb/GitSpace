@@ -438,8 +438,19 @@ impl WorkspaceMcpHandler<'_> {
                 .map_err(|e| format!("创建隔离工作树失败 · {e}"))?;
             let _ = gitspace_git::trees::linked(&target_path, &branch)
                 .map_err(|e| format!("回读核验新工作树失败 · {e}"))?;
+            let seed_report = match gitspace_domain::trees::seed_entries(&effective) {
+                Ok(entries) => crate::registry::trees::files::sync_seeds_between(
+                    &primary_root,
+                    &target_path,
+                    &entries,
+                ),
+                Err(e) => crate::registry::trees::SeedSyncReport {
+                    warnings: vec![format!("初始化白名单解析失败，已跳过同步：{e}")],
+                    ..Default::default()
+                },
+            };
 
-            Ok(json!({
+            let mut payload = json!({
                 "workspace": entry.key.0.to_string(),
                 "repo": repo_rel,
                 "req_id": req_id,
@@ -451,7 +462,14 @@ impl WorkspaceMcpHandler<'_> {
                 "binding_kind": "linked_observed",
                 "cleanup_hint": "该工作树为轻量观测树，未纳入受管 Journal；完成或无需修改时请预览安全清理（保留分支），立项后可在桌面端预览认领。",
                 "reused": false,
-            }))
+            });
+            if !seed_report.is_empty()
+                && let Ok(val) = serde_json::to_value(&seed_report)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("init_files".into(), val);
+            }
+            Ok(payload)
         })();
         let audit_err = record_workspace_event(
             self.db,
@@ -694,6 +712,13 @@ impl WorkspaceMcpHandler<'_> {
                 plan_digest,
             )
             .map_err(|e| format!("登记受管工作树凭据失败 · {e}"))?;
+        // 同步 init.copy / init.link 白名单文件，但不写入 seed-* Verified 收据，
+        // 以便允许用户后续按工作树自定义忽略文件而不阻断 review::open 与 delivery::inspect。
+        let seed_report = crate::registry::trees::files::sync_seeds_between(
+            primary_root,
+            &target_path,
+            &layout.files,
+        );
         // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁推进需求生命周期状态。
         drop(_repo_lock);
         let _reg_lock = self
@@ -718,6 +743,12 @@ impl WorkspaceMcpHandler<'_> {
             "requirement_state": synced_state.or_else(|| page.document.state.clone()),
             "lifecycle_transitioned": transitioned,
         });
+        if !seed_report.is_empty()
+            && let Ok(val) = serde_json::to_value(&seed_report)
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("init_files".into(), val);
+        }
         if let Some(warn) = sync_warning
             && let Some(obj) = payload.as_object_mut()
         {

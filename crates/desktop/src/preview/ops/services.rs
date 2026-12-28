@@ -496,6 +496,131 @@ impl WorkspacePreview {
         );
         left_scroll = left_scroll.child(bg_header);
 
+        let saved_sessions = &self.ui_state.saved_bg_sessions;
+        if !saved_sessions.is_empty() {
+            let mut rec_card = v_flex()
+                .mx_2()
+                .mt_2()
+                .p_2p5()
+                .gap_2()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(cx.theme().primary.opacity(0.32))
+                .bg(cx.theme().primary.opacity(0.06))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            shell::icon("rotate-ccw")
+                                .size(px(12.))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(format!("上次退出前运行中（{}）", saved_sessions.len())),
+                        )
+                        .child(
+                            Button::new("svc-restore-all-left")
+                                .xsmall()
+                                .primary()
+                                .label("一键恢复")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.restore_all_saved_bg_sessions(w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("svc-restore-clear-left")
+                                .xsmall()
+                                .ghost()
+                                .label("清空")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.clear_saved_bg_sessions(cx);
+                                })),
+                        ),
+                );
+            for (idx, item) in saved_sessions.iter().enumerate() {
+                let short_dir = short_co_label(&item.checkout_rel, Path::new(&item.cwd));
+                rec_card = rec_card.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.7))
+                        .bg(cx.theme().background.opacity(0.85))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            shell::icon(if item.is_shell {
+                                                "terminal"
+                                            } else {
+                                                "play"
+                                            })
+                                            .size(px(11.))
+                                            .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(item.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if item.is_shell {
+                                            short_dir
+                                        } else {
+                                            format!("{short_dir} · {}", item.display_cmd)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Button::new(("svc-restore-one", idx))
+                                .xsmall()
+                                .outline()
+                                .label("启动")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.restore_saved_bg_session(idx, w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("svc-restore-drop", idx))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("x").size(px(11.)))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.dismiss_saved_bg_session(idx, cx);
+                                })),
+                        ),
+                );
+            }
+            left_scroll = left_scroll.child(rec_card);
+        }
+
         if !bg_items.is_empty() {
             let mut bg_list = v_flex().p_2().gap_1p5();
             for BgRunItem {
@@ -950,6 +1075,26 @@ impl WorkspacePreview {
                                 })),
                         )
                         .child(
+                            shell::tool(
+                                "svc-rt-nowrap",
+                                if self.ui_state.terminal_nowrap {
+                                    "move-horizontal"
+                                } else {
+                                    "text-wrap"
+                                },
+                                if self.ui_state.terminal_nowrap {
+                                    "当前不换行（点击切换自动换行）"
+                                } else {
+                                    "切换终端不换行水平滚动（触控板左右滑或 Shift+滚轮）"
+                                },
+                            )
+                            .xsmall()
+                            .when(self.ui_state.terminal_nowrap, Button::primary)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.toggle_terminal_nowrap(cx);
+                            })),
+                        )
+                        .child(
                             shell::tool("svc-rt-copy", "copy", "复制选区或当前终端屏幕内容")
                                 .xsmall()
                                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -1052,6 +1197,135 @@ impl WorkspacePreview {
                 }
             }
             shell::pane(cx).child(panels)
+        } else if !self.ui_state.saved_bg_sessions.is_empty() {
+            let saved_sessions = &self.ui_state.saved_bg_sessions;
+            let mut list_box = v_flex()
+                .w_full()
+                .max_w(px(520.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background.opacity(0.9))
+                .overflow_hidden();
+            for (i, item) in saved_sessions.iter().enumerate() {
+                let short_dir = short_co_label(&item.checkout_rel, Path::new(&item.cwd));
+                list_box = list_box.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                        })
+                        .child(
+                            shell::icon(if item.is_shell { "terminal" } else { "play" })
+                                .size(px(13.))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(format!("{} · {short_dir}", item.title)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(if item.is_shell {
+                                            "交互式终端会话".into()
+                                        } else {
+                                            format!("$ {}", item.display_cmd)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Button::new(("svc-empty-restore-one", i))
+                                .xsmall()
+                                .outline()
+                                .label("启动")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.restore_saved_bg_session(i, w, cx);
+                                })),
+                        ),
+                );
+            }
+            shell::pane(cx).child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .px_6()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(40.))
+                            .rounded_full()
+                            .bg(cx.theme().primary.opacity(0.12))
+                            .child(
+                                shell::icon("rotate-ccw")
+                                    .size(px(18.))
+                                    .text_color(cx.theme().primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!(
+                                "上次退出前有 {} 项服务或终端正在运行",
+                                saved_sessions.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .whitespace_normal()
+                            .max_w(px(500.))
+                            .child("内置终端运行在 GitSpace 进程内，重启后无法接管旧进程，但可按原工作目录与命令一键重新拉起。"),
+                    )
+                    .child(list_box)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("svc-empty-restore-all")
+                                    .small()
+                                    .primary()
+                                    .icon(shell::icon("rotate-ccw").size(px(13.)))
+                                    .label(format!(
+                                        "一键恢复全部 {} 项服务与终端",
+                                        saved_sessions.len()
+                                    ))
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.restore_all_saved_bg_sessions(w, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("svc-empty-restore-clear")
+                                    .small()
+                                    .outline()
+                                    .label("忽略并清空")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.clear_saved_bg_sessions(cx);
+                                    })),
+                            ),
+                    ),
+            )
         } else {
             shell::pane(cx).child(
                 v_flex()

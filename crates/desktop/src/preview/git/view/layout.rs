@@ -9,15 +9,11 @@ impl WorkspacePreview {
         let items = plan_tab_strip(&p.tabs, |co| self.checkout_req_group(p, co));
         let mut row = h_flex()
             .id("git-tabs")
-            .w_full()
-            .h(px(34.))
-            .px_1p5()
-            .flex_shrink_0()
+            .h_full()
+            .min_w_0()
+            .flex_shrink_1()
             .items_center()
             .gap(px(4.))
-            .bg(cx.theme().muted.opacity(0.32))
-            .border_b_1()
-            .border_color(cx.theme().border)
             .overflow_x_scroll();
 
         for item in items {
@@ -447,16 +443,23 @@ impl WorkspacePreview {
         }
         h_flex()
             .w_full()
+            .h(px(34.))
+            .px_3()
+            .flex_shrink_0()
             .min_w_0()
             .items_center()
             .gap_1()
-            .child(row.flex_1().min_w_0())
+            .bg(cx.theme().muted.opacity(0.32))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(row)
             .child(
                 shell::tool("add-repo-tab", "plus", "打开其他已登记仓库")
                     .xsmall()
                     .flex_shrink_0()
                     .on_click(cx.listener(|v, _, w, cx| v.pick_checkout(w, cx))),
             )
+            .child(div().flex_1())
     }
 
     /// 渲染单仓 Git 主体视图（页签条、工具栏、引用栏与主工作区）。
@@ -896,13 +899,23 @@ impl WorkspacePreview {
                     })),
             );
             if !other_sessions.is_empty() {
+                let other_running = other_sessions.iter().any(|(_, running, _, _, _)| *running);
                 let owner_sess = cx.weak_entity();
-                tab_strip = tab_strip.child(
+                tab_strip = tab_strip.child(shell::divider_v(cx)).child(
                     Button::new("tm-sessions")
                         .xsmall()
                         .ghost()
-                        .icon(shell::icon("chevron-down").size(px(11.)))
+                        .when(other_running, |b| {
+                            b.child(
+                                div()
+                                    .size(px(5.5))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(cx.theme().success),
+                            )
+                        })
                         .label(format!("其他 {}", other_sessions.len()))
+                        .child(shell::icon("chevron-down").size(px(11.)))
                         .tooltip("切换查看其他检出的后台会话或中止运行中任务")
                         .dropdown_menu(move |mut menu, _, _| {
                             for (id, running, co_label, title, ms) in &other_sessions {
@@ -950,7 +963,7 @@ impl WorkspacePreview {
             let top_bar = h_flex()
                 .h(px(34.))
                 .flex_shrink_0()
-                .px_2()
+                .px_3()
                 .gap_1p5()
                 .items_center()
                 .border_t_1()
@@ -992,6 +1005,26 @@ impl WorkspacePreview {
                                 )),
                             )
                         })
+                        .child(
+                            shell::tool(
+                                "tm-nowrap",
+                                if self.ui_state.terminal_nowrap {
+                                    "move-horizontal"
+                                } else {
+                                    "text-wrap"
+                                },
+                                if self.ui_state.terminal_nowrap {
+                                    "当前不换行（点击切换自动换行）"
+                                } else {
+                                    "切换终端不换行水平滚动（触控板左右滑或 Shift+滚轮）"
+                                },
+                            )
+                            .xsmall()
+                            .when(self.ui_state.terminal_nowrap, Button::primary)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.toggle_terminal_nowrap(cx);
+                            })),
+                        )
                         .child(
                             shell::tool("tm-copy", "copy", "复制选区或当前终端屏幕内容")
                                 .xsmall()

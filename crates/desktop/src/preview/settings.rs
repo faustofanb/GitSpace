@@ -1077,7 +1077,14 @@ impl WorkspacePreview {
                 let _ = owner.update(cx, |v, cx| {
                     if let Some(s) = &mut v.settings {
                         s.probing_agents = false;
+                        let count = available.len();
                         s.cached_available_agents = available;
+                        if force {
+                            s.notice = Some((
+                                format!("已完成本机 AI Agent 重新探测（共 {count} 项）"),
+                                false,
+                            ));
+                        }
                         cx.notify();
                     }
                 });
@@ -1373,22 +1380,98 @@ impl WorkspacePreview {
         );
     }
 
-    /// 轻量内联策略启用确认弹窗（完整保留冲突阻断、审计与本人确认保护）。
+    /// 将策略字段键映射到对应的设置分类页签。
+    fn section_for_policy_key(key: &str) -> SettingsSection {
+        if key.starts_with("job.")
+            || key.starts_with("service.")
+            || key.starts_with("terminal.")
+            || key.starts_with("port.")
+            || key.starts_with("probe.")
+            || key.starts_with("endpoint.")
+            || key.starts_with("needs.")
+            || key.starts_with("pipeline.")
+            || key.starts_with("ops.")
+            || key.starts_with("cicd.")
+        {
+            SettingsSection::Automation
+        } else if key.starts_with("mcp.")
+            || key.starts_with("review.")
+            || matches!(key, "permissions" | "git.actions")
+        {
+            SettingsSection::Mcp
+        } else if key.starts_with("delivery.")
+            || key.starts_with("workflow.")
+            || key == "git.generated_files"
+        {
+            SettingsSection::Delivery
+        } else if key == "installer" || key.starts_with("open.") || key.starts_with("tool.") {
+            SettingsSection::Workspace
+        } else {
+            SettingsSection::Worktrees
+        }
+    }
+
+    /// 格式化单条 `Override` 供覆盖预览与冲突明细直观展示。
+    fn format_override_preview(ov: Option<&Override>) -> String {
+        match ov {
+            None | Some(Override::Inherit) => "继承默认".into(),
+            Some(Override::Clear) => "清空".into(),
+            Some(Override::Disable) => "已禁用".into(),
+            Some(Override::Set(vs)) if vs.is_empty() => "（空）".into(),
+            Some(Override::Set(vs)) => vs.join(" "),
+            Some(Override::Use(provider)) => format!("使用提供方 {provider}"),
+        }
+    }
+
+    /// 轻量内联策略启用确认弹窗（列出全部冲突明细，支持定位与一键移除冲突项后重新核对）。
     fn open_inline_policy_confirm_dialog(
         &mut self,
         plan: PolicyPlan,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let conflicts = plan
-            .repositories()
-            .iter()
-            .filter(|r| r.proposed.conflicted())
-            .count();
+        let mut conflict_items: Vec<(String, String, String, String)> = Vec::new();
+        let mut conflict_repos: BTreeSet<String> = BTreeSet::new();
+        for row in plan.repositories() {
+            if !row.proposed.conflicted() {
+                continue;
+            }
+            let repo_rel = row.checkout.relative_path.display().to_string();
+            conflict_repos.insert(repo_rel.clone());
+            for (k, res) in &row.proposed.fields {
+                if let Some(reason) = &res.conflict {
+                    let (_, label) = super::policy::policy_field_meta(k);
+                    conflict_items.push((repo_rel.clone(), k.clone(), label, reason.clone()));
+                }
+            }
+        }
+        let conflicts = conflict_repos.len();
+        let removable_keys: Vec<(String, String)> = self
+            .settings
+            .as_ref()
+            .map(|s| {
+                let mut pairs = Vec::new();
+                for (repo, key, _, _) in &conflict_items {
+                    if s.policy
+                        .repositories
+                        .get(repo)
+                        .is_some_and(|l| l.contains_key(key))
+                        || s.policy.workspace.contains_key(key)
+                    {
+                        pairs.push((repo.clone(), key.clone()));
+                    }
+                }
+                pairs
+            })
+            .unwrap_or_default();
+        let has_removable = !removable_keys.is_empty();
         let affected = plan.affected();
         let can_apply = plan.can_apply();
         let desc = if conflicts > 0 {
-            format!("检测到 {conflicts} 个仓库存在策略冲突，请先修复冲突后再启用。")
+            format!(
+                "检测到 {conflicts} 个仓库共 {} 项策略冲突，请核对下方阻因并修复后再启用。",
+                conflict_items.len()
+            )
         } else if !can_apply {
             "当前草稿与已生效策略一致，无需重复启用。".to_owned()
         } else {
@@ -1396,7 +1479,7 @@ impl WorkspacePreview {
         };
         let plan_slot = Rc::new(RefCell::new(Some(plan)));
         let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, _| {
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
             let plan_slot = plan_slot.clone();
             let owner = owner.clone();
             let cancel = Button::new("pol-inline-cancel")
@@ -1408,7 +1491,90 @@ impl WorkspacePreview {
                 })
                 .on_click(|_, w, cx| w.close_dialog(cx));
             let mut footer = DialogFooter::new().child(cancel);
-            if can_apply && conflicts == 0 {
+            if conflicts > 0 {
+                let o_prev = owner.clone();
+                footer = footer.child(
+                    Button::new("pol-inline-preview")
+                        .small()
+                        .outline()
+                        .label("在配置预览查看")
+                        .on_click(move |_, w, cx| {
+                            w.close_dialog(cx);
+                            let _ = o_prev.update(cx, |v, cx| {
+                                v.load_policy(Source::Draft, w, cx);
+                            });
+                        }),
+                );
+                if has_removable {
+                    let o_fix = owner.clone();
+                    let rm_list = removable_keys.clone();
+                    footer = footer.child(
+                        Button::new("pol-inline-rm-conflicts")
+                            .small()
+                            .primary()
+                            .label("移除全部冲突项并重新核对")
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let rm_list = rm_list.clone();
+                                let _ = o_fix.update(cx, |v, cx| {
+                                    let Some(key) = v.workspace_key() else {
+                                        return;
+                                    };
+                                    let Ok(db) = v.workspace_db() else { return };
+                                    let Some(s) = &mut v.settings else { return };
+                                    for (repo, fk) in &rm_list {
+                                        let removed_from_repo = s
+                                            .policy
+                                            .repositories
+                                            .get_mut(repo)
+                                            .and_then(|layer| layer.remove(fk))
+                                            .is_some();
+                                        if !removed_from_repo {
+                                            s.policy.workspace.remove(fk);
+                                        }
+                                    }
+                                    s.policy.repositories.retain(|_, l| !l.is_empty());
+                                    let raw = LocalRegistry::format_policy(&s.policy);
+                                    Self::sync_editors_from_models(s, w, cx);
+                                    let next_pol = s.policy.clone();
+                                    let catalog = v.session.catalog.clone();
+                                    let task = cx.background_spawn(async move {
+                                        db.save_policy_draft_text(key, &raw)?;
+                                        let reader =
+                                            LocalWorkspace::new(db.clone(), catalog.clone());
+                                        let next_plan =
+                                            preview_policy(&db, &reader, &catalog, Source::Draft)?;
+                                        Ok::<_, io::Error>((next_pol, next_plan))
+                                    });
+                                    cx.spawn_in(w, async move |owner, cx| {
+                                        let res = task.await;
+                                        let _ = cx.update(|w, cx| {
+                                            let _ = owner.update(cx, |v, cx| match res {
+                                                Ok((pol, next_plan)) => {
+                                                    if let Some(s) = &mut v.settings {
+                                                        s.policy = pol;
+                                                        Self::sync_editors_from_models(s, w, cx);
+                                                    }
+                                                    v.open_inline_policy_confirm_dialog(
+                                                        next_plan, w, cx,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    v.error = Some(format!(
+                                                        "移除冲突项后重新核对失败 · {e}"
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                                });
+                            }),
+                    );
+                }
+            } else if can_apply {
+                let o_confirm = owner.clone();
                 let confirm = Button::new("pol-inline-confirm")
                     .small()
                     .primary()
@@ -1418,7 +1584,7 @@ impl WorkspacePreview {
                             return;
                         };
                         w.close_dialog(cx);
-                        let _ = owner.update(cx, |v, cx| {
+                        let _ = o_confirm.update(cx, |v, cx| {
                             let catalog = v.session.catalog.clone();
                             v.run("启用工作区策略", None, w, cx, move |db| {
                                 let reader = LocalWorkspace::new(db.clone(), catalog);
@@ -1429,10 +1595,98 @@ impl WorkspacePreview {
                     });
                 footer = footer.child(confirm);
             }
+            let mut body = v_flex().w_full().gap_2();
+            if conflicts > 0 {
+                let mut list = v_flex()
+                    .id("pol-conflict-list")
+                    .w_full()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().danger.opacity(0.35))
+                    .bg(cx.theme().danger.opacity(0.05));
+                for (i, (repo_rel, fk, label, reason)) in conflict_items.iter().enumerate() {
+                    let o_loc = owner.clone();
+                    let loc_repo = repo_rel.clone();
+                    let loc_sec = Self::section_for_policy_key(fk);
+                    list = list.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_start()
+                            .when(i > 0, |r| {
+                                r.border_t_1().border_color(cx.theme().danger.opacity(0.2))
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .child(shell::badge(
+                                                repo_rel.clone(),
+                                                shell::Tone::Danger,
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_size(
+                                                        crate::themes::type_scale(cx).caption,
+                                                    )
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(fk.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().danger)
+                                            .whitespace_normal()
+                                            .child(reason.clone()),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("pol-conflict-loc", i))
+                                    .xsmall()
+                                    .outline()
+                                    .label("去定位")
+                                    .on_click(move |_, w, cx| {
+                                        w.close_dialog(cx);
+                                        let r = loc_repo.clone();
+                                        let _ = o_loc.update(cx, |v, cx| {
+                                            if let Some(s) = &mut v.settings {
+                                                s.scope_repo = Some(r);
+                                                s.section = loc_sec;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+                body = body.child(list);
+            }
             dialog
-                .width(px(460.))
+                .width(px(if conflicts > 0 { 620. } else { 460. }))
                 .title("确认启用策略草稿")
                 .description(desc.clone())
+                .when(conflicts > 0, |d| d.child(body))
                 .footer(footer)
         });
     }
@@ -2077,7 +2331,22 @@ impl WorkspacePreview {
             })
             .unwrap_or_default();
         let ws_count = page.policy.workspace.len();
-        let mut wrap = shell::segmented_wrap(cx).flex_wrap();
+        let total_repo_overrides: usize = page.policy.repositories.values().map(|l| l.len()).sum();
+        let shadow_count: usize = page
+            .policy
+            .repositories
+            .values()
+            .map(|l| {
+                l.keys()
+                    .filter(|k| page.policy.workspace.contains_key(*k))
+                    .count()
+            })
+            .sum();
+        let mut wrap = shell::segmented_wrap(cx)
+            .w_full()
+            .flex_shrink_1()
+            .min_w_0()
+            .flex_wrap();
         wrap = wrap.child(
             shell::segmented_item("scope-ws", page.scope_repo.is_none(), cx)
                 .child("工作区默认")
@@ -2124,31 +2393,285 @@ impl WorkspacePreview {
                     })),
             );
         }
-        h_flex()
+        v_flex()
             .w_full()
             .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .flex_wrap()
+            .gap_1p5()
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("编辑层级"),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("编辑层级"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(crate::themes::type_scale(cx).caption)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if page.scope_repo.is_some() {
+                                "单仓差量覆写 · 权限只能收窄"
+                            } else {
+                                "作用于本区全部未单独覆写的仓"
+                            }),
+                    )
+                    .when(
+                        page.scope_repo.is_none() && total_repo_overrides > 0,
+                        |row| {
+                            let btn_label = if shadow_count > 0 {
+                                format!("覆盖单仓个性化配置 ({shadow_count})…")
+                            } else {
+                                format!("管理单仓覆写 ({total_repo_overrides})…")
+                            };
+                            row.child(
+                                Button::new("open-overwrite-repo-overrides")
+                                    .xsmall()
+                                    .outline()
+                                    .label(btn_label)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.open_overwrite_repo_overrides_dialog(w, cx);
+                                    })),
+                            )
+                        },
+                    ),
             )
             .child(wrap)
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(crate::themes::type_scale(cx).caption)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if page.scope_repo.is_some() {
-                        "单仓差量覆写 · 权限只能收窄"
-                    } else {
-                        "作用于本区全部未单独覆写的仓"
-                    }),
-            )
+    }
+
+    /// 打开「用工作区默认覆盖单仓个性化配置」弹窗：预览将覆盖的每个仓与字段原值→目标值。
+    fn open_overwrite_repo_overrides_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings else { return };
+        let cur_section = page.section;
+        let policy_snapshot = page.policy.clone();
+        let all_repos: BTreeSet<String> = policy_snapshot.repositories.keys().cloned().collect();
+        if all_repos.is_empty() {
+            return;
+        }
+        let mode_state = cx.new(|_| {
+            let has_shadow = policy_snapshot
+                .repositories
+                .values()
+                .any(|l| l.keys().any(|k| policy_snapshot.workspace.contains_key(k)));
+            if has_shadow { 0usize } else { 1usize }
+        });
+        let selected_repos = cx.new(|_| all_repos);
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let mode = *mode_state.read(cx);
+            let checked = selected_repos.read(cx).clone();
+            type OverwriteField = (String, String, String, String);
+            let mut per_repo: Vec<(String, Vec<OverwriteField>)> = Vec::new();
+            for (repo, layer) in &policy_snapshot.repositories {
+                let mut fields = Vec::new();
+                for (fk, ov) in layer {
+                    let include = match mode {
+                        0 => policy_snapshot.workspace.contains_key(fk),
+                        1 => Self::section_for_policy_key(fk) == cur_section,
+                        _ => true,
+                    };
+                    if !include {
+                        continue;
+                    }
+                    let (_, label) = super::policy::policy_field_meta(fk);
+                    let old_txt = Self::format_override_preview(Some(ov));
+                    let new_txt =
+                        Self::format_override_preview(policy_snapshot.workspace.get(fk));
+                    fields.push((fk.clone(), label, old_txt, new_txt));
+                }
+                if !fields.is_empty() {
+                    per_repo.push((repo.clone(), fields));
+                }
+            }
+            let total_selected_fields: usize = per_repo
+                .iter()
+                .filter(|(r, _)| checked.contains(r))
+                .map(|(_, fs)| fs.len())
+                .sum();
+            let mode_cb = mode_state.clone();
+            let mode_seg = shell::segmented_bar(
+                "overwrite-repo-mode",
+                &["仅覆盖同名项", "当前分组全部单仓项", "清空全部单仓覆写"],
+                mode,
+                move |ix, _, cx| {
+                    mode_cb.update(cx, |m, cx| {
+                        *m = ix;
+                        cx.notify();
+                    });
+                },
+            );
+            let mut body = v_flex().w_full().gap_3().child(mode_seg);
+            if per_repo.is_empty() {
+                body = body.child(
+                    div()
+                        .py_6()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("当前模式下没有将被覆盖的单仓个性化配置，可切换上方范围。"),
+                );
+            } else {
+                let mut list = v_flex()
+                    .id("ow-repo-list")
+                    .w_full()
+                    .max_h(px(340.))
+                    .overflow_y_scroll()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.22));
+                for (ri, (repo, fields)) in per_repo.iter().enumerate() {
+                    let is_on = checked.contains(repo);
+                    let sel_cb = selected_repos.clone();
+                    let r_toggle = repo.clone();
+                    let mut group = v_flex()
+                        .when(ri > 0, |g| {
+                            g.border_t_1().border_color(cx.theme().border.opacity(0.7))
+                        })
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .bg(cx.theme().background.opacity(0.7))
+                                .child(
+                                    Checkbox::new(("ow-repo-chk", ri))
+                                        .small()
+                                        .checked(is_on)
+                                        .label(format!("{repo}（将覆盖 {} 项）", fields.len()))
+                                        .on_change(move |val: &bool, _, cx| {
+                                            sel_cb.update(cx, |set, cx| {
+                                                if *val {
+                                                    set.insert(r_toggle.clone());
+                                                } else {
+                                                    set.remove(&r_toggle);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        );
+                    for (fk, label, old_txt, new_txt) in fields {
+                        group = group.child(
+                            h_flex()
+                                .px_4()
+                                .py_1p5()
+                                .gap_2()
+                                .items_start()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.4))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .text_size(
+                                                            crate::themes::type_scale(cx).caption,
+                                                        )
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(fk.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(crate::themes::type_scale(cx).caption)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .whitespace_normal()
+                                                .child(format!("{old_txt}  →  {new_txt}")),
+                                        ),
+                                ),
+                        );
+                    }
+                    list = list.child(group);
+                }
+                body = body.child(list);
+            }
+            let pairs_to_remove: Vec<(String, String)> = per_repo
+                .iter()
+                .filter(|(r, _)| checked.contains(r))
+                .flat_map(|(r, fs)| fs.iter().map(|(k, _, _, _)| (r.clone(), k.clone())))
+                .collect();
+            let repo_cnt = per_repo
+                .iter()
+                .filter(|(r, _)| checked.contains(r))
+                .count();
+            let o_apply = owner.clone();
+            dialog
+                .w(px(620.))
+                .title("用工作区默认覆盖单仓个性化配置")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .whitespace_normal()
+                                .child("覆盖操作将移除所选单仓的对应个性化覆写，使其立即继承工作区默认或上层预设；修改先写入草稿，点击底部「保存并生效」后激活。"),
+                        )
+                        .child(body),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("ow-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("ow-confirm")
+                                .small()
+                                .primary()
+                                .disabled(total_selected_fields == 0)
+                                .label(format!("确认覆盖（移除 {total_selected_fields} 项）"))
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let pairs = pairs_to_remove.clone();
+                                    let _ = o_apply.update(cx, |v, cx| {
+                                        if let Some(s) = &mut v.settings {
+                                            for (repo, fk) in &pairs {
+                                                if let Some(layer) =
+                                                    s.policy.repositories.get_mut(repo)
+                                                {
+                                                    layer.remove(fk);
+                                                }
+                                            }
+                                            s.policy.repositories.retain(|_, l| !l.is_empty());
+                                            s.notice = Some((
+                                                format!(
+                                                    "已移除 {repo_cnt} 个仓库共 {total_selected_fields} 项单仓覆写，请点击「保存并生效」启用。"
+                                                ),
+                                                false,
+                                            ));
+                                            Self::sync_editors_from_models(s, w, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     /// 渲染设置页三栏主视图（分类导航 + 居中分组卡片表单 + 右侧实时生效预览与来源追溯）。
@@ -2977,6 +3500,29 @@ impl WorkspacePreview {
         };
         let editing = page.inputs.active_key == key;
         let badge = override_badge(layer, key, cx);
+        let shadowed_repos: Vec<String> = if page.scope_repo.is_none() {
+            page.policy
+                .repositories
+                .iter()
+                .filter(|(_, l)| l.contains_key(key))
+                .map(|(r, _)| r.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let shadowed_badge = (!shadowed_repos.is_empty()).then(|| {
+            let count = shadowed_repos.len();
+            let tip = format!("以下仓库存在单独覆写：\n{}", shadowed_repos.join("\n"));
+            div()
+                .id(SharedString::from(format!("shadow-tip-{key}")))
+                .flex_shrink_0()
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .child(shell::badge(
+                    format!("{count} 仓单独覆写"),
+                    shell::Tone::Warning,
+                    cx,
+                ))
+        });
         let branch_btn = (!branches.is_empty()).then(|| {
             let list: Vec<String> = branches.iter().take(40).cloned().collect();
             let owner = cx.weak_entity();
@@ -3049,9 +3595,11 @@ impl WorkspacePreview {
                         .child(
                             h_flex()
                                 .gap_1p5()
+                                .flex_wrap()
                                 .items_center()
                                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                                .child(badge),
+                                .child(badge)
+                                .when_some(shadowed_badge, |r, b| r.child(b)),
                         )
                         .child(
                             div()

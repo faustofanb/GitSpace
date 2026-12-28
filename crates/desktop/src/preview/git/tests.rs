@@ -385,3 +385,43 @@ fn close_guards_reports_hard_block_for_running_job_or_write() {
     };
     assert!(writing.has_hard_block());
 }
+
+/// 校验纯新增/纯删除 hunk 标题锚定前一条上下文行号，不再错误显示 `-0,0` / `+0,0`。
+#[::core::prelude::v1::test]
+fn format_hunk_header_anchors_pure_insertion_and_deletion() {
+    use gitspace_domain::review::Line;
+    let lines = vec![
+        Line {
+            old: Some(220),
+            new: Some(220),
+            text: "ctx".into(),
+            hunk: None,
+        },
+        Line {
+            old: None,
+            new: Some(221),
+            text: "added".into(),
+            hunk: Some(0),
+        },
+        Line {
+            old: Some(221),
+            new: Some(222),
+            text: "after".into(),
+            hunk: None,
+        },
+        Line {
+            old: Some(222),
+            new: None,
+            text: "removed".into(),
+            hunk: Some(1),
+        },
+    ];
+    assert_eq!(
+        diff::format_hunk_header(&lines, 0),
+        ("@@ -220,0 +221,1 @@".into(), 1, 0)
+    );
+    assert_eq!(
+        diff::format_hunk_header(&lines, 1),
+        ("@@ -222,1 +222,0 @@".into(), 0, 1)
+    );
+}

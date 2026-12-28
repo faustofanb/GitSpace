@@ -818,7 +818,11 @@ impl WorkspacePreview {
                             v.receipt = Some(format!("已粘贴图片：{rel_ref}"));
                             v.error = None;
                             if let Some(d) = &mut v.desk {
-                                d.selected_images.insert(rel_ref, abs_path);
+                                let preview_path =
+                                    crate::preview::image_support::prepare_display_image_path(
+                                        &abs_path,
+                                    );
+                                d.selected_images.insert(rel_ref, preview_path);
                                 if let Some(ed) = &mut d.editor {
                                     ed.dirty = true;
                                 }
@@ -851,6 +855,11 @@ impl WorkspacePreview {
                 desk.selected_meta_key = None;
                 desk.selected_disk_path = None;
                 desk.selected_images.clear();
+                desk.selected_image_preview = None;
+                desk.selected_image_bytes = None;
+                desk.selected_svg_source = None;
+                desk.image_actual_size = false;
+                desk.image_show_svg_source = false;
                 return;
             };
             let meta_key = (page.document.key.id.clone(), page.version.0.clone());
@@ -869,6 +878,11 @@ impl WorkspacePreview {
             desk.selected_meta_key = Some(meta_key.clone());
             desk.selected_disk_path = None;
             desk.selected_images.clear();
+            desk.selected_image_preview = None;
+            desk.selected_image_bytes = None;
+            desk.selected_svg_source = None;
+            desk.image_actual_size = false;
+            desk.image_show_svg_source = false;
             (
                 desk.opened.vault.clone(),
                 desk.desk_generation,
@@ -883,13 +897,31 @@ impl WorkspacePreview {
             let mut images = BTreeMap::new();
             for raw_rel in refs {
                 if let Some(abs) = vault.resolve_local_image(&page.path, &raw_rel) {
-                    images.insert(raw_rel, abs);
+                    let display = crate::preview::image_support::prepare_display_image_path(&abs);
+                    images.insert(raw_rel, display);
                 }
             }
-            (disk_path, images)
+            let (image_preview, image_bytes, svg_source) = if page.document.format.is_image() {
+                let bytes = std::fs::symlink_metadata(&disk_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                let preview = crate::preview::image_support::prepare_display_image_path(&disk_path);
+                let src = if crate::preview::image_support::is_svg_path(&disk_path)
+                    && bytes.is_some_and(|n| n <= 512 * 1024)
+                {
+                    std::fs::read_to_string(&disk_path).ok().map(Arc::from)
+                } else {
+                    None
+                };
+                (Some(preview), bytes, src)
+            } else {
+                (None, None, None)
+            };
+            (disk_path, images, image_preview, image_bytes, svg_source)
         });
         cx.spawn_in(w, async move |owner, cx| {
-            let (disk_path, images) = task.await;
+            let (disk_path, images, image_preview, image_bytes, svg_source) = task.await;
             let _ = cx.update(|_, cx| {
                 let _ = owner.update(cx, |v, cx| {
                     if v.workspace_key() != Some(expected_ws) {
@@ -901,6 +933,9 @@ impl WorkspacePreview {
                     {
                         d.selected_disk_path = Some(disk_path);
                         d.selected_images.extend(images);
+                        d.selected_image_preview = image_preview;
+                        d.selected_image_bytes = image_bytes;
+                        d.selected_svg_source = svg_source;
                         cx.notify();
                     }
                 });
@@ -1018,7 +1053,12 @@ impl WorkspacePreview {
             cx.notify();
             return;
         }
-        if !page.document.format.is_markdown() && mode == DocViewMode::Split {
+        if page.document.format.is_image() && mode != DocViewMode::Reading {
+            self.error = Some("图片文件仅支持只读预览".into());
+            cx.notify();
+            return;
+        }
+        if page.document.format.is_script() && mode == DocViewMode::Split {
             self.error = Some("脚本文件仅支持源码编辑模式".into());
             cx.notify();
             return;
@@ -1279,6 +1319,11 @@ impl WorkspacePreview {
                     selected_images: BTreeMap::new(),
                     selected_disk_path: None,
                     selected_meta_key: None,
+                    selected_image_preview: None,
+                    selected_image_bytes: None,
+                    selected_svg_source: None,
+                    image_actual_size: false,
+                    image_show_svg_source: false,
                     desk_generation: 1,
                     last_synced_line: 0,
                     panes,
@@ -1704,7 +1749,7 @@ impl WorkspacePreview {
         };
         let is_script = before
             .as_ref()
-            .is_some_and(|p| !p.document.format.is_markdown());
+            .is_some_and(|p| p.document.format.is_script());
         let mode = if is_script {
             EditorMode::Script
         } else {
@@ -2201,11 +2246,19 @@ impl WorkspacePreview {
         if self.active_view != PrimaryView::Documents || w.has_active_dialog(cx) {
             return;
         }
+        let is_image = self
+            .desk
+            .as_ref()
+            .and_then(|d| d.page())
+            .is_some_and(|p| p.document.format.is_image());
+        if is_image {
+            return;
+        }
         let is_script = self
             .desk
             .as_ref()
             .and_then(|d| d.page())
-            .is_some_and(|p| !p.document.format.is_markdown());
+            .is_some_and(|p| p.document.format.is_script());
         let next = if is_script {
             if self.desk.as_ref().is_some_and(|d| d.editor.is_some()) {
                 DocViewMode::Reading
@@ -2229,11 +2282,19 @@ impl WorkspacePreview {
         if self.active_view != PrimaryView::Documents || w.has_active_dialog(cx) {
             return;
         }
+        let is_image = self
+            .desk
+            .as_ref()
+            .and_then(|d| d.page())
+            .is_some_and(|p| p.document.format.is_image());
+        if is_image {
+            return;
+        }
         let is_script = self
             .desk
             .as_ref()
             .and_then(|d| d.page())
-            .is_some_and(|p| !p.document.format.is_markdown());
+            .is_some_and(|p| p.document.format.is_script());
         let cur = self
             .desk
             .as_ref()

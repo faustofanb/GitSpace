@@ -678,7 +678,7 @@ impl LocalVault {
         let rel = Path::new(&decoded);
         let ext_ok = rel.extension().and_then(|s| s.to_str()).is_some_and(|e| {
             let lower = e.to_ascii_lowercase();
-            ALLOWED_IMAGE_EXTS.contains(&lower.as_str()) || lower == "svg"
+            gitspace_domain::documents::IMAGE_EXTENSIONS.contains(&lower.as_str())
         });
         if !ext_ok {
             return None;
@@ -695,7 +695,7 @@ impl LocalVault {
             (self.root().canonicalize().ok()?, self.root().join(doc_path))
         };
         let parent = doc_abs.parent()?.canonicalize().ok()?;
-        let mut normalized = parent;
+        let mut normalized = parent.clone();
         for comp in rel.components() {
             match comp {
                 Component::CurDir => {}
@@ -706,6 +706,24 @@ impl LocalVault {
                     }
                 }
                 _ => return None,
+            }
+        }
+        // 兼容 Obsidian 简写 `![[diagram.svg]]`：单段文件名同级未找到时回退探测同级 `assets/` 目录。
+        let is_single_segment = rel
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .count()
+            == 1
+            && rel
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        if !normalized.exists()
+            && is_single_segment
+            && let Some(fname) = rel.file_name()
+        {
+            let fallback = parent.join("assets").join(fname);
+            if fallback.exists() {
+                normalized = fallback;
             }
         }
         let meta = normalized.symlink_metadata().ok()?;
@@ -954,6 +972,41 @@ impl LocalVault {
                 sources.insert(path.clone(), Ok(page.clone()));
                 stamps.insert(path, stamp);
                 reused_cached += 1;
+                continue;
+            }
+            // 纯图片文档跳过文本/UTF-8 读取，仅按元数据建档并限制在 `MAX_ASSET_BYTES` 以内。
+            if self
+                .layout()
+                .doc_format(&path)
+                .is_some_and(|f| f.is_image())
+            {
+                if stamp.size > MAX_ASSET_BYTES {
+                    skipped_large += 1;
+                    record_skip_sample(
+                        &mut skipped_samples,
+                        &mut skipped_count,
+                        &path,
+                        "超过 16 MiB",
+                    );
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                let parsed = Page::parse_image(
+                    self.workspace(),
+                    self.layout(),
+                    path.clone(),
+                    stamp.size,
+                    stamp.modified_ns,
+                )
+                .map(Arc::new);
+                if project && parsed.is_err() {
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                stamps.insert(path.clone(), stamp);
+                sources.insert(path, parsed);
                 continue;
             }
             if stamp.size > LIMIT {

@@ -14,9 +14,12 @@ fn label(kind: Kind) -> &'static str {
     }
 }
 
-/// 按文档格式与类型返回语义徽章（脚本文档显示扩展名徽章）。
+/// 按文档格式与类型返回语义徽章（脚本与纯图片分别显示扩展名语义徽章）。
 fn doc_badge(page: &Page, cx: &App) -> Div {
-    if !page.document.format.is_markdown() {
+    if page.document.format.is_image() {
+        return shell::badge(page.document.format.badge_label(), shell::Tone::Success, cx);
+    }
+    if page.document.format.is_script() {
         return shell::badge(page.document.format.badge_label(), shell::Tone::Primary, cx);
     }
     let (text, tone) = match page.document.kind {
@@ -349,6 +352,7 @@ impl WorkspacePreview {
             DocFilter::Requirements,
             DocFilter::Knowledge,
             DocFilter::Scripts,
+            DocFilter::Images,
             DocFilter::Project,
         ]
         .into_iter()
@@ -1584,7 +1588,8 @@ impl WorkspacePreview {
         };
         let raw = page.raw.clone();
         let is_project = page.document.kind == Kind::Project;
-        let is_script = !page.document.format.is_markdown();
+        let is_script = page.document.format.is_script();
+        let is_image = page.document.format.is_image();
         let writable = page.document.write_policy.is_writable();
         let ro_reason = (!writable).then(|| page.document.write_policy.reason_text().to_owned());
         let disk_path_cached = desk.selected_disk_path.clone();
@@ -1822,12 +1827,12 @@ impl WorkspacePreview {
                     .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(breadcrumb),
+                    .child(breadcrumb.clone()),
             )
             .when(!writable, |b| {
                 b.child(shell::badge("只读", shell::Tone::Neutral, cx))
             })
-            .when(!is_script, |b| {
+            .when(!is_script && !is_image, |b| {
                 b.child(self.view_mode_segment(
                     DocViewMode::Reading,
                     writable,
@@ -2058,6 +2063,222 @@ impl WorkspacePreview {
             }
             wrap
         };
+
+        if is_image {
+            let t = cx.theme();
+            let is_svg = crate::preview::image_support::is_svg_path(&disk_path);
+            let show_src = is_svg && desk.image_show_svg_source;
+            let actual_size = desk.image_actual_size;
+            let size_label = desk
+                .selected_image_bytes
+                .map(crate::preview::image_support::format_image_bytes);
+            let open_file_path = disk_path_cached.clone();
+            let reveal_file_path = disk_path_cached.clone();
+            let img_bar = shell::toolbar(cx)
+                .child(
+                    shell::tool("doc-nav-back", "arrow-left", "后退")
+                        .disabled(!can_back)
+                        .on_click(cx.listener(|v, _, w, cx| v.go_back_document(w, cx))),
+                )
+                .child(
+                    shell::tool("doc-nav-fwd", "arrow-right", "前进")
+                        .disabled(!can_fwd)
+                        .on_click(cx.listener(|v, _, w, cx| v.go_forward_document(w, cx))),
+                )
+                .child(doc_badge(page, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(breadcrumb),
+                )
+                .child(shell::badge("只读", shell::Tone::Neutral, cx))
+                .when_some(size_label, |row, sz| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .child(sz),
+                    )
+                })
+                .when(!show_src, |row| {
+                    row.child(
+                        Button::new("doc-img-zoom")
+                            .xsmall()
+                            .outline()
+                            .label(if actual_size {
+                                "适应窗口"
+                            } else {
+                                "原始比例"
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(d) = &mut v.desk {
+                                    d.image_actual_size = !d.image_actual_size;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .when(is_svg && desk.selected_svg_source.is_some(), |row| {
+                    row.child(
+                        Button::new("doc-img-svg-toggle")
+                            .xsmall()
+                            .outline()
+                            .label(if show_src {
+                                "图片预览"
+                            } else {
+                                "SVG 源码"
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(d) = &mut v.desk {
+                                    d.image_show_svg_source = !d.image_show_svg_source;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .when_some(reveal_file_path, |row, p| {
+                    row.child(
+                        Button::new("doc-img-reveal")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("folder-open").size(px(12.)))
+                            .tooltip("在访达中定位")
+                            .on_click(move |_, _, _| {
+                                if let Err(e) = gitspace_workspace::reveal_in_file_manager(&p) {
+                                    eprintln!("[gitspace] 在文件管理器中定位失败 · {e}");
+                                }
+                            }),
+                    )
+                })
+                .when_some(open_file_path, |row, p| {
+                    row.child(
+                        Button::new("doc-img-open")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("external-link").size(px(12.)))
+                            .tooltip("默认应用打开")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.open_path_in_external(p.clone(), ".", None, None, false, cx);
+                            })),
+                    )
+                });
+            let body: AnyElement = if show_src && let Some(src) = desk.selected_svg_source.clone() {
+                let full_src = SharedString::from(src.to_string());
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child("SVG 矢量源码（只读）"),
+                            )
+                            .child(
+                                crate::shell::CopyButton::new("doc-svg-copy")
+                                    .value(full_src.clone())
+                                    .tooltip("复制 SVG 源码"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("doc-svg-source-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_x_scroll()
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.muted.opacity(0.35))
+                            .font_family(t.mono_font_family.clone())
+                            .text_xs()
+                            .line_height(px(19.))
+                            .whitespace_nowrap()
+                            .child(full_src),
+                    )
+                    .into_any_element()
+            } else if let Some(display_path) = desk.selected_image_preview.clone() {
+                if actual_size {
+                    div()
+                        .id("doc-img-actual-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_x_scroll()
+                        .overflow_y_scroll()
+                        .p_5()
+                        .child(
+                            div()
+                                .p_2()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.background)
+                                .child(img(display_path)),
+                        )
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .max_h_full()
+                                .p_2()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.background)
+                                .overflow_hidden()
+                                .child(
+                                    img(display_path)
+                                        .max_w_full()
+                                        .max_h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            } else {
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(Spinner::new().small())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child("正在准备图片预览…"),
+                    )
+                    .into_any_element()
+            };
+            return panel.child(img_bar).child(body);
+        }
 
         if is_script {
             let key = (

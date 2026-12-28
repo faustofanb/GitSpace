@@ -325,6 +325,12 @@ pub(in crate::preview) struct Patch {
     pub(super) line_drag: bool,
     /// 回退纯文本模式（`diff.is_none()`）下的选区状态。
     pub(super) fallback_sel: PlainSelectionState,
+    /// 图片差异变更前展示路径（macOS 上 SVG 已被栅格化为 PNG）。
+    pub(super) image_before: Option<PathBuf>,
+    /// 图片差异变更后展示路径（macOS 上 SVG 已被栅格化为 PNG）。
+    pub(super) image_after: Option<PathBuf>,
+    /// SVG 文件差异视图是否切换为文本源码差异模式（默认展示渲染图对比）。
+    pub(super) show_svg_diff: bool,
 }
 
 impl Default for Patch {
@@ -364,6 +370,9 @@ impl Default for Patch {
             dragging: false,
             line_drag: false,
             fallback_sel: PlainSelectionState::default(),
+            image_before: None,
+            image_after: None,
+            show_svg_diff: false,
         }
     }
 }
@@ -433,7 +442,14 @@ pub(super) fn is_revealed(ranges: &[(usize, usize)], idx: usize) -> bool {
 pub(super) fn format_hunk_header(lines: &[Line], hunk_id: usize) -> (String, usize, usize) {
     let (mut old_min, mut old_cnt, mut new_min, mut new_cnt) = (None, 0usize, None, 0usize);
     let (mut added, mut removed) = (0usize, 0usize);
-    for l in lines.iter().filter(|l| l.hunk == Some(hunk_id)) {
+    let mut first_idx = None;
+    for (idx, l) in lines.iter().enumerate() {
+        if l.hunk != Some(hunk_id) {
+            continue;
+        }
+        if first_idx.is_none() {
+            first_idx = Some(idx);
+        }
         if let Some(o) = l.old {
             old_min = Some(old_min.map_or(o, |m: usize| m.min(o)));
             old_cnt += 1;
@@ -448,8 +464,20 @@ pub(super) fn format_hunk_header(lines: &[Line], hunk_id: usize) -> (String, usi
             _ => {}
         }
     }
-    let os = old_min.unwrap_or(0);
-    let ns = new_min.unwrap_or(0);
+    let os = if old_cnt == 0 {
+        first_idx
+            .and_then(|start| lines[..start].iter().rev().find_map(|l| l.old))
+            .unwrap_or(0)
+    } else {
+        old_min.unwrap_or(0)
+    };
+    let ns = if new_cnt == 0 {
+        first_idx
+            .and_then(|start| lines[..start].iter().rev().find_map(|l| l.new))
+            .unwrap_or(0)
+    } else {
+        new_min.unwrap_or(0)
+    };
     (
         format!("@@ -{os},{old_cnt} +{ns},{new_cnt} @@"),
         added,
@@ -641,6 +669,102 @@ impl Patch {
         Some((line_text, ctx_before, ctx_after))
     }
 
+    /// 按变更范围与状态安全读取图片变更前/后的展示路径（仅后台线程执行，失败静默降级为 `None`）。
+    fn load_image_sides(
+        reader: &LocalWorkspace,
+        h: &History,
+        change: &Change,
+    ) -> (Option<PathBuf>, Option<PathBuf>) {
+        let old_rel = change.previous.as_deref().unwrap_or(&change.path);
+        if !crate::preview::image_support::is_preview_image_path(&change.path)
+            && !crate::preview::image_support::is_preview_image_path(old_rel)
+        {
+            return (None, None);
+        }
+        let max = crate::preview::image_support::MAX_PREVIEW_IMAGE_BYTES as usize;
+        let ext_of = |p: &Path| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        let git_img = |spec: String, p: &Path| -> Option<PathBuf> {
+            let bytes = reader
+                .read_repo_object_bytes(&h.checkout, &spec, max)
+                .ok()?;
+            let seed = format!("diff:{}:{spec}", h.checkout.git_dir.display());
+            crate::preview::image_support::prepare_git_blob_image(&seed, &ext_of(p), &bytes)
+        };
+        let work_img = |p: &Path| -> Option<PathBuf> {
+            let bytes = reader
+                .read_repo_file_bytes(&h.checkout, None, p, max)
+                .ok()?;
+            let seed = format!("wt:{}:{}", h.checkout.git_dir.display(), p.display());
+            crate::preview::image_support::prepare_git_blob_image(&seed, &ext_of(p), &bytes)
+        };
+        match &change.side {
+            Side::New => (None, work_img(&change.path)),
+            Side::Working => {
+                let before = if change.code == 'A' {
+                    None
+                } else {
+                    git_img(format!(":{}", old_rel.display()), old_rel)
+                };
+                let after = if change.code == 'D' {
+                    None
+                } else {
+                    work_img(&change.path)
+                };
+                (before, after)
+            }
+            Side::Index => {
+                let before = if change.code == 'A' {
+                    None
+                } else {
+                    git_img(format!("HEAD:{}", old_rel.display()), old_rel)
+                };
+                let after = if change.code == 'D' {
+                    None
+                } else {
+                    git_img(format!(":{}", change.path.display()), &change.path)
+                };
+                (before, after)
+            }
+            Side::Commit { parent, oid } => {
+                let before = if change.code == 'A' {
+                    None
+                } else {
+                    parent.as_ref().and_then(|p_oid| {
+                        git_img(format!("{}:{}", p_oid.as_str(), old_rel.display()), old_rel)
+                    })
+                };
+                let after = if change.code == 'D' {
+                    None
+                } else {
+                    git_img(
+                        format!("{}:{}", oid.as_str(), change.path.display()),
+                        &change.path,
+                    )
+                };
+                (before, after)
+            }
+            Side::TreeToWorking { base } => {
+                let before = if change.code == 'A' {
+                    None
+                } else {
+                    git_img(format!("{}:{}", base.as_str(), old_rel.display()), old_rel)
+                };
+                let after = if change.code == 'D' {
+                    None
+                } else {
+                    work_img(&change.path)
+                };
+                (before, after)
+            }
+            Side::Conflict => (None, None),
+        }
+    }
+
     /// 普通版本和冲突侧共用同一套折叠、换行、词法缓存和行级高亮。
     pub(super) fn read_pair(
         reader: &LocalWorkspace,
@@ -656,7 +780,12 @@ impl Patch {
         } else {
             reader.checkout_sides(&h.checkout, h.oid.as_ref(), change)
         };
-        Self::build_from_sides_result(reader, h, change, conflict, ignore_ws, tw, sides)
+        let mut patch =
+            Self::build_from_sides_result(reader, h, change, conflict, ignore_ws, tw, sides);
+        let (img_before, img_after) = Self::load_image_sides(reader, h, change);
+        patch.image_before = img_before;
+        patch.image_after = img_after;
+        patch
     }
 
     /// 直接基于已读取的两侧字节（如影子库检查点）构造差异视图，复用全部折叠/制表展开与行内高亮逻辑。
@@ -1608,14 +1737,31 @@ impl Patch {
         let line_idx = c.index;
         let line_hunk = line.hunk;
         let line_snippet = line.text.clone();
+        let gutter_bg = if is_checked_line {
+            theme
+                .primary
+                .opacity(if theme.is_dark() { 0.2 } else { 0.14 })
+        } else if sign != ' ' && marker.show_row_bg() {
+            color.opacity(if theme.is_dark() { 0.14 } else { 0.08 })
+        } else {
+            theme.muted.opacity(0.22)
+        };
+        let mut gutter = h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .bg(gutter_bg)
+            .border_r_1()
+            .border_color(theme.border.opacity(0.5));
         if show_gutter_check {
             if first && sign != ' ' && (!split || !right || sign == '+') {
                 let o_chk = owner.clone();
                 let chk_id = (if right { "diff-chk-r" } else { "diff-chk-l" }, row_idx);
-                area = area.child(
+                gutter = gutter.child(
                     h_flex()
                         .id(chk_id)
-                        .w(px(18.))
+                        .w(px(22.))
+                        .pl_1()
                         .h_full()
                         .flex_shrink_0()
                         .justify_center()
@@ -1661,12 +1807,12 @@ impl Patch {
                                 .border_color(if is_checked_line {
                                     theme.primary
                                 } else {
-                                    theme.border
+                                    theme.muted_foreground.opacity(0.45)
                                 })
                                 .bg(if is_checked_line {
                                     theme.primary
                                 } else {
-                                    theme.background.opacity(0.6)
+                                    theme.background.opacity(0.88)
                                 })
                                 .when(is_checked_line, |box_el| {
                                     box_el.child(
@@ -1678,7 +1824,7 @@ impl Patch {
                         ),
                 );
             } else {
-                area = area.child(div().w(px(18.)).flex_shrink_0());
+                gutter = gutter.child(div().w(px(22.)).pl_1().flex_shrink_0());
             }
         }
         let line_target_for_row = if split {
@@ -1717,18 +1863,19 @@ impl Patch {
                 },
                 row_idx,
             );
-            area = area.child(
+            gutter = gutter.child(
                 h_flex()
                     .id(ln_elem_id)
                     .flex_shrink_0()
-                    .w(px(44.))
+                    .w(px(38.))
                     .h_full()
-                    .pr_1()
+                    .pr_1p5()
                     .justify_end()
                     .items_center()
                     .gap(px(3.))
                     .cursor_pointer()
                     .text_size(crate::themes::type_scale(cx).caption)
+                    .font_features(shell::tabular_figures())
                     .text_color(theme.muted_foreground)
                     .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
@@ -1874,13 +2021,19 @@ impl Patch {
                                 }),
                         )
                     })
-                    .child(
-                        n.filter(|_| first)
-                            .map(|x| x.to_string())
-                            .unwrap_or_default(),
-                    ),
+                    .child(if first {
+                        n.map(|x| x.to_string()).unwrap_or_default()
+                    } else if !is_left_col || (split && !right) {
+                        "↪".to_owned()
+                    } else {
+                        String::new()
+                    })
+                    .when(!first && (!is_left_col || (split && !right)), |el| {
+                        el.text_color(theme.muted_foreground.opacity(0.45))
+                    }),
             );
         }
+        area = area.child(gutter);
         if self.annotate && (right || !split) {
             let origin = line.new.and_then(|n| self.origins.get(n.checked_sub(1)?));
             let same_run = origin.is_some_and(|cur| prev_visible_oid == Some(&cur.oid));
@@ -1998,6 +2151,7 @@ impl Patch {
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .pl_1p5()
                 .items_center()
                 .cursor_text()
                 .when(empty_sel_bg, |e| e.bg(theme.selection.opacity(0.65)))

@@ -322,10 +322,10 @@ fn kind_key(kind: gitspace_domain::documents::Kind) -> &'static str {
 
 /// 将 `DocFormat` 映射为稳定索引键。
 fn format_key(format: &gitspace_domain::documents::DocFormat) -> &'static str {
-    if format.is_markdown() {
-        "markdown"
-    } else {
-        "script"
+    match format {
+        gitspace_domain::documents::DocFormat::Markdown => "markdown",
+        gitspace_domain::documents::DocFormat::Script(_) => "script",
+        gitspace_domain::documents::DocFormat::Image(_) => "image",
     }
 }
 

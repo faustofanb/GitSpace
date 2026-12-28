@@ -831,6 +831,42 @@ impl Document {
         let kind = layout.kind(path).ok_or("文档路径不符合本区布局")?;
         let format = layout.doc_format(path).ok_or("不支持的文档格式")?;
         let owner_requirement = layout.owner_requirement_id(path);
+        // 纯图片文件：零正文解析，仅生成稳定标识、展示标题与只读权限策略。
+        if let super::DocFormat::Image(_) = format {
+            let id = derive_script_id(path);
+            let title = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image")
+                .to_owned();
+            let origin = layout
+                .origin(path, &title)
+                .unwrap_or(super::DocOrigin::VaultKnowledge);
+            let write_policy = layout.write_policy(path, None, None);
+            return Ok(Self {
+                project: None,
+                key: DocKey { workspace, id },
+                kind,
+                title,
+                slug: None,
+                state: None,
+                acceptance: None,
+                round: None,
+                references: BTreeSet::new(),
+                body_start: 0,
+                format,
+                owner_requirement,
+                aliases: Vec::new(),
+                tags: Vec::new(),
+                origin,
+                write_policy,
+                outline: Vec::new(),
+                sections: Vec::new(),
+                rich_links: Vec::new(),
+                images: Vec::new(),
+                health_warnings: Vec::new(),
+            });
+        }
         // 脚本文档（如 .sql/.sh/.json）：不解析 YAML、不要求 H1，仅逐行扫描注释中的双链。
         if let super::DocFormat::Script(_) = format {
             let id = derive_script_id(path);

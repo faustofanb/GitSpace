@@ -434,6 +434,34 @@ impl WorkspacePreview {
                         })),
                 )
             })
+            .when(
+                crate::preview::image_support::is_svg_path(path)
+                    && p.repo_files.preview_image.is_some()
+                    && p.repo_files
+                        .preview
+                        .as_ref()
+                        .is_some_and(|prev| !prev.binary),
+                |bar| {
+                    let showing_src = p.repo_files.preview_svg_source;
+                    bar.child(
+                        Button::new("rf-svg-toggle")
+                            .xsmall()
+                            .outline()
+                            .label(if showing_src {
+                                "图片预览"
+                            } else {
+                                "SVG 源码"
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.git {
+                                    p.repo_files.preview_svg_source =
+                                        !p.repo_files.preview_svg_source;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("rf-open-editor")
                     .xsmall()
@@ -522,6 +550,53 @@ impl WorkspacePreview {
                 cx,
             ));
         };
+        let is_svg_file = crate::preview::image_support::is_svg_path(path);
+        if let Some(img_path) = p.repo_files.preview_image.clone()
+            && (preview.binary || (is_svg_file && !p.repo_files.preview_svg_source))
+        {
+            let ext_label = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("IMAGE")
+                .to_ascii_uppercase();
+            let size_label = crate::preview::image_support::format_image_bytes(preview.bytes);
+            let t = cx.theme();
+            return panel.child(header).child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .max_w_full()
+                            .max_h_full()
+                            .p_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.background)
+                            .overflow_hidden()
+                            .child(
+                                img(img_path)
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .child(format!("{ext_label} · {size_label} · 只读图片预览")),
+                    ),
+            );
+        }
         if preview.binary {
             return panel.child(header).child(shell::empty(
                 "file-code",
