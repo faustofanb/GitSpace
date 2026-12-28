@@ -2362,3 +2362,140 @@ fn read_log_tail_lines_handles_multibyte_across_64k_chunks() -> io::Result<()> {
     assert!(tail[14].starts_with("第 2499 行："));
     Ok(())
 }
+
+#[test]
+fn resolve_effective_node_options_covers_all_sources_and_clamps_heap() {
+    let mut resources = CicdResources::default();
+    resources.node_heap_mb = 8192;
+    let empty = std::collections::BTreeMap::new();
+
+    // 1. 全局 runner.node_heap_mb
+    let (opts, src) =
+        super::process::resolve_effective_node_options(&resources, None, &empty, None, None);
+    assert_eq!(opts, "--max-old-space-size=8192");
+    assert_eq!(src, "全局 runner.node_heap_mb");
+
+    // 1b. 全局值超出上下限会被 clamp 到 512..=16384
+    resources.node_heap_mb = 128;
+    let (opts_low, src_low) =
+        super::process::resolve_effective_node_options(&resources, None, &empty, None, None);
+    assert_eq!(opts_low, "--max-old-space-size=512");
+    assert_eq!(src_low, "全局 runner.node_heap_mb");
+
+    resources.node_heap_mb = 32768;
+    let (opts_high, src_high) =
+        super::process::resolve_effective_node_options(&resources, None, &empty, None, None);
+    assert_eq!(opts_high, "--max-old-space-size=16384");
+    assert_eq!(src_high, "全局 runner.node_heap_mb");
+
+    // 2. 步骤覆写 node_heap_override_mb（含 clamp 边界与拼接原有非堆参数）
+    resources.node_heap_mb = 8192;
+    let mut target = base_target_config("pc-build", "pc".into());
+    target.node_heap_override_mb = Some(256);
+    let (opts_ov_low, src_ov_low) = super::process::resolve_effective_node_options(
+        &resources,
+        Some(&target),
+        &empty,
+        Some("--enable-source-maps"),
+        None,
+    );
+    assert_eq!(opts_ov_low, "--enable-source-maps --max-old-space-size=512");
+    assert_eq!(src_ov_low, "步骤覆写 node_heap_override_mb");
+
+    target.node_heap_override_mb = Some(65536);
+    let (opts_ov_high, src_ov_high) = super::process::resolve_effective_node_options(
+        &resources,
+        Some(&target),
+        &empty,
+        None,
+        None,
+    );
+    assert_eq!(opts_ov_high, "--max-old-space-size=16384");
+    assert_eq!(src_ov_high, "步骤覆写 node_heap_override_mb");
+
+    // 3. 继承工具链/宿主 NODE_OPTIONS（已有 max-old-space-size 时优先保留）
+    let mut tool_env = std::collections::BTreeMap::new();
+    tool_env.insert("NODE_OPTIONS".into(), "--max-old-space-size=6144".into());
+    target.node_heap_override_mb = Some(4096);
+    let (opts_tool, src_tool) = super::process::resolve_effective_node_options(
+        &resources,
+        Some(&target),
+        &tool_env,
+        Some("--max-old-space-size=2048"),
+        None,
+    );
+    assert_eq!(opts_tool, "--max-old-space-size=6144");
+    assert_eq!(src_tool, "继承工具链/宿主 NODE_OPTIONS");
+
+    let (opts_host, src_host) = super::process::resolve_effective_node_options(
+        &resources,
+        Some(&target),
+        &empty,
+        Some("--max-old-space-size=3072"),
+        None,
+    );
+    assert_eq!(opts_host, "--max-old-space-size=3072");
+    assert_eq!(src_host, "继承工具链/宿主 NODE_OPTIONS");
+
+    // 4. 步骤环境变量 env 优先级最高
+    let mut extra_env = std::collections::BTreeMap::new();
+    extra_env.insert("NODE_OPTIONS".into(), "--max-old-space-size=10240".into());
+    let (opts_extra, src_extra) = super::process::resolve_effective_node_options(
+        &resources,
+        Some(&target),
+        &tool_env,
+        Some("--max-old-space-size=2048"),
+        Some(&extra_env),
+    );
+    assert_eq!(opts_extra, "--max-old-space-size=10240");
+    assert_eq!(src_extra, "步骤环境变量 env");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_streaming_cmd_with_env_logs_effective_build_resources() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let log_path = temp.path().join("step.log");
+    let mut resources = CicdResources::default();
+    resources.build_workers = 2;
+    resources.node_heap_mb = 8192;
+    let mut target = base_target_config("web", "web".into());
+    target.workers_override = Some(1);
+    let mut extra_env = std::collections::BTreeMap::new();
+    extra_env.insert("NODE_OPTIONS".into(), "--max-old-space-size=12288".into());
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let lines_cb = std::sync::Arc::clone(&lines);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scrubber = SecretScrubber::new(std::iter::empty());
+    let tc = CicdToolchainConfig::default();
+    super::process::run_streaming_cmd_with_env(
+        &["/usr/bin/true".into()],
+        temp.path(),
+        &resources,
+        Some(&target),
+        &tc,
+        &[],
+        Some(&extra_env),
+        Some(&log_path),
+        true,
+        &scrubber,
+        &cancel,
+        None,
+        &|line| {
+            if let Ok(mut guard) = lines_cb.lock() {
+                guard.push(line);
+            }
+        },
+    )?;
+    let logged = lines.lock().map(|g| g.join("\n")).unwrap_or_default();
+    assert!(
+        logged.contains("[GitSpace] 构建资源 · workers=1（步骤覆写）· NODE_OPTIONS=--max-old-space-size=12288（步骤环境变量 env）"),
+        "unexpected log output: {logged}"
+    );
+    let file_text = fs::read_to_string(&log_path)?;
+    assert!(
+        file_text.contains("[GitSpace] 构建资源 · workers=1（步骤覆写）· NODE_OPTIONS=--max-old-space-size=12288（步骤环境变量 env）"),
+        "unexpected step log file: {file_text}"
+    );
+    Ok(())
+}

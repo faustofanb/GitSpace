@@ -549,6 +549,39 @@ impl WorkspacePreview {
                     "环境变量 KEY=VALUE（每行一条）",
                     mk_ml(w, cx, format_kv_lines(&c.env), "NODE_ENV=production"),
                 ));
+                f_vec.push((
+                    "Node 堆上限覆写 node_heap_override_mb（MiB，留空继承全局）",
+                    mk_in(
+                        w,
+                        cx,
+                        c.node_heap_override_mb
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        "留空继承全局 node_heap_mb（512..=16384，如 8192）",
+                    ),
+                ));
+                f_vec.push((
+                    "并发线程覆写 workers_override（留空继承全局）",
+                    mk_in(
+                        w,
+                        cx,
+                        c.workers_override
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        "留空继承全局 build_workers（1..=8）",
+                    ),
+                ));
+                f_vec.push((
+                    "后台低优先级 I/O 覆写 background_io_override（true / false / 留空继承）",
+                    mk_in(
+                        w,
+                        cx,
+                        c.background_io_override
+                            .map(|b| b.to_string())
+                            .unwrap_or_default(),
+                        "留空继承全局（true / false）",
+                    ),
+                ));
                 c_vec.push((
                     "启用内容指纹缓存 (use_cache)",
                     std::rc::Rc::new(std::cell::Cell::new(c.use_cache)),
@@ -963,14 +996,6 @@ impl WorkspacePreview {
             }
         };
 
-        let old_cmd_overrides = match &step.kind {
-            StepKind::Command(c) => (
-                c.workers_override,
-                c.node_heap_override_mb,
-                c.background_io_override,
-            ),
-            _ => (None, None, None),
-        };
         let err_cell: std::rc::Rc<std::cell::RefCell<Option<String>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
         let owner = cx.weak_entity();
@@ -1208,17 +1233,52 @@ impl WorkspacePreview {
                                                 _ => None,
                                             },
                                         }),
-                                        "command" => StepKind::Command(cicd_v2::CommandStep {
-                                            argv: split_argv(&fval(0)),
-                                            pre_cmd: split_argv(&fval(1)),
-                                            cwd_rel: non_empty_opt(&fval(2)),
-                                            cache_artifact_path: non_empty_opt(&fval(3)),
-                                            env: parse_kv_lines(&fval(4)),
-                                            use_cache: cval(0),
-                                            workers_override: old_cmd_overrides.0,
-                                            node_heap_override_mb: old_cmd_overrides.1,
-                                            background_io_override: old_cmd_overrides.2,
-                                        }),
+                                        "command" => {
+                                            let node_heap_override_mb = match parse_opt_usize_range(
+                                                &fval(5),
+                                                512,
+                                                16384,
+                                                "Node 堆上限覆写",
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    reject(e, w, cx);
+                                                    return;
+                                                }
+                                            };
+                                            let workers_override = match parse_opt_usize_range(
+                                                &fval(6),
+                                                1,
+                                                8,
+                                                "并发线程覆写",
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    reject(e, w, cx);
+                                                    return;
+                                                }
+                                            };
+                                            let background_io_override =
+                                                match parse_opt_bool(&fval(7), "后台低优先级 I/O 覆写")
+                                                {
+                                                    Ok(v) => v,
+                                                    Err(e) => {
+                                                        reject(e, w, cx);
+                                                        return;
+                                                    }
+                                                };
+                                            StepKind::Command(cicd_v2::CommandStep {
+                                                argv: split_argv(&fval(0)),
+                                                pre_cmd: split_argv(&fval(1)),
+                                                cwd_rel: non_empty_opt(&fval(2)),
+                                                cache_artifact_path: non_empty_opt(&fval(3)),
+                                                env: parse_kv_lines(&fval(4)),
+                                                use_cache: cval(0),
+                                                workers_override,
+                                                node_heap_override_mb,
+                                                background_io_override,
+                                            })
+                                        }
                                         "version_bump" => {
                                             let fmt = if fval(1).trim() == "json_manifest" {
                                                 cicd_v2::VersionFileFormat::JsonManifest
@@ -1403,5 +1463,88 @@ impl WorkspacePreview {
                         ),
                 )
         });
+    }
+}
+
+/// 解析可选的带上下界整数配置项（留空返回 `None`）。
+pub(super) fn parse_opt_usize_range(
+    raw: &str,
+    min: usize,
+    max: usize,
+    label: &str,
+) -> Result<Option<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{label}须为 {min}..={max} 的整数或留空"))?;
+    Ok(Some(val))
+}
+
+/// 解析可选的布尔覆写配置项（忽略前后空白与大小写，留空返回 `None`）。
+pub(super) fn parse_opt_bool(raw: &str, label: &str) -> Result<Option<bool>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("true") {
+        Ok(Some(true))
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Ok(Some(false))
+    } else {
+        Err(format!("{label}须为 true、false 或留空"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn parse_opt_usize_range_validates_empty_and_bounds() {
+        assert_eq!(parse_opt_usize_range("", 512, 16384, "堆"), Ok(None));
+        assert_eq!(parse_opt_usize_range("   ", 512, 16384, "堆"), Ok(None));
+        assert_eq!(
+            parse_opt_usize_range("8192", 512, 16384, "堆"),
+            Ok(Some(8192))
+        );
+        assert_eq!(
+            parse_opt_usize_range("512", 512, 16384, "堆"),
+            Ok(Some(512))
+        );
+        assert_eq!(
+            parse_opt_usize_range("16384", 512, 16384, "堆"),
+            Ok(Some(16384))
+        );
+        assert_eq!(
+            parse_opt_usize_range("511", 512, 16384, "堆"),
+            Err("堆须为 512..=16384 的整数或留空".into())
+        );
+        assert_eq!(
+            parse_opt_usize_range("16385", 512, 16384, "堆"),
+            Err("堆须为 512..=16384 的整数或留空".into())
+        );
+        assert_eq!(
+            parse_opt_usize_range("abc", 1, 8, "并发"),
+            Err("并发须为 1..=8 的整数或留空".into())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn parse_opt_bool_handles_empty_case_and_invalid() {
+        assert_eq!(parse_opt_bool("", "后台IO"), Ok(None));
+        assert_eq!(parse_opt_bool("  ", "后台IO"), Ok(None));
+        assert_eq!(parse_opt_bool("true", "后台IO"), Ok(Some(true)));
+        assert_eq!(parse_opt_bool(" TRUE ", "后台IO"), Ok(Some(true)));
+        assert_eq!(parse_opt_bool("false", "后台IO"), Ok(Some(false)));
+        assert_eq!(parse_opt_bool("False", "后台IO"), Ok(Some(false)));
+        assert_eq!(
+            parse_opt_bool("yes", "后台IO"),
+            Err("后台IO须为 true、false 或留空".into())
+        );
     }
 }

@@ -360,11 +360,25 @@ pub(super) fn step_summary_line(step: &StepSpec) -> String {
             g.dirty_policy.map_or("继承", DirtyPolicyV2::label)
         ),
         StepKind::Command(c) => {
-            if c.argv.is_empty() {
+            let mut summary = if c.argv.is_empty() {
                 "尚未填写命令 argv".into()
             } else {
                 c.argv.join(" ")
+            };
+            if let Some(mb) = c.node_heap_override_mb {
+                summary.push_str(&format!(" · Node堆覆写={mb}MB"));
             }
+            if let Some(w) = c.workers_override {
+                summary.push_str(&format!(" · 并发覆写={w}"));
+            }
+            if let Some(bg) = c.background_io_override {
+                summary.push_str(if bg {
+                    " · 后台IO=开"
+                } else {
+                    " · 后台IO=关"
+                });
+            }
+            summary
         }
         StepKind::VersionBump(v) => format!(
             "{} · patch={} code={} · push={}",
@@ -1326,5 +1340,69 @@ impl WorkspacePreview {
                     )),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command_step(
+        argv: Vec<&str>,
+        node_heap_override_mb: Option<usize>,
+        workers_override: Option<usize>,
+        background_io_override: Option<bool>,
+    ) -> StepSpec {
+        StepSpec {
+            id: "build".into(),
+            name: "构建".into(),
+            enabled: true,
+            phase: StepPhase::Build,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::Command(cicd_v2::CommandStep {
+                argv: argv.into_iter().map(str::to_owned).collect(),
+                node_heap_override_mb,
+                workers_override,
+                background_io_override,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn step_summary_line_shows_command_overrides() {
+        assert_eq!(
+            step_summary_line(&command_step(vec![], None, None, None)),
+            "尚未填写命令 argv"
+        );
+        assert_eq!(
+            step_summary_line(&command_step(
+                vec!["pnpm", "run", "build"],
+                None,
+                None,
+                None
+            )),
+            "pnpm run build"
+        );
+        assert_eq!(
+            step_summary_line(&command_step(
+                vec!["pnpm", "run", "build"],
+                Some(4096),
+                Some(1),
+                Some(true)
+            )),
+            "pnpm run build · Node堆覆写=4096MB · 并发覆写=1 · 后台IO=开"
+        );
+        assert_eq!(
+            step_summary_line(&command_step(
+                vec!["vite", "build"],
+                None,
+                None,
+                Some(false)
+            )),
+            "vite build · 后台IO=关"
+        );
     }
 }
