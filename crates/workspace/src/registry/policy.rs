@@ -126,6 +126,33 @@ impl LocalRegistry {
             .map_err(io::Error::other)
     }
 
+    /// 读取指定工作区严格基于已激活策略（及全局默认层）的运维命令校验策略与来源。
+    /// 绝不回退至未激活的 `policy.json` 草稿，防止 AI 通过编辑草稿自行放宽策略。
+    pub fn effective_ops_command_policy(
+        &self,
+        key: WorkspaceKey,
+        repo: &str,
+    ) -> io::Result<(gitspace_domain::jobs::CommandPolicy, String)> {
+        let inputs = self.inputs(key, Source::Active)?;
+        inputs
+            .active
+            .effective_ops_command_policy(Some(&inputs.global), repo)
+            .map_err(io::Error::other)
+    }
+
+    /// 读取指定工作区严格基于已激活策略（及全局默认层）的「MCP 新增命令须先激活策略」配置与来源。
+    /// 绝不回退至未激活的 `policy.json` 草稿，防止 AI 通过编辑草稿跳过审批激活。
+    pub fn effective_ops_require_command_activation(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<(bool, String)> {
+        let inputs = self.inputs(key, Source::Active)?;
+        inputs
+            .active
+            .effective_ops_require_command_activation(Some(&inputs.global))
+            .map_err(io::Error::other)
+    }
+
     /// 只读取明确指向的版本，并用审计摘要核对差量。
     fn policy_version(&self, key: WorkspaceKey, id: Uuid) -> io::Result<(Audit, Policy)> {
         let folder = self.folder(key);

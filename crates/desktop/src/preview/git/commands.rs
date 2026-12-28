@@ -381,18 +381,20 @@ impl WorkspacePreview {
             return;
         };
         let selection = Selection::File;
-        let h = p.snapshot.clone();
+        let h = p.snapshot_with_status();
         let q = p.query.clone();
         let co = q.checkout.clone();
         let catalog = self.session.catalog.clone();
+        let pure_git = self.git_pure_mode();
         self.run_repo_write(&co, "核对暂存区", w, cx, move |db| {
-            let plan = LocalWorkspace::new(db, catalog).prepare_index(
+            let plan = LocalWorkspace::new(db, catalog).prepare_index_with_mode(
                 h,
                 q.tips(),
                 q.limit,
                 &change,
                 selection,
                 evidence,
+                pure_git,
             )?;
             Ok(Response::Impact(Box::new(plan)).outcome())
         })
@@ -447,10 +449,11 @@ impl WorkspacePreview {
             "正在局部取消暂存"
         };
         let catalog = self.session.catalog.clone();
+        let pure_git = self.git_pure_mode();
         let co_write = checkout.clone();
         self.run_repo_write(&co_write, verb, w, cx, move |db| {
-            let res =
-                LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            let res = LocalWorkspace::new(db, catalog)
+                .quick_index_action_with_mode(&checkout, has_head, op, pure_git)?;
             Ok(Response::StatusRefreshed {
                 checkout,
                 status: res.status,
@@ -566,10 +569,11 @@ impl WorkspacePreview {
                                         }
                                         let affected = ch.path.clone();
                                         let catalog = v.session.catalog.clone();
+                                        let pure_git = v.git_pure_mode();
                                         let co_w = co.clone();
                                         v.run_repo_write(&co_w, "正在丢弃选定变更", w, cx, move |db| {
                                             let res = LocalWorkspace::new(db, catalog)
-                                                .quick_index_action(
+                                                .quick_index_action_with_mode(
                                                     &co,
                                                     has_head,
                                                     gitspace_workspace::QuickIndexOp::DiscardSelection {
@@ -577,6 +581,7 @@ impl WorkspacePreview {
                                                         selection: sel,
                                                         evidence: ev,
                                                     },
+                                                    pure_git,
                                                 )?;
                                             Ok(Response::StatusRefreshed {
                                                 checkout: co,
@@ -620,6 +625,7 @@ impl WorkspacePreview {
             QuickIndexOp::StageFile(change)
         };
         let catalog = self.session.catalog.clone();
+        let pure_git = self.git_pure_mode();
         let verb = if is_unstage {
             "正在取消暂存"
         } else {
@@ -627,8 +633,8 @@ impl WorkspacePreview {
         };
         let co_write = checkout.clone();
         self.run_repo_write(&co_write, verb, w, cx, move |db| {
-            let res =
-                LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            let res = LocalWorkspace::new(db, catalog)
+                .quick_index_action_with_mode(&checkout, has_head, op, pure_git)?;
             Ok(Response::StatusRefreshed {
                 checkout,
                 status: res.status,
@@ -685,7 +691,7 @@ impl WorkspacePreview {
             }
         } else if stage {
             let gen_pats = &p.generated_files;
-            if !gen_pats.is_empty() {
+            if !self.git_pure_mode() && !gen_pats.is_empty() {
                 let non_gen: Vec<PathBuf> = p
                     .detail
                     .files
@@ -713,6 +719,7 @@ impl WorkspacePreview {
             QuickIndexOp::UnstageAll
         };
         let catalog = self.session.catalog.clone();
+        let pure_git = self.git_pure_mode();
         let verb = if filtered {
             if stage {
                 "正在暂存匹配项"
@@ -726,8 +733,8 @@ impl WorkspacePreview {
         };
         let co_write = checkout.clone();
         self.run_repo_write(&co_write, verb, w, cx, move |db| {
-            let res =
-                LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            let res = LocalWorkspace::new(db, catalog)
+                .quick_index_action_with_mode(&checkout, has_head, op, pure_git)?;
             Ok(Response::StatusRefreshed {
                 checkout,
                 status: res.status,
@@ -791,10 +798,11 @@ impl WorkspacePreview {
         let checkout = p.query.checkout.clone();
         let has_head = p.snapshot.oid.is_some();
         let catalog = self.session.catalog.clone();
+        let pure_git = self.git_pure_mode();
         let co_write = checkout.clone();
         self.run_repo_write(&co_write, verb, w, cx, move |db| {
-            let res =
-                LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            let res = LocalWorkspace::new(db, catalog)
+                .quick_index_action_with_mode(&checkout, has_head, op, pure_git)?;
             Ok(Response::StatusRefreshed {
                 checkout,
                 status: res.status,
@@ -1752,12 +1760,7 @@ impl WorkspacePreview {
             );
         }
         let active_op_menu = p.status.operation.clone().map(|op| {
-            let has_conflict = p
-                .snapshot
-                .status
-                .changes
-                .iter()
-                .any(|c| c.side == Side::Conflict);
+            let has_conflict = p.status.changes.iter().any(|c| c.side == Side::Conflict);
             (op, has_conflict, p.status.operation_external)
         });
         git_group = git_group.child(
@@ -1917,6 +1920,29 @@ impl WorkspacePreview {
                 }
             }));
 
+        let pure_on = self.git_pure_mode();
+        let pure_btn = Button::new("toggle-pure-git")
+            .xsmall()
+            .when(pure_on, |b| b.primary())
+            .when(!pure_on, |b| b.ghost())
+            .icon(shell::icon("shield-off").size(px(12.)))
+            .label("纯净 Git")
+            .tooltip(if pure_on {
+                "纯净 Git 模式已开启：跳过仓库策略、构建生成文件过滤、人工验收保护与需求锁定（点击关闭）"
+            } else {
+                "开启纯净 Git 模式：单仓 Git 操作不受仓库策略、人工验收保护与需求锁定影响"
+            })
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.ui_state.git_pure_mode = !v.ui_state.git_pure_mode;
+                v.receipt = Some(if v.ui_state.git_pure_mode {
+                    "已开启纯净 Git 模式（不受仓库策略与需求锁定影响）".into()
+                } else {
+                    "已关闭纯净 Git 模式（恢复受管策略与需求保护）".into()
+                });
+                v.persist_ui_state(cx);
+                cx.notify();
+            }));
+
         let right = h_flex()
             .flex_shrink_0()
             .gap_1p5()
@@ -1925,6 +1951,7 @@ impl WorkspacePreview {
                 b.child(Spinner::new().xsmall())
             })
             .child(git_group)
+            .child(pure_btn)
             .child(shell::divider_v(cx))
             .when_some(self.session.profile.as_ref(), |b, prof| {
                 let cwd = prof

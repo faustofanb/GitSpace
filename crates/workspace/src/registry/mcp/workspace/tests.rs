@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::identity;
-use gitspace_application::Registration;
+use gitspace_application::{Catalog, Registration};
 use gitspace_domain::{CheckoutIdentity, DirectoryIdentity, RepoKey, discovery::Override};
 use std::{
     fs,
@@ -3285,5 +3285,104 @@ fn serve_workspace_preserves_order_barrier_and_shelf_cache_freshness() -> io::Re
         call_payload(&replies3[1]).is_err(),
         "expected doc_upsert to fail closed when mcp-audit.json is corrupt"
     );
+    Ok(())
+}
+
+/// 验证可配置命令策略与免激活开关：
+/// 1. 未激活草稿无法自行放宽 `ops.command_policy` 或 `ops.require_command_activation`；
+/// 2. 全局层设为 `dev` + `ops.require_command_activation=false` 后，MCP 新增的 `node` 验证命令可立即运行。
+#[test]
+fn ops_command_policy_dev_and_no_activation_enable_immediate_automation() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("ws");
+    let repo_dir = ws_dir.join("app");
+    fs::create_dir_all(&repo_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let st = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(ws_canon.join("app"))
+        .output()?;
+    assert!(st.status.success());
+
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let ws_key = WorkspaceKey::fresh();
+    let repo_id = identity(&ws_canon.join("app").join(".git"))?;
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let catalog = Catalog {
+        active: Some(ws_key),
+        workspaces: vec![entry.clone()],
+    };
+    let profile = Registration {
+        workspace: entry,
+        repositories: vec![CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: repo_id.clone(),
+            },
+            relative_path: PathBuf::from("app"),
+            git_dir: repo_id.path,
+        }],
+    };
+    db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+
+    // 1. 仅写入草稿尝试自提权（未激活），必须仍被严格拦截
+    let escalation_draft = serde_json::json!({
+        "schema_version": 1,
+        "workspace": {
+            "ops.command_policy": {"set": ["unrestricted"]},
+            "ops.require_command_activation": {"set": ["false"]}
+        },
+        "repositories": {
+            "app": {
+                "job.draft_bypass": {"set": ["check", "node", "-e", "console.log('ok')"]}
+            }
+        }
+    });
+    fs::write(
+        db.policy_path(ws_key),
+        serde_json::to_vec_pretty(&escalation_draft).map_err(io::Error::other)?,
+    )?;
+    let blocked = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.draft_bypass"}}}),
+        ],
+    )?;
+    assert!(call_payload(&blocked[1]).is_err());
+
+    // 2. 用户在全局设置切换为 dev + 免激活后，MCP 登记的临时命令无需激活即可运行
+    let mut global = gitspace_domain::discovery::Layer::new();
+    global.insert(
+        "ops.command_policy".into(),
+        gitspace_domain::discovery::Override::Set(vec!["dev".into()]),
+    );
+    global.insert(
+        "ops.require_command_activation".into(),
+        gitspace_domain::discovery::Override::Set(vec!["false".into()]),
+    );
+    db.save_global_policy_layer(&global)?;
+
+    let ok_replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"quick_check","kind":"check","args":["cargo","--version"]}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.quick_check"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_sudo","kind":"check","args":["sudo","ls"]}}}),
+        ],
+    )?;
+    let upsert_res = call_payload(&ok_replies[1]).map_err(io::Error::other)?;
+    assert_eq!(upsert_res["requires_policy_activation"], false);
+    let run_res = call_payload(&ok_replies[2]).map_err(io::Error::other)?;
+    assert_eq!(run_res["passed"], true);
+    // Dev 模式仍拦截 sudo
+    assert!(call_payload(&ok_replies[3]).is_err());
     Ok(())
 }

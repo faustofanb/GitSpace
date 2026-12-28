@@ -43,48 +43,73 @@ impl LocalWorkspace {
         fetch_scope: FetchScope,
         pull_strategy: PullStrategy,
     ) -> io::Result<String> {
+        self.discard_all_and_pull_with_mode(
+            co,
+            remote,
+            tips,
+            limit,
+            fetch_scope,
+            pull_strategy,
+            false,
+        )
+    }
+
+    /// 先安全丢弃全部未提交变更并拉取，支持显式开启纯净 Git 模式。
+    #[allow(clippy::too_many_arguments)]
+    pub fn discard_all_and_pull_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        remote: &str,
+        tips: &[Oid],
+        limit: usize,
+        fetch_scope: FetchScope,
+        pull_strategy: PullStrategy,
+        pure_git: bool,
+    ) -> io::Result<String> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
         let root = self.checkout_root(co)?;
-        if self.registry.manual(co.repo.workspace)? {
-            return Err(io::Error::other(
-                "当前工作区处于人工验收保护期，已阻止丢弃变更并拉取",
-            ));
-        }
-        let entry = self.catalog.find(co.repo.workspace)?;
-        let profile = self.registry.read(entry)?;
-        let primary_co = profile
-            .repositories
-            .into_iter()
-            .find(|r| r.repo == co.repo)
-            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
-        let primary_name = primary_co
-            .relative_path
-            .to_str()
-            .ok_or_else(|| io::Error::other("仓库路径无法表示为 UTF-8"))?;
-        let inputs = self.registry.inputs(co.repo.workspace, Source::Active)?;
-        inputs
-            .active
-            .allows_git_action_with_global(Some(&inputs.global), primary_name, DiscardFile)
-            .map_err(|e| io::Error::other(format!("策略不允许丢弃变更：{e}")))?;
-        inputs
-            .active
-            .allows_git_action_with_global(Some(&inputs.global), primary_name, Pull)
-            .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
-        let journal = self.journal(&primary_co)?;
-        if journal
-            .steps
-            .iter()
-            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-        {
-            return Err(io::Error::other(
-                "当前仓库存在进行中的任务步骤，请先核对后再丢弃变更并拉取",
-            ));
+        if !pure_git {
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止丢弃变更并拉取",
+                ));
+            }
+            let entry = self.catalog.find(co.repo.workspace)?;
+            let profile = self.registry.read(entry)?;
+            let primary_co = profile
+                .repositories
+                .into_iter()
+                .find(|r| r.repo == co.repo)
+                .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+            let primary_name = primary_co
+                .relative_path
+                .to_str()
+                .ok_or_else(|| io::Error::other("仓库路径无法表示为 UTF-8"))?;
+            let inputs = self.registry.inputs(co.repo.workspace, Source::Active)?;
+            inputs
+                .active
+                .allows_git_action_with_global(Some(&inputs.global), primary_name, DiscardFile)
+                .map_err(|e| io::Error::other(format!("策略不允许丢弃变更：{e}")))?;
+            inputs
+                .active
+                .allows_git_action_with_global(Some(&inputs.global), primary_name, Pull)
+                .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            let journal = self.journal(&primary_co)?;
+            if journal
+                .steps
+                .iter()
+                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+            {
+                return Err(io::Error::other(
+                    "当前仓库存在进行中的任务步骤，请先核对后再丢弃变更并拉取",
+                ));
+            }
         }
         // 在丢弃任何本地文件之前，先校验除「未提交变更」之外的所有拉取前置条件（游离 HEAD、远程不存在、策略限制、冲突等）。
         let pre_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
-        let pre_plan = self.prepare_action_tips_with_options(
+        let pre_plan = self.prepare_action_with(
             pre_history,
             tips.to_vec(),
             limit,
@@ -93,8 +118,12 @@ impl LocalWorkspace {
                 parameter: remote.to_owned(),
                 commit: None,
             },
-            fetch_scope,
-            pull_strategy,
+            ActionPlanOptions {
+                fetch_scope,
+                pull_strategy,
+                pure_git,
+                ..ActionPlanOptions::default()
+            },
         )?;
         let other_reasons: Vec<String> = pre_plan
             .preview()
@@ -149,7 +178,7 @@ impl LocalWorkspace {
             count
         };
         let fresh_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
-        let plan = self.prepare_action_tips_with_options(
+        let plan = self.prepare_action_with(
             fresh_history,
             tips.to_vec(),
             limit,
@@ -158,8 +187,12 @@ impl LocalWorkspace {
                 parameter: remote.to_owned(),
                 commit: None,
             },
-            fetch_scope,
-            pull_strategy,
+            ActionPlanOptions {
+                fetch_scope,
+                pull_strategy,
+                pure_git,
+                ..ActionPlanOptions::default()
+            },
         )?;
         let pull_msg = self.execute_action(&plan)?;
         Ok(format!(
@@ -177,44 +210,69 @@ impl LocalWorkspace {
         fetch_scope: FetchScope,
         pull_strategy: PullStrategy,
     ) -> io::Result<String> {
+        self.auto_stash_and_pull_with_mode(
+            co,
+            remote,
+            tips,
+            limit,
+            fetch_scope,
+            pull_strategy,
+            false,
+        )
+    }
+
+    /// 自动储藏当前工作区并拉取，支持显式开启纯净 Git 模式。
+    #[allow(clippy::too_many_arguments)]
+    pub fn auto_stash_and_pull_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        remote: &str,
+        tips: &[Oid],
+        limit: usize,
+        fetch_scope: FetchScope,
+        pull_strategy: PullStrategy,
+        pure_git: bool,
+    ) -> io::Result<String> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
         let root = self.checkout_root(co)?;
-        if self.registry.manual(co.repo.workspace)? {
-            return Err(io::Error::other(
-                "当前工作区处于人工验收保护期，已阻止自动储藏并拉取",
-            ));
-        }
-        let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
-            .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, PopStash)
-            .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, Pull)
-            .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
-        let entry = self.catalog.find(co.repo.workspace)?;
-        let profile = self.registry.read(entry)?;
-        let primary_co = profile
-            .repositories
-            .into_iter()
-            .find(|r| r.repo == co.repo)
-            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
-        let journal = self.journal(&primary_co)?;
-        if journal
-            .steps
-            .iter()
-            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-        {
-            return Err(io::Error::other(
-                "当前仓库存在进行中的任务步骤，请先核对后再自动储藏并拉取",
-            ));
+        if !pure_git {
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止自动储藏并拉取",
+                ));
+            }
+            let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
+            active_policy
+                .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
+                .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
+            active_policy
+                .allows_git_action_with_global(Some(&global_layer), &primary_name, PopStash)
+                .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
+            active_policy
+                .allows_git_action_with_global(Some(&global_layer), &primary_name, Pull)
+                .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            let entry = self.catalog.find(co.repo.workspace)?;
+            let profile = self.registry.read(entry)?;
+            let primary_co = profile
+                .repositories
+                .into_iter()
+                .find(|r| r.repo == co.repo)
+                .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+            let journal = self.journal(&primary_co)?;
+            if journal
+                .steps
+                .iter()
+                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+            {
+                return Err(io::Error::other(
+                    "当前仓库存在进行中的任务步骤，请先核对后再自动储藏并拉取",
+                ));
+            }
         }
         let pre_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
-        let pre_plan = self.prepare_action_tips_with_options(
+        let pre_plan = self.prepare_action_with(
             pre_history,
             tips.to_vec(),
             limit,
@@ -223,8 +281,12 @@ impl LocalWorkspace {
                 parameter: remote.to_owned(),
                 commit: None,
             },
-            fetch_scope,
-            pull_strategy,
+            ActionPlanOptions {
+                fetch_scope,
+                pull_strategy,
+                pure_git,
+                ..ActionPlanOptions::default()
+            },
         )?;
         let other_reasons: Vec<String> = pre_plan
             .preview()
@@ -284,7 +346,7 @@ impl LocalWorkspace {
         let fresh_history =
             std::sync::Arc::new(self.history_tips(co, tips, limit).map_err(restore_hint)?);
         let plan = self
-            .prepare_action_tips_with_options(
+            .prepare_action_with(
                 fresh_history,
                 tips.to_vec(),
                 limit,
@@ -293,8 +355,12 @@ impl LocalWorkspace {
                     parameter: remote.to_owned(),
                     commit: None,
                 },
-                fetch_scope,
-                pull_strategy,
+                ActionPlanOptions {
+                    fetch_scope,
+                    pull_strategy,
+                    pure_git,
+                    ..ActionPlanOptions::default()
+                },
             )
             .map_err(restore_hint)?;
         let pull_msg = match self.execute_action(&plan) {
@@ -406,6 +472,17 @@ impl LocalWorkspace {
         branch: &str,
         target_rel: &Path,
     ) -> io::Result<MigrateWorktreeResult> {
+        self.migrate_dirty_to_worktree_with_mode(co, branch, target_rel, false)
+    }
+
+    /// 将主检出的未提交变更一键迁移至新隔离工作树，支持纯净 Git 模式跳过策略与人工验收保护。
+    pub fn migrate_dirty_to_worktree_with_mode(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        branch: &str,
+        target_rel: &Path,
+        pure_git: bool,
+    ) -> io::Result<MigrateWorktreeResult> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
@@ -429,37 +506,39 @@ impl LocalWorkspace {
         if !gitspace_domain::history::work_path(&target_clean) {
             return Err(io::Error::other("工作树目标相对路径无效或越界"));
         }
-        if self.registry.manual(co.repo.workspace)? {
-            return Err(io::Error::other(
-                "当前工作区处于人工验收保护期，已阻止迁移未提交变更",
-            ));
-        }
-        let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
-            .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, PopStash)
-            .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
-        active_policy
-            .allows_git_action_with_global(Some(&global_layer), &primary_name, WorktreeAdd)
-            .map_err(|e| io::Error::other(format!("策略不允许创建工作树：{e}")))?;
         let entry = self.catalog.find(co.repo.workspace)?;
-        let profile = self.registry.read(entry)?;
-        let primary_co = profile
-            .repositories
-            .into_iter()
-            .find(|r| r.repo == co.repo)
-            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
-        let journal = self.journal(&primary_co)?;
-        if journal
-            .steps
-            .iter()
-            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-        {
-            return Err(io::Error::other(
-                "当前仓库存在进行中的任务步骤，请先核对后再迁移变更",
-            ));
+        if !pure_git {
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止迁移未提交变更",
+                ));
+            }
+            let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
+            active_policy
+                .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
+                .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
+            active_policy
+                .allows_git_action_with_global(Some(&global_layer), &primary_name, PopStash)
+                .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
+            active_policy
+                .allows_git_action_with_global(Some(&global_layer), &primary_name, WorktreeAdd)
+                .map_err(|e| io::Error::other(format!("策略不允许创建工作树：{e}")))?;
+            let profile = self.registry.read(entry)?;
+            let primary_co = profile
+                .repositories
+                .into_iter()
+                .find(|r| r.repo == co.repo)
+                .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+            let journal = self.journal(&primary_co)?;
+            if journal
+                .steps
+                .iter()
+                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+            {
+                return Err(io::Error::other(
+                    "当前仓库存在进行中的任务步骤，请先核对后再迁移变更",
+                ));
+            }
         }
         let ws_root = entry.root.path.clone();
         let target_abs = ws_root.join(&target_clean);

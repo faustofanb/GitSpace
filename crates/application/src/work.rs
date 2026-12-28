@@ -353,6 +353,10 @@ impl Decision {
         } else {
             true
         };
+        let scope_ok = self.scope == scope(page)?
+            || month_layout_alternate_paths(page)
+                .iter()
+                .any(|alt| scope_for_path(page, alt).is_ok_and(|fp| self.scope == fp));
         Ok(self.schema_version == 1
             && self.workspace == page.document.key.workspace
             && self.operation == operation
@@ -361,24 +365,93 @@ impl Decision {
             && (self.action == Action::Advance) == project.delivery.is_some()
             && (!(closed || page.document.state.as_deref() == Some("done"))
                 || self.after == page.version)
-            && self.scope == scope(page)?)
+            && scope_ok)
     }
+}
+
+/// 按指定路径计算业务影响摘要（供原路径及按月目录整理的等价路径核验复用）。
+fn scope_for_path(page: &Page, path: &std::path::Path) -> io::Result<Fingerprint> {
+    let d = &page.document;
+    if d.project.as_ref().is_some_and(|p| p.delivery.is_some()) {
+        return Fingerprint::of(&(&d.key, path, d.round, &d.state, &d.project, &d.acceptance));
+    }
+    Fingerprint::of(&(&d.key, path, d.round, &d.state, &d.project))
+}
+
+/// 计算仅因 `group_by_month` 在 `YYYY/` 与 `YYYY/MM/` 之间整理目录而产生的等价路径。
+fn month_layout_alternate_paths(page: &Page) -> Vec<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let comps: Vec<&std::ffi::OsStr> = page
+        .path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if comps.len() < 3 {
+        return Vec::new();
+    }
+    let is_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+    let is_month = |s: &str| {
+        s.len() == 2
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
+    };
+    let extract_id_month = |id: &str, year: &str| -> Option<String> {
+        let bytes = id.as_bytes();
+        if bytes.len() < 8 {
+            return None;
+        }
+        for i in 0..=bytes.len() - 8 {
+            let seg = &bytes[i..i + 8];
+            if seg.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(&seg[..4]).ok() == Some(year)
+                && let Ok(mm) = std::str::from_utf8(&seg[4..6])
+                && is_month(mm)
+                && std::str::from_utf8(&seg[6..8])
+                    .ok()
+                    .and_then(|d| d.parse::<u8>().ok())
+                    .is_some_and(|d| (1..=31).contains(&d))
+            {
+                return Some(mm.to_owned());
+            }
+        }
+        None
+    };
+    let mut alts = Vec::new();
+    for i in 0..comps.len().saturating_sub(2) {
+        let Some(year) = comps[i].to_str().filter(|s| is_year(s)) else {
+            continue;
+        };
+        let next = comps[i + 1].to_str();
+        if next.is_some_and(is_month) {
+            if i + 2 < comps.len() {
+                let mut p = PathBuf::new();
+                for (idx, seg) in comps.iter().enumerate() {
+                    if idx != i + 1 {
+                        p.push(seg);
+                    }
+                }
+                alts.push(p);
+            }
+        } else if let Some(mm) = extract_id_month(&page.document.key.id, year) {
+            let mut p = PathBuf::new();
+            for (idx, seg) in comps.iter().enumerate() {
+                p.push(seg);
+                if idx == i {
+                    p.push(&mm);
+                }
+            }
+            alts.push(p);
+        }
+    }
+    alts
 }
 
 /// 有业务影响的字段均纳入审计关联。手工改 YAML 不能伪造已核准的状态。
 pub(crate) fn scope(page: &Page) -> io::Result<Fingerprint> {
-    let d = &page.document;
-    if d.project.as_ref().is_some_and(|p| p.delivery.is_some()) {
-        return Fingerprint::of(&(
-            &d.key,
-            &page.path,
-            d.round,
-            &d.state,
-            &d.project,
-            &d.acceptance,
-        ));
-    }
-    Fingerprint::of(&(&d.key, &page.path, d.round, &d.state, &d.project))
+    scope_for_path(page, &page.path)
 }
 
 /// 在本区绑定上核实独立的决策收据。
@@ -830,6 +903,89 @@ mod compat_tests {
         assert!(decision.matches(&page)?);
         decision.approval = Some(ProjectApproval::Human);
         assert!(!decision.matches(&page)?);
+        Ok(())
+    }
+
+    #[test]
+    fn decision_matches_allows_month_folder_reorganization_only() -> io::Result<()> {
+        let ws = WorkspaceKey(Uuid::new_v4());
+        let op = Uuid::new_v4();
+        let layout = gitspace_domain::documents::Layout::default();
+        let (_, raw) = Draft {
+            id: "REQ-20261225-001".into(),
+            kind: Kind::Requirement,
+            title: "按月整理兼容性".into(),
+            slug: Some("demo".into()),
+            tags: vec![],
+            body: "# 按月整理兼容性\n".into(),
+        }
+        .render(ws, &layout, 2026)
+        .map_err(invalid)?;
+        let project = Project {
+            opened_by: op,
+            workflow: Workflow::Development,
+            repositories: vec![Assignment {
+                repo: "app".into(),
+                checkout: "a".repeat(64),
+                item: "实现".into(),
+                overrides: Layer::new(),
+            }],
+            closure: None,
+            approval: None,
+            delivery: None,
+            history: vec![],
+        };
+        let initiated = project.initiate(&raw, &layout).map_err(invalid)?;
+        let (_, raw_other) = Draft {
+            id: "REQ-20261225-001".into(),
+            kind: Kind::Requirement,
+            title: "按月整理兼容性".into(),
+            slug: Some("other".into()),
+            tags: vec![],
+            body: "# 按月整理兼容性\n".into(),
+        }
+        .render(ws, &layout, 2026)
+        .map_err(invalid)?;
+        let initiated_other = project.initiate(&raw_other, &layout).map_err(invalid)?;
+        let path_year = std::path::PathBuf::from("需求/2026/REQ-20261225-001__demo/需求.md");
+        let path_month = std::path::PathBuf::from("需求/2026/12/REQ-20261225-001__demo/需求.md");
+        let path_wrong = std::path::PathBuf::from("需求/2026/12/REQ-20261225-001__other/需求.md");
+        let page_year = Page::parse(ws, &layout, path_year.clone(), initiated.clone().into())
+            .map_err(invalid)?;
+        let page_month = Page::parse(ws, &layout, path_month.clone(), initiated.clone().into())
+            .map_err(invalid)?;
+        let page_wrong =
+            Page::parse(ws, &layout, path_wrong, initiated_other.into()).map_err(invalid)?;
+
+        let decision_year = Decision {
+            schema_version: 1,
+            operation: op,
+            workspace: ws,
+            registration: Uuid::new_v4(),
+            policy: None,
+            action: Action::Adopt,
+            plan: Fingerprint::bytes(b"plan"),
+            before: None,
+            after: page_year.version.clone(),
+            scope: scope(&page_year)?,
+            approval: None,
+            at: SystemTime::now(),
+        };
+        assert!(decision_year.matches(&page_month)?);
+        assert!(!decision_year.matches(&page_wrong)?);
+
+        // 反向：在 YYYY/MM/ 下立项，移回 YYYY/ 也应兼容
+        let decision_month = Decision {
+            scope: scope(&page_month)?,
+            ..decision_year.clone()
+        };
+        assert!(decision_month.matches(&page_year)?);
+
+        // 修改 YAML 状态字段后必须拒绝
+        let tampered = initiated.replace("state: new", "state: active");
+        let page_tampered =
+            Page::parse(ws, &layout, path_month, tampered.into()).map_err(invalid)?;
+        assert!(!decision_year.matches(&page_tampered)?);
         Ok(())
     }
 }

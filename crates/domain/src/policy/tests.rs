@@ -717,7 +717,134 @@ fn validate_values_enforces_cicd_and_delivery_bounds() -> Result<(), String> {
         .workspace
         .insert("job.bad".into(), set(&["check", "sh", "-c", "id"]));
     let bad_eff = shell_pol.resolve("api", &Evidence::default(), None, &[Operation::Check])?;
-    assert!(bad_eff.fields["ops.allowed_executables"].conflict.is_some());
-    assert!(bad_eff.fields["job.bad"].conflict.is_some());
+    let exec_err = bad_eff.fields["ops.allowed_executables"]
+        .conflict
+        .as_deref()
+        .unwrap_or_default();
+    let job_err = bad_eff.fields["job.bad"]
+        .conflict
+        .as_deref()
+        .unwrap_or_default();
+    assert!(exec_err.contains("sh") && exec_err.contains("ops.command_policy"));
+    assert!(job_err.contains("sh") && job_err.contains("安全禁令"));
+    Ok(())
+}
+
+#[test]
+fn command_policy_modes_and_activation_scope_rules() -> Result<(), String> {
+    use crate::jobs::CommandPolicy;
+
+    // 1. Strict 模式：默认允许 java -jar，node 报安全禁令，rtk 报不在白名单
+    assert!(
+        crate::jobs::validate_command_with_policy(
+            &["java".into(), "-jar".into(), "./app.jar".into()],
+            CommandPolicy::Strict,
+            &[],
+        )
+        .is_ok()
+    );
+    let mut strict_pol = Policy::default();
+    strict_pol.workspace.insert(
+        "job.node_lint".into(),
+        set(&["check", "node", "--check", "a.js"]),
+    );
+    strict_pol
+        .workspace
+        .insert("job.rtk_test".into(), set(&["test", "rtk", "mvn", "test"]));
+    strict_pol
+        .workspace
+        .insert("job.install".into(), set(&["compile", "cargo", "check"]));
+    strict_pol
+        .workspace
+        .insert("job.bad_kind".into(), set(&["bogus", "cargo", "check"]));
+    let se = strict_pol.resolve(
+        "api",
+        &Evidence::default(),
+        None,
+        &[Operation::Check, Operation::Test, Operation::Compile],
+    )?;
+    assert!(
+        se.fields["job.node_lint"]
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("node") && m.contains("安全禁令"))
+    );
+    assert!(
+        se.fields["job.rtk_test"]
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("rtk") && m.contains("白名单"))
+    );
+    assert!(
+        se.fields["job.install"]
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("installer"))
+    );
+    assert!(
+        se.fields["job.bad_kind"]
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("bogus"))
+    );
+
+    // 2. Dev 模式：放行 node / rtk / sh，仍拦截 sudo 等高危工具
+    let mut dev_pol = Policy::default();
+    dev_pol
+        .workspace
+        .insert("ops.command_policy".into(), set(&["dev"]));
+    dev_pol
+        .workspace
+        .insert("job.node_lint".into(), set(&["check", "node", "-e", "1+1"]));
+    dev_pol.workspace.insert(
+        "job.rtk_test".into(),
+        set(&["test", "rtk", "cargo", "test"]),
+    );
+    dev_pol
+        .workspace
+        .insert("job.danger".into(), set(&["check", "sudo", "ls"]));
+    let de = dev_pol.resolve(
+        "api",
+        &Evidence::default(),
+        None,
+        &[Operation::Check, Operation::Test],
+    )?;
+    assert_eq!(de.command_policy(), CommandPolicy::Dev);
+    assert!(de.fields["job.node_lint"].conflict.is_none());
+    assert!(de.fields["job.rtk_test"].conflict.is_none());
+    assert!(
+        de.fields["job.danger"]
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("sudo") && m.contains("高危系统工具"))
+    );
+
+    // 3. Unrestricted 模式：允许自定义相对路径与任意非控制字符命令
+    let mut free_pol = Policy::default();
+    free_pol
+        .workspace
+        .insert("ops.command_policy".into(), set(&["unrestricted"]));
+    free_pol
+        .workspace
+        .insert("job.any".into(), set(&["check", "sudo", "ls"]));
+    let fe = free_pol.resolve("api", &Evidence::default(), None, &[Operation::Check])?;
+    assert_eq!(fe.command_policy(), CommandPolicy::Unrestricted);
+    assert!(fe.fields["job.any"].conflict.is_none());
+
+    // 4. ops.require_command_activation 仅允许全局或工作区层
+    let mut bad_repo = Policy::default();
+    bad_repo
+        .repositories
+        .entry("api".into())
+        .or_default()
+        .insert("ops.require_command_activation".into(), set(&["false"]));
+    assert!(bad_repo.validate().is_err());
+
+    let mut global_off = Layer::new();
+    global_off.insert("ops.require_command_activation".into(), set(&["false"]));
+    let (req_act, src) =
+        Policy::default().effective_ops_require_command_activation(Some(&global_off))?;
+    assert!(!req_act);
+    assert_eq!(src, "全局");
     Ok(())
 }

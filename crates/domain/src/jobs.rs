@@ -105,7 +105,50 @@ impl State {
     }
 }
 
-/// 强制禁止通过仓库任务/MCP 命令调用的壳、解释器与高危系统工具（即使配置扩展白名单也不可放行）。
+/// 运维与仓库命令的可执行文件校验策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPolicy {
+    /// 严格白名单：仅允许标准构建工具及显式 `ops.allowed_executables`，硬禁 Shell/解释器与系统高危工具。
+    #[default]
+    Strict,
+    /// 开发脚本放行：在默认白名单基础上放行常用开发解释器与脚本工具，仍拦截提权、删除、网络外传与 Git 等高危工具。
+    Dev,
+    /// 自由模式：不限可执行文件名，允许纯文件名或安全相对/工具路径（仍拒绝空值与控制字符）。
+    Unrestricted,
+}
+
+impl CommandPolicy {
+    /// 解析策略键名（未知值返回 `None`，不做隐式降级）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "strict" => Some(Self::Strict),
+            "dev" => Some(Self::Dev),
+            "unrestricted" => Some(Self::Unrestricted),
+            _ => None,
+        }
+    }
+
+    /// 配置文件与序列化使用的稳定键名。
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Dev => "dev",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+
+    /// 面向界面的简短中文名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Strict => "严格白名单",
+            Self::Dev => "开发脚本放行",
+            Self::Unrestricted => "自由模式",
+        }
+    }
+}
+
+/// 严格模式下强制禁止通过仓库任务/MCP 命令调用的壳、解释器与高危系统工具。
 const HARD_FORBIDDEN_EXECUTABLES: &[&str] = &[
     "sh",
     "zsh",
@@ -160,6 +203,62 @@ const HARD_FORBIDDEN_EXECUTABLES: &[&str] = &[
     "sqlite3",
 ];
 
+/// 开发脚本放行模式下默认额外允许的解释器、包装器与辅助脚本工具。
+const DEV_ALLOWED_EXECUTABLES: &[&str] = &[
+    "node",
+    "deno",
+    "python",
+    "python3",
+    "env",
+    "rtk",
+    "sh",
+    "bash",
+    "zsh",
+    "ruby",
+    "perl",
+    "php",
+    "awk",
+    "sed",
+    "sqlite3",
+    "xargs",
+    "docker",
+    "docker-compose",
+];
+
+/// 开发脚本放行模式下仍然拦截的提权、破坏性文件操作、网络外传与 Git 等高危工具。
+const DEV_FORBIDDEN_EXECUTABLES: &[&str] = &[
+    "sudo",
+    "su",
+    "doas",
+    "rm",
+    "rmdir",
+    "chmod",
+    "chown",
+    "kill",
+    "killall",
+    "pkill",
+    "dd",
+    "mkfs",
+    "mount",
+    "umount",
+    "git",
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "nc",
+    "netcat",
+    "socat",
+    "curl",
+    "wget",
+    "osascript",
+    "open",
+    "nohup",
+    "eval",
+    "exec",
+    "source",
+];
+
 /// 默认允许的非交互构建、检查、测试与打包工具白名单（其余可执行文件须通过已激活策略 `ops.allowed_executables` 显式扩展）。
 pub const DEFAULT_ALLOWED_EXECUTABLES: &[&str] = &[
     "cargo",
@@ -170,6 +269,8 @@ pub const DEFAULT_ALLOWED_EXECUTABLES: &[&str] = &[
     "mvnw",
     "gradle",
     "gradlew",
+    "java",
+    "javac",
     "ant",
     "sbt",
     "npm",
@@ -216,18 +317,117 @@ pub const DEFAULT_ALLOWED_EXECUTABLES: &[&str] = &[
     "rebar3",
 ];
 
-/// 判断单个可执行文件名是否为合法的纯文件名且不在强制禁令内。
-pub fn is_safe_executable_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 80
+/// 判断单个可执行文件名在指定校验策略下是否合法（不包含路径穿越、控制字符或策略禁令）。
+pub fn is_safe_executable_name_for_policy(name: &str, policy: CommandPolicy) -> bool {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return false;
+    }
+    if policy == CommandPolicy::Unrestricted {
+        return name.len() <= 240 && !name.starts_with('-') && !name.contains("..");
+    }
+    let valid_chars = name.len() <= 80
         && name
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
         && name
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        && !HARD_FORBIDDEN_EXECUTABLES.contains(&name.to_ascii_lowercase().as_str())
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    if !valid_chars {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    match policy {
+        CommandPolicy::Strict => !HARD_FORBIDDEN_EXECUTABLES.contains(&lower.as_str()),
+        CommandPolicy::Dev => !DEV_FORBIDDEN_EXECUTABLES.contains(&lower.as_str()),
+        CommandPolicy::Unrestricted => true,
+    }
+}
+
+/// 判断单个可执行文件名是否为合法的纯文件名且不在严格模式强制禁令内。
+pub fn is_safe_executable_name(name: &str) -> bool {
+    is_safe_executable_name_for_policy(name, CommandPolicy::Strict)
+}
+
+/// 按指定策略校验非交互命令，并返回可读中文阻因（`Ok(())` 表示允许）。
+pub fn validate_command_with_policy(
+    args: &[String],
+    policy: CommandPolicy,
+    extra_allowed: &[String],
+) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("缺少可执行命令".into());
+    };
+    let (max_args, max_arg_bytes) = match policy {
+        CommandPolicy::Strict => (96usize, 1024usize),
+        CommandPolicy::Dev => (256usize, 8192usize),
+        CommandPolicy::Unrestricted => (256usize, 16384usize),
+    };
+    if args.len() > max_args {
+        return Err(format!("命令参数个数超过上限（{max_args}）"));
+    }
+    if !args
+        .iter()
+        .all(|s| !s.is_empty() && s.len() <= max_arg_bytes && !s.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "命令参数不能为空、包含控制字符或超过 {max_arg_bytes} 字节"
+        ));
+    }
+    if policy == CommandPolicy::Unrestricted {
+        return if is_safe_executable_name_for_policy(name, policy) {
+            Ok(())
+        } else {
+            Err(format!(
+                "可执行文件「{name}」包含非法字符、路径穿越或以 '-' 开头"
+            ))
+        };
+    }
+    let lower = name.to_ascii_lowercase();
+    let valid_chars = name.len() <= 80
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    if !valid_chars {
+        return Err(format!(
+            "可执行文件「{name}」须为纯文件名，不能包含路径或非法字符"
+        ));
+    }
+    if policy == CommandPolicy::Strict && HARD_FORBIDDEN_EXECUTABLES.contains(&lower.as_str()) {
+        return Err(format!(
+            "可执行文件「{name}」属于严格模式安全禁令（禁止直接调用 Shell/解释器或高危系统工具），请改用标准构建工具或将 ops.command_policy 设为 dev / unrestricted"
+        ));
+    }
+    if policy == CommandPolicy::Dev && DEV_FORBIDDEN_EXECUTABLES.contains(&lower.as_str()) {
+        return Err(format!(
+            "可执行文件「{name}」属于高危系统工具，开发脚本放行模式仍拦截；若确需放行可将 ops.command_policy 设为 unrestricted"
+        ));
+    }
+    let in_default = DEFAULT_ALLOWED_EXECUTABLES.contains(&lower.as_str());
+    let in_dev = policy == CommandPolicy::Dev && DEV_ALLOWED_EXECUTABLES.contains(&lower.as_str());
+    let in_extra = extra_allowed
+        .iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(&lower));
+    if in_default || in_dev || in_extra {
+        Ok(())
+    } else {
+        Err(format!(
+            "可执行文件「{name}」不在当前白名单中，可加入 ops.allowed_executables 或将 ops.command_policy 切换为 dev / unrestricted"
+        ))
+    }
+}
+
+/// 按指定策略校验非交互命令，返回布尔结果。
+pub fn command_with_policy(
+    args: &[String],
+    policy: CommandPolicy,
+    extra_allowed: &[String],
+) -> bool {
+    validate_command_with_policy(args, policy, extra_allowed).is_ok()
 }
 
 /// 校验非交互命令：使用默认构建工具白名单，拒绝路径、壳、解释器与系统工具。
@@ -235,24 +435,9 @@ pub fn command(args: &[String]) -> bool {
     command_with_allowlist(args, &[])
 }
 
-/// 校验非交互命令，允许传入经已激活策略声明的额外可执行文件名（仍受强制禁令约束）。
+/// 校验非交互命令，允许传入经已激活策略声明的额外可执行文件名（仍受严格模式强制禁令约束）。
 pub fn command_with_allowlist(args: &[String], extra_allowed: &[String]) -> bool {
-    let Some(name) = args.first() else {
-        return false;
-    };
-    if args.len() > 96
-        || !args
-            .iter()
-            .all(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
-        || !is_safe_executable_name(name)
-    {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    DEFAULT_ALLOWED_EXECUTABLES.contains(&lower.as_str())
-        || extra_allowed
-            .iter()
-            .any(|item| item.trim().eq_ignore_ascii_case(&lower))
+    command_with_policy(args, CommandPolicy::Strict, extra_allowed)
 }
 
 /// 按仓装配，只有已有的安装提供方可以生成安装节点。跨仓边写作「仓::任务」。
@@ -260,6 +445,7 @@ pub fn assemble(repo: &str, policy: &Effective) -> Result<BTreeMap<String, Job>,
     if repo.contains("::") {
         return Err("仓路径与任务分隔符冲突".into());
     }
+    let cmd_policy = policy.command_policy();
     let extra_allowed = policy.extra_allowed_executables();
     let mut jobs = BTreeMap::new();
     for (key, field) in &policy.fields {
@@ -277,9 +463,11 @@ pub fn assemble(repo: &str, policy: &Effective) -> Result<BTreeMap<String, Job>,
         } else {
             continue;
         };
-        if field.conflict.is_some() || !command_with_allowlist(args, &extra_allowed) {
-            return Err(format!("{key} 的工具或参数不可执行"));
+        if field.conflict.is_some() {
+            return Err(format!("{key} 的工具或参数存在冲突"));
         }
+        validate_command_with_policy(args, cmd_policy, &extra_allowed)
+            .map_err(|reason| format!("{key} · {reason}"))?;
         let mut needs = BTreeSet::new();
         let mut trace = field.trace.clone();
         if let Some(deps) = policy

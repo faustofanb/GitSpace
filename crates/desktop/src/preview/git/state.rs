@@ -905,6 +905,17 @@ impl GitPage {
         }
     }
 
+    /// 返回携带当前最新可变工作区 `status` 的只读历史快照，避免快速暂存后预检读取陈旧 `snapshot.status`。
+    pub(in crate::preview) fn snapshot_with_status(&self) -> Arc<History> {
+        if self.snapshot.status == self.status {
+            self.snapshot.clone()
+        } else {
+            let mut h = (*self.snapshot).clone();
+            h.status = self.status.clone();
+            Arc::new(h)
+        }
+    }
+
     /// 受管树的写入只在原需求中批准。
     pub(in crate::preview) fn primary(&self) -> bool {
         self.snapshot.checkout.git_dir == self.snapshot.checkout.repo.common.path
@@ -1209,6 +1220,11 @@ pub(in crate::preview) enum Response {
         truncated: bool,
     },
     Impact(Box<ActionPlan>),
+    /// 预检发现仓库状态或引用确实发生外部变更时触发静默刷新并提示用户核对。
+    SnapshotStaleRefresh {
+        checkout: CheckoutIdentity,
+        message: String,
+    },
     StatusRefreshed {
         checkout: CheckoutIdentity,
         status: gitspace_domain::history::Status,

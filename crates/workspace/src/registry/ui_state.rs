@@ -110,6 +110,9 @@ pub struct WorkspaceUiState {
     /// Git 拉取时的整合策略（默认 `PullStrategy::Rebase`，可选 `PullStrategy::Merge`）。
     #[serde(default)]
     pub git_pull_strategy: gitspace_domain::history::PullStrategy,
+    /// 纯净 Git 模式：开启后单仓 Git 操作跳过仓库策略、构建生成文件过滤、人工验收保护与需求锁定。
+    #[serde(default)]
+    pub git_pure_mode: bool,
     /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
     #[serde(default)]
     pub cicd_dismissed_run_id: Option<String>,
@@ -220,6 +223,7 @@ impl Default for WorkspaceUiState {
             git_col_sha_w: default_git_col_sha(),
             git_pull_all_branches: false,
             git_pull_strategy: gitspace_domain::history::PullStrategy::Rebase,
+            git_pure_mode: false,
             cicd_dismissed_run_id: None,
             doc_folded_dirs: Vec::new(),
             doc_tree_grouping: default_doc_tree_grouping(),

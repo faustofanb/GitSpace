@@ -1399,7 +1399,7 @@ impl WorkspacePreview {
                 .tooltip("展开/收起 AI 编码检查点面板")
                 .on_click(cx.listener(|v, _, w, cx| v.toggle_git_checkpoints_drawer(w, cx))),
         );
-        if p.mode == GitMode::History && p.primary() {
+        if p.mode == GitMode::History {
             bar = bar.child(
                 shell::tool("new-branch", "git-branch-plus", "从选中提交创建分支")
                     .disabled(busy || p.detail.commit.is_none())

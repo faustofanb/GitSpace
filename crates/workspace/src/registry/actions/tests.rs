@@ -859,6 +859,7 @@ fn migrate_dirty_to_worktree_stash_options_and_conflict_three_way() -> io::Resul
                 keep_index: true,
             },
             rebase_messages: BTreeMap::new(),
+            pure_git: false,
         },
     )?;
     assert!(
@@ -1021,5 +1022,125 @@ fn execute_action_with_after_reuses_snapshot_and_verifies_filtered_commit() -> i
         Some(reader.history_after_action(&primary_co, false))
     })?;
     assert!(cmsg.contains("提交暂存区"));
+    Ok(())
+}
+
+/// 纯净 Git 模式下，开启 manual() 保护与禁用 git.actions 后仍可正常暂存、提交与解决冲突，而受管模式维持原有阻断。
+#[test]
+fn pure_git_mode_bypasses_manual_and_policy_gates() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let ws_root = temp.path().join("ws");
+    let repo = ws_root.join("app");
+    std::fs::create_dir_all(&repo)?;
+    let _ = run_git(&repo, &["init", "-b", "main"])?;
+    std::fs::write(repo.join("a.txt"), "base\n")?;
+    let _ = run_git(&repo, &["add", "a.txt"])?;
+    let _ = run_git(&repo, &["commit", "-m", "init"])?;
+
+    use crate::LocalRegistry;
+    use gitspace_application::{
+        Catalog, Registration, WorkspaceRef,
+        policy::{confirm_policy, preview_policy},
+    };
+    use gitspace_domain::{CheckoutIdentity, RepoKey};
+    let db = LocalRegistry::at(temp.path().join("native"));
+    db.initialize()?;
+    let ws_id = crate::identity(&ws_root)?;
+    let common_id = crate::identity(&repo.join(".git"))?;
+    let ws_key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+    let primary_co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: common_id.clone(),
+        },
+        relative_path: PathBuf::from("app"),
+        git_dir: common_id.path.clone(),
+    };
+    let profile = Registration {
+        workspace: WorkspaceRef {
+            key: ws_key,
+            root: ws_id,
+            version: Uuid::new_v4(),
+        },
+        repositories: vec![primary_co.clone()],
+    };
+    let catalog = Catalog {
+        active: Some(ws_key),
+        workspaces: vec![profile.workspace.clone()],
+    };
+    db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+    let lw = LocalWorkspace::new(db.clone(), catalog.clone());
+
+    // 禁用全部 git.actions 并开启 manual() 人工验收保护
+    let deny_raw = r#"{"schema_version":1,"workspace":{"git.actions":"disable"}}"#;
+    std::fs::write(db.policy_path(ws_key), deny_raw)?;
+    let prev = preview_policy(&db, &lw, &catalog, Source::Draft)?;
+    confirm_policy(&db, &lw, prev)?;
+    db.protect_acceptance(ws_key, false)?;
+
+    std::fs::write(repo.join("a.txt"), "pure-edit\n")?;
+    // 受管模式必须被拦截
+    assert!(
+        lw.quick_index_action_with_mode(&primary_co, true, QuickIndexOp::StageAll, false)
+            .is_err()
+    );
+    // 纯净模式应允许暂存并提交
+    let staged =
+        lw.quick_index_action_with_mode(&primary_co, true, QuickIndexOp::StageAll, true)?;
+    assert!(staged.status.changes.iter().any(|c| c.side == Side::Index));
+
+    let h = std::sync::Arc::new(lw.history(&primary_co, None, 32)?);
+    let gov_plan = lw.prepare_action_with(
+        h.clone(),
+        vec![],
+        32,
+        Intent {
+            action: CommitIndex,
+            parameter: "feat: blocked".into(),
+            commit: None,
+        },
+        ActionPlanOptions::default(),
+    )?;
+    assert!(!gov_plan.preview().reasons.is_empty());
+
+    let pure_plan = lw.prepare_action_with(
+        h,
+        vec![],
+        32,
+        Intent {
+            action: CommitIndex,
+            parameter: "feat: pure commit".into(),
+            commit: None,
+        },
+        ActionPlanOptions {
+            pure_git: true,
+            ..ActionPlanOptions::default()
+        },
+    )?;
+    assert!(pure_plan.pure_git());
+    assert!(
+        pure_plan.preview().reasons.is_empty(),
+        "{:?}",
+        pure_plan.preview().reasons
+    );
+    let msg = lw.execute_action(&pure_plan)?;
+    assert!(msg.contains("提交暂存区"));
     Ok(())
 }

@@ -420,6 +420,36 @@ impl WorkspacePreview {
                     .child(format!("安装命令：{}", argv.join(" "))),
             );
         }
+        if row.proposed.conflicted() {
+            let conflict_count = row
+                .proposed
+                .fields
+                .values()
+                .filter(|f| f.conflict.is_some())
+                .count();
+            top_card = top_card.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_start()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(
+                        shell::icon("circle-alert")
+                            .size(px(12.))
+                            .mt(px(2.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(format!(
+                                "检测到 {conflict_count} 项策略冲突，请查看下方标红原因；可在设置页调整命令策略或修正草稿后点击「预览草稿 → 核对启用」。"
+                            )),
+                    ),
+            );
+        }
         for msg in &row.proposed.pending {
             top_card = top_card.child(
                 h_flex()
@@ -556,43 +586,64 @@ impl WorkspacePreview {
                         })
                         .unwrap_or_default()
                     );
+                    let conflict_msg = next.and_then(|f| f.conflict.clone());
+                    let is_conflict = conflict_msg.is_some();
                     card = card.child(
-                        h_flex()
+                        v_flex()
                             .id(SharedString::from(format!("pol-item-{gid}-{ri}")))
                             .w_full()
                             .px_2p5()
                             .py_1p5()
-                            .gap_2()
-                            .items_center()
+                            .gap_1()
                             .when(ri > 0, |el| {
                                 el.border_t_1()
                                     .border_color(cx.theme().border.opacity(0.45))
                             })
-                            .when(changed, |el| el.bg(cx.theme().primary.opacity(0.05)))
+                            .when(is_conflict, |el| el.bg(cx.theme().danger.opacity(0.06)))
+                            .when(!is_conflict && changed, |el| {
+                                el.bg(cx.theme().primary.opacity(0.05))
+                            })
                             .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label),
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(label),
+                                    )
+                                    .child(shell::badge(src_label, src_tone, cx))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_right()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(crate::themes::type_scale(cx).caption)
+                                            .text_color(if is_conflict {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(val_text),
+                                    ),
                             )
-                            .child(shell::badge(src_label, src_tone, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_right()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(crate::themes::type_scale(cx).caption)
-                                    .text_color(if next.is_some_and(|r| r.conflict.is_some()) {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .child(val_text),
-                            ),
+                            .when_some(conflict_msg, |el, reason| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .line_height(px(16.))
+                                        .text_color(cx.theme().danger)
+                                        .whitespace_normal()
+                                        .child(format!("冲突原因：{reason}")),
+                                )
+                            }),
                     );
                 }
             }
@@ -904,6 +955,9 @@ fn policy_field_meta(key: &str) -> (&'static str, String) {
         "cicd.target" => ("ops", "发布目标标识".into()),
         "cicd.workers" => ("ops", "构建线程数".into()),
         "cicd.node_heap_mb" => ("ops", "Node 堆上限".into()),
+        "ops.command_policy" => ("ops", "命令校验策略".into()),
+        "ops.require_command_activation" => ("ops", "MCP 命令须先激活".into()),
+        "ops.allowed_executables" => ("ops", "额外允许可执行文件".into()),
         other => {
             if let Some(id) = other.strip_prefix("role.") {
                 ("branch", format!("分支角色 · {id}"))
@@ -1088,30 +1142,53 @@ pub(super) fn details(
             let val_text = next
                 .map(|f| short_value(&value(f)))
                 .unwrap_or_else(|| "恢复继承".into());
+            let conflict_msg = next.and_then(|f| f.conflict.clone());
+            let is_conflict = conflict_msg.is_some();
             card = card.child(
-                h_flex()
+                v_flex()
                     .w_full()
                     .px_2p5()
                     .py_1p5()
-                    .gap_2()
-                    .items_center()
+                    .gap_1()
                     .when(ri > 0, |el| {
                         el.border_t_1()
                             .border_color(cx.theme().border.opacity(0.45))
                     })
-                    .child(div().flex_shrink_0().text_xs().child(label))
-                    .child(shell::badge(src_label, src_tone, cx))
+                    .when(is_conflict, |el| el.bg(cx.theme().danger.opacity(0.06)))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_right()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(crate::themes::type_scale(cx).caption)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(val_text),
-                    ),
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_shrink_0().text_xs().child(label))
+                            .child(shell::badge(src_label, src_tone, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(crate::themes::type_scale(cx).caption)
+                                    .text_color(if is_conflict {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(val_text),
+                            ),
+                    )
+                    .when_some(conflict_msg, |el, reason| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .text_size(crate::themes::type_scale(cx).caption)
+                                .line_height(px(16.))
+                                .text_color(cx.theme().danger)
+                                .whitespace_normal()
+                                .child(format!("冲突原因：{reason}")),
+                        )
+                    }),
             );
         }
         content = content.child(card);

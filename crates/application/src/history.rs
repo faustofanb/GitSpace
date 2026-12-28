@@ -1,7 +1,7 @@
 //! 单仓查询和操作预览。仓范围只取自本区登记；所有副作用都需要独立的受控执行入口。
 
 use crate::{
-    Catalog, WorkspaceReader, invalid,
+    Catalog, Registry, WorkspaceReader, invalid,
     policy::{Fingerprint, PolicyStore, preview_git_policy},
 };
 use gitspace_domain::{CheckoutIdentity, history::*, policy::Operation};
@@ -97,6 +97,88 @@ pub fn preview_git_tips(
 ) -> io::Result<GitPreview> {
     use GitAction::*;
     let checkout = &shown.checkout;
+    let (is_primary, name) = validate_git_scope(db, catalog, checkout)?;
+    let policy = preview_git_policy(db, reader, catalog, &name)?;
+    let row = policy
+        .repositories()
+        .first()
+        .filter(|p| p.checkout.repo == checkout.repo && (!is_primary || p.checkout == *checkout))
+        .ok_or_else(|| invalid("仓库登记已变化，请重新选择"))?;
+    if (is_primary
+        && (row.head != shown.head || row.oid.as_deref() != shown.oid.as_ref().map(Oid::as_str)))
+        || !reader.verify_unchanged(shown, tips, limit)?
+    {
+        return Err(invalid("仓库状态或引用已变化，请先刷新再预览"));
+    }
+    let mut reasons = blockers(shown, &intent);
+    let permissions = row
+        .proposed
+        .fields
+        .get("git.actions")
+        .ok_or_else(|| invalid("缺少 Git 权限上限"))?;
+    let perms_conflicted = row
+        .proposed
+        .fields
+        .get("permissions")
+        .is_some_and(|f| f.conflict.is_some());
+    // 仅校验与单仓 Git 直接相关的权限和动作白名单，避免无关 job.*/cicd.* 冲突连坐阻断 Git。
+    if permissions.disabled
+        || permissions.conflict.is_some()
+        || perms_conflicted
+        || !permissions.values.iter().any(|v| v == intent.action.key())
+        || !row.proposed.allowed.contains(&Operation::SingleGit)
+    {
+        reasons.push("当前项目或仓库策略不允许该操作".into());
+    }
+    if matches!(intent.action, Rebase | AmendCommit | DropCommit)
+        && !row.proposed.allowed.contains(&Operation::Reorder)
+    {
+        reasons.push("改写未推送本地历史超出当前执行权限".into());
+    }
+    finish_git_preview(
+        reader,
+        shown,
+        intent,
+        reasons,
+        row.config.clone(),
+        policy.digest().clone(),
+        permissions.trace.clone(),
+    )
+}
+
+/// 纯净 Git 模式预检：仅校验工作区归属、仓库已登记与 Git 实况无漂移，完全跳过策略文件与权限上限。
+pub fn preview_git_tips_pure(
+    db: &impl Registry,
+    reader: &impl HistoryReader,
+    catalog: &Catalog,
+    shown: &History,
+    tips: &[Oid],
+    limit: usize,
+    intent: Intent,
+) -> io::Result<GitPreview> {
+    let _ = validate_git_scope(db, catalog, &shown.checkout)?;
+    if !reader.verify_unchanged(shown, tips, limit)? {
+        return Err(invalid("仓库状态或引用已变化，请先刷新再预览"));
+    }
+    let cfg = Fingerprint::bytes(b"pure-git");
+    let reasons = blockers(shown, &intent);
+    finish_git_preview(
+        reader,
+        shown,
+        intent,
+        reasons,
+        cfg.clone(),
+        cfg,
+        vec!["纯净 Git 模式 · 不受仓库策略与需求锁定影响，仅按 Git 实况核验".into()],
+    )
+}
+
+/// 校验目标检出属于当前活动工作区且主仓已在登记清单中。
+fn validate_git_scope(
+    db: &impl Registry,
+    catalog: &Catalog,
+    checkout: &CheckoutIdentity,
+) -> io::Result<(bool, String)> {
     if Some(checkout.repo.workspace) != catalog.active {
         return Err(invalid("当前区与仓库不符"));
     }
@@ -111,38 +193,20 @@ pub fn preview_git_tips(
         .relative_path
         .to_str()
         .ok_or_else(|| invalid("仓名无法表示"))?;
-    let policy = preview_git_policy(db, reader, catalog, name)?;
-    let row = policy
-        .repositories()
-        .first()
-        .filter(|p| p.checkout.repo == checkout.repo && (!is_primary || p.checkout == *checkout))
-        .ok_or_else(|| invalid("仓库登记已变化，请重新选择"))?;
-    if (is_primary
-        && (row.head != shown.head || row.oid.as_deref() != shown.oid.as_ref().map(Oid::as_str)))
-        || !reader.verify_unchanged(shown, tips, limit)?
-    {
-        return Err(invalid("仓库状态或引用已变化，请先刷新再预览"));
-    }
-    let fresh = shown;
-    let mut reasons = blockers(fresh, &intent);
-    let permissions = row
-        .proposed
-        .fields
-        .get("git.actions")
-        .ok_or_else(|| invalid("缺少 Git 权限上限"))?;
-    if permissions.disabled
-        || permissions.conflict.is_some()
-        || !permissions.values.iter().any(|v| v == intent.action.key())
-        || !row.proposed.allowed.contains(&Operation::SingleGit)
-        || row.proposed.conflicted()
-    {
-        reasons.push("当前项目或仓库策略不允许该操作".into());
-    }
-    if matches!(intent.action, Rebase | AmendCommit | DropCommit)
-        && !row.proposed.allowed.contains(&Operation::Reorder)
-    {
-        reasons.push("改写未推送本地历史超出当前执行权限".into());
-    }
+    Ok((is_primary, name.to_owned()))
+}
+
+fn finish_git_preview(
+    reader: &impl HistoryReader,
+    fresh: &History,
+    intent: Intent,
+    mut reasons: Vec<String>,
+    config: Fingerprint,
+    policy_digest: Fingerprint,
+    trace: Vec<String>,
+) -> io::Result<GitPreview> {
+    use GitAction::*;
+    let checkout = &fresh.checkout;
     let find = |prefix: &str| {
         fresh
             .refs
@@ -182,14 +246,14 @@ pub fn preview_git_tips(
         }
     }
     let before = Fingerprint::of(&fresh)?;
-    let digest = Fingerprint::of(&(&before, &intent, &target, policy.digest()))?;
+    let digest = Fingerprint::of(&(&before, &intent, &target, &policy_digest))?;
     Ok(GitPreview {
         intent,
         before,
-        config: row.config.clone(),
+        config,
         digest,
         reasons,
-        trace: permissions.trace.clone(),
+        trace,
         target,
     })
 }

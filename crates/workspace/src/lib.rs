@@ -94,11 +94,12 @@ pub use registry::{is_valid_theme_id, normalize_theme_id, read_regular_file, wri
 pub use repo_ops::{
     CommandOrigin, CommandOrigins, LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput,
     apply_command_origins, apply_repo_command_order, assemble_repo_commands,
-    collect_descendant_tree, normalize_repo_command_spec, parse_diagnostic_locations,
-    run_repo_command_blocking, run_repo_command_blocking_with_allowlist,
+    collect_descendant_tree, normalize_repo_command_spec, normalize_repo_command_spec_with_policy,
+    parse_diagnostic_locations, run_repo_command_blocking,
+    run_repo_command_blocking_with_allowlist, run_repo_command_blocking_with_policy,
     run_repo_command_streaming, run_repo_command_with_stdin,
-    run_repo_command_with_stdin_and_allowlist, run_shell_command_streaming,
-    run_shell_command_with_stdin, upsert_repo_command_policy,
+    run_repo_command_with_stdin_and_allowlist, run_repo_command_with_stdin_and_policy,
+    run_shell_command_streaming, run_shell_command_with_stdin, upsert_repo_command_policy,
 };
 use serde::Deserialize;
 use std::{
