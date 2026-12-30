@@ -148,6 +148,10 @@ const GUIDES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+const WORKSPACE_PARAM_OPT_DESC: &str = "推荐优先传入当前会话打开的工作区绝对路径（支持工作区内任意子目录、子仓或 .worktrees 路径自动归属），亦支持 UUID 或唯一目录名；省略时优先命中本会话已绑定工作区，否则回退桌面最新活动工作区（可能误命中他区）";
+const WORKSPACE_PARAM_REQ_DESC: &str =
+    "工作区绝对路径（支持工作区内任意子目录、子仓或 .worktrees 路径自动归属）、UUID 或唯一目录名";
+
 const WORKSPACE_TOOLS: &[WsTool] = &[
     WsTool {
         name: "workflow_guide_get",
@@ -161,7 +165,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "workspace_list",
-        description: "列出本机 GitSpace 已登记的全部工作区（ID、根路径、仓库数与当前活动标记）。",
+        description: "列出当前 MCP 会话作用域内可见的已登记工作区（ID、根路径、仓库数、活动标记与当前作用域模式）。",
         write: false,
         params: &[],
     },
@@ -169,22 +173,14 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         name: "workspace_overview",
         description: "查看指定工作区概况、已登记仓库清单、文档库状态与需求数量统计。",
         write: false,
-        params: &[p_str(
-            "workspace",
-            "工作区 UUID、根路径或唯一目录名（可省略）",
-            false,
-        )],
+        params: &[p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false)],
     },
     WsTool {
         name: "requirement_list",
         description: "列出工作区需求，支持按状态、业务标签、关联仓库、年份、活跃工作树、待分诊及关键词筛选，并汇总工作区已有标签词频。",
         write: false,
         params: &[
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
             p_str("state", "筛选状态：new / active / review / done", false),
             p_str("tag", "按单个业务标签筛选（忽略大小写）", false),
             p_str("repo", "按分工仓库或活跃工作树所在仓库相对路径筛选", false),
@@ -209,11 +205,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("id", "需求编号（如 REQ-20261220-007）", true),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -260,11 +252,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "tags",
                 "业务标签数组（建议先用 requirement_list 查看 available_tags 并填写 1–4 个简短业务模块/域标签，便于搜索与同类需求关联）",
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -279,11 +267,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选期望磁盘版本号（CAS 并发保护，不一致时拒绝覆盖）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -293,11 +277,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("req_id", "受管研发需求编号", true),
             p_bool("dry_run", "仅预览是否满足推进条件而不写入（默认 false）"),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -312,11 +292,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选期望磁盘版本号（CAS 并发保护，不一致时拒绝覆盖）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -340,22 +316,14 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_opt_str_array("uncertainties", "可选待人工核实的不确定项列表"),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
         name: "doc_config_get",
         description: "查看工作区文档库生效配置（文档根、需求目录与数字编号规则 session_docs、显示/隐藏目录、排除目录、额外加入目录 extra_dirs 及脚本扩展名）。",
         write: false,
-        params: &[p_str(
-            "workspace",
-            "工作区 UUID、根路径或唯一目录名（可省略）",
-            false,
-        )],
+        params: &[p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false)],
     },
     WsTool {
         name: "requirement_doc_list",
@@ -363,11 +331,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("req_id", "需求编号（如 REQ-20261221-002）", true),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -412,11 +376,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选期望内容版本指纹（用于并发写入 CAS 校验，不匹配时拒绝覆盖）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -445,11 +405,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_limit("limit", "返回条数上限（1..=50，默认 20）"),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -465,11 +421,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_int_range("line_start", "可选起始行号（1-based，包含）", 1, 100000),
             p_int_range("line_end", "可选结束行号（1-based，包含）", 1, 100000),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -509,11 +461,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "aliases",
                 "可选文档别名列表（写入 Frontmatter aliases；传 [] 清空）",
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -522,11 +470,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("repo", "可选仓库相对路径键（如 \".\"）", false),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -546,11 +490,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选基准分支（默认主检出当前分支或 main）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -560,11 +500,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("repo", "可选仓库相对路径键（如 \".\"）", false),
             p_str("worktree_path", "可选已挂载工作树绝对或相对路径", false),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -577,11 +513,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选仓库相对路径键（留空列出全部已登记仓库）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -624,11 +556,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "作用域：repo（默认，仅当前仓）或 workspace（工作区默认）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -648,11 +576,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_str("scope", "作用域：repo（默认）或 workspace", false),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -672,11 +596,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_int_range("timeout_secs", "可选超时秒数（1..=600，默认 180）", 1, 600),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -686,11 +606,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("req_id", "需求 ID", true),
             p_str("level", "读取层级：summary（默认）/ detail / full", false),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -720,11 +636,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选 CAS 预期版本（传入 handoff_version SHA-256 防止覆盖他人新交接）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -741,11 +653,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_int_range("offset", "分页偏移量（默认 0）", 0, 100000),
             p_int_range("diff_from", "可选差异对比起点业务版本号（如 1）", 1, 100000),
             p_int_range("diff_to", "可选差异对比终点业务版本号（如 2）", 1, 100000),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -767,11 +675,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选 JSON 数组字符串，元素含 item_id?/kind(initial|added|modified|cancelled|superseded|rejected_option)/status(active|pending_confirm|cancelled|superseded|rejected)/summary/previous_summary?/reason?/impact_repos?/impact_acceptance?/replaced_item_id?",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -801,11 +705,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选幂等键（同轮重复调用返回 reused）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -816,11 +716,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("req_id", "需求 ID", true),
             p_str("repo", "可选仓库相对路径键", false),
             p_int_range("limit", "返回条数上限（1..=100，默认 30）", 1, 100),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -854,11 +750,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "当 include_patch=true 时可选限定单文件相对路径",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -876,11 +768,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "image_paths",
                 "待归档本地图片绝对路径列表（png/jpg/jpeg/webp/gif，可选）",
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -893,11 +781,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选仓库相对路径键（留空则返回本区全部已登记仓库）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -917,11 +801,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_bool("staged", "是否查询暂存区差异（默认 false 查询工作区）"),
             p_int_range("limit", "最多返回文件条数（1..=200，默认 100）", 1, 200),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -932,11 +812,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("repo", "仓库相对路径键", true),
             p_str("branch", "可选分支或修订引用（默认 HEAD）", false),
             p_limit("limit", "最多返回提交条数（1..=50，默认 20）"),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -944,7 +820,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         description: "查询逐节点步骤回执、退出码、清理告警及制品摘要。",
         write: false,
         params: &[
-            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("workspace", WORKSPACE_PARAM_REQ_DESC, true),
             p_str("run_id", "原始或续跑运行 ID", true),
             p_str("job_id", "限制节点", false),
             p_str("step_id", "限制步骤", false),
@@ -955,7 +831,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         description: "只读诊断恢复范围、复用证据和后续发布冲突，外部平台状态需单独核实。",
         write: false,
         params: &[
-            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("workspace", WORKSPACE_PARAM_REQ_DESC, true),
             p_str("run_id", "原始或续跑运行 ID", true),
             p_str("job_id", "限制节点", false),
             p_str("step_id", "限制步骤", false),
@@ -966,7 +842,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         description: "按环境查询当前生效交付配置、步骤来源与副作用。静态检查，不连接远端。",
         write: false,
         params: &[
-            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("workspace", WORKSPACE_PARAM_REQ_DESC, true),
             p_str("pipeline_id", "流水线 ID", true),
             p_str(
                 "job_ids",
@@ -982,7 +858,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         description: "只读生成字段变更计划、影响环境与版本。",
         write: false,
         params: &[
-            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("workspace", WORKSPACE_PARAM_REQ_DESC, true),
             p_body(
                 "changes_json",
                 r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（null 清空）、remote_script_args（[] 显式空参数，null 恢复继承）、connection_id、pre_cmd（受限安装参数）、http_fallback（value 含 environment、output_key、default，null 移除该环境缺省值）和 composition（capture、attach、upgrade、detach，执行步骤变动须桌面确认）。"#,
@@ -995,7 +871,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         description: "按原计划与磁盘版本原子保存配置，禁止执行流水线。",
         write: true,
         params: &[
-            p_str("workspace", "工作区 UUID 或路径", true),
+            p_str("workspace", WORKSPACE_PARAM_REQ_DESC, true),
             p_body(
                 "changes_json",
                 r#"精确变更的 JSON 数组，每项含 pipeline_id、job_id、step_id、field、value。支持 remote_dest_path（含 null）、remote_script_args、connection_id、pre_cmd（受限安装参数）、http_fallback。"#,
@@ -1009,11 +885,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         name: "cicd_status",
         description: "只读查看工作区 CI/CD 目标、环境部署配置摘要（已剥离全部密码凭据）及最近运行记录。",
         write: false,
-        params: &[p_str(
-            "workspace",
-            "工作区 UUID、根路径或唯一目录名（可省略）",
-            false,
-        )],
+        params: &[p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false)],
     },
     WsTool {
         name: "cicd_run_logs",
@@ -1038,11 +910,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_int_range("tail", "最多返回末尾行数（1..=1000，默认 200）", 1, 1000),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
     WsTool {
@@ -1064,11 +932,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选触发原因简述（如已完成某模块代码修改）",
                 false,
             ),
-            p_str(
-                "workspace",
-                "工作区 UUID、根路径或唯一目录名（可省略）",
-                false,
-            ),
+            p_str("workspace", WORKSPACE_PARAM_OPT_DESC, false),
         ],
     },
 ];
@@ -1257,6 +1121,9 @@ pub trait WorkspaceHandler {
 pub struct WorkspaceSession {
     client: Uuid,
     initialized: bool,
+    client_supports_roots: bool,
+    next_server_req_id: u64,
+    pending_roots_req_id: Option<String>,
 }
 
 impl Default for WorkspaceSession {
@@ -1271,12 +1138,85 @@ impl WorkspaceSession {
         Self {
             client: Uuid::new_v4(),
             initialized: false,
+            client_supports_roots: false,
+            next_server_req_id: 1,
+            pending_roots_req_id: None,
         }
     }
 
     /// 获取本会话的审计关联 ID。
     pub fn client(&self) -> Uuid {
         self.client
+    }
+
+    /// 客户端在 `initialize` 握手中是否声明支持 MCP `roots` 能力。
+    pub fn client_supports_roots(&self) -> bool {
+        self.client_supports_roots
+    }
+
+    /// 构造服务端主动发起的 `roots/list` JSON-RPC 请求并记录待匹配请求 ID。
+    pub fn build_roots_list_request(&mut self) -> (String, Value) {
+        let id = format!("gitspace-roots-{}", self.next_server_req_id);
+        self.next_server_req_id = self.next_server_req_id.saturating_add(1);
+        self.pending_roots_req_id = Some(id.clone());
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "roots/list",
+            "params": {},
+        });
+        (id, req)
+    }
+
+    /// 判断收到的 JSON-RPC 消息是否为客户端对服务端请求的响应帧。
+    pub fn is_server_response(v: &Value) -> bool {
+        v["jsonrpc"] == "2.0"
+            && v.get("method").is_none()
+            && v.get("id").is_some()
+            && (v.get("result").is_some() || v.get("error").is_some())
+    }
+
+    /// 解析客户端对当前挂起 `roots/list` 请求的响应，返回根 URI 列表或错误信息。
+    /// 若消息并非响应帧或 ID 与当前挂起请求不符，返回 `None` 以便调用方安全忽略。
+    pub fn parse_roots_response(&mut self, v: &Value) -> Option<Result<Vec<String>, String>> {
+        if !Self::is_server_response(v) {
+            return None;
+        }
+        let expected = self.pending_roots_req_id.as_deref()?;
+        if v["id"].as_str() != Some(expected) {
+            return None;
+        }
+        self.pending_roots_req_id = None;
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("roots/list failed");
+            return Some(Err(msg.to_owned()));
+        }
+        let Some(roots) = v
+            .get("result")
+            .and_then(|r| r.get("roots"))
+            .and_then(Value::as_array)
+        else {
+            return Some(Err("roots/list 响应缺少 roots 数组".into()));
+        };
+        let uris = roots
+            .iter()
+            .filter_map(|item| item.get("uri").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        Some(Ok(uris))
+    }
+
+    /// 判断消息是否为 `notifications/initialized` 通知。
+    pub fn is_initialized_notification(v: &Value) -> bool {
+        v.get("id").is_none() && v["method"].as_str() == Some("notifications/initialized")
+    }
+
+    /// 判断消息是否为 `notifications/roots/list_changed` 通知。
+    pub fn is_roots_list_changed_notification(v: &Value) -> bool {
+        v.get("id").is_none() && v["method"].as_str() == Some("notifications/roots/list_changed")
     }
 
     /// 将原始请求映射为固定工具名或拒绝类别，避免把用户输入写入审计字段。
@@ -1290,6 +1230,7 @@ impl WorkspaceSession {
             Some("tools/list") => "tools/list",
             Some("prompts/list") => "prompts/list",
             Some("prompts/get") => "prompts/get",
+            Some("notifications/roots/list_changed") => "roots/list_changed",
             Some("ping") => "ping",
             _ => "protocol",
         }
@@ -1343,6 +1284,10 @@ impl WorkspaceSession {
                     .and_then(Value::as_str)
                     .filter(|ver| PROTOCOL_VERSIONS.contains(ver))
                     .unwrap_or(PROTOCOL_VERSIONS[0]);
+                self.client_supports_roots = params
+                    .get("capabilities")
+                    .and_then(|c| c.get("roots"))
+                    .is_some_and(Value::is_object);
                 self.initialized = true;
                 json!({
                     "protocolVersion": negotiated,
@@ -1351,7 +1296,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。创建仓库命令前读 gitspace-ops-commands 并先查重，明确传 temporary，单次验证用 true，长期复用用 false。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 与 plan（当生效策略 workflow.require_manual_project_approval=false 且条件完整时自动完成受管立项，开启时须人工确认；缺失或阻断项用 requirement_asset_attach 或 requirement_plan_draft 补齐）。业务规则变更用 requirement_version_record，AI 编码前后用 checkpoint_create，源码调查直接用 rg/git grep（不使用 CodeGraph）。提交、推送、CI/CD 审批、调查结案与人工验收仍须人工确认。",
+                    "instructions": "调用任意工作区工具时，若未通过 --workspace-key 固定工作区，请优先在 workspace 参数中传入当前会话打开的工作区绝对路径（或任意子目录/.worktrees 路径，亦支持唯一目录名或 UUID）；服务端会自动将子目录归属到所属已登记工作区并在首次传入时锁定本会话，避免省略参数误命中其他工作区。先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。创建仓库命令前读 gitspace-ops-commands 并先查重，明确传 temporary，单次验证用 true，长期复用用 false。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 与 plan（当生效策略 workflow.require_manual_project_approval=false 且条件完整时自动完成受管立项，开启时须人工确认；缺失或阻断项用 requirement_asset_attach 或 requirement_plan_draft 补齐）。业务规则变更用 requirement_version_record，AI 编码前后用 checkpoint_create，源码调查直接用 rg/git grep（不使用 CodeGraph）。提交、推送、CI/CD 审批、调查结案与人工验收仍须人工确认。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),
@@ -1721,6 +1666,101 @@ mod tests {
                 .as_ref()
                 .and_then(|v| v["result"]["isError"].as_bool()),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn roots_capability_protocol_helpers_and_schema_hints() {
+        let handler = EchoHandler;
+
+        // 无 roots 能力或为 null 时视为不支持
+        let mut s_none = WorkspaceSession::new();
+        let _ = s_none.handle(
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2025-06-18","capabilities":{"roots":null}}
+            }),
+            &handler,
+        );
+        assert!(!s_none.client_supports_roots());
+
+        // 声明 roots 对象时识别为支持，且 instructions/schema 携带绝对路径与子目录归属引导
+        let mut s = WorkspaceSession::new();
+        let init = s.handle(
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}}}
+            }),
+            &handler,
+        );
+        assert!(s.client_supports_roots());
+        let instructions = init
+            .as_ref()
+            .and_then(|v| v["result"]["instructions"].as_str())
+            .unwrap_or("");
+        assert!(instructions.contains("workspace 参数"));
+        assert!(instructions.contains(".worktrees"));
+
+        let init_notif = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert!(WorkspaceSession::is_initialized_notification(&init_notif));
+        assert!(s.handle(&init_notif, &handler).is_none());
+
+        let changed_notif = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
+        assert!(WorkspaceSession::is_roots_list_changed_notification(
+            &changed_notif
+        ));
+        assert_eq!(
+            WorkspaceSession::command(&changed_notif),
+            "roots/list_changed"
+        );
+        assert!(s.handle(&changed_notif, &handler).is_none());
+
+        let listed = s.handle(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &handler,
+        );
+        let overview_desc = listed
+            .as_ref()
+            .and_then(|v| v["result"]["tools"].as_array())
+            .and_then(|arr| arr.iter().find(|t| t["name"] == "workspace_overview"))
+            .and_then(|t| t["inputSchema"]["properties"]["workspace"]["description"].as_str())
+            .unwrap_or("");
+        assert!(overview_desc.contains("绝对路径"));
+        assert!(overview_desc.contains("自动归属"));
+
+        // 构造 roots/list 请求并解析正常响应 / 忽略无关 ID / 解析错误响应
+        let (req_id, req) = s.build_roots_list_request();
+        assert_eq!(req["method"], "roots/list");
+        assert_eq!(req["id"], req_id);
+
+        let unrelated = json!({"jsonrpc":"2.0","id":"other-id","result":{"roots":[]}});
+        assert!(WorkspaceSession::is_server_response(&unrelated));
+        assert!(s.parse_roots_response(&unrelated).is_none());
+
+        let ok_resp = json!({
+            "jsonrpc":"2.0",
+            "id":req_id,
+            "result":{"roots":[{"uri":"file:///tmp/ws-a","name":"ws-a"},{"uri":"file:///tmp/ws-a/sub"}]}
+        });
+        assert_eq!(
+            s.parse_roots_response(&ok_resp),
+            Some(Ok(vec![
+                "file:///tmp/ws-a".to_owned(),
+                "file:///tmp/ws-a/sub".to_owned()
+            ]))
+        );
+        // 消费后重复同 ID 响应被忽略
+        assert!(s.parse_roots_response(&ok_resp).is_none());
+
+        let (req_id2, _) = s.build_roots_list_request();
+        let err_resp = json!({
+            "jsonrpc":"2.0",
+            "id":req_id2,
+            "error":{"code":-32601,"message":"roots unsupported"}
+        });
+        assert_eq!(
+            s.parse_roots_response(&err_resp),
+            Some(Err("roots unsupported".to_owned()))
         );
     }
 }

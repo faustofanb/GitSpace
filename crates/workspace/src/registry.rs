@@ -485,6 +485,23 @@ impl LocalRegistry {
         })
     }
 
+    /// 解析当前有效活动工作区：非受限句柄下优先采信 `tabs.json` 中 `schema_version == 1` 且仍存在于
+    /// `catalog.workspaces` 的 `active`；文件缺失、损坏或对应工作区已移除时回退 `index.json` 的 `catalog.active`。
+    pub fn effective_active_workspace(&self, catalog: &Catalog) -> Option<WorkspaceKey> {
+        if self.pinned.is_none()
+            && require_directory(&self.directory).is_ok()
+            && let Ok(tabs) = read_json::<WindowTabs>(&self.directory.join("tabs.json"))
+            && tabs.schema_version == 1
+            && let Some(active) = tabs.active
+            && catalog.workspaces.iter().any(|w| w.key == active)
+        {
+            return Some(active);
+        }
+        catalog
+            .active
+            .filter(|key| catalog.workspaces.iter().any(|w| w.key == *key))
+    }
+
     /// 保存窗口级标签页顺序。受限句柄与未初始化数据目录均拒绝写入。
     pub fn save_window_tabs(&self, tabs: &WindowTabs) -> io::Result<()> {
         if self.pinned.is_some() {

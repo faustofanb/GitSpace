@@ -16,7 +16,14 @@ use gitspace_workspace::{
     CicdToolchainConfig, build_effective_toolchain_env_for_dir, collect_descendant_tree,
     resolve_executable_in_path,
 };
-use gpui_kit::{component::ActiveTheme, prelude::FluentBuilder, *};
+use gpui_kit::{
+    component::{
+        ActiveTheme,
+        menu::{ContextMenuExt, PopupMenuItem},
+    },
+    prelude::FluentBuilder,
+    *,
+};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     collections::BTreeSet,
@@ -660,6 +667,129 @@ pub(super) struct TerminalView {
     _poller: Task<()>,
 }
 
+/// 对终端缓冲区执行全选：普通主屏覆盖完整回滚历史至屏幕末行，`ALT_SCREEN` 仅选当前可见屏幕。
+fn select_all_in_term<T>(term: &mut Term<T>) {
+    if term.columns() == 0 || term.screen_lines() == 0 {
+        return;
+    }
+    let start_line = if term.mode().contains(TermMode::ALT_SCREEN) {
+        Line(0)
+    } else {
+        term.topmost_line()
+    };
+    let end_line = term.bottommost_line();
+    let last_col = term.last_column();
+    let mut sel = Selection::new(
+        SelectionType::Simple,
+        TermPoint::new(start_line, Column(0)),
+        TermSide::Left,
+    );
+    sel.update(TermPoint::new(end_line, last_col), TermSide::Right);
+    term.selection = Some(sel);
+}
+
+/// 从终端提取选区文本（裁除全选下方空白行产生的多余尾部 `\n`）；若无选区则回退复制当前屏幕可见文本。
+fn copy_selection_or_screen_from_term<T: EventListener>(
+    term: &Term<T>,
+    fallback_rows: usize,
+) -> String {
+    if let Some(sel) = term.selection_to_string() {
+        let trimmed = sel.trim_end_matches('\n');
+        if !trimmed.is_empty() {
+            return trimmed
+                .split('\n')
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if !sel.is_empty() {
+            return String::new();
+        }
+    }
+    let content = term.renderable_content();
+    let rows = fallback_rows.max(term.screen_lines());
+    let mut lines: Vec<String> = vec![String::new(); rows];
+    for indexed in content.display_iter {
+        let r = indexed.point.line.0 + content.display_offset as i32;
+        if r >= 0 && (r as usize) < rows {
+            if indexed.cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            lines[r as usize].push(indexed.cell.c);
+        }
+    }
+    for line in &mut lines {
+        let trimmed_len = line.trim_end().len();
+        line.truncate(trimmed_len);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// 终端按键快捷键分类结果（用于无窗口单元测试覆盖 `Cmd+A` / `Ctrl+A` / IME 保护边界）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalShortcutAction {
+    SelectAll,
+    Copy,
+    Paste,
+    Clear,
+    CtrlByte(u8),
+    None,
+}
+
+/// 判定终端按键对应的快捷键或控制字节；IME 组合输入期间一律返回 `None`。
+fn classify_terminal_shortcut(
+    key: &str,
+    mods: &Modifiers,
+    ime_composing: bool,
+) -> TerminalShortcutAction {
+    if ime_composing {
+        return TerminalShortcutAction::None;
+    }
+    if mods.platform {
+        if !mods.control && !mods.alt && !mods.shift {
+            if key.eq_ignore_ascii_case("a") {
+                return TerminalShortcutAction::SelectAll;
+            }
+            if key.eq_ignore_ascii_case("c") {
+                return TerminalShortcutAction::Copy;
+            }
+            if key.eq_ignore_ascii_case("v") {
+                return TerminalShortcutAction::Paste;
+            }
+            if key.eq_ignore_ascii_case("k") {
+                return TerminalShortcutAction::Clear;
+            }
+        }
+        return TerminalShortcutAction::None;
+    }
+    if mods.control && !mods.alt {
+        if key.len() == 1 {
+            let b = key.as_bytes()[0].to_ascii_lowercase();
+            if b.is_ascii_lowercase() {
+                return TerminalShortcutAction::CtrlByte(b - b'a' + 1);
+            }
+            let ctrl = match b {
+                b'@' | b' ' => Some(0u8),
+                b'[' => Some(27),
+                b'\\' => Some(28),
+                b']' => Some(29),
+                b'^' => Some(30),
+                b'_' => Some(31),
+                _ => None,
+            };
+            if let Some(code) = ctrl {
+                return TerminalShortcutAction::CtrlByte(code);
+            }
+        } else if key == "space" {
+            return TerminalShortcutAction::CtrlByte(0);
+        }
+    }
+    TerminalShortcutAction::None
+}
+
 impl TerminalView {
     /// 启动新的 PTY 终端会话。`argv == None` 时启动交互式用户 Shell；`Some(args)` 时直接执行目标命令。
     /// 所有工具链读取、生成文件基线采集与 PTY 子进程拉起均在后台线程异步完成。
@@ -1074,34 +1204,20 @@ impl TerminalView {
         }
     }
 
+    /// 全选终端输出（普通主屏覆盖完整回滚历史至末行，`ALT_SCREEN` 仅选当前可见屏），不静默覆写系统剪贴板。
+    pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut t = self.term.lock();
+            select_all_in_term(&mut t);
+        }
+        self.rev.fetch_add(1, Ordering::Relaxed);
+        self.wake.notify();
+        cx.notify();
+    }
+
     /// 复制当前选区文本；若无选区则回退复制当前屏幕可见文本。
     pub(super) fn copy_selection_or_screen(&self) -> String {
-        let t = self.term.lock();
-        if let Some(sel) = t.selection_to_string()
-            && !sel.is_empty()
-        {
-            return sel;
-        }
-        let content = t.renderable_content();
-        let rows = usize::from(self.metrics.rows);
-        let mut lines: Vec<String> = vec![String::new(); rows];
-        for indexed in content.display_iter {
-            let r = indexed.point.line.0 + content.display_offset as i32;
-            if r >= 0 && (r as usize) < rows {
-                if indexed.cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                lines[r as usize].push(indexed.cell.c);
-            }
-        }
-        for line in &mut lines {
-            let trimmed_len = line.trim_end().len();
-            line.truncate(trimmed_len);
-        }
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
+        copy_selection_or_screen_from_term(&self.term.lock(), usize::from(self.metrics.rows))
     }
 
     /// 返回当前回滚偏移行数（0 表示位于底部最新输出）。
@@ -1309,58 +1425,41 @@ impl TerminalView {
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
 
-        if mods.platform {
-            match key {
-                "c" => {
-                    let text = self.copy_selection_or_screen();
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|it| it.text()) {
-                        self.paste_text(&text);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "k" => {
-                    self.clear_screen(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => return,
-            }
-        }
-
-        if mods.control && !mods.alt {
-            if key.len() == 1 {
-                let b = key.as_bytes()[0].to_ascii_lowercase();
-                if b.is_ascii_lowercase() {
-                    self.write_bytes(&[b - b'a' + 1]);
-                    cx.stop_propagation();
-                    return;
-                }
-                let ctrl = match b {
-                    b'@' | b' ' => Some(0u8),
-                    b'[' => Some(27),
-                    b'\\' => Some(28),
-                    b']' => Some(29),
-                    b'^' => Some(30),
-                    b'_' => Some(31),
-                    _ => None,
-                };
-                if let Some(code) = ctrl {
-                    self.write_bytes(&[code]);
-                    cx.stop_propagation();
-                    return;
-                }
-            } else if key == "space" {
-                self.write_bytes(&[0]);
+        match classify_terminal_shortcut(key, mods, false) {
+            TerminalShortcutAction::SelectAll => {
+                self.select_all(cx);
                 cx.stop_propagation();
                 return;
+            }
+            TerminalShortcutAction::Copy => {
+                let text = self.copy_selection_or_screen();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                cx.stop_propagation();
+                return;
+            }
+            TerminalShortcutAction::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|it| it.text()) {
+                    self.paste_text(&text);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            TerminalShortcutAction::Clear => {
+                self.clear_screen(cx);
+                cx.stop_propagation();
+                return;
+            }
+            TerminalShortcutAction::CtrlByte(code) => {
+                self.write_bytes(&[code]);
+                cx.stop_propagation();
+                return;
+            }
+            TerminalShortcutAction::None => {
+                if mods.platform {
+                    return;
+                }
             }
         }
 
@@ -1583,6 +1682,8 @@ impl Render for TerminalView {
         let fg_col_btn = cx.theme().foreground;
         let bg_col_btn = cx.theme().background;
         let muted_fg = cx.theme().muted_foreground;
+        let menu_owner = cx.weak_entity();
+        let menu_running = is_running;
 
         div()
             .id("native-pty-terminal")
@@ -2204,6 +2305,57 @@ impl Render for TerminalView {
                         }),
                 )
             })
+            .context_menu(move |menu, _, _| {
+                let o_copy = menu_owner.clone();
+                let o_paste = menu_owner.clone();
+                let o_all = menu_owner.clone();
+                let o_clear = menu_owner.clone();
+                menu.item(
+                    PopupMenuItem::new("复制  ⌘C")
+                        .icon(crate::shell::menu_icon("copy"))
+                        .on_click(move |_, _, cx| {
+                            let _ = o_copy.update(cx, |v, cx| {
+                                let text = v.copy_selection_or_screen();
+                                if !text.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("粘贴  ⌘V")
+                        .icon(crate::shell::menu_icon("clipboard-paste"))
+                        .disabled(!menu_running)
+                        .on_click(move |_, _, cx| {
+                            let _ = o_paste.update(cx, |v, cx| {
+                                if let Some(text) =
+                                    cx.read_from_clipboard().and_then(|it| it.text())
+                                {
+                                    v.paste_text(&text);
+                                }
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("全选  ⌘A")
+                        .icon(crate::shell::menu_icon("scan-text"))
+                        .on_click(move |_, _, cx| {
+                            let _ = o_all.update(cx, |v, cx| {
+                                v.select_all(cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("清空画面  ⌘K")
+                        .icon(crate::shell::menu_icon("trash"))
+                        .on_click(move |_, _, cx| {
+                            let _ = o_clear.update(cx, |v, cx| {
+                                v.clear_screen(cx);
+                            });
+                        }),
+                )
+            })
     }
 }
 
@@ -2314,6 +2466,143 @@ mod tests {
             "[STRESS][desktop::terminal] 5MiB ANSI throughput={mb_per_s:.1}MiB/s elapsed={total_elapsed:?} \
              ui_reads={} p50={p50_ms:.2}ms p95={p95_ms:.2}ms wake_seq=10000",
             r_lats.len()
+        );
+    }
+
+    fn test_term(cols: usize, rows: usize, history: usize) -> Term<TermEventProxy> {
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>();
+        let proxy = TermEventProxy {
+            writer_tx: Arc::new(Mutex::new(Some(tx))),
+            rev: Arc::new(AtomicU64::new(0)),
+            wake: Arc::new(AsyncWakeSignal::new()),
+        };
+        let cfg = TermConfig {
+            scrolling_history: history,
+            ..TermConfig::default()
+        };
+        let dims = TermDims { cols, rows };
+        Term::new(cfg, &dims, proxy)
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_select_all_copies_normal_screen_without_trailing_spaces_or_blank_rows() {
+        let mut term = test_term(40, 10, 100);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"line-1   \r\nline-2\t  \r\nline-3");
+        select_all_in_term(&mut term);
+        let copied = copy_selection_or_screen_from_term(&term, 10);
+        assert_eq!(copied, "line-1\nline-2\nline-3");
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_select_all_includes_scrollback_history_and_resets_on_click() {
+        let mut term = test_term(40, 10, 200);
+        let mut parser: Processor = Processor::new();
+        for i in 1..=50 {
+            parser.advance(&mut term, format!("history-row-{i:02}\r\n").as_bytes());
+        }
+        assert!(term.grid().history_size() > 0);
+        select_all_in_term(&mut term);
+        let range = term.selection.as_ref().and_then(|s| s.to_range(&term));
+        assert_eq!(range.map(|r| r.start.line), Some(term.topmost_line()));
+        assert_eq!(range.map(|r| r.end.line), Some(term.bottommost_line()));
+        let copied = copy_selection_or_screen_from_term(&term, 10);
+        assert!(copied.contains("history-row-01"), "copied={copied}");
+        assert!(copied.contains("history-row-50"), "copied={copied}");
+        assert!(!copied.ends_with('\n'));
+        // 模拟鼠标左键单击：重置为空选区。
+        term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            TermPoint::new(Line(0), Column(0)),
+            TermSide::Left,
+        ));
+        assert!(
+            term.selection
+                .as_ref()
+                .and_then(|s| s.to_range(&term))
+                .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_select_all_alt_screen_excludes_primary_scrollback() {
+        let mut term = test_term(40, 8, 100);
+        let mut parser: Processor = Processor::new();
+        for i in 1..=20 {
+            parser.advance(&mut term, format!("primary-line-{i:02}\r\n").as_bytes());
+        }
+        assert!(term.grid().history_size() > 0);
+        // 切入备用屏幕（vim/htop/less 等全屏程序）。
+        parser.advance(&mut term, b"\x1b[?1049h\x1b[2J\x1b[HALT-SCREEN-CONTENT");
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+        select_all_in_term(&mut term);
+        let range = term.selection.as_ref().and_then(|s| s.to_range(&term));
+        assert_eq!(range.map(|r| r.start.line), Some(Line(0)));
+        assert_eq!(range.map(|r| r.end.line), Some(term.bottommost_line()));
+        let copied = copy_selection_or_screen_from_term(&term, 8);
+        assert_eq!(copied, "ALT-SCREEN-CONTENT");
+        assert!(!copied.contains("primary-line"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_select_all_empty_screen_returns_empty_string() {
+        let mut term = test_term(40, 10, 100);
+        select_all_in_term(&mut term);
+        assert_eq!(copy_selection_or_screen_from_term(&term, 10), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_shortcut_cmd_a_ctrl_a_and_ime_guards() {
+        let cmd = Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        };
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let cmd_alt = Modifiers {
+            platform: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        let cmd_ctrl = Modifiers {
+            platform: true,
+            control: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            classify_terminal_shortcut("a", &cmd, false),
+            TerminalShortcutAction::SelectAll
+        );
+        assert_eq!(
+            classify_terminal_shortcut("A", &cmd, false),
+            TerminalShortcutAction::SelectAll
+        );
+        assert_eq!(
+            classify_terminal_shortcut("a", &cmd_shift, false),
+            TerminalShortcutAction::None
+        );
+        assert_eq!(
+            classify_terminal_shortcut("a", &cmd_alt, false),
+            TerminalShortcutAction::None
+        );
+        assert_eq!(
+            classify_terminal_shortcut("a", &cmd_ctrl, false),
+            TerminalShortcutAction::None
+        );
+        assert_eq!(
+            classify_terminal_shortcut("a", &ctrl, false),
+            TerminalShortcutAction::CtrlByte(0x01)
+        );
+        assert_eq!(
+            classify_terminal_shortcut("a", &cmd, true),
+            TerminalShortcutAction::None
         );
     }
 }

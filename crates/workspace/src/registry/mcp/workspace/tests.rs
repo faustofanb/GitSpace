@@ -325,15 +325,42 @@ fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()
     gitspace_application::policy::confirm_policy(&scoped_a, &port_a, pol_plan_a)?;
     assert_eq!(db.load()?.active, Some(key_b));
 
-    // 默认 ActiveOnly 作用域必须拦截对非活动工作区 AlphaWS 的调用。
+    // 显式 Pinned(key_b) 必须拦截对 AlphaWS 的访问。
+    let pinned_input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-200","title":"越界验证","body":"不应成功"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    let mut pinned_out = Vec::new();
+    serve_workspace_with_scope(
+        &db,
+        WorkspaceMcpScope::Pinned(key_b.0.to_string()),
+        io::Cursor::new(pinned_input.as_bytes()),
+        &mut pinned_out,
+    )?;
+    let pinned_replies: Vec<Value> = String::from_utf8_lossy(&pinned_out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)?;
+    assert_eq!(pinned_replies[1]["result"]["isError"], true);
+
+    // 默认 ActiveOnly 首次显式访问 BetaWS 后自动锁区，后续跨区访问 AlphaWS 必须被拒绝。
     let active_only_replies = send(
         &db,
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-200","title":"越界验证","body":"不应成功"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"BetaWS"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-200","title":"越界验证","body":"不应成功"}}}),
         ],
     )?;
-    assert_eq!(active_only_replies[1]["result"]["isError"], true);
+    assert_eq!(active_only_replies[1]["result"]["isError"], false);
+    assert_eq!(active_only_replies[2]["result"]["isError"], true);
 
     let replies = send_multi(
         &db,
@@ -3704,5 +3731,448 @@ fn managed_worktree_create_auto_copies_init_files_and_stays_ready() -> io::Resul
             .iter()
             .any(|r| r.step.starts_with("seed-"))
     );
+    Ok(())
+}
+
+/// 辅助函数：在临时登记目录内创建并返回带真实子仓的已登记工作区。
+fn register_test_workspace(
+    db: &LocalRegistry,
+    ws_dir: &Path,
+    set_index_active: bool,
+) -> io::Result<WorkspaceRef> {
+    let repo_dir = ws_dir.join("repo");
+    fs::create_dir_all(&repo_dir)?;
+    run_git(&repo_dir, &["init", "-b", "main"])?;
+    let common = identity(&repo_dir.join(".git"))?;
+    let key = WorkspaceKey::fresh();
+    let entry = WorkspaceRef {
+        key,
+        root: identity(ws_dir)?,
+        version: Uuid::new_v4(),
+    };
+    let co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: key,
+            common: common.clone(),
+        },
+        relative_path: PathBuf::from("repo"),
+        git_dir: common.path,
+    };
+    let before = db.load()?;
+    let mut next = before.clone();
+    if set_index_active {
+        next.active = Some(key);
+    }
+    next.workspaces.push(entry.clone());
+    db.publish(
+        &before,
+        &next,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        }),
+    )?;
+    Ok(entry)
+}
+
+#[test]
+fn active_only_prefers_tabs_json_and_falls_back_to_index_json() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_a = temp.path().join("WorkspaceA");
+    let ws_b = temp.path().join("WorkspaceB");
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let entry_a = register_test_workspace(&db, &ws_a, true)?;
+    let entry_b = register_test_workspace(&db, &ws_b, true)?;
+    // index.json 仍指向 B，桌面切页签仅更新 tabs.json 指向 A。
+    assert_eq!(db.load()?.active, Some(entry_b.key));
+    db.save_window_tabs(&crate::WindowTabs {
+        schema_version: 1,
+        tabs: vec![entry_a.key, entry_b.key],
+        active: Some(entry_a.key),
+    })?;
+    let replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+        ],
+    )?;
+    let listed = call_payload(&replies[1]).map_err(io::Error::other)?;
+    assert_eq!(listed["scope_mode"], "active_only");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["workspaces"][0]["id"], entry_a.key.0.to_string());
+    assert_eq!(listed["workspaces"][0]["active"], true);
+    let overview = call_payload(&replies[2]).map_err(io::Error::other)?;
+    assert_eq!(overview["id"], entry_a.key.0.to_string());
+
+    // tabs.json 的 active 指向不存在的 UUID 时，须回退到 index.json 的 B。
+    let tabs_path = db.directory().join("tabs.json");
+    let stale_tabs = json!({
+        "schema_version": 1,
+        "tabs": [entry_a.key.0.to_string(), entry_b.key.0.to_string()],
+        "active": Uuid::new_v4().to_string(),
+    });
+    fs::write(
+        &tabs_path,
+        serde_json::to_vec(&stale_tabs).map_err(io::Error::other)?,
+    )?;
+    let fallback_stale = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+        ],
+    )?;
+    assert_eq!(
+        call_payload(&fallback_stale[1]).map_err(io::Error::other)?["id"],
+        entry_b.key.0.to_string()
+    );
+
+    // tabs.json 损坏时亦须安全回退到 index.json 的 B。
+    fs::write(&tabs_path, "{broken-tabs")?;
+    let fallback_corrupt = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+        ],
+    )?;
+    assert_eq!(
+        call_payload(&fallback_corrupt[1]).map_err(io::Error::other)?["id"],
+        entry_b.key.0.to_string()
+    );
+    Ok(())
+}
+
+#[test]
+fn file_uri_to_path_decodes_utf8_percent_encoding_and_rejects_remote_hosts() {
+    assert_eq!(
+        file_uri_to_path("file:///Volumes/%E7%A7%BB%E5%8A%A8%E7%A1%AC%E7%9B%98/My%20WS"),
+        Some(PathBuf::from("/Volumes/移动硬盘/My WS"))
+    );
+    assert_eq!(
+        file_uri_to_path("file:///Volumes/移动硬盘/GitSpace"),
+        Some(PathBuf::from("/Volumes/移动硬盘/GitSpace"))
+    );
+    assert_eq!(
+        file_uri_to_path("file://localhost/tmp/ws-a?ignored=1#frag"),
+        Some(PathBuf::from("/tmp/ws-a"))
+    );
+    assert_eq!(file_uri_to_path("file://evil.example.com/tmp/ws"), None);
+    assert_eq!(file_uri_to_path("https://example.com/tmp/ws"), None);
+    assert_eq!(file_uri_to_path("file:///tmp/bad%00path"), None);
+    assert_eq!(file_uri_to_path("/tmp/not-a-uri"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_roots_list_binds_workspace_from_subdir_and_updates_on_list_changed() -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_a = temp.path().join("中文工作区 A");
+    let ws_b = temp.path().join("WorkspaceB");
+    let ws_a_sub1 = ws_a.join("repo");
+    let ws_a_sub2 = ws_a.join(".worktrees").join("REQ-1");
+    fs::create_dir_all(&ws_a_sub2)?;
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let entry_a = register_test_workspace(&db, &ws_a, true)?;
+    let entry_b = register_test_workspace(&db, &ws_b, true)?;
+
+    // 将中文与空格编码为 RFC 8089 file:// URI，验证子目录与多根去重。
+    let encode_uri = |p: &Path| -> String {
+        let s = p.display().to_string();
+        let mut out = String::from("file://");
+        for b in s.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(*b, b'/' | b'-' | b'_' | b'.') {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+    let uri_a_sub1 = encode_uri(&ws_a_sub1);
+    let uri_a_sub2 = encode_uri(&ws_a_sub2);
+    let uri_b = encode_uri(&ws_b);
+
+    let (server_sock, client_sock) = UnixStream::pair()?;
+    let server_reader = io::BufReader::new(server_sock.try_clone()?);
+    let server_writer = server_sock;
+    let db_srv = db.clone();
+    let srv_handle = std::thread::spawn(move || {
+        serve_workspace_with_scope_and_timeout(
+            &db_srv,
+            WorkspaceMcpScope::ActiveOnly,
+            server_reader,
+            server_writer,
+            Duration::from_millis(500),
+        )
+    });
+
+    let mut client_r = io::BufReader::new(client_sock.try_clone()?);
+    let mut client_w = client_sock;
+    let write_msg = |w: &mut UnixStream, v: &Value| -> io::Result<()> {
+        let mut line = serde_json::to_vec(v).map_err(io::Error::other)?;
+        line.push(b'\n');
+        w.write_all(&line)?;
+        w.flush()
+    };
+    let read_msg = |r: &mut io::BufReader<UnixStream>| -> io::Result<Value> {
+        let mut buf = String::new();
+        let n = r.read_line(&mut buf)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        serde_json::from_str(buf.trim()).map_err(io::Error::other)
+    };
+
+    // 1. 声明 roots 能力并发送 initialized，服务端须主动发起 roots/list。
+    write_msg(
+        &mut client_w,
+        &json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}}}
+        }),
+    )?;
+    let _init_resp = read_msg(&mut client_r)?;
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )?;
+    let roots_req1 = read_msg(&mut client_r)?;
+    assert_eq!(roots_req1["method"], "roots/list");
+    write_msg(
+        &mut client_w,
+        &json!({
+            "jsonrpc":"2.0","id":roots_req1["id"],
+            "result":{"roots":[{"uri":uri_a_sub1},{"uri":uri_a_sub2}]}
+        }),
+    )?;
+
+    // 2. 验证已绑定到 A，省略参数命中 A，跨区访问 B 被拒。
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+    )?;
+    let list_a = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
+    assert_eq!(list_a["scope_mode"], "pinned_by_root");
+    assert_eq!(list_a["total"], 1);
+    assert_eq!(list_a["workspaces"][0]["id"], entry_a.key.0.to_string());
+
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+    )?;
+    let ov_a = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
+    assert_eq!(ov_a["id"], entry_a.key.0.to_string());
+
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"WorkspaceB"}}}),
+    )?;
+    assert_eq!(read_msg(&mut client_r)?["result"]["isError"], true);
+
+    // 3. 发送 roots/list_changed 切换到 B，服务端重新询问 roots/list 并更新绑定。
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+    )?;
+    let roots_req2 = read_msg(&mut client_r)?;
+    assert_eq!(roots_req2["method"], "roots/list");
+    write_msg(
+        &mut client_w,
+        &json!({
+            "jsonrpc":"2.0","id":roots_req2["id"],
+            "result":{"roots":[{"uri":uri_b}]}
+        }),
+    )?;
+
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+    )?;
+    let ov_b = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
+    assert_eq!(ov_b["id"], entry_b.key.0.to_string());
+
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":ws_a.display().to_string()}}}),
+    )?;
+    assert_eq!(read_msg(&mut client_r)?["result"]["isError"], true);
+
+    drop(client_w);
+    drop(client_r);
+    srv_handle
+        .join()
+        .map_err(|_| io::Error::other("server thread panicked"))??;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_roots_timeout_and_error_degrade_gracefully_without_blocking() -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_a = temp.path().join("TimeoutWS");
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let entry_a = register_test_workspace(&db, &ws_a, true)?;
+
+    // 场景 1：客户端声明支持 roots 但不回复，短超时后平滑降级不阻塞后续调用。
+    let (server_sock, client_sock) = UnixStream::pair()?;
+    let server_reader = io::BufReader::new(server_sock.try_clone()?);
+    let db_srv = db.clone();
+    let srv_handle = std::thread::spawn(move || {
+        serve_workspace_with_scope_and_timeout(
+            &db_srv,
+            WorkspaceMcpScope::ActiveOnly,
+            server_reader,
+            server_sock,
+            Duration::from_millis(40),
+        )
+    });
+    let mut client_r = io::BufReader::new(client_sock.try_clone()?);
+    let mut client_w = client_sock;
+    let write_msg = |w: &mut UnixStream, v: &Value| -> io::Result<()> {
+        let mut line = serde_json::to_vec(v).map_err(io::Error::other)?;
+        line.push(b'\n');
+        w.write_all(&line)?;
+        w.flush()
+    };
+    let read_msg = |r: &mut io::BufReader<UnixStream>| -> io::Result<Value> {
+        let mut buf = String::new();
+        let n = r.read_line(&mut buf)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        serde_json::from_str(buf.trim()).map_err(io::Error::other)
+    };
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{}}}}),
+    )?;
+    let _init = read_msg(&mut client_r)?;
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )?;
+    let roots_req = read_msg(&mut client_r)?;
+    assert_eq!(roots_req["method"], "roots/list");
+    // 故意不回复 roots/list，直接发工具调用验证不会卡死。
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+    )?;
+    let ov = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
+    assert_eq!(ov["id"], entry_a.key.0.to_string());
+    // 随后补发一个迟到的错误响应，应被静默消费而不触发 -32600。
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":roots_req["id"],"error":{"code":-32601,"message":"late"}}),
+    )?;
+    write_msg(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+    )?;
+    let listed = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
+    assert_eq!(listed["scope_mode"], "active_only");
+    drop(client_w);
+    drop(client_r);
+    srv_handle
+        .join()
+        .map_err(|_| io::Error::other("server thread panicked"))??;
+
+    // 场景 2：客户端回复 JSON-RPC error 时不阻断，后续正常执行。
+    let (server_sock2, client_sock2) = UnixStream::pair()?;
+    let server_reader2 = io::BufReader::new(server_sock2.try_clone()?);
+    let db_srv2 = db.clone();
+    let srv_handle2 = std::thread::spawn(move || {
+        serve_workspace_with_scope_and_timeout(
+            &db_srv2,
+            WorkspaceMcpScope::ActiveOnly,
+            server_reader2,
+            server_sock2,
+            Duration::from_millis(500),
+        )
+    });
+    let mut client_r2 = io::BufReader::new(client_sock2.try_clone()?);
+    let mut client_w2 = client_sock2;
+    write_msg(
+        &mut client_w2,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{}}}}),
+    )?;
+    let _init2 = read_msg(&mut client_r2)?;
+    write_msg(
+        &mut client_w2,
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )?;
+    let roots_req2 = read_msg(&mut client_r2)?;
+    write_msg(
+        &mut client_w2,
+        &json!({"jsonrpc":"2.0","id":roots_req2["id"],"error":{"code":-32601,"message":"unsupported"}}),
+    )?;
+    write_msg(
+        &mut client_w2,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+    )?;
+    let ov2 = call_payload(&read_msg(&mut client_r2)?).map_err(io::Error::other)?;
+    assert_eq!(ov2["id"], entry_a.key.0.to_string());
+    drop(client_w2);
+    drop(client_r2);
+    srv_handle2
+        .join()
+        .map_err(|_| io::Error::other("server thread panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn active_only_auto_pins_on_first_explicit_workspace_subdir_and_blocks_cross_workspace()
+-> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_a = temp.path().join("WorkspaceA");
+    let ws_b = temp.path().join("WorkspaceB");
+    let wt_a = ws_a.join(".worktrees").join("REQ-1");
+    fs::create_dir_all(&wt_a)?;
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let entry_a = register_test_workspace(&db, &ws_a, true)?;
+    let _entry_b = register_test_workspace(&db, &ws_b, true)?;
+
+    // 1. 首次传入不存在的工作区不应污染会话锁区状态；
+    // 2. 随后传入 A 的 `.worktrees/REQ-1` 子目录成功自动锁定为 pinned_by_session；
+    // 3. 后续省略参数命中 A，workspace_list 仅含 A 且 scope_mode 为 pinned_by_session；
+    // 4. 同会话跨区访问 B 必须被拒绝。
+    let replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"/nonexistent/path"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":wt_a.display().to_string()}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"WorkspaceB"}}}),
+        ],
+    )?;
+    assert_eq!(replies[1]["result"]["isError"], true);
+    let ov_first = call_payload(&replies[2]).map_err(io::Error::other)?;
+    assert_eq!(ov_first["id"], entry_a.key.0.to_string());
+    let ov_default = call_payload(&replies[3]).map_err(io::Error::other)?;
+    assert_eq!(ov_default["id"], entry_a.key.0.to_string());
+    let listed = call_payload(&replies[4]).map_err(io::Error::other)?;
+    assert_eq!(listed["scope_mode"], "pinned_by_session");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["workspaces"][0]["id"], entry_a.key.0.to_string());
+    assert_eq!(replies[5]["result"]["isError"], true);
     Ok(())
 }

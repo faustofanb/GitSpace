@@ -595,4 +595,33 @@ mod tests {
         assert!(frame(&mut &b"a"[..], 10).is_err());
         Ok(())
     }
+
+    /// 三种导出模式生成的 `--mcp-workspace` 参数须与策略语义一致。
+    #[test]
+    fn workspace_mcp_config_modes_match_scope() -> io::Result<()> {
+        let key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let parse_args = |mode: &str| -> io::Result<Vec<String>> {
+            let raw = workspace_mcp_config_with_mode(Some(key), mode)?;
+            let val: Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
+            Ok(val["mcpServers"]["gitspace"]["args"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default())
+        };
+        assert_eq!(
+            parse_args("pinned")?,
+            vec!["--mcp-workspace", "--workspace-key", &key.0.to_string()]
+        );
+        assert_eq!(parse_args("auto_cwd")?, vec!["--mcp-workspace"]);
+        assert_eq!(
+            parse_args("multi_workspace")?,
+            vec!["--mcp-workspace", "--allow-multi-workspace"]
+        );
+        Ok(())
+    }
 }
