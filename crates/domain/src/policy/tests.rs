@@ -532,20 +532,50 @@ fn workflow_mode_defaults_to_lite_and_supports_global_workspace_overrides() -> R
         (WorkflowMode::Standard, "全局".into())
     );
 
-    // 单仓、预设与需求层禁止覆写 workflow.mode。
-    let mut repo_bad = Policy::default();
-    repo_bad.repositories.insert(
+    // 历史遗留单仓、预设层 workflow.mode 必须兼容通过校验且被安全忽略，不能阻断其他策略求值。
+    let mut repo_legacy = Policy::default();
+    repo_legacy.repositories.insert(
         "svc".into(),
         [("workflow.mode".into(), set(&["strict"]))].into(),
     );
-    assert!(repo_bad.validate().is_err());
+    assert!(repo_legacy.validate().is_ok());
+    let eff_repo =
+        repo_legacy.resolve_with_global(Some(&global), "svc", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        workflow_mode_from_effective(&eff_repo)?,
+        (WorkflowMode::Standard, "全局".into())
+    );
+    assert!(
+        eff_repo.fields["workflow.mode"]
+            .trace
+            .iter()
+            .any(|t| t.starts_with("兼容提示 · "))
+    );
+    assert!(
+        repo_legacy
+            .effective_manual_project_approval(Some(&global))
+            .is_ok()
+    );
 
-    let mut preset_bad = Policy::default();
-    preset_bad
+    let mut preset_legacy = Policy::default();
+    preset_legacy
         .preset
         .insert("workflow.mode".into(), set(&["strict"]));
-    assert!(preset_bad.validate().is_err());
+    assert!(preset_legacy.validate().is_ok());
+    let eff_preset =
+        preset_legacy.resolve_with_global(None, ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        workflow_mode_from_effective(&eff_preset)?,
+        (WorkflowMode::Lite, "默认".into())
+    );
+    assert!(
+        eff_preset.fields["workflow.mode"]
+            .trace
+            .iter()
+            .any(|t| t.starts_with("兼容提示 · "))
+    );
 
+    // 需求层仍严格禁止覆写 workflow.mode。
     let mut req_layer = Layer::new();
     req_layer.insert("workflow.mode".into(), set(&["strict"]));
     assert!(

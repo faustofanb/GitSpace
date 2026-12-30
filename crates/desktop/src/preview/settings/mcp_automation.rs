@@ -530,12 +530,13 @@ impl WorkspacePreview {
             None,
             cx,
         )
-        .child(card_row(
+        .child(status_row(
             "当前工作区生效状态",
             "MCP 与运维命令执行器实时共用此已生效策略（绝不直接信任未激活草稿中的提权修改）。",
             h_flex()
-                .gap_1p5()
+                .w_full()
                 .flex_wrap()
+                .gap_1p5()
                 .items_center()
                 .child(shell::badge(
                     format!("校验：{}（来源：{eff_cmd_src}）", eff_cmd_pol.label()),

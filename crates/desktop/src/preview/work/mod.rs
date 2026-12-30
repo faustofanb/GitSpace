@@ -24,22 +24,23 @@ use gitspace_application::{
     },
     work::{
         Action, Focus, Notebook, Proposal, ProposalSource, TaskInput, WorkPlan, WorkStore,
-        confirm_work, confirm_work_with_approval,
+        confirm_append_repositories, confirm_work, confirm_work_with_approval,
         overview::{
             ArtifactsSummary, CicdLinkSummary, PlanDraftSummary, RequirementSummary, SummaryInput,
             WorktreeLiveStatus, build_requirement_summary, derive_delivery_signals,
         },
-        prepare_work, prepare_work_with_approval, project_policy,
+        prepare_append_repositories, prepare_work, prepare_work_with_approval, project_policy,
     },
 };
 use gitspace_domain::{
     CheckoutIdentity,
     delivery::SuggestedAction,
     documents::{
-        Changes as DocChanges, GovernanceMode, Kind, ProjectApproval, RequirementCounts, StageKind,
-        WorkBucket, WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter, WorkViewMode, Workflow,
-        WorktreeActivityFilter, classify_work_item, extract_requirement_from_worktree,
-        matches_query, matches_requirement_id, requirement_state_label,
+        Assignment, Changes as DocChanges, GovernanceMode, Kind, ProjectApproval,
+        RequirementCounts, StageKind, WorkBucket, WorkGroupBy, WorkItemMeta, WorkQuery,
+        WorkQueueFilter, WorkViewMode, Workflow, WorktreeActivityFilter, classify_work_item,
+        extract_requirement_from_worktree, matches_query, matches_requirement_id,
+        requirement_state_label,
     },
 };
 use gitspace_workspace::{

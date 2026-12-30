@@ -232,6 +232,71 @@ impl Project {
         }
     }
 
+    /// 向已立项的受管研发需求仅追加新的分工仓（不删除或改写既有分工、工作树台账与正文）。
+    pub fn append_repositories(
+        &self,
+        source: &str,
+        layout: &Layout,
+        state: &str,
+        added: &[Assignment],
+        operation: Uuid,
+        approval: ProjectApproval,
+    ) -> Result<String, String> {
+        if self.workflow != Workflow::Development || self.closure.is_some() {
+            return Err("仅受管研发需求可追加分工仓".into());
+        }
+        if !matches!(state, "new" | "active" | "review") {
+            return Err("已完成或状态异常的需求不可直接追加分工仓，请先重开轮次".into());
+        }
+        if operation.is_nil() {
+            return Err("追加分工仓缺少有效操作号".into());
+        }
+        if added.is_empty() {
+            return Err("请至少选择一个待追加的仓库".into());
+        }
+        let existing: BTreeSet<&str> = self.repositories.iter().map(|r| r.repo.as_str()).collect();
+        let mut seen_new = BTreeSet::new();
+        for item in added {
+            if existing.contains(item.repo.as_str()) || !seen_new.insert(item.repo.as_str()) {
+                return Err(format!("分工仓重复或已存在：{}", item.repo));
+            }
+        }
+        let mut next_repos = self.repositories.clone();
+        next_repos.extend(added.iter().cloned());
+        let candidate = Project {
+            opened_by: if self.delivery.is_some() {
+                self.opened_by
+            } else {
+                operation
+            },
+            repositories: next_repos.clone(),
+            approval: Some(approval),
+            ..self.clone()
+        };
+        candidate.validate()?;
+        let next =
+            frontmatter::update_value(source, layout.field("repositories"), json!(next_repos))?;
+        if let Some(mut flow) = self.delivery.clone() {
+            flow.operation = operation;
+            let names: Vec<&str> = added.iter().map(|r| r.repo.as_str()).collect();
+            flow.log.push(format!(
+                "追加分工仓（{}）：{}",
+                approval.label(),
+                names.join("、")
+            ));
+            let value = serde_json::to_string(&flow).map_err(|_| "交付记录无法序列化")?;
+            frontmatter::replace(&next, layout.field("delivery"), &value)
+        } else {
+            let next =
+                frontmatter::replace(&next, layout.field("opened_by"), &operation.to_string())?;
+            if self.approval.is_some() {
+                frontmatter::replace(&next, layout.field("approval_mode"), approval.key())
+            } else {
+                append_fields(&next, layout, &[("approval_mode", json!(approval))])
+            }
+        }
+    }
+
     /// 决策以最后一次人工确认的独立操作号复核。
     pub fn decision(&self) -> Uuid {
         self.delivery
@@ -390,6 +455,180 @@ mod delivery_tests {
         assert!(Document::MANAGED_FIELDS.contains(&"approval_mode"));
         let tampered = auto_raw.replace("\"auto_policy\"", "\"human\"");
         assert!(Document::check_edit(&auto_raw, &tampered, &layout).is_err());
+        Ok(())
+    }
+
+    /// 验证 `Project::append_repositories` 覆盖未进交付流（含无 `approval_mode` 旧文档）、
+    /// 已进交付流保留既有台账与正文、以及拒绝重复仓/非研发/已完成状态。
+    #[test]
+    fn append_repositories_preserves_state_ledger_and_rejects_invalid_cases() -> Result<(), String>
+    {
+        let key = WorkspaceKey(Uuid::new_v4());
+        let layout = Layout::default();
+        let (path, original) = Draft {
+            id: "REQ-20261230-099".into(),
+            kind: Kind::Requirement,
+            title: "追加分工仓".into(),
+            slug: None,
+            tags: Vec::new(),
+            body: "# 追加分工仓\n\n原始正文\n".into(),
+        }
+        .render(key, &layout, 2026)?;
+        let base_source = original.replacen("---\n", "---\ncustom: keep # note\n", 1);
+        let init_project = Project {
+            opened_by: Uuid::new_v4(),
+            workflow: Workflow::Development,
+            repositories: vec![Assignment {
+                repo: "api".into(),
+                checkout: "a".repeat(64),
+                item: "后端".into(),
+                overrides: Layer::default(),
+            }],
+            closure: None,
+            approval: None,
+            delivery: None,
+            history: vec![],
+        };
+        let extra = Assignment {
+            repo: "pad".into(),
+            checkout: "b".repeat(64),
+            item: "工位终端".into(),
+            overrides: Layer::default(),
+        };
+
+        // 1. `delivery == None` 且旧文档无 `approval_mode`：追加后补齐 `approval_mode` 并更新 `opened_by`。
+        let legacy_raw = init_project.initiate(&base_source, &layout)?;
+        let op1 = Uuid::new_v4();
+        let appended_new = init_project.append_repositories(
+            &legacy_raw,
+            &layout,
+            "new",
+            std::slice::from_ref(&extra),
+            op1,
+            ProjectApproval::AutoPolicy,
+        )?;
+        let doc1 = Document::parse(key, &layout, &path, &appended_new)?;
+        let p1 = doc1.project.ok_or("缺少 project")?;
+        assert_eq!(p1.repositories.len(), 2);
+        assert_eq!(p1.opened_by, op1);
+        assert_eq!(p1.approval, Some(ProjectApproval::AutoPolicy));
+        assert!(appended_new.contains("custom: keep # note\n"));
+        assert_eq!(
+            &appended_new[doc1.body_start..],
+            "# 追加分工仓\n\n原始正文\n"
+        );
+
+        // 2. 已有 `approval_mode` 再次追加（Human）替换 `approval_mode` 并保持正文不变。
+        let extra_web = Assignment {
+            repo: "web".into(),
+            checkout: "c".repeat(64),
+            item: "网页端".into(),
+            overrides: Layer::default(),
+        };
+        let op2 = Uuid::new_v4();
+        let appended_human = p1.append_repositories(
+            &appended_new,
+            &layout,
+            "new",
+            std::slice::from_ref(&extra_web),
+            op2,
+            ProjectApproval::Human,
+        )?;
+        let doc2 = Document::parse(key, &layout, &path, &appended_human)?;
+        let p2 = doc2.project.ok_or("缺少 project")?;
+        assert_eq!(p2.repositories.len(), 3);
+        assert_eq!(p2.opened_by, op2);
+        assert_eq!(p2.approval, Some(ProjectApproval::Human));
+
+        // 3. `delivery == Some(...)`（active）：保留既有 `flow.repos` 与 `state`，更新 `flow.operation` 并追加日志。
+        let mut flow = crate::delivery::Flow {
+            operation: Uuid::new_v4(),
+            ..Default::default()
+        };
+        flow.repos
+            .insert("api".into(), crate::delivery::Ledger::default());
+        let active_raw = p2.deliver(&appended_human, &layout, "active", &flow, false)?;
+        let active_doc = Document::parse(key, &layout, &path, &active_raw)?;
+        let active_proj = active_doc.project.ok_or("缺少 active project")?;
+        let op3 = Uuid::new_v4();
+        let extra_cli = Assignment {
+            repo: "cli".into(),
+            checkout: "d".repeat(64),
+            item: "命令行".into(),
+            overrides: Layer::default(),
+        };
+        let appended_active = active_proj.append_repositories(
+            &active_raw,
+            &layout,
+            "active",
+            std::slice::from_ref(&extra_cli),
+            op3,
+            ProjectApproval::AutoPolicy,
+        )?;
+        let doc3 = Document::parse(key, &layout, &path, &appended_active)?;
+        let p3 = doc3.project.ok_or("缺少 project")?;
+        assert_eq!(doc3.state.as_deref(), Some("active"));
+        assert_eq!(p3.repositories.len(), 4);
+        assert_eq!(p3.decision(), op3);
+        let flow3 = p3.delivery.as_ref().ok_or("缺少 delivery")?;
+        assert!(flow3.repos.contains_key("api"));
+        assert!(
+            flow3
+                .log
+                .iter()
+                .any(|l| l.contains("追加分工仓") && l.contains("cli"))
+        );
+        assert_eq!(
+            &appended_active[doc3.body_start..],
+            "# 追加分工仓\n\n原始正文\n"
+        );
+
+        // 4. 拒绝重复仓、done 状态与只读调查。
+        assert!(
+            p3.append_repositories(
+                &appended_active,
+                &layout,
+                "active",
+                std::slice::from_ref(&extra_cli),
+                Uuid::new_v4(),
+                ProjectApproval::Human,
+            )
+            .is_err()
+        );
+        assert!(
+            p3.append_repositories(
+                &appended_active,
+                &layout,
+                "done",
+                &[Assignment {
+                    repo: "docs".into(),
+                    checkout: "e".repeat(64),
+                    item: "文档".into(),
+                    overrides: Layer::default(),
+                }],
+                Uuid::new_v4(),
+                ProjectApproval::Human,
+            )
+            .is_err()
+        );
+        let inv = Project {
+            workflow: Workflow::Investigation,
+            repositories: vec![],
+            delivery: None,
+            ..init_project
+        };
+        let inv_raw = inv.initiate(&base_source, &layout)?;
+        assert!(
+            inv.append_repositories(
+                &inv_raw,
+                &layout,
+                "new",
+                std::slice::from_ref(&extra),
+                Uuid::new_v4(),
+                ProjectApproval::Human,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -898,6 +898,45 @@ fn card(
         .child(head)
 }
 
+/// 卡片内纵向状态行：标题与说明占满整行宽度，状态徽章置于下方并自动换行，避免长徽章挤压左侧文案。
+pub(super) fn status_row(
+    title: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    badges: impl IntoElement,
+    last: bool,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .w_full()
+        .py_2p5()
+        .px_4()
+        .gap_2()
+        .when(!last, |r| {
+            r.border_b_1().border_color(cx.theme().border.opacity(0.55))
+        })
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_normal()
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .whitespace_normal()
+                        .child(desc.into()),
+                ),
+        )
+        .child(badges)
+}
+
 /// 卡片内单行设置项（带底分隔线与舒适留白）。
 fn card_row(
     title: impl Into<SharedString>,

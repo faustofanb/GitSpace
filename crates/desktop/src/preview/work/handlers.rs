@@ -1850,6 +1850,255 @@ impl WorkspacePreview {
         });
     }
 
+    /// 打开「追加分工仓」弹窗：仅展示当前已登记但尚未纳入该受管研发需求分工的仓库。
+    pub(super) fn open_append_repo_dialog(
+        &mut self,
+        req_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::{checkbox::Checkbox, input::Input};
+        if self.busy() {
+            return;
+        }
+        let (Some(b), Some(profile)) = (self.board.as_ref(), self.session.profile.as_ref()) else {
+            return;
+        };
+        let Some(page) = b.data.shelf.library.pages.get(&req_id).cloned() else {
+            return;
+        };
+        let Some(proj) = page.document.project.as_ref() else {
+            self.error = Some("当前需求尚未正式立项，无法追加分工仓。".into());
+            cx.notify();
+            return;
+        };
+        if proj.workflow != Workflow::Development
+            || proj.closure.is_some()
+            || !b.data.approved.contains(&req_id)
+            || page.document.state.as_deref() == Some("done")
+        {
+            self.error = Some("仅未完成的已核准受管研发需求支持追加分工仓。".into());
+            cx.notify();
+            return;
+        }
+        let existing_set: BTreeSet<&str> =
+            proj.repositories.iter().map(|r| r.repo.as_str()).collect();
+        let candidates: Vec<String> = profile
+            .repositories
+            .iter()
+            .map(|co| co.relative_path.display().to_string())
+            .filter(|rel| !existing_set.contains(rel.as_str()))
+            .collect();
+        if candidates.is_empty() {
+            self.receipt = Some("工作区全部已登记仓库均已在当前需求分工内。".into());
+            cx.notify();
+            return;
+        }
+        let existing_count = proj.repositories.len();
+        let title = page.document.title.clone();
+        let init_selected: BTreeSet<String> = if candidates.len() == 1 {
+            candidates.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let selected_state = cx.new(|_| init_selected);
+        let item_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("可选分工说明，留空默认「{title} · <仓名> 实现」"))
+        });
+        let ticket = self.ticket;
+        let owner = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let selected = selected_state.read(cx).clone();
+            let mut list = v_flex().w_full().gap_1p5();
+            for (idx, rel) in candidates.iter().enumerate() {
+                let checked = selected.contains(rel);
+                let repo_toggle = rel.clone();
+                let sel_cb = selected_state.clone();
+                list = list.child(
+                    Checkbox::new(("append-repo-opt", idx))
+                        .small()
+                        .checked(checked)
+                        .label(rel.clone())
+                        .on_change(move |on: &bool, _, cx| {
+                            sel_cb.update(cx, |set, cx| {
+                                if *on {
+                                    set.insert(repo_toggle.clone());
+                                } else {
+                                    set.remove(&repo_toggle);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            let body = v_flex()
+                .w_full()
+                .gap_2p5()
+                .child(shell::dialog_kv_card(
+                    &[
+                        ("需求编号", req_id.clone()),
+                        ("已有分工仓", format!("{existing_count} 个")),
+                        ("可追加候选", format!("{} 个", candidates.len())),
+                    ],
+                    false,
+                    cx,
+                ))
+                .child(shell::dialog_scroll_card(
+                    "append-repo-list",
+                    px(180.),
+                    list,
+                    cx,
+                ))
+                .child(Input::new(&item_in).small())
+                .child(shell::dialog_notice(
+                    "info",
+                    "仅追加所选仓库到当前需求分工，不移除或改写既有分工、工作树台账与正文；确认后可在多仓工作树矩阵按需建树。",
+                    shell::Tone::Neutral,
+                    cx,
+                ));
+            let o_ok = owner.clone();
+            let id_ok = req_id.clone();
+            let sel_ok = selected_state.clone();
+            let item_ok = item_in.clone();
+            let confirm_empty = selected.is_empty();
+            dialog
+                .width(px(500.))
+                .title("追加分工仓")
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("append-repo-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("append-repo-confirm")
+                                .small()
+                                .primary()
+                                .disabled(confirm_empty)
+                                .label("确认追加分工仓")
+                                .on_click(move |_, w, cx| {
+                                    let chosen: Vec<String> =
+                                        sel_ok.read(cx).iter().cloned().collect();
+                                    if chosen.is_empty() {
+                                        return;
+                                    }
+                                    let desc = item_ok.read(cx).value().trim().to_owned();
+                                    w.close_dialog(cx);
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        v.confirm_append_repositories_ui(
+                                            id_ok.clone(),
+                                            chosen,
+                                            desc,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 后台校验登记与策略后，原子追加新分工仓并写入人工决策收据，联动刷新工作台矩阵。
+    fn confirm_append_repositories_ui(
+        &mut self,
+        req_id: String,
+        selected_repos: Vec<String>,
+        item_desc: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(b) = &self.board else { return };
+        let vault = b.data.vault.clone();
+        let expected_catalog = self.session.catalog.clone();
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
+        self.run("追加分工仓", None, window, cx, move |db| {
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请刷新后重试",
+                ));
+            }
+            let entry = live_catalog.find(ws_key)?;
+            let profile = db.read(entry)?;
+            let reader = LocalWorkspace::new(db.clone(), live_catalog.clone());
+            let shelf = vault.refresh(None, false)?;
+            let title = shelf
+                .library
+                .pages
+                .get(&req_id)
+                .map(|p| p.document.title.clone())
+                .ok_or_else(|| io::Error::other(format!("未找到需求 {req_id}")))?;
+            let mut added = Vec::with_capacity(selected_repos.len());
+            for repo_rel in &selected_repos {
+                let co = profile
+                    .repositories
+                    .iter()
+                    .find(|c| c.relative_path.display().to_string() == *repo_rel)
+                    .ok_or_else(|| io::Error::other(format!("仓库 {repo_rel} 不在当前登记内")))?;
+                let item = if item_desc.is_empty() {
+                    format!("{title} · {repo_rel} 实现")
+                } else {
+                    item_desc.clone()
+                };
+                added.push(Assignment {
+                    repo: repo_rel.clone(),
+                    checkout: gitspace_application::policy::Fingerprint::of(co)?.0,
+                    item,
+                    overrides: gitspace_domain::discovery::Layer::new(),
+                });
+            }
+            let plan = prepare_append_repositories(
+                &db,
+                &reader,
+                &vault,
+                &live_catalog,
+                &shelf.library,
+                &req_id,
+                added,
+                ProjectApproval::Human,
+            )?;
+            let saved = confirm_append_repositories(
+                &db,
+                &reader,
+                &vault,
+                &live_catalog,
+                &shelf.library,
+                plan,
+                ProjectApproval::Human,
+            )
+            .map_err(|e| match e {
+                SaveError::Refused(e) => e,
+                SaveError::Conflict(_) => {
+                    io::Error::other("磁盘原文已变化，未修改分工，请刷新后重试")
+                }
+            })?;
+            let id = saved.document.key.id.clone();
+            let sig = db.emit_refresh_signal_with_paths(
+                ws_key,
+                &["work", "documents"],
+                None,
+                Some("append_repositories"),
+                &[],
+            );
+            Ok(Response::Published(id, None)
+                .outcome()
+                .with_signal(sig, &["work", "documents"]))
+        });
+    }
+
     /// 只有确认按钮可以消费预览。主记录已写入后重新读取最新草稿本再移除已消费令牌，防止覆盖并发草案。
     pub(in crate::preview) fn publish_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {

@@ -824,6 +824,210 @@ pub fn confirm_work_with_approval(
     Ok(current.result)
 }
 
+/// 向已立项受管研发需求追加分工仓的不可变预览计划。
+#[derive(Debug)]
+pub struct AppendReposPlan {
+    req_id: String,
+    added: Vec<Assignment>,
+    operation: Uuid,
+    approval: ProjectApproval,
+    original: Arc<Page>,
+    result: Arc<Page>,
+    policy: PolicyPlan,
+    digest: Fingerprint,
+}
+
+impl AppendReposPlan {
+    /// 逐仓查看追加后全部责任仓的生效策略。
+    pub fn policy(&self) -> &PolicyPlan {
+        &self.policy
+    }
+    /// 拟发布的完整主记录。
+    pub fn result(&self) -> &Arc<Page> {
+        &self.result
+    }
+    /// 本次拟追加的分工仓清单。
+    pub fn added(&self) -> &[Assignment] {
+        &self.added
+    }
+    /// 若任一责任仓存在策略冲突则暂停确认。
+    pub fn allowed(&self) -> bool {
+        !self
+            .policy
+            .repositories()
+            .iter()
+            .any(|r| r.proposed.conflicted())
+    }
+}
+
+/// 构造向已立项受管研发需求追加分工仓的预览计划（不落盘）。
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_append_repositories(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    req_id: &str,
+    added: Vec<Assignment>,
+    approval: ProjectApproval,
+) -> io::Result<AppendReposPlan> {
+    prepare_append_inner(
+        db,
+        reader,
+        store,
+        catalog,
+        library,
+        req_id,
+        added,
+        Uuid::new_v4(),
+        approval,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_append_inner(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    req_id: &str,
+    added: Vec<Assignment>,
+    operation: Uuid,
+    approval: ProjectApproval,
+) -> io::Result<AppendReposPlan> {
+    let key = store.workspace();
+    if catalog.find(key).is_err()
+        || !db.load()?.same_workspace_entry(catalog, key)
+        || !library.issues.is_empty()
+    {
+        return Err(invalid("工作区不符或文档待核对，请先在文档页处理"));
+    }
+    if approval == ProjectApproval::AutoPolicy {
+        let inputs = db.inputs(key, Source::Active)?;
+        let (require_manual, origin) = inputs
+            .active
+            .effective_manual_project_approval(Some(&inputs.global))
+            .map_err(invalid)?;
+        if require_manual {
+            return Err(invalid(format!(
+                "当前生效策略（来源：{origin}）要求人工确认立项变更，禁止自动追加分工仓"
+            )));
+        }
+    }
+    let page = library
+        .pages
+        .get(req_id)
+        .filter(|p| p.document.kind == Kind::Requirement)
+        .cloned()
+        .ok_or_else(|| invalid(format!("未找到需求：{req_id}")))?;
+    let project = page
+        .document
+        .project
+        .as_ref()
+        .ok_or_else(|| invalid("目标需求尚未正式立项，请先立项或提交立项草案"))?;
+    if !store.approved(&page)? {
+        return Err(invalid("需求立项收据核验不通过，禁止追加分工仓"));
+    }
+    let layout = store.layout();
+    let state = page.document.state.as_deref().unwrap_or("new");
+    let raw = project
+        .append_repositories(&page.raw, layout, state, &added, operation, approval)
+        .map_err(invalid)?;
+    let result =
+        Arc::new(Page::parse(key, layout, page.path.clone(), raw.into()).map_err(invalid)?);
+    let next_project = result
+        .document
+        .project
+        .as_ref()
+        .ok_or_else(|| invalid("追加后缺少有效立项结构"))?;
+    let policy = project_policy_for_workspace(db, reader, catalog, key, next_project)?;
+    let digest = Fingerprint::of(&(
+        "append_repositories",
+        operation,
+        req_id,
+        &added,
+        approval,
+        policy.digest(),
+        &result.version,
+        &result.path,
+    ))?;
+    Ok(AppendReposPlan {
+        req_id: req_id.to_owned(),
+        added,
+        operation,
+        approval,
+        original: page,
+        result,
+        policy,
+        digest,
+    })
+}
+
+/// 消费预览计划并原子写入追加分工仓后的主记录与独立决策收据（人工或受控自动策略）。
+pub fn confirm_append_repositories(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    plan: AppendReposPlan,
+    approval: ProjectApproval,
+) -> Result<Arc<Page>, SaveError> {
+    if !plan.allowed() {
+        return Err(invalid("配置冲突，已停止追加分工仓").into());
+    }
+    if plan.approval != approval {
+        return Err(invalid("批准来源与预览计划不符，已停止追加分工仓").into());
+    }
+    let current = prepare_append_inner(
+        db,
+        reader,
+        store,
+        catalog,
+        library,
+        &plan.req_id,
+        plan.added.clone(),
+        plan.operation,
+        approval,
+    )?;
+    if current.digest != plan.digest || current.policy != plan.policy {
+        return Err(invalid("登记、策略、原文或 Git 证据发生变化，请重新预览").into());
+    }
+    let action = if current
+        .result
+        .document
+        .project
+        .as_ref()
+        .is_some_and(|p| p.delivery.is_some())
+    {
+        Action::Advance
+    } else {
+        Action::Adopt
+    };
+    let decision = Decision {
+        schema_version: 1,
+        operation: current.operation,
+        workspace: store.workspace(),
+        registration: catalog.find(store.workspace())?.version,
+        policy: current.policy.version(),
+        action,
+        plan: current.digest,
+        before: Some(current.original.version.clone()),
+        after: current.result.version.clone(),
+        scope: scope(&current.result)?,
+        approval: Some(approval),
+        at: SystemTime::now(),
+    };
+    store.publish_document(WritePlan {
+        before: Some(current.original),
+        after: current.result.clone(),
+        decision: Some(decision),
+    })?;
+    Ok(current.result)
+}
+
 #[cfg(test)]
 mod compat_tests {
     use super::*;

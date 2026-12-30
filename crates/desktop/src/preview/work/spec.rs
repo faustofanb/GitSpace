@@ -327,6 +327,32 @@ impl WorkspacePreview {
             }
         }
 
+        let assigned_set: BTreeSet<&str> = assigned_items.iter().map(|(r, _)| r.as_str()).collect();
+        let has_unassigned = self.session.profile.as_ref().is_some_and(|p| {
+            p.repositories.iter().any(|co| {
+                let rel = co.relative_path.display().to_string();
+                !assigned_set.contains(rel.as_str())
+            })
+        });
+        let mut header = shell::section_header(
+            format!("多仓工作树矩阵 · {req_id}"),
+            Some(repos_order.len()),
+            cx,
+        );
+        if is_managed_approved && !is_done && has_unassigned {
+            let req_id_btn = req_id.to_owned();
+            header = header.child(
+                Button::new("mx-append-repo")
+                    .xsmall()
+                    .outline()
+                    .disabled(busy)
+                    .icon(shell::icon("plus").size(px(12.)))
+                    .label("追加分工仓")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_append_repo_dialog(req_id_btn.clone(), w, cx);
+                    })),
+            );
+        }
         let rec_infos = b.recovery_for(req_id);
         let mut card = v_flex()
             .w_full()
@@ -336,11 +362,7 @@ impl WorkspacePreview {
             .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .overflow_hidden()
-            .child(shell::section_header(
-                format!("多仓工作树矩阵 · {req_id}"),
-                Some(repos_order.len()),
-                cx,
-            ));
+            .child(header);
 
         if repos_order.is_empty() {
             return card.child(

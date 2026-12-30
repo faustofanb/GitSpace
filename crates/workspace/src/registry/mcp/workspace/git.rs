@@ -160,7 +160,7 @@ impl WorkspaceMcpHandler<'_> {
             .cloned()
         else {
             return ManagedTargetLookup::Blocked(format!(
-                "仓库 {repo_rel} 不在该需求已确认的分工范围内"
+                "仓库 {repo_rel} 不在该需求已确认的分工范围内；请先调用 requirement_plan_draft 传入该仓追加分工（策略允许时自动生效），或在 GitSpace 桌面端「多仓工作树矩阵」点击「追加分工仓」后再建树"
             ));
         };
         ManagedTargetLookup::ManagedDev(page.clone(), Box::new(proj), Box::new(item))

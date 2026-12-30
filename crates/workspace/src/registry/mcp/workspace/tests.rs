@@ -4324,3 +4324,181 @@ fn default_lite_mode_creates_lightweight_and_upgrades_to_managed_by_workload() -
     assert_eq!(back_lite["plan"]["status"], "lightweight");
     Ok(())
 }
+
+/// 验证已立项受管研发需求（含 `new` 未进交付流与 `active` 已进交付流）支持仅追加新分工仓：
+/// - 初始 `worktree_create` 对未分配仓阻断并提示追加路径；
+/// - 关闭强制人工审核时 `requirement_plan_draft` 自动追加新仓并可立即建树；
+/// - 重复传全量仓幂等返回，传真子集试图移除既有仓被拒；
+/// - 开启强制人工审核时返回 `manual_approval_required` 且不落盘修改。
+#[test]
+fn mcp_append_repositories_to_approved_managed_requirement_and_create_worktree() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("AppendReposWS");
+    for rel in ["backend", "web", "pad", "cli"] {
+        let repo = ws_dir.join(rel);
+        fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-b", "main"])?;
+        fs::write(repo.join("README.md"), "# repo\n")?;
+        run_git(&repo, &["add", "README.md"])?;
+        run_git(&repo, &["commit", "-m", "init"])?;
+    }
+    let ws_canon = ws_dir.canonicalize()?;
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let ws_key = WorkspaceKey::fresh();
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let mut repositories = Vec::new();
+    for rel in ["backend", "web", "pad", "cli"] {
+        let common = identity(&ws_canon.join(rel).join(".git"))?;
+        repositories.push(CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common.clone(),
+            },
+            relative_path: PathBuf::from(rel),
+            git_dir: common.path,
+        });
+    }
+    let catalog = Catalog {
+        active: Some(ws_key),
+        workspaces: vec![entry.clone()],
+    };
+    db.publish(
+        &Catalog::default(),
+        &catalog,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories,
+        }),
+    )?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("预期尚未初始化文档库"));
+    };
+    let vault = db.enable_vault(plan)?;
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+
+    // 1. 创建含 backend + web 的受管研发需求；pad 初始建树须被拒并提示可追加分工仓。
+    let r1 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"三仓联动需求","slug":"三仓联动","workflow":"development","body":"需求说明","repos":["backend: 接口","web: 页面"]}}}),
+        ],
+    )?;
+    let created = call_payload(&r1[1]).map_err(io::Error::other)?;
+    let req_id = created["id"].as_str().unwrap_or("").to_owned();
+    assert_eq!(created["plan"]["status"], "auto_approved");
+
+    let r_blocked = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_id,"repo":"pad"}}}),
+        ],
+    )?;
+    assert_eq!(r_blocked[1]["result"]["isError"], true);
+    let err_txt = r_blocked[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(err_txt.contains("requirement_plan_draft"));
+    assert!(err_txt.contains("追加分工仓"));
+
+    // 2. 在 `new` 状态（`delivery.is_none()`）下追加 `pad` 并核验收据有效。
+    let r_new_append = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["pad: 工位终端回显"]}}}),
+        ],
+    )?;
+    let new_appended = call_payload(&r_new_append[1]).map_err(io::Error::other)?;
+    assert_eq!(new_appended["status"], "appended");
+    assert_eq!(new_appended["appended"], true);
+    assert_eq!(new_appended["repos"].as_array().map(Vec::len), Some(3));
+    let shelf = vault.refresh(None, false)?;
+    assert!(gitspace_application::work::WorkStore::approved(
+        &vault,
+        &shelf.library.pages[&req_id]
+    )?);
+
+    // 3. 为 backend 建树进入 `active`（`delivery.is_some()`）后，再追加 `cli` 并立即给 `pad`、`cli` 建树。
+    let r_active = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_id,"repo":"backend"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["cli: 批处理工具"]}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_id,"repo":"pad"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":req_id,"repo":"cli"}}}),
+        ],
+    )?;
+    let active_append = call_payload(&r_active[2]).map_err(io::Error::other)?;
+    assert_eq!(active_append["status"], "appended");
+    assert_eq!(active_append["repos"].as_array().map(Vec::len), Some(4));
+    assert_eq!(r_active[3]["result"]["isError"], false);
+    assert_eq!(r_active[4]["result"]["isError"], false);
+    let shelf = vault.refresh(None, false)?;
+    assert!(gitspace_application::work::WorkStore::approved(
+        &vault,
+        &shelf.library.pages[&req_id]
+    )?);
+
+    // 4. 重复提交全量 4 仓幂等返回 `already_initiated`；传真子集试图移除既有仓必须被拒。
+    let r_check = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 接口","web: 页面","pad: 工位终端回显","cli: 批处理工具"]}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 接口"]}}}),
+        ],
+    )?;
+    let idem = call_payload(&r_check[1]).map_err(io::Error::other)?;
+    assert_eq!(idem["status"], "already_initiated");
+    assert_eq!(r_check[2]["result"]["isError"], true);
+
+    // 5. 开启强制人工审核后，对另一个已立项需求尝试追加新仓须返回 `manual_approval_required` 且不落盘修改。
+    let r_other = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"受限追加测试","slug":"受限追加","workflow":"development","body":"测试","repos":["backend: 接口"]}}}),
+        ],
+    )?;
+    let other_id = call_payload(&r_other[1]).map_err(io::Error::other)?["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let mut manual_layer = gitspace_domain::discovery::Layer::new();
+    manual_layer.insert(
+        "workflow.require_manual_project_approval".into(),
+        gitspace_domain::discovery::Override::Set(vec!["true".into()]),
+    );
+    db.save_global_policy_layer(&manual_layer)?;
+    let r_manual = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":other_id,"repos":["web: 页面"]}}}),
+        ],
+    )?;
+    let manual_res = call_payload(&r_manual[1]).map_err(io::Error::other)?;
+    assert_eq!(manual_res["status"], "manual_approval_required");
+    assert_eq!(manual_res["appended"], false);
+    assert_eq!(manual_res["repos"].as_array().map(Vec::len), Some(1));
+    let shelf = vault.refresh(None, false)?;
+    assert_eq!(
+        shelf.library.pages[&other_id]
+            .document
+            .project
+            .as_ref()
+            .map(|p| p.repositories.len()),
+        Some(1)
+    );
+    Ok(())
+}
