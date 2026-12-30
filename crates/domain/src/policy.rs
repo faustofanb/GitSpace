@@ -10,12 +10,13 @@ use crate::discovery::{
     DiscoveryConfig, Evidence, Layer, NODE_MANAGERS, Override, Provider, Resolution, resolve_field,
 };
 pub use parameters::{
-    Branch, Method, Placement, Sync, Template, Timing, branch_name, matches_generated_file,
-    ops_command_policy_from_effective, require_manual_project_approval,
+    Branch, Method, Placement, Sync, Template, Timing, WorkflowMode, branch_name,
+    matches_generated_file, ops_command_policy_from_effective, require_manual_project_approval,
     require_ops_command_activation, resolved_default_checkout,
     resolved_default_checkout_with_global, resolved_generated_files,
     resolved_generated_files_with_global, resolved_template_path,
     resolved_template_path_with_global, safe_default_checkout, safe_generated_pattern,
+    workflow_mode_from_effective,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -347,6 +348,14 @@ impl Policy {
         {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
         }
+        if self.preset.contains_key("workflow.mode")
+            || self
+                .repositories
+                .values()
+                .any(|l| l.contains_key("workflow.mode"))
+        {
+            return Err("workflow.mode 仅支持全局或工作区级配置".into());
+        }
         if self.preset.contains_key("ops.require_command_activation")
             || self
                 .repositories
@@ -356,6 +365,15 @@ impl Policy {
             return Err("ops.require_command_activation 仅支持全局或工作区级配置".into());
         }
         Ok(())
+    }
+
+    /// 基于全局默认层与工作区层求值默认需求工作流模式（`workflow.mode`）及来源标签（统一 GUI/MCP 口径）。
+    pub fn effective_workflow_mode(
+        &self,
+        global: Option<&Layer>,
+    ) -> Result<(WorkflowMode, String), String> {
+        let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
+        workflow_mode_from_effective(&eff)
     }
 
     /// 基于全局默认层与工作区层求值「需求立项必须人工审核」及来源标签（统一 GUI/MCP/应用层口径）。
@@ -415,6 +433,9 @@ impl Policy {
         }
         if requirement.is_some_and(|l| l.contains_key("workflow.require_manual_project_approval")) {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
+        }
+        if requirement.is_some_and(|l| l.contains_key("workflow.mode")) {
+            return Err("workflow.mode 仅支持全局或工作区级配置".into());
         }
         if requirement.is_some_and(|l| l.contains_key("ops.require_command_activation")) {
             return Err("ops.require_command_activation 仅支持全局或工作区级配置".into());

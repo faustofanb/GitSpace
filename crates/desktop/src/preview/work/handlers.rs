@@ -30,6 +30,8 @@ impl WorkspacePreview {
             recovery_cache: BTreeMap::new(),
             require_manual_approval: b.data.require_manual_approval,
             approval_policy_source: b.data.approval_policy_source.clone(),
+            workflow_mode: b.data.workflow_mode,
+            workflow_mode_source: b.data.workflow_mode_source.clone(),
         };
         self.board_summary_seq = self.board_summary_seq.wrapping_add(1);
         let seq = self.board_summary_seq;
@@ -828,7 +830,8 @@ impl WorkspacePreview {
         if draft.workspace != profile.workspace.key {
             return;
         }
-        match Form::new(draft, profile, window, cx) {
+        let default_lightweight = b.data.workflow_mode.defaults_to_lightweight();
+        match Form::new(draft, profile, default_lightweight, window, cx) {
             Ok(form) => {
                 if form.draft.action == Action::Create {
                     form.title.read(cx).focus_handle(cx).focus(window, cx)
@@ -1676,6 +1679,128 @@ impl WorkspacePreview {
         }
     }
 
+    /// 按轻量跟踪模式直接创建需求文档（不写入受管立项收据，后续可随时按工作量升级）。
+    pub(in crate::preview) fn create_lightweight_work(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(b) = &self.board else { return };
+        let Some(form) = &b.form else { return };
+        let draft = form.capture(cx);
+        let raw_id = draft.id.trim().to_owned();
+        let raw_title = draft.title.trim().to_owned();
+        let raw_slug = draft.slug.trim().to_owned();
+        let tags = draft.tags.clone();
+        let raw_body = draft.body.clone();
+        if raw_title.is_empty() {
+            self.error = Some("请填写需求标题".into());
+            cx.notify();
+            return;
+        }
+        if raw_body.trim().is_empty() {
+            self.error = Some("请填写原始诉求正文".into());
+            cx.notify();
+            return;
+        }
+        let vault = b.data.vault.clone();
+        let draft_token = draft.token;
+        let expected_catalog = self.session.catalog.clone();
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
+        self.run("创建轻量需求", None, window, cx, move |db| {
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请先重新核对登记（已保留当前输入）",
+                ));
+            }
+            let shelf = vault.refresh(None, false)?;
+            let inputs = gitspace_application::policy::PolicyStore::inputs(
+                &db,
+                ws_key,
+                gitspace_application::policy::Source::Active,
+            )?;
+            let effective = inputs
+                .active
+                .resolve_with_global(
+                    Some(&inputs.global),
+                    ".",
+                    None,
+                    &gitspace_domain::discovery::Evidence::default(),
+                    &[],
+                )
+                .map_err(io::Error::other)?;
+            let (style, max_chars) =
+                gitspace_domain::trees::slug_policy(&effective).map_err(io::Error::other)?;
+            let explicit_slug = (!raw_slug.is_empty()).then_some(raw_slug.as_str());
+            let slug =
+                if style != gitspace_domain::trees::SlugStyle::DocSlug || explicit_slug.is_some() {
+                    Some(
+                        gitspace_domain::trees::resolve_slug(
+                            explicit_slug,
+                            None,
+                            Some(&raw_title),
+                            style,
+                            max_chars,
+                        )
+                        .map_err(io::Error::other)?,
+                    )
+                } else {
+                    None
+                };
+            let layout = vault.layout().clone();
+            let id = if !raw_id.is_empty() {
+                raw_id
+            } else {
+                next_lightweight_req_id(&shelf.library, &layout)
+            };
+            if shelf.library.pages.contains_key(&id) {
+                return Err(io::Error::other(format!(
+                    "需求编号 {id} 已存在，请更换编号或直接编辑原需求"
+                )));
+            }
+            let body = ensure_lightweight_h1(&raw_title, &raw_body);
+            let doc_draft = gitspace_domain::documents::Draft {
+                id: id.clone(),
+                kind: Kind::Requirement,
+                title: raw_title,
+                slug,
+                tags,
+                body,
+            };
+            gitspace_application::documents::create_document(&vault, &doc_draft).map_err(|e| {
+                match e {
+                    SaveError::Refused(err) => err,
+                    SaveError::Conflict(_) => io::Error::other("文档已存在或并发冲突，请刷新核对"),
+                }
+            })?;
+            let warning = vault
+                .notebook()
+                .and_then(|mut fresh_book| {
+                    fresh_book.drafts.remove(&draft_token);
+                    fresh_book.selected = Some(Focus::Page(id.clone(), 1));
+                    vault.save_notebook(fresh_book)
+                })
+                .err()
+                .map(|e| e.to_string());
+            let sig = db.emit_refresh_signal_with_paths(
+                ws_key,
+                &["work", "documents"],
+                None,
+                Some("create_lightweight"),
+                &[],
+            );
+            Ok(Response::Published(id, warning)
+                .outcome()
+                .with_signal(sig, &["work", "documents"]))
+        });
+    }
+
     /// 真实重扫与需求级策略预览。自动读取最新目录，无关工作区变化不误阻断当前需求立项。
     pub(in crate::preview) fn review_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &self.board else { return };
@@ -2483,4 +2608,61 @@ pub(in crate::preview) fn compute_requirement_counts(
         .collect();
     let wt_only_ids: BTreeSet<String> = worktree_reqs.keys().cloned().collect();
     gitspace_application::work::count_requirements(pages, drafts, &wt_counts, &wt_only_ids)
+}
+
+/// 按当前文档库前缀与 UTC+8 当日日期扫描递增生成下一个轻量需求 ID（如 `REQ-20261229-003`）。
+fn next_lightweight_req_id(
+    library: &gitspace_application::documents::Library,
+    layout: &gitspace_domain::documents::Layout,
+) -> String {
+    let prefix = if layout.id_prefix.trim().is_empty() {
+        "REQ"
+    } else {
+        layout.id_prefix.trim()
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64
+        + 8 * 3600;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    let head = format!("{prefix}-{year:04}{m:02}{d:02}-");
+    let max_seq = library
+        .pages
+        .keys()
+        .filter_map(|id| id.strip_prefix(&head))
+        .filter_map(|tail| tail.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("{head}{:03}", max_seq + 1)
+}
+
+/// 若正文代码块外不含一级标题，则在顶部补齐 `# {title}` 并保证末尾换行。
+fn ensure_lightweight_h1(title: &str, body: &str) -> String {
+    let mut in_fence = false;
+    let has_h1 = body.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            return false;
+        }
+        !in_fence && trimmed.starts_with("# ")
+    });
+    if has_h1 {
+        if body.ends_with('\n') {
+            body.to_owned()
+        } else {
+            format!("{body}\n")
+        }
+    } else {
+        format!("# {}\n\n{}\n", title.trim(), body.trim_end())
+    }
 }

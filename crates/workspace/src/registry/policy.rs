@@ -128,6 +128,19 @@ impl LocalRegistry {
             .map(|_| ())
     }
 
+    /// 读取指定工作区严格基于已激活策略（及全局默认层）的默认需求工作流模式与来源。
+    /// 绝不回退至未激活的 `policy.json` 草稿，确保 GUI 与 MCP 口径严格一致。
+    pub fn effective_workflow_mode(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<(gitspace_domain::policy::WorkflowMode, String)> {
+        let inputs = self.inputs(key, Source::Active)?;
+        inputs
+            .active
+            .effective_workflow_mode(Some(&inputs.global))
+            .map_err(io::Error::other)
+    }
+
     /// 读取指定工作区严格基于生效指针（及全局默认层）的「需求立项必须人工审核」配置与来源。
     /// 绝不回退至未激活的 `policy.json` 草稿，确保与 `confirm_work` / `record_decision` 严格一致。
     pub fn effective_manual_project_approval(

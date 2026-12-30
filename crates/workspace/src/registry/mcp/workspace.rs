@@ -454,6 +454,15 @@ impl WorkspaceMcpHandler<'_> {
                     Some(e.to_string()),
                 ),
             };
+        let (workflow_mode, workflow_mode_source, workflow_mode_error) =
+            match self.db.effective_workflow_mode(entry.key) {
+                Ok((mode, src)) => (mode, src, None),
+                Err(e) => (
+                    gitspace_domain::policy::WorkflowMode::Lite,
+                    format!("策略异常：{e}"),
+                    Some(e.to_string()),
+                ),
+            };
         let (vault_ready, vault_root, req_counts, unified_counts, doc_counts) =
             match self.db.scoped(entry.clone()).inspect_vault(&entry) {
                 Ok(VaultStatus::Ready(vault)) => {
@@ -528,6 +537,8 @@ impl WorkspaceMcpHandler<'_> {
             "vault_root": vault_root,
             "require_manual_project_approval": require_manual_project_approval,
             "approval_policy_source": approval_policy_source,
+            "workflow_mode": workflow_mode.key(),
+            "workflow_mode_source": workflow_mode_source,
             "requirement_states": req_counts,
             "requirement_counts": unified_counts,
             "document_counts": doc_counts,
@@ -545,6 +556,11 @@ impl WorkspaceMcpHandler<'_> {
             && let Some(obj) = overview.as_object_mut()
         {
             obj.insert("approval_policy_error".into(), json!(err));
+        }
+        if let Some(err) = workflow_mode_error
+            && let Some(obj) = overview.as_object_mut()
+        {
+            obj.insert("workflow_mode_error".into(), json!(err));
         }
         Ok(overview)
     }

@@ -496,6 +496,67 @@ fn manual_project_approval_layering_and_validation() -> Result<(), String> {
 }
 
 #[test]
+fn workflow_mode_defaults_to_lite_and_supports_global_workspace_overrides() -> Result<(), String> {
+    let policy = Policy::default();
+    let eff = policy.resolve_with_global(None, ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        workflow_mode_from_effective(&eff)?,
+        (WorkflowMode::Lite, "默认".into())
+    );
+
+    let mut global = Layer::new();
+    global.insert("workflow.mode".into(), set(&["standard"]));
+    let eff = policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        workflow_mode_from_effective(&eff)?,
+        (WorkflowMode::Standard, "全局".into())
+    );
+
+    let mut ws_policy = Policy::default();
+    ws_policy
+        .workspace
+        .insert("workflow.mode".into(), set(&["strict"]));
+    let eff =
+        ws_policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        workflow_mode_from_effective(&eff)?,
+        (WorkflowMode::Strict, "工作区".into())
+    );
+
+    // 移除工作区覆写后恢复继承全局层。
+    ws_policy.workspace.remove("workflow.mode");
+    let eff =
+        ws_policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert_eq!(
+        workflow_mode_from_effective(&eff)?,
+        (WorkflowMode::Standard, "全局".into())
+    );
+
+    // 单仓、预设与需求层禁止覆写 workflow.mode。
+    let mut repo_bad = Policy::default();
+    repo_bad.repositories.insert(
+        "svc".into(),
+        [("workflow.mode".into(), set(&["strict"]))].into(),
+    );
+    assert!(repo_bad.validate().is_err());
+
+    let mut preset_bad = Policy::default();
+    preset_bad
+        .preset
+        .insert("workflow.mode".into(), set(&["strict"]));
+    assert!(preset_bad.validate().is_err());
+
+    let mut req_layer = Layer::new();
+    req_layer.insert("workflow.mode".into(), set(&["strict"]));
+    assert!(
+        Policy::default()
+            .resolve_with_global(None, ".", Some(&req_layer), &Evidence::default(), LIMIT)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn resolved_template_path_respects_layers_clear_and_repo_placeholder() {
     let mut pol = Policy::default();
     assert_eq!(resolved_template_path(&pol, "api"), None);

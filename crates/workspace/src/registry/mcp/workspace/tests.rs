@@ -839,7 +839,7 @@ fn mcp_requirement_plan_draft_persists_without_self_approval() -> io::Result<()>
     db.save_global_policy_layer(&manual_layer)?;
 
     let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
-    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","state":"new","body":"跨仓诉求"}}});
+    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","workflow":"development","state":"new","body":"跨仓诉求"}}});
     let first_lines = send(&db, &[init_msg.clone(), create_req])?;
     let created = call_payload(&first_lines[1]).map_err(io::Error::other)?;
     assert_eq!(created["plan"]["status"], "needs_repos");
@@ -1009,7 +1009,7 @@ fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
     fs::write(&outside_img, b"\x89PNG\r\n\x1a\noutside")?;
 
     let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
-    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"new","body":"测试","original_text":"  用户原文\n第二行  ","image_paths":[img.display().to_string()]}}});
+    let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","workflow":"development","state":"new","body":"测试","original_text":"  用户原文\n第二行  ","image_paths":[img.display().to_string()]}}});
     let r_init = send(&db, &[init_msg.clone(), create_req])?;
     let created = call_payload(&r_init[1]).map_err(io::Error::other)?;
     assert_eq!(created["plan"]["status"], "auto_approved");
@@ -2492,7 +2492,7 @@ fn req_20261225_005_auto_approval_lifecycle_and_triage_parity() -> io::Result<()
             init_msg.clone(),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"双仓自动立项","slug":"自动立项","body":"描述","repos":["backend: 接口","web: 页面"]}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"零仓只读调查","slug":"只读调查","body":"调查","workflow":"investigation"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"缺仓待补","slug":"缺仓待补","body":"多仓未传"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"缺仓待补","slug":"缺仓待补","workflow":"development","body":"多仓未传"}}}),
         ],
     )?;
     let dev = call_payload(&r1[1]).map_err(io::Error::other)?;
@@ -3704,5 +3704,153 @@ fn managed_worktree_create_auto_copies_init_files_and_stays_ready() -> io::Resul
             .iter()
             .any(|r| r.step.starts_with("seed-"))
     );
+    Ok(())
+}
+
+/// 验证默认 `workflow.mode=lite`：省略 `workflow` 与 `repos` 时创建轻量需求，
+/// 支持 `active` 状态按工作量升级为受管研发、`review` 状态阻断、以及切换 `standard` / 恢复继承。
+#[test]
+fn default_lite_mode_creates_lightweight_and_upgrades_to_managed_by_workload() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("LiteDefaultWS");
+    let backend = ws_dir.join("backend");
+    let web = ws_dir.join("web");
+    fs::create_dir_all(&backend)?;
+    fs::create_dir_all(&web)?;
+    for repo in [&backend, &web] {
+        run_git(repo, &["init", "-b", "main"])?;
+        fs::write(repo.join("README.md"), "# repo\n")?;
+        run_git(repo, &["add", "README.md"])?;
+        run_git(repo, &["commit", "-m", "init"])?;
+    }
+    let ws_canon = ws_dir.canonicalize()?;
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let ws_key = WorkspaceKey::fresh();
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let mut repositories = Vec::new();
+    for rel in ["backend", "web"] {
+        let common = identity(&ws_canon.join(rel).join(".git"))?;
+        repositories.push(CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common.clone(),
+            },
+            relative_path: PathBuf::from(rel),
+            git_dir: common.path,
+        });
+    }
+    let catalog = Catalog {
+        active: Some(ws_key),
+        workspaces: vec![entry.clone()],
+    };
+    db.publish(
+        &Catalog::default(),
+        &catalog,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories,
+        }),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("预期尚未初始化文档库"));
+    };
+    let vault = db.enable_vault(vplan)?;
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}});
+    // 1. 零配置默认 workflow.mode=lite；省略 workflow/repos 创建轻量需求。
+    let r1 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"小改动文案优化","slug":"文案优化","body":"仅调整文案"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"待审轻量测试","slug":"待审测试","body":"验证 review 阻断"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"显式带仓直立项","slug":"带仓立项","body":"跨仓需求","repos":["backend: 接口","web: 页面"]}}}),
+        ],
+    )?;
+    let ov = call_payload(&r1[1]).map_err(io::Error::other)?;
+    assert_eq!(ov["workflow_mode"], "lite");
+
+    let lite = call_payload(&r1[2]).map_err(io::Error::other)?;
+    let lite_id = lite["id"].as_str().unwrap_or("").to_owned();
+    assert_eq!(lite["workflow_mode"], "lite");
+    assert_eq!(lite["plan"]["status"], "lightweight");
+    assert_eq!(lite["plan"]["managed"], false);
+    assert_eq!(lite["plan"]["can_upgrade_to_managed"], true);
+
+    let review_lite = call_payload(&r1[3]).map_err(io::Error::other)?;
+    let review_lite_id = review_lite["id"].as_str().unwrap_or("").to_owned();
+
+    let direct_dev = call_payload(&r1[4]).map_err(io::Error::other)?;
+    assert_eq!(direct_dev["plan"]["status"], "auto_approved");
+    assert_eq!(direct_dev["plan"]["managed"], true);
+
+    // 2. 轻量需求切到 active 后，按工作量调用 requirement_plan_draft 自动升级为受管研发。
+    //    review 状态的轻量需求调用 requirement_plan_draft 仍须被阻断。
+    let r2 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":lite_id,"state":"active"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":lite_id,"workflow":"development","repos":["backend: 后端重构","web: 页面联动"],"rationale":"评估工作量较大需跨仓联动"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":review_lite_id,"state":"review"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":review_lite_id,"workflow":"development","repos":["backend: 改动"]}}}),
+        ],
+    )?;
+    assert_eq!(
+        call_payload(&r2[1]).map_err(io::Error::other)?["state"],
+        "active"
+    );
+    let upgraded = call_payload(&r2[2]).map_err(io::Error::other)?;
+    assert_eq!(upgraded["status"], "auto_approved");
+    assert_eq!(upgraded["managed"], true);
+    assert_eq!(upgraded["upgraded_from_lightweight"], true);
+    assert_eq!(upgraded["state"], "active");
+    let shelf = vault.refresh(None, false)?;
+    assert!(gitspace_application::work::WorkStore::approved(
+        &vault,
+        &shelf.library.pages[&lite_id]
+    )?);
+
+    let blocked = call_payload(&r2[4]).map_err(io::Error::other)?;
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["managed"], false);
+
+    // 3. 全局层设为 standard 后，省略 workflow 与 repos 默认走 development（多仓返回 needs_repos）。
+    let mut std_layer = gitspace_domain::discovery::Layer::new();
+    std_layer.insert(
+        "workflow.mode".into(),
+        gitspace_domain::discovery::Override::Set(vec!["standard".into()]),
+    );
+    db.save_global_policy_layer(&std_layer)?;
+    let r3 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"标准模式默认受管","slug":"标准模式","body":"应进入 needs_repos"}}}),
+        ],
+    )?;
+    let std_req = call_payload(&r3[1]).map_err(io::Error::other)?;
+    assert_eq!(std_req["workflow_mode"], "standard");
+    assert_eq!(std_req["plan"]["status"], "needs_repos");
+
+    // 4. 移除全局覆写恢复继承后，再次回到默认 lite。
+    db.save_global_policy_layer(&gitspace_domain::discovery::Layer::new())?;
+    let r4 = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"恢复轻量默认","slug":"恢复轻量","body":"应回到 lightweight"}}}),
+        ],
+    )?;
+    let back_lite = call_payload(&r4[1]).map_err(io::Error::other)?;
+    assert_eq!(back_lite["workflow_mode"], "lite");
+    assert_eq!(back_lite["plan"]["status"], "lightweight");
     Ok(())
 }

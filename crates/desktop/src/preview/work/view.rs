@@ -54,15 +54,29 @@ impl WorkspacePreview {
                 ));
         } else {
             let mut modes = h_flex().gap_2().flex_shrink_0();
+            if draft.action == Action::Create {
+                modes = modes.child(
+                    shell::pill("lightweight", "轻量跟踪".into(), form.lightweight)
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(form) = v.board.as_mut().and_then(|b| b.form.as_mut()) {
+                                form.lightweight = true;
+                                cx.notify()
+                            }
+                        })),
+                );
+            }
             for (id, kind) in [
                 ("dev", Workflow::Development),
                 ("investigation", Workflow::Investigation),
             ] {
+                let selected = !form.lightweight && draft.workflow == kind;
                 modes = modes.child(
-                    shell::pill(id, kind.label().into(), draft.workflow == kind)
+                    shell::pill(id, kind.label().into(), selected)
                         .disabled(busy)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(form) = v.board.as_mut().and_then(|b| b.form.as_mut()) {
+                                form.lightweight = false;
                                 form.draft.workflow = kind;
                                 cx.notify()
                             }
@@ -175,102 +189,123 @@ impl WorkspacePreview {
                     cx,
                 ));
             }
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if draft.workflow == Workflow::Development {
-                        "勾选研发仓并填写各仓分工"
-                    } else {
-                        "调查范围可选 · 不创建工作树"
-                    }),
-            );
-            for (i, row) in form.rows.iter().enumerate() {
-                let stale = row
-                    .current
-                    .as_ref()
-                    .is_none_or(|item| item.checkout != row.chosen.checkout);
-                if row.current.is_none() && !row.checked {
-                    continue;
-                }
-                let mut line = v_flex().gap_1().flex_shrink_0().child(
-                    h_flex()
-                        .gap_2()
-                        .h(px(28.))
-                        .child(
-                            Checkbox::new(("task", i))
-                                .small()
-                                .checked(row.checked)
-                                .accessibility_label(format!("选仓 {}", row.name))
-                                .disabled(busy)
-                                .on_change(cx.listener(move |v, on: &bool, _, cx| {
-                                    if let Some(r) = v
-                                        .board
-                                        .as_mut()
-                                        .and_then(|b| b.form.as_mut())
-                                        .and_then(|f| f.rows.get_mut(i))
-                                    {
-                                        r.checked = *on;
-                                        if *on && let Some(current) = &r.current {
-                                            r.chosen = current.clone()
-                                        }
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(shell::text(("task-name", i), row.name.clone()))
-                        .when(stale, |bar| {
-                            bar.child(div().text_xs().text_color(cx.theme().danger).child(
-                                if row.current.is_none() {
-                                    "已移出登记，请取消勾选"
-                                } else {
-                                    "仓身份变化，须明确重新勾选"
-                                },
-                            ))
+            if form.lightweight {
+                body = body.child(shell::dialog_notice(
+                    "info",
+                    "轻量跟踪不绑定受管立项收据，创建后可自由切换状态并按需建树；后续若工作量扩大，可随时点击「立项并分工」或由 AI 调用 requirement_plan_draft 升级为受管研发。",
+                    shell::Tone::Neutral,
+                    cx,
+                ));
+            } else {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if draft.workflow == Workflow::Development {
+                            "勾选研发仓并填写各仓分工"
+                        } else {
+                            "调查范围可选 · 不创建工作树"
                         }),
                 );
-                if row.checked {
-                    line = line
-                        .child(Input::new(&row.item).small().disabled(busy))
-                        .child(Input::new(&row.overrides).small().disabled(busy));
+                for (i, row) in form.rows.iter().enumerate() {
+                    let stale = row
+                        .current
+                        .as_ref()
+                        .is_none_or(|item| item.checkout != row.chosen.checkout);
+                    if row.current.is_none() && !row.checked {
+                        continue;
+                    }
+                    let mut line = v_flex().gap_1().flex_shrink_0().child(
+                        h_flex()
+                            .gap_2()
+                            .h(px(28.))
+                            .child(
+                                Checkbox::new(("task", i))
+                                    .small()
+                                    .checked(row.checked)
+                                    .accessibility_label(format!("选仓 {}", row.name))
+                                    .disabled(busy)
+                                    .on_change(cx.listener(move |v, on: &bool, _, cx| {
+                                        if let Some(r) = v
+                                            .board
+                                            .as_mut()
+                                            .and_then(|b| b.form.as_mut())
+                                            .and_then(|f| f.rows.get_mut(i))
+                                        {
+                                            r.checked = *on;
+                                            if *on && let Some(current) = &r.current {
+                                                r.chosen = current.clone()
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(shell::text(("task-name", i), row.name.clone()))
+                            .when(stale, |bar| {
+                                bar.child(div().text_xs().text_color(cx.theme().danger).child(
+                                    if row.current.is_none() {
+                                        "已移出登记，请取消勾选"
+                                    } else {
+                                        "仓身份变化，须明确重新勾选"
+                                    },
+                                ))
+                            }),
+                    );
+                    if row.checked {
+                        line = line
+                            .child(Input::new(&row.item).small().disabled(busy))
+                            .child(Input::new(&row.overrides).small().disabled(busy));
+                    }
+                    body = body.child(line);
                 }
-                body = body.child(line);
             }
         }
-        shell::pane(cx)
+        let is_lightweight = !close && form.lightweight;
+        let mut bar = shell::toolbar(cx)
+            .child(shell::title(if close {
+                "调查结案"
+            } else if is_lightweight {
+                "新建轻量需求"
+            } else {
+                "需求立项"
+            }))
             .child(
-                shell::toolbar(cx)
-                    .child(shell::title(if close {
-                        "调查结案"
-                    } else {
-                        "需求立项"
-                    }))
-                    .child(
-                        Button::new("discard-work")
-                            .small()
-                            .ghost()
-                            .disabled(busy)
-                            .label("放弃草稿")
-                            .on_click(cx.listener(|v, _, w, cx| v.discard_work(w, cx))),
-                    )
-                    .child(
-                        Button::new("save-work")
-                            .small()
-                            .outline()
-                            .disabled(busy)
-                            .label("暂存并返回")
-                            .on_click(cx.listener(|v, _, w, cx| v.save_work_draft(false, w, cx))),
-                    )
-                    .child(
-                        Button::new("review-work")
-                            .small()
-                            .primary()
-                            .disabled(busy)
-                            .label("核对计划")
-                            .on_click(cx.listener(|v, _, w, cx| v.review_work(w, cx))),
-                    ),
-            )
-            .child(body)
+                Button::new("discard-work")
+                    .small()
+                    .ghost()
+                    .disabled(busy)
+                    .label("放弃草稿")
+                    .on_click(cx.listener(|v, _, w, cx| v.discard_work(w, cx))),
+            );
+        if is_lightweight {
+            bar = bar.child(
+                Button::new("create-lightweight-work")
+                    .small()
+                    .primary()
+                    .disabled(busy)
+                    .label("创建轻量需求")
+                    .on_click(cx.listener(|v, _, w, cx| v.create_lightweight_work(w, cx))),
+            );
+        } else {
+            bar = bar
+                .child(
+                    Button::new("save-work")
+                        .small()
+                        .outline()
+                        .disabled(busy)
+                        .label("暂存并返回")
+                        .on_click(cx.listener(|v, _, w, cx| v.save_work_draft(false, w, cx))),
+                )
+                .child(
+                    Button::new("review-work")
+                        .small()
+                        .primary()
+                        .disabled(busy)
+                        .label("核对计划")
+                        .on_click(cx.listener(|v, _, w, cx| v.review_work(w, cx))),
+                );
+        }
+        shell::pane(cx).child(bar).child(body)
     }
 
     /// 确认前显示目标、原文和实际仓策略。任何冲突都会使唯一写按钮失效。

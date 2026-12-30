@@ -960,6 +960,76 @@ fn latest_origin(trace: &[String]) -> String {
         .unwrap_or_else(|| "默认".into())
 }
 
+/// 需求默认工作流模式（`workflow.mode`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkflowMode {
+    /// 轻量优先（默认）：新需求默认以轻量跟踪创建，由 AI 或人工按工作量决定是否升级为受管研发。
+    #[default]
+    Lite,
+    /// 标准受管：常规研发需求默认走受管立项。
+    Standard,
+    /// 严格受管：强制默认走受管研发立项与全量门禁。
+    Strict,
+}
+
+impl WorkflowMode {
+    /// 从策略字符串解析工作流模式（忽略首尾空白与大小写）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lite" => Some(Self::Lite),
+            "standard" => Some(Self::Standard),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    /// 返回稳定策略枚举键。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Lite => "lite",
+            Self::Standard => "standard",
+            Self::Strict => "strict",
+        }
+    }
+
+    /// 返回面向桌面端与 MCP 的中文展示标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lite => "轻量优先",
+            Self::Standard => "标准受管",
+            Self::Strict => "严格受管",
+        }
+    }
+
+    /// 未显式指定工作流与分工仓时是否默认创建轻量需求。
+    pub fn defaults_to_lightweight(self) -> bool {
+        matches!(self, Self::Lite)
+    }
+}
+
+/// 从生效策略解析默认需求工作流模式（`workflow.mode`）及来源标签（缺省为 `Lite`，冲突时失败闭合）。
+pub fn workflow_mode_from_effective(
+    effective: &Effective,
+) -> Result<(WorkflowMode, String), String> {
+    let Some(field) = effective.fields.get("workflow.mode") else {
+        return Ok((WorkflowMode::Lite, "默认".into()));
+    };
+    if let Some(conflict) = &field.conflict {
+        return Err(conflict.clone());
+    }
+    let mode = if field.disabled {
+        WorkflowMode::Lite
+    } else {
+        match field.values.first().map(String::as_str) {
+            None => WorkflowMode::Lite,
+            Some(raw) => {
+                WorkflowMode::parse(raw).ok_or_else(|| format!("workflow.mode 取值无效 · {raw}"))?
+            }
+        }
+    };
+    Ok((mode, latest_origin(&field.trace)))
+}
+
 /// 从生效策略解析「需求立项必须人工审核」及生效来源标签（冲突时失败闭合，缺省为 `false`）。
 pub fn require_manual_project_approval(effective: &Effective) -> Result<(bool, String), String> {
     let Some(field) = effective

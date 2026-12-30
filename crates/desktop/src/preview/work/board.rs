@@ -313,6 +313,16 @@ impl Board {
             .find(|d| d.action == Action::Adopt && d.id == id)
     }
 
+    /// 实时同步「默认需求工作流模式」配置与来源（供设置变更后立即刷新新建表单默认值）。
+    pub(in crate::preview) fn set_workflow_mode(
+        &mut self,
+        mode: gitspace_domain::policy::WorkflowMode,
+        source: String,
+    ) {
+        self.data.workflow_mode = mode;
+        self.data.workflow_mode_source = source;
+    }
+
     /// 实时同步「需求立项必须人工审核」配置与来源（供设置变更后立即刷新提示条）。
     pub(in crate::preview) fn set_approval_policy(&mut self, manual: bool, source: String) {
         self.data.require_manual_approval = manual;

@@ -405,6 +405,7 @@ pub(super) struct SettingsPage {
     pub(super) global_policy_fp: Option<gitspace_application::policy::Fingerprint>,
     pub(super) global_policy_error: Option<String>,
     pub(super) global_save_seq: u64,
+    pub(super) effective_workflow_mode: (gitspace_domain::policy::WorkflowMode, String),
     pub(super) effective_manual_approval: (bool, String),
     pub(super) effective_ops_command_policy: (gitspace_domain::jobs::CommandPolicy, String),
     pub(super) effective_ops_require_activation: (bool, String),
@@ -583,7 +584,7 @@ fn default_display_value(key: &str, pack: Pack) -> &'static str {
         "delivery.tests" => "test, tests, *Test.java, *_test.rs…",
         "delivery.private" => ".env, *.pem, *.key, *.local…",
         "delivery.targets" => "（逐仓选择）",
-        "workflow.mode" => "standard",
+        "workflow.mode" => "lite",
         "init.copy" | "init.link" | "installer" => "（无）",
         "branch.pattern.feature" => "feature/*",
         "branch.pattern.release" => "release/*",
@@ -1117,6 +1118,10 @@ impl WorkspacePreview {
                 global_policy_fp: None,
                 global_policy_error: None,
                 global_save_seq: 0,
+                effective_workflow_mode: (
+                    gitspace_domain::policy::WorkflowMode::Lite,
+                    "默认".into(),
+                ),
                 effective_manual_approval: (false, "默认".into()),
                 effective_ops_command_policy: (
                     gitspace_domain::jobs::CommandPolicy::Strict,
@@ -2103,6 +2108,13 @@ impl WorkspacePreview {
             let policy = db.read_policy_draft_text(key)?;
             let documents = db.read_documents_settings_text(key)?;
             let global_loaded = db.load_global_policy_layer_with_fingerprint();
+            let effective_workflow_mode = match db.effective_workflow_mode(key) {
+                Ok(pair) => pair,
+                Err(e) => (
+                    gitspace_domain::policy::WorkflowMode::Lite,
+                    format!("策略异常：{e}"),
+                ),
+            };
             let effective_manual = match db.effective_manual_project_approval(key) {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
@@ -2130,6 +2142,7 @@ impl WorkspacePreview {
                 policy,
                 documents,
                 global_loaded.map_err(|e| e.to_string()),
+                effective_workflow_mode,
                 effective_manual,
                 effective_cmd_policy,
                 effective_cmd_activation,
@@ -2150,6 +2163,7 @@ impl WorkspacePreview {
                                 p,
                                 doc,
                                 global_loaded,
+                                effective_workflow_mode,
                                 effective_manual,
                                 effective_cmd_policy,
                                 effective_cmd_activation,
@@ -2171,10 +2185,15 @@ impl WorkspacePreview {
                                         ));
                                     }
                                 }
+                                page.effective_workflow_mode = effective_workflow_mode.clone();
                                 page.effective_manual_approval = effective_manual.clone();
                                 page.effective_ops_command_policy = effective_cmd_policy;
                                 page.effective_ops_require_activation = effective_cmd_activation;
                                 if let Some(b) = &mut v.board {
+                                    b.set_workflow_mode(
+                                        effective_workflow_mode.0,
+                                        effective_workflow_mode.1,
+                                    );
                                     b.set_approval_policy(effective_manual.0, effective_manual.1);
                                 }
                                 page.discovery_editor
@@ -2474,6 +2493,13 @@ impl WorkspacePreview {
         let task = cx.background_spawn(async move {
             let new_fp =
                 global_db.save_global_policy_layer_checked(&next_bg, expected_fp.as_ref())?;
+            let eff_wf_mode = match global_db.effective_workflow_mode(key) {
+                Ok(pair) => pair,
+                Err(e) => (
+                    gitspace_domain::policy::WorkflowMode::Lite,
+                    format!("策略异常：{e}"),
+                ),
+            };
             let eff_manual = match global_db.effective_manual_project_approval(key) {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
@@ -2492,6 +2518,7 @@ impl WorkspacePreview {
             Ok::<_, io::Error>((
                 next_bg,
                 new_fp,
+                eff_wf_mode,
                 eff_manual,
                 eff_cmd_policy,
                 eff_cmd_activation,
@@ -2515,13 +2542,21 @@ impl WorkspacePreview {
                         return;
                     }
                     match res {
-                        Ok((saved, new_fp, eff_manual, eff_cmd_policy, eff_cmd_activation)) => {
+                        Ok((
+                            saved,
+                            new_fp,
+                            eff_wf_mode,
+                            eff_manual,
+                            eff_cmd_policy,
+                            eff_cmd_activation,
+                        )) => {
                             if let Some(page) = &mut v.settings {
                                 let cnt = saved.len();
                                 page.global_policy_baseline = saved.clone();
                                 page.global_policy = saved;
                                 page.global_policy_fp = Some(new_fp);
                                 page.global_policy_error = None;
+                                page.effective_workflow_mode = eff_wf_mode.clone();
                                 page.effective_manual_approval = eff_manual.clone();
                                 page.effective_ops_command_policy = eff_cmd_policy;
                                 page.effective_ops_require_activation = eff_cmd_activation;
@@ -2533,6 +2568,7 @@ impl WorkspacePreview {
                                 ));
                             }
                             if let Some(b) = &mut v.board {
+                                b.set_workflow_mode(eff_wf_mode.0, eff_wf_mode.1);
                                 b.set_approval_policy(eff_manual.0, eff_manual.1);
                             }
                             v.refresh_settings_preview(w, cx);
@@ -2582,6 +2618,12 @@ impl WorkspacePreview {
         let task = cx.background_spawn(async move {
             let empty = Layer::new();
             let new_fp = global_db.save_global_policy_layer_checked(&empty, None)?;
+            let eff_wf_mode = global_db.effective_workflow_mode(key).unwrap_or_else(|e| {
+                (
+                    gitspace_domain::policy::WorkflowMode::Lite,
+                    format!("策略异常：{e}"),
+                )
+            });
             let eff_manual = global_db
                 .effective_manual_project_approval(key)
                 .unwrap_or_else(|e| (true, format!("策略异常（已保护）：{e}")));
@@ -2599,6 +2641,7 @@ impl WorkspacePreview {
             Ok::<_, io::Error>((
                 empty,
                 new_fp,
+                eff_wf_mode,
                 eff_manual,
                 eff_cmd_policy,
                 eff_cmd_activation,
@@ -2612,12 +2655,20 @@ impl WorkspacePreview {
                         cx.emit(WorkspaceEvent::GlobalPolicyChanged);
                     }
                     match res {
-                        Ok((saved, new_fp, eff_manual, eff_cmd_policy, eff_cmd_activation)) => {
+                        Ok((
+                            saved,
+                            new_fp,
+                            eff_wf_mode,
+                            eff_manual,
+                            eff_cmd_policy,
+                            eff_cmd_activation,
+                        )) => {
                             if let Some(page) = &mut v.settings {
                                 page.global_policy_baseline = saved.clone();
                                 page.global_policy = saved;
                                 page.global_policy_fp = Some(new_fp);
                                 page.global_policy_error = None;
+                                page.effective_workflow_mode = eff_wf_mode.clone();
                                 page.effective_manual_approval = eff_manual.clone();
                                 page.effective_ops_command_policy = eff_cmd_policy;
                                 page.effective_ops_require_activation = eff_cmd_activation;
@@ -2626,6 +2677,7 @@ impl WorkspacePreview {
                                     Some(("已重置损坏的全局策略文件为默认空层。".into(), false));
                             }
                             if let Some(b) = &mut v.board {
+                                b.set_workflow_mode(eff_wf_mode.0, eff_wf_mode.1);
                                 b.set_approval_policy(eff_manual.0, eff_manual.1);
                             }
                             v.refresh_settings_preview(w, cx);

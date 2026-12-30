@@ -1236,6 +1236,13 @@ impl WorkspacePreview {
         let (Some(key), Ok(db)) = (self.workspace_key(), self.workspace_db()) else {
             return;
         };
+        let wf_mode_pair = match db.effective_workflow_mode(key) {
+            Ok(pair) => pair,
+            Err(e) => (
+                gitspace_domain::policy::WorkflowMode::Lite,
+                format!("策略异常：{e}"),
+            ),
+        };
         let approval_pair = match db.effective_manual_project_approval(key) {
             Ok(pair) => pair,
             Err(e) => (true, format!("策略异常（已保护）：{e}")),
@@ -1252,6 +1259,7 @@ impl WorkspacePreview {
             Err(e) => (true, format!("策略异常（已保护）：{e}")),
         };
         if let Some(b) = &mut self.board {
+            b.set_workflow_mode(wf_mode_pair.0, wf_mode_pair.1.clone());
             b.set_approval_policy(approval_pair.0, approval_pair.1.clone());
         }
         let had_settings = self.settings.is_some();
@@ -1267,6 +1275,7 @@ impl WorkspacePreview {
                     s.global_policy_error = Some(e.to_string());
                 }
             }
+            s.effective_workflow_mode = wf_mode_pair;
             s.effective_manual_approval = approval_pair;
             s.effective_ops_command_policy = cmd_policy_pair;
             s.effective_ops_require_activation = cmd_act_pair;
