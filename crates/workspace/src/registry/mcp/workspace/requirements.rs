@@ -41,19 +41,19 @@ use gitspace_application::{
     },
     work::{
         Action as WorkAction, Proposal, ProposalSource, TaskInput, WorkStore,
-        confirm_work_with_approval,
+        confirm_append_repositories, confirm_work_with_approval,
         overview::{
             ArtifactsSummary, CicdLinkSummary, PlanDraftSummary, RequirementSummary, SummaryInput,
             WorktreeLiveStatus, build_requirement_summary, derive_delivery_signals,
         },
-        prepare_work_with_approval,
+        prepare_append_repositories, prepare_work_with_approval,
     },
 };
 use gitspace_domain::{
     documents::{
-        DocKey, Draft, Kind, ProjectApproval, WorkBucket, Workflow, classify_requirement_bucket,
-        is_sensitive_doc_name, matches_requirement_id, normalize_tags, parse_numeric_prefix,
-        requirement_state_label, valid_extension,
+        Assignment, DocKey, Draft, Kind, ProjectApproval, WorkBucket, Workflow,
+        classify_requirement_bucket, is_sensitive_doc_name, matches_requirement_id, normalize_tags,
+        parse_numeric_prefix, requirement_state_label, valid_extension,
     },
     trees::{SlugStyle, resolve_slug, safe_relative, slug_policy},
 };
@@ -1248,7 +1248,7 @@ impl WorkspaceMcpHandler<'_> {
                     })
                 };
 
-            // 若目标需求已正式立项且收据有效：匹配分工幂等返回，冲突分工明确拦截。
+            // 若目标需求已正式立项且收据有效：匹配分工幂等返回；受管研发传新仓时支持仅追加分工仓。
             if let Some(proj) = page.document.project.as_ref() {
                 let approved = vault.approved(&page).unwrap_or(false);
                 if approved {
@@ -1259,6 +1259,133 @@ impl WorkspaceMcpHandler<'_> {
                             "需求已正式立项，无需重复执行；可按实际修改需要调用 worktree_create 创建工作树。"
                         };
                         return Ok(build_initiated_reply(proj, next_step));
+                    }
+                    if proj.workflow == Workflow::Development
+                        && proj.closure.is_none()
+                        && requested_workflow == Workflow::Development
+                        && raw_repos_specified
+                        && !raw_repos.is_empty()
+                    {
+                        let cur_state = page.document.state.as_deref().unwrap_or("new");
+                        if cur_state == "done" {
+                            return Err(format!(
+                                "需求 {req_id} 已完成，不可直接追加分工仓，请先在桌面端重开轮次"
+                            ));
+                        }
+                        let (parsed, parsed_out) = parse_repos(&raw_repos)?;
+                        let existing_repos: std::collections::BTreeSet<&str> =
+                            proj.repositories.iter().map(|r| r.repo.as_str()).collect();
+                        let mut added: Vec<Assignment> = Vec::new();
+                        let mut added_out: Vec<Value> = Vec::new();
+                        let mut seen_added = std::collections::BTreeSet::new();
+                        for item in &parsed_out {
+                            let Some(repo_rel) = item["repo"].as_str() else {
+                                continue;
+                            };
+                            if existing_repos.contains(repo_rel)
+                                || !seen_added.insert(repo_rel.to_owned())
+                            {
+                                continue;
+                            }
+                            if let Some(task) = parsed.get(repo_rel) {
+                                added.push(Assignment {
+                                    repo: repo_rel.to_owned(),
+                                    checkout: task.checkout.0.clone(),
+                                    item: task.item.clone(),
+                                    overrides: gitspace_domain::discovery::Layer::new(),
+                                });
+                                added_out.push(item.clone());
+                            }
+                        }
+                        if added.is_empty() {
+                            return Err(format!(
+                                "需求 {req_id} 已正式立项，仅允许追加新分工仓，不可移除或覆盖既有分工"
+                            ));
+                        }
+                        if require_manual {
+                            let existing_json: Vec<Value> = proj
+                                .repositories
+                                .iter()
+                                .map(|r| json!({"repo": r.repo, "item": r.item}))
+                                .collect();
+                            return Ok(json!({
+                                "workspace": entry.key.0.to_string(),
+                                "req_id": req_id,
+                                "status": "manual_approval_required",
+                                "appended": false,
+                                "managed": true,
+                                "require_manual_project_approval": true,
+                                "approval_policy_source": policy_source,
+                                "requested_repos": added_out,
+                                "repos": existing_json,
+                                "blockers": ["当前生效策略要求人工确认立项变更"],
+                                "next_step": "请在 GitSpace 桌面端该需求的「规格与工作树 → 多仓工作树矩阵」点击「追加分工仓」完成人工确认。",
+                            }));
+                        }
+                        let scoped_db = self.db.scoped(entry.clone());
+                        let catalog = scoped_db
+                            .load()
+                            .map_err(|e| format!("读取工作区登记失败 · {e}"))?;
+                        let reader = LocalWorkspace::new(scoped_db.clone(), catalog.clone());
+                        let plan = prepare_append_repositories(
+                            &scoped_db,
+                            &reader,
+                            &vault,
+                            &catalog,
+                            &library,
+                            req_id,
+                            added,
+                            ProjectApproval::AutoPolicy,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !plan.allowed() {
+                            return Err("存在策略冲突，无法追加分工仓，请先修复冲突配置".into());
+                        }
+                        let saved = confirm_append_repositories(
+                            &scoped_db,
+                            &reader,
+                            &vault,
+                            &catalog,
+                            &library,
+                            plan,
+                            ProjectApproval::AutoPolicy,
+                        )
+                        .map_err(format_save_error)?;
+                        let _ = self.db.emit_refresh_signal_with_paths(
+                            entry.key,
+                            &["work", "documents"],
+                            None,
+                            Some("append_repositories"),
+                            &[],
+                        );
+                        let all_repos_json: Vec<Value> = saved
+                            .document
+                            .project
+                            .as_ref()
+                            .map(|p| {
+                                p.repositories
+                                    .iter()
+                                    .map(|r| json!({"repo": r.repo, "item": r.item}))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        return Ok(json!({
+                            "workspace": entry.key.0.to_string(),
+                            "req_id": req_id,
+                            "status": "appended",
+                            "appended": true,
+                            "managed": true,
+                            "governance_mode": "managed_delivery",
+                            "workflow": "development",
+                            "approval_mode": ProjectApproval::AutoPolicy.key(),
+                            "approval_label": ProjectApproval::AutoPolicy.label(),
+                            "require_manual_project_approval": false,
+                            "approval_policy_source": policy_source,
+                            "appended_repos": added_out,
+                            "repos": all_repos_json,
+                            "blockers": [],
+                            "next_step": "已向受管研发需求追加分工仓，可立即调用 worktree_create 为新增仓库创建受管工作树。",
+                        }));
                     }
                     return Err(format!(
                         "需求 {req_id} 已正式立项，不可通过草案覆盖既有分工"

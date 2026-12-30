@@ -348,14 +348,6 @@ impl Policy {
         {
             return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
         }
-        if self.preset.contains_key("workflow.mode")
-            || self
-                .repositories
-                .values()
-                .any(|l| l.contains_key("workflow.mode"))
-        {
-            return Err("workflow.mode 仅支持全局或工作区级配置".into());
-        }
         if self.preset.contains_key("ops.require_command_activation")
             || self
                 .repositories
@@ -475,7 +467,29 @@ impl Policy {
         let mut result = Effective::default();
         for key in keys {
             if !matches!(key, "permissions" | "git.actions") {
-                let r = resolve_field(key, &defaults, &self.providers, &facts, &layers);
+                let r = if key == "workflow.mode" {
+                    let wf_layers = [
+                        ("预设包", Some(&patch)),
+                        ("全局", global),
+                        ("工作区", Some(&self.workspace)),
+                    ];
+                    let mut res =
+                        resolve_field(key, &defaults, &self.providers, &facts, &wf_layers);
+                    if self.preset.contains_key("workflow.mode")
+                        || self
+                            .repositories
+                            .get(repo)
+                            .is_some_and(|l| l.contains_key("workflow.mode"))
+                    {
+                        res.trace.push(
+                            "兼容提示 · 已忽略历史预设/单仓层 workflow.mode（仅全局与工作区层生效）"
+                                .into(),
+                        );
+                    }
+                    res
+                } else {
+                    resolve_field(key, &defaults, &self.providers, &facts, &layers)
+                };
                 result.fields.insert(key.into(), r);
             }
         }

@@ -2758,6 +2758,11 @@ impl WorkspacePreview {
             ),
             Err(e) => (true, Some(e)),
         };
+        let has_legacy_repo_wf = page
+            .scope
+            .repo()
+            .and_then(|repo| page.policy.repositories.get(repo))
+            .is_some_and(|l| l.contains_key("workflow.mode"));
         let owner_wf = cx.weak_entity();
         let workflow_mode_card = card(
             "默认需求工作流模式",
@@ -2765,10 +2770,12 @@ impl WorkspacePreview {
             None,
             cx,
         )
-        .child(card_row(
+        .child(status_row(
             "当前工作区生效状态",
             "桌面端「新建需求」与独立 MCP 实时共用此生效值，无需重启应用。",
             h_flex()
+                .w_full()
+                .flex_wrap()
                 .gap_1p5()
                 .items_center()
                 .child(shell::badge(
@@ -2791,19 +2798,40 @@ impl WorkspacePreview {
         ))
         .child(card_row(
             "默认需求工作流模式（workflow.mode）",
-            if page.scope.repo().is_some() {
+            if has_legacy_repo_wf {
+                "检测到该仓残留历史 workflow.mode 覆写（已自动忽略，仅全局/工作区层生效），可点击一键移除清理。"
+            } else if page.scope.repo().is_some() {
                 "此项仅支持全局默认与工作区级覆盖，不支持单仓级设置。"
             } else {
                 "轻量优先适合小修小改与按需升级；多仓联动或高风险需求仍可由 AI 调用 requirement_plan_draft 升级为受管研发。"
             },
             if page.scope.repo().is_some() {
-                Button::new("deliv-wf-goto-ws")
-                    .xsmall()
-                    .outline()
-                    .label("切到工作区层修改")
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.switch_policy_scope(PolicyScope::Workspace, w, cx);
-                    }))
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .when(has_legacy_repo_wf, |row| {
+                        row.child(
+                            Button::new("deliv-wf-remove-legacy-repo")
+                                .xsmall()
+                                .outline()
+                                .label("移除历史单仓项")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.mutate_policy(w, cx, |global, pol, scope| {
+                                        policy_layer_mut_from(global, pol, scope)
+                                            .remove("workflow.mode");
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("deliv-wf-goto-ws")
+                            .xsmall()
+                            .outline()
+                            .label("切到工作区层修改")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.switch_policy_scope(PolicyScope::Workspace, w, cx);
+                            })),
+                    )
                     .into_any_element()
             } else {
                 shell::segmented_bar_opt(
@@ -2873,10 +2901,12 @@ impl WorkspacePreview {
             None,
             cx,
         )
-        .child(card_row(
+        .child(status_row(
             "当前工作区生效状态",
             "桌面端与独立 MCP 实时共用此生效值，无需重启应用。",
             h_flex()
+                .w_full()
+                .flex_wrap()
                 .gap_1p5()
                 .items_center()
                 .child(shell::badge(
