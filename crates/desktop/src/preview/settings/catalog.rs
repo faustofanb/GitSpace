@@ -392,6 +392,14 @@ pub(super) const SETTINGS_INDEX: &[SettingsIndexEntry] = &[
     // 工作流与交付
     SettingsIndexEntry {
         section: SettingsSection::Delivery,
+        title: "默认需求工作流模式",
+        key: "workflow.mode",
+        keywords: "workflow mode lite lightweight standard strict 轻量 受管 工作流 模式 升级",
+        desc: "控制新需求默认创建为轻量跟踪还是受管研发（默认轻量优先，支持按工作量升级）。",
+        is_policy: true,
+    },
+    SettingsIndexEntry {
+        section: SettingsSection::Delivery,
         title: "需求立项必须人工审核",
         key: "workflow.require_manual_project_approval",
         keywords: "approval project manual 审核 立项 人工",

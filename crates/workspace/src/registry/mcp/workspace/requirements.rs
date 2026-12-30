@@ -250,6 +250,14 @@ impl WorkspaceMcpHandler<'_> {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
             };
+        let (workflow_mode, workflow_mode_source) = match self.db.effective_workflow_mode(entry.key)
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                gitspace_domain::policy::WorkflowMode::Lite,
+                format!("策略异常：{e}"),
+            ),
+        };
         let all_wts = self.collect_all_worktrees_live(&entry);
         let drafts_by_id: BTreeMap<String, Proposal> = vault
             .notebook()
@@ -406,6 +414,8 @@ impl WorkspaceMcpHandler<'_> {
             "available_tags": available_tags,
             "require_manual_project_approval": require_manual_approval,
             "approval_policy_source": approval_policy_source,
+            "workflow_mode": workflow_mode.key(),
+            "workflow_mode_source": workflow_mode_source,
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -431,6 +441,14 @@ impl WorkspaceMcpHandler<'_> {
                 Ok(pair) => pair,
                 Err(e) => (true, format!("策略异常（已保护）：{e}")),
             };
+        let (workflow_mode, workflow_mode_source) = match self.db.effective_workflow_mode(entry.key)
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                gitspace_domain::policy::WorkflowMode::Lite,
+                format!("策略异常：{e}"),
+            ),
+        };
         let all_wts = self.collect_all_worktrees_live(&entry);
         let draft = if page.document.project.is_some() {
             None
@@ -598,6 +616,8 @@ impl WorkspaceMcpHandler<'_> {
             "approval_label": approval_mode.map(ProjectApproval::label),
             "require_manual_project_approval": require_manual_approval,
             "approval_policy_source": approval_policy_source,
+            "workflow_mode": workflow_mode.key(),
+            "workflow_mode_source": workflow_mode_source,
             "governance_mode": summary.governance.key(),
             "governance_label": summary.governance.label(),
             "lifecycle_sync_needed": lifecycle_sync_needed,
@@ -628,8 +648,25 @@ impl WorkspaceMcpHandler<'_> {
         let started = Instant::now();
         let title = req_str(args, "title")?;
         let raw_body = req_str(args, "body")?;
-        let workflow = opt_str(args, "workflow").unwrap_or("development");
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (workflow_mode, workflow_mode_source) = self
+            .db
+            .effective_workflow_mode(entry.key)
+            .map_err(|e| format!("读取工作流模式策略失败 · {e}"))?;
         let mut repos = opt_str_vec(args, "repos");
+        let explicit_workflow = opt_str(args, "workflow")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let workflow = match explicit_workflow {
+            Some(w) => w,
+            None => {
+                if !repos.is_empty() || !workflow_mode.defaults_to_lightweight() {
+                    "development"
+                } else {
+                    "lightweight"
+                }
+            }
+        };
         if !matches!(workflow, "development" | "investigation" | "lightweight")
             || (workflow != "development" && !repos.is_empty())
         {
@@ -656,7 +693,6 @@ impl WorkspaceMcpHandler<'_> {
                     .into(),
             );
         }
-        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
             let (vault, library) = self.open_vault_and_library(&entry)?;
             let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
@@ -785,7 +821,17 @@ impl WorkspaceMcpHandler<'_> {
                 }
             }
             let plan = match workflow {
-                "lightweight" => json!({"status":"lightweight"}),
+                "lightweight" => json!({
+                    "status": "lightweight",
+                    "workflow": "lightweight",
+                    "managed": false,
+                    "governance_mode": "lightweight",
+                    "workflow_mode": workflow_mode.key(),
+                    "workflow_mode_source": workflow_mode_source,
+                    "can_upgrade_to_managed": true,
+                    "upgrade_tool": "requirement_plan_draft",
+                    "next_step": "已按轻量优先策略创建为轻量需求：小改动可直接按需调用 worktree_create 并用 requirement_set_state 流转状态；若评估工作量较大（多仓联动、跨模块重构、高风险或需正式审阅/核验/分轨交付），可调用 requirement_plan_draft 传入 repos 与 rationale 升级为受管研发。",
+                }),
                 _ if want_state == "done" => json!({"status":"already_done", "next_step":"历史完成记录仅归档，不创建待审草案"}),
                 _ => self.save_intake_plan(client, &json!({
                     "workspace":entry.key.0.to_string(), "req_id":id, "workflow":workflow, "repos":repos,
@@ -796,6 +842,8 @@ impl WorkspaceMcpHandler<'_> {
                 "id": final_page.document.key.id,
                 "archive": archive,
                 "plan": plan,
+                "workflow_mode": workflow_mode.key(),
+                "workflow_mode_source": workflow_mode_source,
                 "title": final_page.document.title,
                 "slug": final_page.document.slug,
                 "tags": final_page.document.tags,
@@ -1380,7 +1428,12 @@ impl WorkspaceMcpHandler<'_> {
                 }));
             }
 
-            if page.document.state.as_deref().unwrap_or("new") != "new" {
+            let cur_state = page.document.state.as_deref().unwrap_or("new");
+            let auto_state_ok = match workflow {
+                Workflow::Development => matches!(cur_state, "new" | "active"),
+                Workflow::Investigation => cur_state == "new",
+            };
+            if !auto_state_ok {
                 let (draft_token, uncertainties_out) = persist_pending(draft)?;
                 return Ok(json!({
                     "workspace": entry.key.0.to_string(),
@@ -1400,10 +1453,9 @@ impl WorkspaceMcpHandler<'_> {
                     "uncertainties": uncertainties_out,
                     "status": "blocked",
                     "blockers": [format!(
-                        "当前需求状态为 {}，自动立项仅适用于 new 状态以免卡死调查结案或跳过交付门禁",
-                        page.document.state.as_deref().unwrap_or("unknown")
+                        "当前需求状态为 {cur_state}，受管研发自动升级仅支持 new / active（只读调查仅支持 new），以免跳过验收或交付门禁"
                     )],
-                    "next_step": "请先由人工在桌面端核对并将需求状态确认或改为 new 后再续办立项。",
+                    "next_step": "请先由人工在桌面端核对并将需求状态确认后再续办立项。",
                 }));
             }
 
@@ -1457,6 +1509,8 @@ impl WorkspaceMcpHandler<'_> {
             match attempt {
                 Ok(initiated) => {
                     cleanup_adopt_draft();
+                    let upgraded_from_lightweight = !creating && existing_draft.is_none();
+                    let final_state = initiated.document.state.as_deref().unwrap_or("new");
                     let gov = if workflow == Workflow::Investigation {
                         "investigation"
                     } else {
@@ -1467,8 +1521,9 @@ impl WorkspaceMcpHandler<'_> {
                         "req_id": req_id,
                         "action": "auto_approved",
                         "managed": true,
+                        "upgraded_from_lightweight": upgraded_from_lightweight,
                         "governance_mode": gov,
-                        "state": initiated.document.state.as_deref().unwrap_or("new"),
+                        "state": final_state,
                         "workflow": match workflow {
                             Workflow::Development => "development",
                             Workflow::Investigation => "investigation",
@@ -1484,6 +1539,8 @@ impl WorkspaceMcpHandler<'_> {
                         "blockers": [],
                         "next_step": if workflow == Workflow::Investigation {
                             "已按生效策略自动立项为只读调查（无需建树）；调查完成后仍须由人工确认结案。"
+                        } else if final_state == "active" {
+                            "已将进行中的轻量需求升级为受管研发；若已存在未纳管工作树，可在需求页认领或按需调用 worktree_create 同步受管工作树。"
                         } else {
                             "已按生效策略自动完成受管研发立项；请仅针对确需改动的仓库按需调用 worktree_create（建树后将自动进入进行中）。"
                         },

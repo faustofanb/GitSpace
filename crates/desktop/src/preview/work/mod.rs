@@ -402,6 +402,8 @@ pub(super) struct Snapshot {
     recovery_cache: BTreeMap<String, Vec<RepoRecoveryInfo>>,
     require_manual_approval: bool,
     approval_policy_source: String,
+    workflow_mode: gitspace_domain::policy::WorkflowMode,
+    workflow_mode_source: String,
 }
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
@@ -428,6 +430,15 @@ pub(super) fn load_with_worktrees(
     };
     data.require_manual_approval = manual;
     data.approval_policy_source = src;
+    let (wf_mode, wf_src) = match db.effective_workflow_mode(profile.workspace.key) {
+        Ok(pair) => pair,
+        Err(e) => (
+            gitspace_domain::policy::WorkflowMode::Lite,
+            format!("策略异常：{e}"),
+        ),
+    };
+    data.workflow_mode = wf_mode;
+    data.workflow_mode_source = wf_src;
     let ((reqs, templates), live_all) = scan_worktrees_full(db, catalog, profile);
     data.worktree_reqs = reqs;
     data.template_worktrees = templates;
@@ -476,6 +487,8 @@ pub(super) fn snapshot_cancellable(
         recovery_cache: BTreeMap::new(),
         require_manual_approval: false,
         approval_policy_source: "默认".into(),
+        workflow_mode: gitspace_domain::policy::WorkflowMode::Lite,
+        workflow_mode_source: "默认".into(),
     })
 }
 
@@ -885,6 +898,7 @@ pub(super) struct Row {
 /// 只承载可编辑内容。立项不开放工作流状态或手工审批字段。
 pub(super) struct Form {
     draft: Proposal,
+    pub(super) lightweight: bool,
     id: Entity<InputState>,
     title: Entity<InputState>,
     slug: Entity<InputState>,
@@ -900,9 +914,12 @@ impl Form {
     pub(super) fn new(
         draft: Proposal,
         profile: &gitspace_application::Registration,
+        default_lightweight: bool,
         window: &mut Window,
         cx: &mut Context<WorkspacePreview>,
     ) -> io::Result<Self> {
+        let lightweight =
+            draft.action == Action::Create && draft.tasks.is_empty() && default_lightweight;
         let mut known = BTreeMap::new();
         for checkout in &profile.repositories {
             let name = checkout
@@ -964,6 +981,7 @@ impl Form {
         });
         Ok(Self {
             draft,
+            lightweight,
             id,
             title,
             slug,

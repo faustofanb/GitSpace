@@ -36,6 +36,7 @@ pub(super) fn providers() -> Vec<Provider> {
             "false",
             0,
         ),
+        ("workflow-mode", "workflow.mode", "lite", 0),
     ] {
         defaults.push(Provider {
             id: id.into(),

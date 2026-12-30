@@ -2734,8 +2734,118 @@ impl WorkspacePreview {
 
     /// 独立「工作流与交付」设置页：管理 `policy.json` 四级策略中的工作流与分轨交付规则。
     pub(super) fn settings_delivery(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
+        let (eff_wf_mode, eff_wf_src) = &page.effective_workflow_mode;
         let (eff_manual, eff_src) = &page.effective_manual_approval;
         let layer = policy_layer_from(&page.global_policy, &page.policy, &page.scope);
+        let scope_wf_ov = layer.and_then(|l| l.get("workflow.mode"));
+        let scope_wf_idx = match scope_wf_ov {
+            None | Some(Override::Inherit) => Some(0),
+            Some(Override::Set(l)) => match l.first().map(String::as_str) {
+                Some("lite") => Some(1),
+                Some("standard") => Some(2),
+                Some("strict") => Some(3),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (wf_draft_differs, wf_draft_conflict) = match page
+            .policy
+            .effective_workflow_mode(Some(&page.global_policy))
+        {
+            Ok((d_mode, d_src)) => (
+                (d_mode, d_src.as_str()) != (*eff_wf_mode, eff_wf_src.as_str()),
+                None,
+            ),
+            Err(e) => (true, Some(e)),
+        };
+        let owner_wf = cx.weak_entity();
+        let workflow_mode_card = card(
+            "默认需求工作流模式",
+            Some("默认「轻量优先（lite）」：新需求默认创建为轻量跟踪，AI 或人工按工作量决定是否升级为受管研发；「标准/严格受管」默认走受管立项。修改后点击底部「保存并生效」或「保存全局默认」启用。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "当前工作区生效状态",
+            "桌面端「新建需求」与独立 MCP 实时共用此生效值，无需重启应用。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(shell::badge(
+                    format!("模式：{}（来源：{eff_wf_src}）", eff_wf_mode.label()),
+                    match eff_wf_mode {
+                        gitspace_domain::policy::WorkflowMode::Lite => shell::Tone::Success,
+                        gitspace_domain::policy::WorkflowMode::Standard => shell::Tone::Primary,
+                        gitspace_domain::policy::WorkflowMode::Strict => shell::Tone::Warning,
+                    },
+                    cx,
+                ))
+                .when(wf_draft_conflict.is_some(), |r| {
+                    r.child(shell::badge("草稿存在冲突", shell::Tone::Danger, cx))
+                })
+                .when(wf_draft_conflict.is_none() && wf_draft_differs, |r| {
+                    r.child(shell::badge("草稿待确认生效", shell::Tone::Warning, cx))
+                }),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "默认需求工作流模式（workflow.mode）",
+            if page.scope.repo().is_some() {
+                "此项仅支持全局默认与工作区级覆盖，不支持单仓级设置。"
+            } else {
+                "轻量优先适合小修小改与按需升级；多仓联动或高风险需求仍可由 AI 调用 requirement_plan_draft 升级为受管研发。"
+            },
+            if page.scope.repo().is_some() {
+                Button::new("deliv-wf-goto-ws")
+                    .xsmall()
+                    .outline()
+                    .label("切到工作区层修改")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.switch_policy_scope(PolicyScope::Workspace, w, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                shell::segmented_bar_opt(
+                    "deliv-ws-wf-mode-seg",
+                    &["继承", "轻量优先", "标准受管", "严格受管"],
+                    scope_wf_idx,
+                    move |ix, w, cx| {
+                        let _ = owner_wf.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |global, pol, scope| {
+                                let l = policy_layer_mut_from(global, pol, scope);
+                                match ix {
+                                    0 => {
+                                        l.remove("workflow.mode");
+                                    }
+                                    1 => {
+                                        l.insert(
+                                            "workflow.mode".into(),
+                                            Override::Set(vec!["lite".into()]),
+                                        );
+                                    }
+                                    2 => {
+                                        l.insert(
+                                            "workflow.mode".into(),
+                                            Override::Set(vec!["standard".into()]),
+                                        );
+                                    }
+                                    _ => {
+                                        l.insert(
+                                            "workflow.mode".into(),
+                                            Override::Set(vec!["strict".into()]),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    },
+                )
+                .into_any_element()
+            },
+            true,
+            cx,
+        ));
         let scope_manual_ov = layer.and_then(|l| l.get("workflow.require_manual_project_approval"));
         let scope_manual_idx = match scope_manual_ov {
             None | Some(Override::Inherit) => Some(0),
@@ -3025,6 +3135,7 @@ impl WorkspacePreview {
                 "settings-delivery-scroll",
                 vec![
                     self.scope_bar(page, cx).into_any_element(),
+                    workflow_mode_card.into_any_element(),
                     approval_card.into_any_element(),
                     delivery_card.into_any_element(),
                 ],

@@ -210,7 +210,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_create",
-        description: "创建需求并归档。请传 original_text 原话及 image_paths 截图。默认策略（workflow.require_manual_project_approval=false）下，研发/调查需求满足立项条件时自动完成正式立项；策略开启强制人工审核或信息不完整时保存待审草案。返回后核对 archive 与 plan（含 approval_mode / governance_mode / blockers）。",
+        description: "创建需求并归档。请传 original_text 原话及 image_paths 截图。默认策略（workflow.mode=lite 轻量优先）下，省略 workflow 且未传 repos 时默认创建轻量需求（lightweight）；AI 应根据工作量与复杂度判断：小改动/单点修复保持轻量即可，多仓联动、跨模块重构、高风险变更或需正式审阅/核验/分轨交付时传 workflow=development 与 repos，或后续对已有轻量需求调用 requirement_plan_draft 升级为受管研发。返回后核对 archive 与 plan（含 workflow_mode / governance_mode / approval_mode / blockers）。",
         write: true,
         params: &[
             p_str("title", "需求标题", true),
@@ -231,7 +231,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_str(
                 "workflow",
-                "development（默认，满足条件时按生效策略自动立项或提交待审草案）/ investigation（只读调查，支持零仓）/ lightweight（仅记事）",
+                "可选：省略时按工作区 workflow.mode 生效策略决定（默认 lite 且无 repos 时创建 lightweight 轻量需求；显式传 repos 或 standard/strict 模式下默认 development）。AI 可先建轻量需求，评估工作量较大时传 development 或后续调用 requirement_plan_draft 升级；只读调查用 investigation。",
                 false,
             ),
             p_opt_str_array(
@@ -297,7 +297,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_plan_draft",
-        description: "为已有未立项需求提交或续办跨仓立项计划：生效策略 workflow.require_manual_project_approval=false 且条件完整时复用正式立项用例自动立项（不可绕过强制人工审核策略），否则保存待人工确认草案；已立项需求重复提交相同分工幂等返回。",
+        description: "为已有未立项需求提交或续办跨仓立项计划，也是将已有轻量需求（new 或 active 状态）按工作量升级为受管研发/只读调查的标准入口（可在 rationale 中记录工作量评估与升级依据）。生效策略 workflow.require_manual_project_approval=false 且条件完整时自动完成受管立项（不可绕过强制人工审核策略），否则保存待人工确认草案；已立项需求重复提交相同分工幂等返回。",
         write: true,
         params: &[
             p_str("req_id", "已有未立项需求编号（如 REQ-20261221-003）", true),
@@ -1296,7 +1296,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "调用任意工作区工具时，若未通过 --workspace-key 固定工作区，请优先在 workspace 参数中传入当前会话打开的工作区绝对路径（或任意子目录/.worktrees 路径，亦支持唯一目录名或 UUID）；服务端会自动将子目录归属到所属已登记工作区并在首次传入时锁定本会话，避免省略参数误命中其他工作区。先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。创建仓库命令前读 gitspace-ops-commands 并先查重，明确传 temporary，单次验证用 true，长期复用用 false。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。研发用 development，只读调查用 investigation，仅记事才用 lightweight。检查 archive 与 plan（当生效策略 workflow.require_manual_project_approval=false 且条件完整时自动完成受管立项，开启时须人工确认；缺失或阻断项用 requirement_asset_attach 或 requirement_plan_draft 补齐）。业务规则变更用 requirement_version_record，AI 编码前后用 checkpoint_create，源码调查直接用 rg/git grep（不使用 CodeGraph）。提交、推送、CI/CD 审批、调查结案与人工验收仍须人工确认。",
+                    "instructions": "调用任意工作区工具时，若未通过 --workspace-key 固定工作区，请优先在 workspace 参数中传入当前会话打开的工作区绝对路径（或任意子目录/.worktrees 路径，亦支持唯一目录名或 UUID）；服务端会自动将子目录归属到所属已登记工作区并在首次传入时锁定本会话，避免省略参数误命中其他工作区。先调用 workflow_guide_get 获取内置提示词，无需安装 Skill。创建仓库命令前读 gitspace-ops-commands 并先查重，明确传 temporary，单次验证用 true，长期复用用 false。用 workspace_list、workspace_overview、doc_config_get 核对范围。requirement_list 查重和选标签。requirement_create 分传正文、original_text 原话、image_paths 截图及 repos 分工。默认按工作区 workflow.mode（默认 lite）创建轻量需求（lightweight）；AI 应按工作量与复杂度评估：小改动、单点修复或日常优化保持轻量（可按需建树并用 requirement_set_state 流转）；多仓联动、跨模块重构、高风险变更或需正式审阅/核验/分轨交付时传 workflow=development + repos 或调用 requirement_plan_draft 升级为受管研发；只读调查用 investigation。检查 archive 与 plan（当生效策略 workflow.require_manual_project_approval=false 且条件完整时自动完成受管立项，开启时须人工确认；缺失或阻断项用 requirement_asset_attach 或 requirement_plan_draft 补齐）。业务规则变更用 requirement_version_record，AI 编码前后用 checkpoint_create，源码调查直接用 rg/git grep（不使用 CodeGraph）。提交、推送、CI/CD 审批、调查结案与人工验收仍须人工确认。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),
