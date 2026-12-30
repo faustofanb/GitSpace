@@ -2186,10 +2186,7 @@ mod batch1_tests {
         };
         let _ = db.enable_vault(plan)?;
 
-        let handler = WorkspaceMcpHandler {
-            db: &db,
-            scope: crate::mcp::WorkspaceMcpScope::MultiWorkspace,
-        };
+        let handler = WorkspaceMcpHandler::new(&db, crate::mcp::WorkspaceMcpScope::MultiWorkspace);
         let client = Uuid::new_v4();
         let created_req = handler
             .tool_requirement_create(
@@ -2298,10 +2295,7 @@ mod batch1_tests {
         let inactive_ws = init_ws("ws_inactive", true)?;
         let _active_ws = init_ws("ws_active", true)?;
 
-        let handler = WorkspaceMcpHandler {
-            db: &db,
-            scope: crate::mcp::WorkspaceMcpScope::MultiWorkspace,
-        };
+        let handler = WorkspaceMcpHandler::new(&db, crate::mcp::WorkspaceMcpScope::MultiWorkspace);
         let client = Uuid::new_v4();
         let created = handler
             .tool_requirement_create(

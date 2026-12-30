@@ -154,10 +154,7 @@ fn delivery_regression_mcp_apply() -> std::io::Result<()> {
     };
     activate_draft()?;
     db.save_cicd_config_v2(key, &cfg)?;
-    let h = WorkspaceMcpHandler {
-        db: &db,
-        scope: super::WorkspaceMcpScope::ActiveOnly,
-    };
+    let h = WorkspaceMcpHandler::new(&db, super::WorkspaceMcpScope::ActiveOnly);
     let client = Uuid::new_v4();
     let changes = json!([{"pipeline_id":"main","job_id":"release","step_id":id,"field":"remote_dest_path","value":null}]);
     let mut request = json!({"workspace":key.0.to_string(),"changes_json":changes.to_string()});
@@ -1061,10 +1058,7 @@ mod batch1_tests {
             db.global_policy_path(),
             r#"{"schema_version":1,"layer":{"permissions":{"set":["read"]}}}"#,
         )?;
-        let handler = WorkspaceMcpHandler {
-            db: &db,
-            scope: crate::mcp::WorkspaceMcpScope::ActiveOnly,
-        };
+        let handler = WorkspaceMcpHandler::new(&db, crate::mcp::WorkspaceMcpScope::ActiveOnly);
         let (_, eff) = handler
             .resolve_effective_policy(
                 &entry,

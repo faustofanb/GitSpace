@@ -733,10 +733,7 @@ mod batch1_tests {
         )?;
 
         fs::write(db.folder(key).join("manual.json"), "{broken json")?;
-        let handler = WorkspaceMcpHandler {
-            db: &db,
-            scope: crate::mcp::WorkspaceMcpScope::ActiveOnly,
-        };
+        let handler = WorkspaceMcpHandler::new(&db, crate::mcp::WorkspaceMcpScope::ActiveOnly);
         let Err(err) = handler.tool_ops_command_list(&json!({"workspace": key.0.to_string()}))
         else {
             panic!("corrupted manual.json must fail closed");

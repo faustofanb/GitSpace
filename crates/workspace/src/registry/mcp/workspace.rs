@@ -27,9 +27,11 @@ use gitspace_domain::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
-    io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::{self, BufRead, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{RwLock, mpsc},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -47,17 +49,24 @@ const MAX_OPS_OUTPUT_LINES: usize = 400;
 const MAX_OPS_OUTPUT_BYTES: usize = 64 * 1024;
 /// `ops_command_run` 默认超时秒数。
 const DEFAULT_OPS_TIMEOUT_SECS: u64 = 180;
+/// 握手后等待客户端回复 `roots/list` 的默认超时时长（防止不支持或挂起客户端阻塞会话）。
+const ROOTS_LIST_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// 工作区级常驻 MCP 的访问作用域。默认 `ActiveOnly`，桌面端导出配置默认 `Pinned`。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorkspaceMcpScope {
-    /// 仅允许访问当前活动工作区（若仅登记了单个工作区则回退该区）。
+    /// 仅允许访问当前活动工作区（若仅登记了单个工作区则回退该区）；
+    /// 支持在 `roots/list` 命中唯一工作区或首次携带合法 `workspace` 参数时自动收窄锁定本会话。
     #[default]
     ActiveOnly,
     /// 钉死单一工作区（支持 UUID、根路径或唯一目录名）。
     Pinned(String),
     /// 按客户端启动目录（cwd）自动隔离绑定到所属工作区。
     PinnedByCwd(String),
+    /// 按 MCP 客户端 `roots/list` 自动绑定到所属工作区。
+    PinnedByRoot(String),
+    /// 按当前会话首次携带的合法 `workspace` 参数自动锁定到所属工作区。
+    PinnedBySession(String),
     /// 显式多工作区兼容模式（仅 `--allow-multi-workspace` 开启）。
     MultiWorkspace,
 }
@@ -69,38 +78,138 @@ impl WorkspaceMcpScope {
             Self::ActiveOnly => "active_only",
             Self::Pinned(_) => "pinned",
             Self::PinnedByCwd(_) => "pinned_by_cwd",
+            Self::PinnedByRoot(_) => "pinned_by_root",
+            Self::PinnedBySession(_) => "pinned_by_session",
             Self::MultiWorkspace => "multi_workspace",
         }
     }
 
-    /// 若当前为单区钉死模式（显式或按 cwd 自动绑定），返回目标表达式。
+    /// 若当前为单区钉死模式（显式或自动绑定），返回目标表达式。
     fn pinned_target(&self) -> Option<&str> {
         match self {
-            Self::Pinned(target) | Self::PinnedByCwd(target) => Some(target.as_str()),
+            Self::Pinned(target)
+            | Self::PinnedByCwd(target)
+            | Self::PinnedByRoot(target)
+            | Self::PinnedBySession(target) => Some(target.as_str()),
             Self::ActiveOnly | Self::MultiWorkspace => None,
         }
     }
 }
 
-/// 根据启动目录匹配所属已登记工作区（按规范化路径最长前缀匹配，兼容子目录与 `.worktrees/`）。
-pub fn detect_workspace_from_cwd(db: &LocalRegistry, cwd: &Path) -> Option<String> {
-    let catalog = db.load().ok()?;
-    let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+/// 将 RFC 8089 本地 `file://` URI 解码为本机绝对路径；拒绝远端 host、非法 UTF-8 及 NUL 字节。
+pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    let prefix = trimmed.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = trimmed.get(7..)?;
+    let without_frag = rest.split(['?', '#']).next()?;
+    let slash_idx = without_frag.find('/')?;
+    let authority = &without_frag[..slash_idx];
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let encoded_path = &without_frag[slash_idx..];
+    let bytes = encoded_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(val);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded.contains(&0) {
+        return None;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    let path_str = {
+        let mut s = path_str;
+        let b = s.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            s.remove(0);
+        }
+        s
+    };
+    let path = PathBuf::from(path_str);
+    path.is_absolute().then_some(path)
+}
+
+/// 尽量规范化本地路径：存在时直接 `canonicalize`，不存在或含 `..` 时先词法归一化再对最深存在祖先 `canonicalize`。
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut lexical = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => lexical.push(p.as_os_str()),
+            Component::RootDir => lexical.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            Component::Normal(seg) => lexical.push(seg),
+        }
+    }
+    let mut tail = Vec::new();
+    let mut probe = lexical.as_path();
+    while !probe.as_os_str().is_empty() {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = probe.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    lexical
+}
+
+/// 按规范化路径组件最长前缀匹配所属已登记工作区（兼容子目录、子仓与 `.worktrees/`）。
+fn match_workspace_by_path<'a>(
+    catalog: &'a gitspace_application::Catalog,
+    raw_path: &Path,
+) -> Option<&'a WorkspaceRef> {
+    let target_canon = canonicalize_best_effort(raw_path);
     catalog
         .workspaces
         .iter()
         .filter_map(|entry| {
-            let root_canon = entry
-                .root
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| entry.root.path.clone());
-            cwd_canon
-                .starts_with(&root_canon)
-                .then_some((root_canon.as_os_str().len(), entry.key.0.to_string()))
+            let root_canon = canonicalize_best_effort(&entry.root.path);
+            target_canon.starts_with(&root_canon).then_some((
+                (
+                    root_canon.components().count(),
+                    root_canon.as_os_str().len(),
+                ),
+                entry,
+            ))
         })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, id)| id)
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, entry)| entry)
+}
+
+/// 根据启动目录匹配所属已登记工作区（按规范化路径最长前缀匹配，兼容子目录与 `.worktrees/`）。
+pub fn detect_workspace_from_cwd(db: &LocalRegistry, cwd: &Path) -> Option<String> {
+    let catalog = db.load().ok()?;
+    match_workspace_by_path(&catalog, cwd).map(|entry| entry.key.0.to_string())
 }
 
 /// 解析 stdio 常驻 MCP 的生效作用域：仅在默认 `ActiveOnly` 且 `cwd` 命中已登记工作区时自动收窄为 `PinnedByCwd`。
@@ -118,14 +227,65 @@ pub fn resolve_stdio_scope(
     requested
 }
 
-/// 基于 `LocalRegistry` 的工作区级工具分派实现。
+/// 基于 `LocalRegistry` 的工作区级工具分派实现（支持线程安全的会话级自动绑定）。
 struct WorkspaceMcpHandler<'a> {
     db: &'a LocalRegistry,
-    scope: WorkspaceMcpScope,
+    base_scope: WorkspaceMcpScope,
+    scope: RwLock<WorkspaceMcpScope>,
 }
 
-impl WorkspaceMcpHandler<'_> {
-    /// 判断 `entry` 是否匹配当前 `Pinned` 目标表达式。
+impl<'a> WorkspaceMcpHandler<'a> {
+    /// 以指定初始作用域构造分派器。
+    pub(super) fn new(db: &'a LocalRegistry, scope: WorkspaceMcpScope) -> Self {
+        Self {
+            db,
+            base_scope: scope.clone(),
+            scope: RwLock::new(scope),
+        }
+    }
+
+    /// 读取当前生效作用域快照。
+    fn current_scope(&self) -> WorkspaceMcpScope {
+        self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 仅当初始作用域为未钉死的 `ActiveOnly` 时，允许通过 MCP `roots/list` 动态绑定工作区。
+    fn accepts_root_binding(&self) -> bool {
+        self.base_scope == WorkspaceMcpScope::ActiveOnly
+    }
+
+    /// 当前是否仍处于尚未被 `roots` 或首次参数锁定的 `ActiveOnly` 状态。
+    fn is_unpinned_active_only(&self) -> bool {
+        self.base_scope == WorkspaceMcpScope::ActiveOnly
+            && self.current_scope() == WorkspaceMcpScope::ActiveOnly
+    }
+
+    /// 根据客户端返回的 `roots/list` URI 列表更新会话作用域。
+    /// 同一工作区的多个子目录去重后视为唯一命中；0 个或多个不同工作区不猜测。
+    fn apply_client_roots(&self, uris: &[String]) {
+        if !self.accepts_root_binding() {
+            return;
+        }
+        let Ok(catalog) = self.db.load() else {
+            return;
+        };
+        let matched: BTreeSet<WorkspaceKey> = uris
+            .iter()
+            .filter_map(|u| file_uri_to_path(u))
+            .filter_map(|p| match_workspace_by_path(&catalog, &p))
+            .map(|entry| entry.key)
+            .collect();
+        let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+        if matched.len() == 1
+            && let Some(only) = matched.iter().next()
+        {
+            *guard = WorkspaceMcpScope::PinnedByRoot(only.0.to_string());
+        } else if matches!(*guard, WorkspaceMcpScope::PinnedByRoot(_)) {
+            *guard = WorkspaceMcpScope::ActiveOnly;
+        }
+    }
+
+    /// 判断 `entry` 是否匹配当前单区钉死目标表达式。
     fn matches_scope_target(entry: &WorkspaceRef, target: &str) -> bool {
         let q = target.trim();
         if q.is_empty() {
@@ -153,14 +313,14 @@ impl WorkspaceMcpHandler<'_> {
             .is_some_and(|n| n.eq_ignore_ascii_case(q))
     }
 
-    /// 校验解析出的工作区符合当前 MCP 作用域隔离边界。
-    fn ensure_in_scope(
-        &self,
+    /// 校验解析出的工作区符合给定 MCP 作用域隔离边界。
+    fn ensure_in_scope_for(
+        scope: &WorkspaceMcpScope,
         entry: &WorkspaceRef,
         active: Option<WorkspaceKey>,
         total_workspaces: usize,
     ) -> Result<(), String> {
-        match &self.scope {
+        match scope {
             WorkspaceMcpScope::MultiWorkspace => Ok(()),
             WorkspaceMcpScope::Pinned(target) => {
                 if Self::matches_scope_target(entry, target) {
@@ -176,14 +336,97 @@ impl WorkspaceMcpHandler<'_> {
                     Err("当前 MCP 会话已按客户端工作目录自动隔离绑定到所属工作区，跨工作区访问已拒绝（如需跨区请在目标工作区启动或使用 --allow-multi-workspace）".into())
                 }
             }
+            WorkspaceMcpScope::PinnedByRoot(target) => {
+                if Self::matches_scope_target(entry, target) {
+                    Ok(())
+                } else {
+                    Err("当前 MCP 会话已按客户端 roots 自动隔离绑定到所属工作区，跨工作区访问已拒绝（如需切换请变更客户端工作区根或使用 --allow-multi-workspace）".into())
+                }
+            }
+            WorkspaceMcpScope::PinnedBySession(target) => {
+                if Self::matches_scope_target(entry, target) {
+                    Ok(())
+                } else {
+                    Err("当前 MCP 会话已按首次调用的 workspace 参数自动锁定到所属工作区，跨工作区访问已拒绝（如需访问其他工作区请新建会话或使用 --allow-multi-workspace）".into())
+                }
+            }
             WorkspaceMcpScope::ActiveOnly => {
                 if active == Some(entry.key) || (active.is_none() && total_workspaces == 1) {
                     Ok(())
                 } else {
-                    Err("当前 MCP 会话处于单活动工作区隔离模式（进程工作目录未命中已登记工作区，已跟随桌面端当前活动工作区；在目标工作区目录内启动客户端可自动隔离绑定，或使用 --workspace-key / --allow-multi-workspace）".into())
+                    Err("当前 MCP 会话处于单活动工作区隔离模式（进程工作目录未命中已登记工作区，已跟随桌面端当前活动工作区；请传入目标工作区绝对路径或使用 --workspace-key / --allow-multi-workspace）".into())
                 }
             }
         }
+    }
+
+    /// 在已登记目录中解析显式 `workspace` 参数（支持 UUID、`file://` URI、根路径、绝对子路径/工作树路径及唯一目录名）。
+    fn find_workspace_in_catalog<'b>(
+        catalog: &'b gitspace_application::Catalog,
+        q: &str,
+    ) -> Result<&'b WorkspaceRef, String> {
+        if let Ok(uuid) = Uuid::parse_str(q)
+            && let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid)
+        {
+            return Ok(entry);
+        }
+        if q.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+            && let Some(uri_path) = file_uri_to_path(q)
+            && let Some(entry) = match_workspace_by_path(catalog, &uri_path)
+        {
+            return Ok(entry);
+        }
+        let q_path = Path::new(q);
+        let q_canon = q_path.canonicalize().ok();
+        if let Some(entry) = catalog.workspaces.iter().find(|w| {
+            w.root.path == q_path
+                || q_canon
+                    .as_ref()
+                    .is_some_and(|c| w.root.path.canonicalize().ok().as_ref() == Some(c))
+        }) {
+            return Ok(entry);
+        }
+        // 仅对绝对路径执行最长前缀归属，避免简短相对目录名误匹配当前进程 cwd。
+        if q_path.is_absolute()
+            && let Some(entry) = match_workspace_by_path(catalog, q_path)
+        {
+            return Ok(entry);
+        }
+        let exact: Vec<&WorkspaceRef> = catalog
+            .workspaces
+            .iter()
+            .filter(|w| w.root.path.file_name().and_then(|s| s.to_str()) == Some(q))
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0]);
+        }
+        if exact.len() > 1 {
+            return Err(format!(
+                "工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"
+            ));
+        }
+        let q_lower = q.to_lowercase();
+        let ci: Vec<&WorkspaceRef> = catalog
+            .workspaces
+            .iter()
+            .filter(|w| {
+                w.root
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_lowercase() == q_lower)
+            })
+            .collect();
+        if ci.len() == 1 {
+            return Ok(ci[0]);
+        }
+        if ci.len() > 1 {
+            return Err(format!(
+                "工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"
+            ));
+        }
+        Err(format!("未找到已登记的工作区：{q}"))
     }
 
     pub(super) fn resolve_workspace(
@@ -197,11 +440,12 @@ impl WorkspaceMcpHandler<'_> {
         if catalog.workspaces.is_empty() {
             return Err("当前尚未登记任何工作区，请先在 GitSpace 桌面端添加并登记工作区".into());
         }
-        let active = catalog.active;
+        let active = self.db.effective_active_workspace(&catalog);
         let total = catalog.workspaces.len();
         let query = spec.map(str::trim).filter(|s| !s.is_empty());
         let Some(q) = query else {
-            if let Some(target) = self.scope.pinned_target() {
+            let scope = self.current_scope();
+            if let Some(target) = scope.pinned_target() {
                 let matched: Vec<&WorkspaceRef> = catalog
                     .workspaces
                     .iter()
@@ -225,59 +469,19 @@ impl WorkspaceMcpHandler<'_> {
                 "存在多个已登记工作区，请先调用 workspace_list 并传入 workspace 参数".into(),
             );
         };
-        if let Ok(uuid) = Uuid::parse_str(q)
-            && let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid)
-        {
-            self.ensure_in_scope(entry, active, total)?;
-            return Ok((entry.clone(), active));
+        let entry = Self::find_workspace_in_catalog(&catalog, q)?;
+        let current = self.current_scope();
+        if current == WorkspaceMcpScope::ActiveOnly {
+            let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+            if *guard == WorkspaceMcpScope::ActiveOnly {
+                *guard = WorkspaceMcpScope::PinnedBySession(entry.key.0.to_string());
+            } else {
+                Self::ensure_in_scope_for(&guard, entry, active, total)?;
+            }
+        } else {
+            Self::ensure_in_scope_for(&current, entry, active, total)?;
         }
-        let q_path = Path::new(q);
-        let q_canon = q_path.canonicalize().ok();
-        if let Some(entry) = catalog.workspaces.iter().find(|w| {
-            w.root.path == q_path
-                || q_canon
-                    .as_ref()
-                    .is_some_and(|c| w.root.path.canonicalize().ok().as_ref() == Some(c))
-        }) {
-            self.ensure_in_scope(entry, active, total)?;
-            return Ok((entry.clone(), active));
-        }
-        let exact: Vec<&WorkspaceRef> = catalog
-            .workspaces
-            .iter()
-            .filter(|w| w.root.path.file_name().and_then(|s| s.to_str()) == Some(q))
-            .collect();
-        if exact.len() == 1 {
-            self.ensure_in_scope(exact[0], active, total)?;
-            return Ok((exact[0].clone(), active));
-        }
-        if exact.len() > 1 {
-            return Err(format!(
-                "工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"
-            ));
-        }
-        let q_lower = q.to_lowercase();
-        let ci: Vec<&WorkspaceRef> = catalog
-            .workspaces
-            .iter()
-            .filter(|w| {
-                w.root
-                    .path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.to_lowercase() == q_lower)
-            })
-            .collect();
-        if ci.len() == 1 {
-            self.ensure_in_scope(ci[0], active, total)?;
-            return Ok((ci[0].clone(), active));
-        }
-        if ci.len() > 1 {
-            return Err(format!(
-                "工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"
-            ));
-        }
-        Err(format!("未找到已登记的工作区：{q}"))
+        Ok((entry.clone(), active))
     }
 
     pub(super) fn load_effective_policy(
@@ -383,11 +587,12 @@ impl WorkspaceMcpHandler<'_> {
             .db
             .load()
             .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-        let active = catalog.active;
+        let active = self.db.effective_active_workspace(&catalog);
+        let scope = self.current_scope();
         let total = catalog.workspaces.len();
         let mut items = Vec::with_capacity(catalog.workspaces.len());
         for entry in &catalog.workspaces {
-            if self.ensure_in_scope(entry, active, total).is_err() {
+            if Self::ensure_in_scope_for(&scope, entry, active, total).is_err() {
                 continue;
             }
             let scoped = self.db.scoped(entry.clone());
@@ -414,7 +619,7 @@ impl WorkspaceMcpHandler<'_> {
         Ok(json!({
             "workspaces": items,
             "total": items.len(),
-            "scope_mode": self.scope.mode_name(),
+            "scope_mode": scope.mode_name(),
         }))
     }
 
@@ -894,10 +1099,17 @@ fn shelf_stamps_unchanged(shelf: &crate::Shelf) -> bool {
     true
 }
 
-/// 启动工作区级 MCP JSON-RPC 服务循环（默认 `ActiveOnly` 隔离；只读并发 ≤4、写与控制请求因果屏障）。
+/// 读线程向主循环投递的 JSON-RPC 原始输入帧或终止状态。
+enum ReaderMsg {
+    Line(Vec<u8>),
+    Eof,
+    Err(io::Error),
+}
+
+/// 启动工作区级 MCP JSON-RPC 服务循环（默认 `ActiveOnly` 隔离；支持 MCP `roots/list`、首次参数锁区、只读并发 ≤4、写与控制请求因果屏障）。
 pub fn serve_workspace(
     db: &LocalRegistry,
-    input: impl BufRead,
+    input: impl BufRead + Send,
     out: impl Write + Send,
 ) -> io::Result<()> {
     serve_workspace_with_scope(db, WorkspaceMcpScope::ActiveOnly, input, out)
@@ -906,7 +1118,7 @@ pub fn serve_workspace(
 /// 以显式多工作区兼容模式启动 MCP 服务循环。
 pub fn serve_workspace_multi(
     db: &LocalRegistry,
-    input: impl BufRead,
+    input: impl BufRead + Send,
     out: impl Write + Send,
 ) -> io::Result<()> {
     serve_workspace_with_scope(db, WorkspaceMcpScope::MultiWorkspace, input, out)
@@ -916,45 +1128,158 @@ pub fn serve_workspace_multi(
 pub fn serve_workspace_with_scope(
     db: &LocalRegistry,
     scope: WorkspaceMcpScope,
-    mut input: impl BufRead,
+    input: impl BufRead + Send,
     out: impl Write + Send,
+) -> io::Result<()> {
+    serve_workspace_with_scope_and_timeout(db, scope, input, out, ROOTS_LIST_TIMEOUT)
+}
+
+/// 按指定作用域及 `roots/list` 等待超时启动 MCP 服务循环（供单测缩短超时时长）。
+fn serve_workspace_with_scope_and_timeout(
+    db: &LocalRegistry,
+    scope: WorkspaceMcpScope,
+    mut input: impl BufRead + Send,
+    out: impl Write + Send,
+    roots_timeout: Duration,
 ) -> io::Result<()> {
     const MAX_IN_FLIGHT: usize = 4;
     let mut session = WorkspaceSession::new();
-    let handler = WorkspaceMcpHandler { db, scope };
+    let handler = WorkspaceMcpHandler::new(db, scope);
     let out_state = std::sync::Mutex::new(OrderedMcpOut {
         next_seq: 0,
         pending: BTreeMap::new(),
         out,
     });
     let slots = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
-    let mut buf = Vec::new();
+    let (tx, rx) = mpsc::sync_channel::<ReaderMsg>(32);
+    let mut buffered: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut eof = false;
+    let mut roots_probed = false;
     let mut seq = 0u64;
     let mut first_err: Option<io::Error> = None;
     let err_slot = std::sync::Mutex::new(None::<io::Error>);
-    std::thread::scope(|scope| {
-        loop {
-            buf.clear();
-            let read = match (&mut input)
-                .take(MAX_INPUT_LINE)
-                .read_until(b'\n', &mut buf)
-            {
-                Ok(n) => n,
-                Err(e) => {
-                    first_err = Some(e);
-                    break;
+    std::thread::scope(|tscope| {
+        tscope.spawn(move || {
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match (&mut input)
+                    .take(MAX_INPUT_LINE)
+                    .read_until(b'\n', &mut raw)
+                {
+                    Ok(0) => {
+                        let _ = tx.send(ReaderMsg::Eof);
+                        break;
+                    }
+                    Ok(_) if !raw.ends_with(b"\n") => {
+                        let _ = tx.send(ReaderMsg::Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MCP 输入行超过上限或缺少换行符",
+                        )));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(ReaderMsg::Line(raw.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ReaderMsg::Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let wait_in_flight_zero = || {
+            let mut active = slots.0.lock().unwrap_or_else(|e| e.into_inner());
+            while *active > 0 {
+                active = slots.1.wait(active).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let probe_client_roots =
+            |session: &mut WorkspaceSession,
+             seq: &mut u64,
+             buffered: &mut VecDeque<Vec<u8>>,
+             eof: &mut bool,
+             first_err: &mut Option<io::Error>| {
+                if !handler.accepts_root_binding() {
+                    return;
+                }
+                let (_, req) = session.build_roots_list_request();
+                let req_seq = *seq;
+                *seq += 1;
+                {
+                    let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = st.complete(req_seq, Some(req)) {
+                        *first_err = Some(e);
+                        return;
+                    }
+                }
+                let deadline = Instant::now() + roots_timeout;
+                loop {
+                    let now = Instant::now();
+                    let Some(remaining) = deadline.checked_duration_since(now) else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(ReaderMsg::Line(line)) => {
+                            let trimmed = line.trim_ascii();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
+                                && WorkspaceSession::is_server_response(&val)
+                            {
+                                if let Some(res) = session.parse_roots_response(&val) {
+                                    if let Ok(uris) = res {
+                                        handler.apply_client_roots(&uris);
+                                    }
+                                    break;
+                                }
+                                // 忽略过期或无关服务端响应 ID，继续等待当前挂起请求。
+                                continue;
+                            }
+                            buffered.push_back(line);
+                        }
+                        Ok(ReaderMsg::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            *eof = true;
+                            break;
+                        }
+                        Ok(ReaderMsg::Err(e)) => {
+                            *first_err = Some(e);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
                 }
             };
-            if read == 0 {
+
+        loop {
+            if first_err.is_some() {
                 break;
             }
-            if !buf.ends_with(b"\n") {
-                first_err = Some(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "MCP 输入行超过上限或缺少换行符",
-                ));
+            let buf = if let Some(queued) = buffered.pop_front() {
+                queued
+            } else if eof {
                 break;
-            }
+            } else {
+                match rx.recv() {
+                    Ok(ReaderMsg::Line(line)) => line,
+                    Ok(ReaderMsg::Eof) | Err(_) => {
+                        eof = true;
+                        continue;
+                    }
+                    Ok(ReaderMsg::Err(e)) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            };
             let trimmed = buf.trim_ascii();
             if trimmed.is_empty() {
                 continue;
@@ -977,19 +1302,93 @@ pub fn serve_workspace_with_scope(
                     continue;
                 }
             };
-            if !is_readonly_mcp_request(&msg) {
-                // 因果屏障：等待此前全部在途只读请求完成后，再串行执行控制/写入请求并清空文档缓存。
-                let mut active = slots.0.lock().unwrap_or_else(|e| e.into_inner());
-                while *active > 0 {
-                    active = slots.1.wait(active).unwrap_or_else(|e| e.into_inner());
+            let is_server_resp = WorkspaceSession::is_server_response(&msg);
+            let is_initialized = WorkspaceSession::is_initialized_notification(&msg);
+            let is_roots_changed = WorkspaceSession::is_roots_list_changed_notification(&msg);
+            let is_tools_call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
+            let needs_roots_probe = handler.accepts_root_binding()
+                && session.client_supports_roots()
+                && !roots_probed
+                && is_tools_call;
+            let might_auto_pin = handler.is_unpinned_active_only()
+                && is_tools_call
+                && msg
+                    .get("params")
+                    .and_then(|p| p.get("arguments"))
+                    .and_then(|a| a.get("workspace"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            let use_barrier = !is_readonly_mcp_request(&msg)
+                || is_server_resp
+                || needs_roots_probe
+                || might_auto_pin;
+
+            if use_barrier {
+                // 因果屏障：等待此前全部在途只读请求完成后，再串行执行控制/写入/锁区请求并清空文档缓存。
+                wait_in_flight_zero();
+                if is_server_resp {
+                    if let Some(Ok(uris)) = session.parse_roots_response(&msg) {
+                        handler.apply_client_roots(&uris);
+                    }
+                    let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = st.complete(my_seq, None) {
+                        first_err = Some(e);
+                        break;
+                    }
+                    continue;
                 }
-                drop(active);
+                if needs_roots_probe {
+                    // 先释放当前 `my_seq` 槽位，确保 `probe_client_roots` 的 `roots/list` 能立即刷出而不被 `OrderedMcpOut` 挂起。
+                    {
+                        let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(e) = st.complete(my_seq, None) {
+                            first_err = Some(e);
+                            break;
+                        }
+                    }
+                    roots_probed = true;
+                    probe_client_roots(
+                        &mut session,
+                        &mut seq,
+                        &mut buffered,
+                        &mut eof,
+                        &mut first_err,
+                    );
+                    if first_err.is_some() {
+                        break;
+                    }
+                    let call_seq = seq;
+                    seq += 1;
+                    let resp = session.handle(&msg, &handler);
+                    let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = st.complete(call_seq, resp) {
+                        first_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
                 let resp = session.handle(&msg, &handler);
-                invalidate_mcp_shelf_cache();
-                let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = st.complete(my_seq, resp) {
-                    first_err = Some(e);
-                    break;
+                if !is_readonly_mcp_request(&msg) {
+                    invalidate_mcp_shelf_cache();
+                }
+                {
+                    let mut st = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = st.complete(my_seq, resp) {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+                if handler.accepts_root_binding()
+                    && ((is_initialized && session.client_supports_roots()) || is_roots_changed)
+                {
+                    roots_probed = true;
+                    probe_client_roots(
+                        &mut session,
+                        &mut seq,
+                        &mut buffered,
+                        &mut eof,
+                        &mut first_err,
+                    );
                 }
                 continue;
             }
@@ -1006,7 +1405,7 @@ pub fn serve_workspace_with_scope(
             let out_ref = &out_state;
             let slots_ref = &slots;
             let err_ref = &err_slot;
-            scope.spawn(move || {
+            tscope.spawn(move || {
                 let resp = session_copy.handle(&msg, handler_ref);
                 {
                     let mut st = out_ref.lock().unwrap_or_else(|e| e.into_inner());
@@ -1022,6 +1421,7 @@ pub fn serve_workspace_with_scope(
                 slots_ref.1.notify_all();
             });
         }
+        drop(rx);
     });
     if let Some(e) = first_err {
         return Err(e);
@@ -1044,7 +1444,10 @@ pub fn workspace_stdio_with_scope(scope: WorkspaceMcpScope) -> io::Result<()> {
     let db = LocalRegistry::for_user()?;
     let cwd = std::env::current_dir().ok();
     let effective_scope = resolve_stdio_scope(&db, scope, cwd.as_deref());
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_workspace_with_scope(&db, effective_scope, BufReader::new(stdin.lock()), stdout)
+    serve_workspace_with_scope(
+        &db,
+        effective_scope,
+        io::BufReader::new(io::stdin()),
+        io::stdout(),
+    )
 }

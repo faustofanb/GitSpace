@@ -300,7 +300,7 @@ impl WorkspacePreview {
                             ))
                             .child(shell::badge(
                                 match self.app_prefs.mcp.export_scope_mode.as_str() {
-                                    "auto_cwd" => "导出：按目录隔离",
+                                    "auto_cwd" => "导出：自动隔离（全局）",
                                     "multi_workspace" => "导出：多工作区",
                                     _ => "导出：锁定本区",
                                 },
@@ -312,7 +312,7 @@ impl WorkspacePreview {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时将自动按客户端启动目录（cwd）隔离绑定到所属工作区，多项目并行时桌面切换页签互不干扰。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭），在「设置 → MCP 与权限」调整导出作用域模式；不开放自动提交、推送或绕过验收门禁。"),
+                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时按「启动目录 cwd → MCP roots → 首次调用 workspace 参数自动锁区 → 桌面最新活动页签」依次隔离绑定所属工作区，多项目并行互不串区。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭），在「设置 → MCP 与权限」调整导出作用域模式；不开放自动提交、推送或绕过验收门禁。"),
                     ),
             )
             .child(
@@ -322,7 +322,11 @@ impl WorkspacePreview {
                     .flex_shrink_0()
                     .icon(shell::icon("copy").size(px(12.)))
                     .label("复制常驻配置")
-                    .tooltip("复制 --mcp-workspace 模式配置 JSON（无需临时令牌）")
+                    .tooltip(match self.app_prefs.mcp.export_scope_mode.as_str() {
+                        "auto_cwd" => "复制自动隔离（全局）--mcp-workspace 配置 JSON（无需临时令牌）",
+                        "multi_workspace" => "复制多工作区 --mcp-workspace 配置 JSON（无需临时令牌）",
+                        _ => "复制锁定本区 --mcp-workspace 配置 JSON（无需临时令牌）",
+                    })
                     .on_click(cx.listener(|v, _, _, cx| {
                         let mode = v.app_prefs.mcp.export_scope_mode.clone();
                         match gitspace_workspace::mcp::workspace_mcp_config_with_mode(
@@ -331,10 +335,15 @@ impl WorkspacePreview {
                         ) {
                             Ok(cfg) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(cfg));
+                                let label = match mode.as_str() {
+                                    "auto_cwd" => "自动隔离（全局）",
+                                    "multi_workspace" => "多工作区",
+                                    _ => "锁定本区",
+                                };
                                 v.error = None;
-                                v.receipt = Some(
-                                    "已复制工作区级常驻 MCP 配置，粘贴到客户端即可接入".into(),
-                                );
+                                v.receipt = Some(format!(
+                                    "已复制工作区级常驻 MCP 配置（{label}），粘贴到客户端即可接入"
+                                ));
                             }
                             Err(e) => v.error = Some(format!("生成常驻 MCP 配置失败 · {e}")),
                         }

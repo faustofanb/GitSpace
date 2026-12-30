@@ -115,7 +115,7 @@ impl WorkspacePreview {
         )
         .child(card_row(
             "导出默认作用域模式",
-            "固定单区最稳妥；按目录自动隔离适合多工作区并行；多工作区模式附加 --allow-multi-workspace。",
+            "锁定本区最稳妥；自动隔离（全局）适合多工作区共用全局配置（按 cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签隔离）；多工作区模式附加 --allow-multi-workspace。",
             {
                 let vals = ["pinned", "auto_cwd", "multi_workspace"];
                 let sel = vals
@@ -125,7 +125,7 @@ impl WorkspacePreview {
                 let owner = cx.weak_entity();
                 shell::segmented_bar(
                     "mcp-export-mode-seg",
-                    &["固定当前区", "按目录隔离", "多工作区"],
+                    &["固定当前区", "自动隔离（全局）", "多工作区"],
                     sel,
                     move |ix, _, cx| {
                         let mode = vals[ix].to_owned();
