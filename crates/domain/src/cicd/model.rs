@@ -1552,12 +1552,67 @@ pub struct ArtifactRecord {
     pub md5: Option<String>,
 }
 
+/// 步骤状态码展示语义色调（供桌面端与 MCP 共享同一套语义来源）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepBadgeTone {
+    /// 正常通过。
+    Success,
+    /// 失败或未达预期。
+    Danger,
+    /// 告警或中断。
+    Warning,
+    /// 中性信息（如 HTTP 200 但业务校验失败时避免误导为全绿）。
+    Neutral,
+}
+
+/// 步骤状态码统一展示描述（严格区分 HTTP 状态码与进程退出码）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepCodeBadge {
+    /// 展示文本（如 `HTTP 200`、`exit 0`、`业务校验失败`、`无 HTTP 响应`）。
+    pub label: String,
+    /// 语义色调。
+    pub tone: StepBadgeTone,
+}
+
+/// HTTP 请求步骤的结构化执行元数据（兼容旧版 `manifest-v2.json` 缺省）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpStepResult {
+    /// 实际收到的 HTTP 响应状态码（网络/超时/DNS 失败或预演为 `None`，禁止伪造 `0`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// 本次步骤配置的允许 HTTP 状态码列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_statuses: Vec<u16>,
+    /// 业务 JSON 断言通过条数。
+    #[serde(default)]
+    pub assertions_passed: usize,
+    /// 业务 JSON 断言总条数。
+    #[serde(default)]
+    pub assertions_total: usize,
+    /// 是否已收到可接受的 HTTP 响应但业务校验（JSON 解析 / 断言 / 必需提取）失败。
+    #[serde(default)]
+    pub business_failed: bool,
+    /// 是否发生无 HTTP 响应的传输层错误（超时、连接拒绝、DNS 解析失败等）。
+    #[serde(default)]
+    pub transport_error: bool,
+    /// 脱敏后的警告说明列表（上限截断保留样例，如输出使用环境兜底值、触发就绪重试等）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// 本步骤实际发生的警告总条数（不受 `warnings` 列表截断上限影响）。
+    #[serde(default)]
+    pub total_warnings: usize,
+}
+
 /// 单个步骤的运行快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRunRecord {
     /// 旧版没有可信回执，禁止用日志补造。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<super::delivery::DeliveryReceipt>,
+    /// HTTP 请求步骤结构化结果（旧记录为空时按 `kind_label` 与 `exit_code` 兼容推导）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpStepResult>,
     /// 步骤 ID。
     pub id: String,
     /// 步骤名称。
@@ -1579,9 +1634,111 @@ pub struct StepRunRecord {
     /// 非敏感输出键值对（绝不包含 `secret: true` 提取值）。
     #[serde(default)]
     pub outputs_public: BTreeMap<String, String>,
-    /// 命令或远端脚本退出码。
+    /// 命令或远端脚本进程退出码（新 HTTP 运行不再写入 HTTP 状态码）。
     #[serde(default)]
     pub exit_code: Option<i32>,
+}
+
+impl StepRunRecord {
+    /// 判断本步骤是否为 HTTP 请求步骤（兼容旧记录的 `kind_label`）。
+    pub fn is_http_request(&self) -> bool {
+        self.http.is_some() || self.kind_label == "HTTP 请求"
+    }
+
+    /// 返回步骤的有效 HTTP 响应状态码。
+    ///
+    /// 若存在结构化 `http` 字段则严格信任 `http.http_status`；仅旧记录缺省时兼容读取
+    /// `100..600` 范围内的历史 `exit_code`，不会把 `0` 或非 HTTP 值伪造为 HTTP 状态码。
+    pub fn effective_http_status(&self) -> Option<u16> {
+        if let Some(ref h) = self.http {
+            return h.http_status;
+        }
+        if self.is_http_request()
+            && let Some(code) = self.exit_code
+            && (100..600).contains(&code)
+        {
+            return u16::try_from(code).ok();
+        }
+        None
+    }
+
+    /// 返回本步骤累计告警数（合并 SSH 交付告警与 HTTP 步骤告警，不受列表截断影响）。
+    pub fn warning_count(&self) -> usize {
+        self.delivery.as_ref().map_or(0, |d| d.warnings.len())
+            + self
+                .http
+                .as_ref()
+                .map_or(0, |h| h.total_warnings.max(h.warnings.len()))
+    }
+
+    /// 返回本步骤的状态码语义徽章列表（HTTP 与 Shell/SSH 退出码严格分离，不依赖日志反推）。
+    pub fn code_badges(&self) -> Vec<StepCodeBadge> {
+        if self.is_http_request() {
+            if let Some(ref h) = self.http {
+                if h.transport_error {
+                    if self.status == StepStatus::Cancelled {
+                        return Vec::new();
+                    }
+                    return vec![StepCodeBadge {
+                        label: "无 HTTP 响应".into(),
+                        tone: StepBadgeTone::Danger,
+                    }];
+                }
+                let Some(code) = h.http_status else {
+                    return Vec::new();
+                };
+                if h.business_failed {
+                    return vec![
+                        StepCodeBadge {
+                            label: format!("HTTP {code}"),
+                            tone: StepBadgeTone::Neutral,
+                        },
+                        StepCodeBadge {
+                            label: "业务校验失败".into(),
+                            tone: StepBadgeTone::Danger,
+                        },
+                    ];
+                }
+                let tone = if self.status == StepStatus::Passed {
+                    StepBadgeTone::Success
+                } else if !h.expected_statuses.is_empty() && !h.expected_statuses.contains(&code) {
+                    StepBadgeTone::Danger
+                } else if self.status == StepStatus::Cancelled {
+                    StepBadgeTone::Warning
+                } else {
+                    StepBadgeTone::Danger
+                };
+                return vec![StepCodeBadge {
+                    label: format!("HTTP {code}"),
+                    tone,
+                }];
+            }
+            let Some(code) = self.effective_http_status() else {
+                return Vec::new();
+            };
+            let tone = match self.status {
+                StepStatus::Passed => StepBadgeTone::Success,
+                StepStatus::Failed => StepBadgeTone::Danger,
+                StepStatus::Skipped | StepStatus::Cancelled => StepBadgeTone::Warning,
+                StepStatus::Pending | StepStatus::Running => StepBadgeTone::Neutral,
+            };
+            return vec![StepCodeBadge {
+                label: format!("HTTP {code}"),
+                tone,
+            }];
+        }
+        let Some(code) = self.exit_code else {
+            return Vec::new();
+        };
+        vec![StepCodeBadge {
+            label: format!("exit {code}"),
+            tone: if code == 0 {
+                StepBadgeTone::Success
+            } else {
+                StepBadgeTone::Danger
+            },
+        }]
+    }
 }
 
 /// 单个 DAG 节点的运行快照。

@@ -3170,3 +3170,1485 @@ fn build_only_blocks_side_effect_steps_overridden_to_build_phase_and_isolates_co
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn http_logging_status_assertions_outputs_fallback_and_mcp_consistency() -> io::Result<()> {
+    let dir = tempdir()?;
+    let conf = dir.path().join("api.conf");
+    fs::write(
+        &conf,
+        "API_CLIENT_AUTH='Basic dXNlcjpzZWNyZXQ='\nAPI_SECRET_TOKEN='tok-super-secret-xyz'\n",
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600))?;
+    }
+
+    let env = EnvironmentProfile {
+        id: "prod".into(),
+        name: "正式环境".into(),
+        production: true,
+        require_approval: true,
+        credentials_file: Some(conf.display().to_string()),
+        require_0600: true,
+        vars: BTreeMap::from([("CLIENT_TYPE".into(), "PAD_CLIENT".into())]),
+        connections: vec![ConnectionProfile {
+            id: "api-main".into(),
+            name: "主接口".into(),
+            kind: ConnectionKind::HttpApi(HttpApiConnectionSpec {
+                base_url: "https://api.example.invalid".into(),
+                timeout_secs: 15,
+                verify_tls: true,
+                default_headers: BTreeMap::new(),
+                ..Default::default()
+            }),
+        }],
+        secret_bindings: BTreeMap::new(),
+    };
+
+    // 离线模拟 curl：记录 notice 实际接收到的请求体，验证同次运行下游仍拿到真实 file_url。
+    let notice_body_dump = dir.path().join("notice-body.json");
+    let curl_stub = dir.path().join("mock-curl.sh");
+    write_exec_script(
+        &curl_stub,
+        &format!(
+            r#"#!/bin/sh
+cfg=""
+body=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-K" ]; then cfg="$a"; fi
+  if [ "$prev" = "--data-binary" ]; then body="${{a#@}}"; fi
+  prev="$a"
+done
+url=$(grep '^url = ' "$cfg" | sed 's/^url = "//;s/"$//')
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+case "$url" in
+  */auth)
+    printf '{{"code":0,"data":{{"token":"dyn-secret-tok-7788","tenantId":"1"}}}}' > "$out"
+    printf '200'
+    ;;
+  */profile)
+    printf '{{"code":200,"data":{{"defApp":null}}}}' > "$out"
+    printf '200'
+    ;;
+  */upload)
+    printf '{{"code":0,"data":{{"id":"9001","url":"https://oss.example.invalid/bucket/demo.wgt?X-Amz-Credential=AKDEMO&X-Amz-Signature=SIGSECRET999"}}}}' > "$out"
+    printf '201'
+    ;;
+  */notice*)
+    if [ -n "$body" ]; then cp "$body" '{}'; fi
+    printf '{{"code":0,"data":{{"id":"9002"}}}}' > "$out"
+    printf '200'
+    ;;
+  */detail*)
+    printf '{{"code":0,"data":{{"targetClient":"PAD_CLIENT","versionTag":"1.2.3","versionCode":45,"status":1}}}}' > "$out"
+    printf '200'
+    ;;
+  */created-204)
+    : > "$out"
+    printf '204'
+    ;;
+  */allow-409)
+    printf '{{"code":0}}' > "$out"
+    printf '409'
+    ;;
+  *)
+    printf '{{"code":500}}' > "$out"
+    printf '404'
+    ;;
+esac
+"#,
+            notice_body_dump.display()
+        ),
+    )?;
+
+    let upload_file = dir.path().join("sample-app-1.2.3.wgt");
+    fs::write(&upload_file, b"FAKE_WGT_BINARY_PAYLOAD_DO_NOT_LOG")?;
+
+    let pipe = PipelineSpec {
+        id: "http-log-ok".into(),
+        name: "HTTP 成功链路".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![JobSpec {
+            id: "publish".into(),
+            name: "发布".into(),
+            enabled: true,
+            stage_id: None,
+            lane_id: None,
+            group_key: None,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: None,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![
+                StepSpec {
+                    id: "auth".into(),
+                    name: "鉴权".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "POST".into(),
+                        url: "/auth".into(),
+                        headers: BTreeMap::from([(
+                            "Authorization".into(),
+                            "${{ secrets.API_CLIENT_AUTH }}".into(),
+                        )]),
+                        body_json: Some(r#"{"token":"${{ secrets.API_SECRET_TOKEN }}"}"#.into()),
+                        expected_statuses: vec![200],
+                        json_assertions: vec![JsonAssertion {
+                            path: "code".into(),
+                            op: JsonAssertOp::In(vec!["0".into(), "200".into()]),
+                        }],
+                        extract_outputs: vec![
+                            HttpExtractOutput {
+                                output_key: "token".into(),
+                                json_path: "data.token".into(),
+                                fallback_by_env: BTreeMap::new(),
+                                secret: true,
+                            },
+                            HttpExtractOutput {
+                                output_key: "tenant_id".into(),
+                                json_path: "data.tenantId".into(),
+                                fallback_by_env: BTreeMap::new(),
+                                secret: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+                StepSpec {
+                    id: "profile".into(),
+                    name: "读取应用".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "GET".into(),
+                        url: "/profile".into(),
+                        expected_statuses: vec![200],
+                        json_assertions: vec![JsonAssertion {
+                            path: "code".into(),
+                            op: JsonAssertOp::In(vec!["0".into(), "200".into()]),
+                        }],
+                        extract_outputs: vec![HttpExtractOutput {
+                            output_key: "application_id".into(),
+                            json_path: "data.defApp.id".into(),
+                            fallback_by_env: BTreeMap::from([("prod".into(), "61800001".into())]),
+                            secret: false,
+                        }],
+                        ..Default::default()
+                    }),
+                },
+                StepSpec {
+                    id: "upload".into(),
+                    name: "上传".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "POST".into(),
+                        url: "/upload".into(),
+                        multipart_files: vec![MultipartFile {
+                            name: "file".into(),
+                            path: upload_file.display().to_string(),
+                            content_type: Some("application/widget".into()),
+                        }],
+                        expected_statuses: vec![201],
+                        json_assertions: vec![JsonAssertion {
+                            path: "code".into(),
+                            op: JsonAssertOp::In(vec!["0".into(), "200".into()]),
+                        }],
+                        extract_outputs: vec![
+                            HttpExtractOutput {
+                                output_key: "file_id".into(),
+                                json_path: "data.id".into(),
+                                fallback_by_env: BTreeMap::new(),
+                                secret: false,
+                            },
+                            HttpExtractOutput {
+                                output_key: "file_url".into(),
+                                json_path: "data.url".into(),
+                                fallback_by_env: BTreeMap::new(),
+                                secret: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+                StepSpec {
+                    id: "notice".into(),
+                    name: "创建通知".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "POST".into(),
+                        url: "/notice/${{ steps.upload.outputs.file_id }}".into(),
+                        body_json: Some(
+                            r#"{"fileUrl":"${{ steps.upload.outputs.file_url }}"}"#.into(),
+                        ),
+                        expected_statuses: vec![200],
+                        json_assertions: vec![JsonAssertion {
+                            path: "code".into(),
+                            op: JsonAssertOp::Equals("0".into()),
+                        }],
+                        extract_outputs: vec![HttpExtractOutput {
+                            output_key: "notice_id".into(),
+                            json_path: "data.id".into(),
+                            fallback_by_env: BTreeMap::new(),
+                            secret: false,
+                        }],
+                        ..Default::default()
+                    }),
+                },
+                StepSpec {
+                    id: "detail".into(),
+                    name: "回查详情".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "GET".into(),
+                        url: "/detail?id=${{ steps.notice.outputs.notice_id }}".into(),
+                        expected_statuses: vec![200],
+                        json_assertions: vec![
+                            JsonAssertion {
+                                path: "code".into(),
+                                op: JsonAssertOp::In(vec!["0".into(), "200".into()]),
+                            },
+                            JsonAssertion {
+                                path: "data.targetClient".into(),
+                                op: JsonAssertOp::Equals("${{ env.vars.CLIENT_TYPE }}".into()),
+                            },
+                            JsonAssertion {
+                                path: "data.versionTag".into(),
+                                op: JsonAssertOp::Equals("1.2.3".into()),
+                            },
+                            JsonAssertion {
+                                path: "data.versionCode".into(),
+                                op: JsonAssertOp::Equals("45".into()),
+                            },
+                            JsonAssertion {
+                                path: "data.status".into(),
+                                op: JsonAssertOp::Equals("1".into()),
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+                StepSpec {
+                    id: "no_content".into(),
+                    name: "空响应204".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "GET".into(),
+                        url: "/created-204".into(),
+                        expected_statuses: vec![204],
+                        ..Default::default()
+                    }),
+                },
+                StepSpec {
+                    id: "special_409".into(),
+                    name: "允许409".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api-main".into()),
+                        method: "GET".into(),
+                        url: "/allow-409".into(),
+                        expected_statuses: vec![409],
+                        json_assertions: vec![JsonAssertion {
+                            path: "code".into(),
+                            op: JsonAssertOp::Equals("0".into()),
+                        }],
+                        ..Default::default()
+                    }),
+                },
+            ],
+            artifacts: Vec::new(),
+        }],
+    };
+
+    let mut ctx = make_ctx(dir.path());
+    ctx.cd_tools = CdToolOverrides {
+        curl_bin: Some(curl_stub),
+        ..Default::default()
+    };
+    let live_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let live_ref = Arc::clone(&live_events);
+    let step_events = Arc::new(std::sync::Mutex::new(Vec::<StepRunRecord>::new()));
+    let step_ref = Arc::clone(&step_events);
+    let rec = execute_pipeline_run(
+        ctx,
+        env.clone(),
+        pipe.clone(),
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &move |ev| match ev {
+            CicdRunEventV2::Log(line) => {
+                if let Ok(mut g) = live_ref.lock() {
+                    g.push(line);
+                }
+            }
+            CicdRunEventV2::Step { step, .. } => {
+                if let Ok(mut g) = step_ref.lock() {
+                    g.push(*step);
+                }
+            }
+            CicdRunEventV2::Job(_) => {}
+        },
+    );
+    assert!(rec.passed, "HTTP 全链路应通过：{:?}", rec.jobs[0].error);
+    let steps = &rec.jobs[0].steps;
+    assert_eq!(steps.len(), 7);
+
+    // 验证同次运行下游 notice 收到真实签名 URL（未因展示/持久化脱敏而破坏）
+    let sent_notice = fs::read_to_string(&notice_body_dump)?;
+    assert!(sent_notice.contains("SIGSECRET999"));
+
+    // 验证持久化/事件/Job outputs_public 均已隐藏签名 URL（不落盘、不进事件）
+    assert_eq!(
+        steps[2].outputs_public.get("file_url").map(String::as_str),
+        Some("[已隐藏]")
+    );
+    assert_eq!(
+        rec.jobs[0]
+            .outputs_public
+            .get("file_url")
+            .map(String::as_str),
+        Some("[已隐藏]")
+    );
+    let emitted_steps = step_events.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(emitted_steps.iter().all(|s| {
+        s.outputs_public
+            .values()
+            .all(|v| !v.contains("SIGSECRET999") && !v.contains("oss.example.invalid"))
+    }));
+
+    // 校验结构化状态码与徽章语义（新运行 exit_code 不再混存 HTTP 状态码）
+    let auth = &steps[0];
+    assert_eq!(auth.exit_code, None);
+    assert_eq!(auth.effective_http_status(), Some(200));
+    assert_eq!(
+        auth.code_badges(),
+        vec![StepCodeBadge {
+            label: "HTTP 200".into(),
+            tone: StepBadgeTone::Success,
+        }]
+    );
+    assert_eq!(steps[2].effective_http_status(), Some(201));
+    assert_eq!(steps[5].effective_http_status(), Some(204));
+    assert_eq!(steps[6].effective_http_status(), Some(409));
+    assert_eq!(
+        steps[6].code_badges(),
+        vec![StepCodeBadge {
+            label: "HTTP 409".into(),
+            tone: StepBadgeTone::Success,
+        }]
+    );
+
+    // 校验步骤日志、节点日志、总日志完整性与严格脱敏
+    let auth_log = fs::read_to_string(auth.log_path.as_deref().unwrap_or(""))?;
+    assert!(auth_log.contains("敏感值已隐藏"));
+    assert!(!auth_log.contains("dyn-secret-tok-7788"));
+    assert!(!auth_log.contains("tok-super-secret-xyz"));
+    assert!(!auth_log.contains("dXNlcjpzZWNyZXQ="));
+    assert!(!auth_log.contains("api.example.invalid"));
+
+    let profile = &steps[1];
+    assert_eq!(profile.warning_count(), 1);
+    let profile_log = fs::read_to_string(profile.log_path.as_deref().unwrap_or(""))?;
+    assert!(profile_log.contains("[WARN] 未找到响应字段 data.defApp.id"));
+    assert!(profile_log.contains("application_id 使用环境 prod 配置的默认值"));
+    assert!(profile_log.contains("警告 1 条"));
+
+    let upload = &steps[2];
+    let upload_log = fs::read_to_string(upload.log_path.as_deref().unwrap_or(""))?;
+    assert!(upload_log.contains("[UPLOAD] 文件 sample-app-1.2.3.wgt"));
+    assert!(upload_log.contains("[UPLOAD] 文件大小"));
+    assert!(upload_log.contains("[UPLOAD] 文件摘要 sha256:"));
+    assert!(upload_log.contains("[UPLOAD] 文件上传成功"));
+    assert!(!upload_log.contains("FAKE_WGT_BINARY_PAYLOAD_DO_NOT_LOG"));
+    assert!(!upload_log.contains("oss.example.invalid"));
+    assert!(!upload_log.contains("AKDEMO"));
+    assert!(!upload_log.contains("SIGSECRET999"));
+    assert!(upload_log.contains("[已隐藏"));
+
+    let notice = &steps[3];
+    let notice_log = fs::read_to_string(notice.log_path.as_deref().unwrap_or(""))?;
+    assert!(notice_log.contains("POST /notice/[动态段]"));
+    assert!(!notice_log.contains("9001"));
+
+    let detail = &steps[4];
+    let detail_http = detail
+        .http
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing http"))?;
+    assert_eq!(
+        (detail_http.assertions_passed, detail_http.assertions_total),
+        (5, 5)
+    );
+    let detail_log = fs::read_to_string(detail.log_path.as_deref().unwrap_or(""))?;
+    for needle in [
+        "GET /detail?[参数已隐藏]",
+        "[PASS] HTTP 状态码",
+        "[PASS] code",
+        "[PASS] data.targetClient",
+        "PAD_CLIENT",
+        "[PASS] data.versionTag",
+        "1.2.3",
+        "[PASS] data.versionCode",
+        "45",
+        "[PASS] data.status",
+        "[SUCCESS] 业务断言 5/5 通过",
+        "[SUCCESS] 步骤执行成功",
+    ] {
+        assert!(
+            detail_log.contains(needle),
+            "detail log missing `{needle}`:\n{detail_log}"
+        );
+    }
+    assert_eq!(detail_log.matches("[PASS] HTTP 状态码").count(), 1);
+
+    let job_log = fs::read_to_string(rec.jobs[0].log_path.as_deref().unwrap_or(""))?;
+    let run_log = fs::read_to_string(rec.run_log_path.as_deref().unwrap_or(""))?;
+    assert!(job_log.contains("[SUCCESS] 业务断言 5/5 通过"));
+    assert!(run_log.contains("[SUCCESS] 业务断言 5/5 通过"));
+    assert_eq!(run_log.matches("[SUCCESS] 业务断言 5/5 通过").count(), 1);
+    assert!(!job_log.contains("dyn-secret-tok-7788"));
+    assert!(!run_log.contains("SIGSECRET999"));
+
+    let live_lines = live_events.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(
+        live_lines
+            .iter()
+            .any(|l| l.contains("[SUCCESS] 业务断言 5/5 通过"))
+    );
+    assert!(
+        live_lines
+            .iter()
+            .all(|l| !l.contains("dyn-secret-tok-7788") && !l.contains("SIGSECRET999"))
+    );
+
+    // 校验 MCP cicd_run_get / cicd_run_logs 与历史旧记录兼容性（保留旧 exit_code=200）
+    use gitspace_application::Registry as _;
+    let reg_dir = dir.path().join("reg");
+    let ws_root = dir.path().join("ws");
+    fs::create_dir_all(ws_root.join("component/.git"))?;
+    let db = crate::registry::LocalRegistry::at(reg_dir);
+    let key = gitspace_domain::WorkspaceKey::fresh();
+    let entry = gitspace_application::WorkspaceRef {
+        key,
+        root: crate::identity(&ws_root)?,
+        version: uuid::Uuid::new_v4(),
+    };
+    let git_dir = entry.root.path.join("component/.git");
+    let repo = gitspace_domain::CheckoutIdentity {
+        repo: gitspace_domain::RepoKey {
+            workspace: key,
+            common: crate::identity(&git_dir)?,
+        },
+        git_dir,
+        relative_path: "component".into(),
+    };
+    db.publish(
+        &Default::default(),
+        &gitspace_application::Catalog {
+            active: Some(key),
+            workspaces: vec![entry.clone()],
+        },
+        Some(&gitspace_application::Registration {
+            workspace: entry,
+            repositories: vec![repo],
+        }),
+    )?;
+    let mut cfg_v2 = CicdWorkspaceConfigV2 {
+        environments: vec![env],
+        pipelines: vec![pipe],
+        runner: RunnerConfig {
+            log_dir: Some(dir.path().join("logs").display().to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg_v2.active_pipeline_id = Some(cfg_v2.pipelines[0].id.clone());
+    db.save_cicd_config_v2(key, &cfg_v2)?;
+    db.append_cicd_run_v2(key, rec.clone())?;
+    // 校验持久化 manifest-v2.json 不含签名 URL、令牌或私密凭据
+    let manifest_text = fs::read_to_string(
+        dir.path()
+            .join("logs")
+            .join(&rec.run_id)
+            .join("manifest-v2.json"),
+    )?;
+    assert!(!manifest_text.contains("SIGSECRET999"));
+    assert!(!manifest_text.contains("dyn-secret-tok-7788"));
+    assert!(!manifest_text.contains("oss.example.invalid"));
+    let mut legacy_rec = rec.clone();
+    legacy_rec.run_id = "legacy-run".into();
+    legacy_rec.jobs[0].steps = vec![StepRunRecord {
+        id: "old_http".into(),
+        name: "旧 HTTP".into(),
+        kind_label: "HTTP 请求".into(),
+        status: StepStatus::Passed,
+        exit_code: Some(200),
+        ..Default::default()
+    }];
+    db.append_cicd_run_v2(key, legacy_rec)?;
+
+    let rpc_reqs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cicd_run_get","arguments":{"workspace":key.0.to_string(),"run_id":rec.run_id}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cicd_run_get","arguments":{"workspace":key.0.to_string(),"run_id":"legacy-run"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cicd_run_logs","arguments":{"workspace":key.0.to_string(),"run_id":rec.run_id,"job_id":"publish","step_id":"detail","tail":50}}}),
+    ];
+    let mut rpc_in = String::new();
+    for item in &rpc_reqs {
+        rpc_in.push_str(&serde_json::to_string(item)?);
+        rpc_in.push('\n');
+    }
+    let mut rpc_out = Vec::new();
+    crate::registry::mcp::serve_workspace(&db, io::Cursor::new(rpc_in.as_bytes()), &mut rpc_out)?;
+    let rpc_text = String::from_utf8(rpc_out).map_err(io::Error::other)?;
+    let parse_tool = |id: u64| -> io::Result<serde_json::Value> {
+        let line = rpc_text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|v| v["id"] == id)
+            .ok_or_else(|| io::Error::other(format!("missing rpc response {id}")))?;
+        let payload = line["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| io::Error::other(format!("missing rpc payload {id}: {line}")))?;
+        serde_json::from_str(payload).map_err(io::Error::other)
+    };
+    let got = parse_tool(2)?;
+    let got_steps = got["jobs"][0]["steps"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("no steps"))?;
+    assert_eq!(got_steps[4]["http_status"], 200);
+    assert!(got_steps[4]["exit_code"].is_null());
+    assert!(got_steps[4]["process_exit_code"].is_null());
+    assert_eq!(got_steps[4]["code_badges"][0]["label"], "HTTP 200");
+    assert_eq!(got_steps[4]["code_badges"][0]["tone"], "success");
+    assert_eq!(got_steps[1]["warning_count"], 1);
+
+    let got_legacy = parse_tool(3)?;
+    let legacy_step = &got_legacy["jobs"][0]["steps"][0];
+    assert_eq!(legacy_step["exit_code"], 200);
+    assert!(legacy_step["process_exit_code"].is_null());
+    assert_eq!(legacy_step["http_status"], 200);
+    assert_eq!(legacy_step["code_badges"][0]["label"], "HTTP 200");
+    assert_eq!(legacy_step["code_badges"][0]["tone"], "success");
+
+    let mcp_logs = parse_tool(4)?;
+    let joined = mcp_logs["lines"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    assert!(joined.contains("[SUCCESS] 业务断言 5/5 通过"));
+    assert!(joined.contains("[PASS] HTTP 状态码（equals）"));
+    assert!(!joined.contains("dyn-secret-tok-7788"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn http_logging_failures_transport_retry_truncation_and_redaction() -> io::Result<()> {
+    let dir = tempdir()?;
+    let make_env = || EnvironmentProfile {
+        id: "prod".into(),
+        name: "正式".into(),
+        production: true,
+        require_approval: true,
+        credentials_file: None,
+        require_0600: true,
+        vars: BTreeMap::new(),
+        connections: vec![ConnectionProfile {
+            id: "api".into(),
+            name: "API".into(),
+            kind: ConnectionKind::HttpApi(HttpApiConnectionSpec {
+                base_url: "https://api.example.invalid".into(),
+                timeout_secs: 10,
+                verify_tls: true,
+                default_headers: BTreeMap::new(),
+                ..Default::default()
+            }),
+        }],
+        secret_bindings: BTreeMap::new(),
+    };
+    let make_pipe = |id: &str, step: HttpRequestStep| PipelineSpec {
+        id: id.into(),
+        name: id.into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![JobSpec {
+            id: "j".into(),
+            name: "节点".into(),
+            enabled: true,
+            stage_id: None,
+            lane_id: None,
+            group_key: None,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: None,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![StepSpec {
+                id: "s".into(),
+                name: "请求".into(),
+                enabled: true,
+                phase: StepPhase::Deploy,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::HttpRequest(step),
+            }],
+            artifacts: Vec::new(),
+        }],
+    };
+    let run_with_curl =
+        |name: &str, script: &str, step: HttpRequestStep| -> io::Result<RunRecordV2> {
+            let stub = dir.path().join(format!("{name}.sh"));
+            write_exec_script(&stub, script)?;
+            let mut ctx = make_ctx(dir.path());
+            ctx.cd_tools = CdToolOverrides {
+                curl_bin: Some(stub),
+                ..Default::default()
+            };
+            Ok(execute_pipeline_run(
+                ctx,
+                make_env(),
+                make_pipe(name, step),
+                CicdRunMode::BuildAndDeploy,
+                BTreeMap::new(),
+                Arc::new(AtomicBool::new(false)),
+                &|_| {},
+            ))
+        };
+
+    // 1. 首错即停：第 2 条失败后不得继续求值第 3 条（第 3 条引用缺失变量不得覆盖首错）
+    let biz_rec = run_with_curl(
+        "biz-fail",
+        r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '{"code":0,"data":{"missing_alias":"secretValXYZ","status":0}}' > "$out"
+printf '200'
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/check".into(),
+            expected_statuses: vec![200],
+            json_assertions: vec![
+                JsonAssertion {
+                    path: "code".into(),
+                    op: JsonAssertOp::Equals("0".into()),
+                },
+                JsonAssertion {
+                    path: "data.status".into(),
+                    op: JsonAssertOp::Equals("1".into()),
+                },
+                JsonAssertion {
+                    path: "data.later".into(),
+                    op: JsonAssertOp::Equals("${{ secrets.NON_EXISTENT }}".into()),
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    assert!(!biz_rec.passed);
+    let bs = &biz_rec.jobs[0].steps[0];
+    let bh = bs
+        .http
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing http"))?;
+    assert_eq!(bs.exit_code, None);
+    assert_eq!(bh.http_status, Some(200));
+    assert!(bh.business_failed);
+    assert_eq!((bh.assertions_passed, bh.assertions_total), (1, 3));
+    assert!(
+        bs.error
+            .as_deref()
+            .is_some_and(|e| e.contains("data.status"))
+    );
+    assert_eq!(bs.code_badges()[1].label, "业务校验失败");
+    let bl = fs::read_to_string(bs.log_path.as_deref().unwrap_or(""))?;
+    for expected in [
+        "[PASS] code",
+        "[FAIL] data.status 校验失败",
+        "未执行 1 条",
+        "[ERROR] HTTP 请求成功，业务校验失败",
+    ] {
+        assert!(
+            bl.contains(expected),
+            "biz fail log missing `{expected}`:\n{bl}"
+        );
+    }
+    assert!(!bl.contains("NON_EXISTENT"));
+
+    // 2. 保护 secret 输出别名：断言位于提取之前也必须隐藏期望和实际值
+    let alias_rec = run_with_curl(
+        "secret-alias",
+        r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '{"code":0,"data":{"customField":"ULTRA_PRIVATE_VAL_99"}}' > "$out"
+printf '200'
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/alias".into(),
+            expected_statuses: vec![200],
+            json_assertions: vec![JsonAssertion {
+                path: "data.customField".into(),
+                op: JsonAssertOp::Equals("EXPECTED_ALIAS_VAL_88".into()),
+            }],
+            extract_outputs: vec![HttpExtractOutput {
+                output_key: "opaque".into(),
+                json_path: "data.customField".into(),
+                fallback_by_env: BTreeMap::new(),
+                secret: true,
+            }],
+            ..Default::default()
+        },
+    )?;
+    assert!(!alias_rec.passed);
+    let al = fs::read_to_string(alias_rec.jobs[0].steps[0].log_path.as_deref().unwrap_or(""))?;
+    assert!(!al.contains("ULTRA_PRIVATE_VAL_99"));
+    assert!(!al.contains("EXPECTED_ALIAS_VAL_88"));
+    assert!(al.contains("[已隐藏]"));
+
+    // 3. 容器 Equals 兼容旧行为 & Verify 错误消息保持脱敏
+    let container_val = serde_json::json!({"a": 1});
+    assert!(
+        super::steps::evaluate_json_assertions(
+            &serde_json::json!({"obj": container_val}),
+            &[JsonAssertion {
+                path: "obj".into(),
+                op: JsonAssertOp::Equals(r#"{"a":1}"#.into()),
+            }],
+            &|s| Ok(s.to_owned()),
+        )
+        .is_ok()
+    );
+    let verify_err = super::steps::evaluate_json_assertions(
+        &serde_json::json!({"x": "SHOULD_NOT_ECHO"}),
+        &[JsonAssertion {
+            path: "x".into(),
+            op: JsonAssertOp::Equals("OTHER".into()),
+        }],
+        &|s| Ok(s.to_owned()),
+    )
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default();
+    assert!(verify_err.contains("响应值已隐藏"));
+    assert!(!verify_err.contains("SHOULD_NOT_ECHO"));
+
+    // 4. URL 安全展示与标量正向白名单（无 path 地址 ?next=/secret 不得误作路径）
+    let sc = crate::cicd::SecretScrubber::default();
+    assert_eq!(
+        crate::cicd::conf::safe_http_url_display(
+            "https://host.invalid?next=/secret#frag",
+            None,
+            &sc
+        ),
+        "/?[参数已隐藏]"
+    );
+    assert_eq!(
+        crate::cicd::conf::safe_http_url_display(
+            "https://host.invalid/api/9988/info?token=abc",
+            Some("/api/${{ steps.a.outputs.id }}/info?token=abc"),
+            &sc
+        ),
+        "/api/[动态段]/info?[参数已隐藏]"
+    );
+    assert_eq!(
+        crate::cicd::conf::safe_scalar_display("ver", "1.4.96", false, &sc),
+        "1.4.96"
+    );
+    assert_eq!(
+        crate::cicd::conf::safe_scalar_display("code", "200", false, &sc),
+        "200"
+    );
+    assert_eq!(
+        crate::cicd::conf::safe_scalar_display("client", "PAD_CLIENT", false, &sc),
+        "PAD_CLIENT"
+    );
+    assert_eq!(
+        crate::cicd::conf::safe_scalar_display("note", "myPass", false, &sc),
+        "[已隐藏]"
+    );
+    assert_eq!(
+        crate::cicd::conf::safe_scalar_display("msg", "hello world", false, &sc),
+        "[已隐藏]"
+    );
+
+    // 5. HTTP 500 与超时 / DNS 错误：不伪造 HTTP 0，且绝不回显任意 stderr
+    let st500 = run_with_curl(
+        "status-500",
+        r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '{"error":"token=leak-body-500"}' > "$out"
+printf '500'
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/boom".into(),
+            expected_statuses: vec![200],
+            ..Default::default()
+        },
+    )?;
+    assert!(!st500.passed);
+    let s5 = &st500.jobs[0].steps[0];
+    assert_eq!(s5.effective_http_status(), Some(500));
+    assert_eq!(s5.exit_code, None);
+    assert!(!fs::read_to_string(s5.log_path.as_deref().unwrap_or(""))?.contains("leak-body-500"));
+
+    let timeout_rec = run_with_curl(
+        "net-timeout",
+        r#"#!/bin/sh
+printf 'curl: (28) secret-stderr-token https://internal.invalid/x?token=secret-err-1\n' >&2
+printf '000'
+exit 28
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/slow".into(),
+            expected_statuses: vec![200],
+            ..Default::default()
+        },
+    )?;
+    assert!(!timeout_rec.passed);
+    let ts = &timeout_rec.jobs[0].steps[0];
+    assert_eq!(ts.effective_http_status(), None);
+    assert_eq!(ts.exit_code, None);
+    assert!(ts.http.as_ref().is_some_and(|h| h.transport_error));
+    assert_eq!(ts.code_badges()[0].label, "无 HTTP 响应");
+    let tl = fs::read_to_string(ts.log_path.as_deref().unwrap_or(""))?;
+    assert!(tl.contains("请求超时（curl 28）"));
+    assert!(!tl.contains("响应状态 0"));
+    assert!(!tl.contains("secret-stderr-token"));
+    assert!(!tl.contains("internal.invalid"));
+
+    // 6. 就绪轮询：第 1 次 503 后是「第 1 次重试（将发起第 2 次请求）」且保留重试计数
+    let counter_file = dir.path().join("retry-count.txt");
+    let retry_rec = run_with_curl(
+        "retry-ok",
+        &format!(
+            r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+c=0
+if [ -f '{}' ]; then c=$(cat '{}'); fi
+c=$((c + 1))
+printf '%s' "$c" > '{}'
+if [ "$c" -eq 1 ]; then
+  printf '503'
+else
+  printf '{{"code":0}}' > "$out"
+  printf '200'
+fi
+"#,
+            counter_file.display(),
+            counter_file.display(),
+            counter_file.display()
+        ),
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/ready".into(),
+            expected_statuses: vec![200],
+            json_assertions: vec![JsonAssertion {
+                path: "code".into(),
+                op: JsonAssertOp::Equals("0".into()),
+            }],
+            wait_until_ready: Some(HttpWaitPolicy {
+                max_wait_secs: 5,
+                interval_secs: 1,
+                retry_statuses: vec![503],
+            }),
+            ..Default::default()
+        },
+    )?;
+    assert!(retry_rec.passed);
+    let rs = &retry_rec.jobs[0].steps[0];
+    assert_eq!(rs.warning_count(), 2);
+    let rl = fs::read_to_string(rs.log_path.as_deref().unwrap_or(""))?;
+    assert!(rl.contains("进行第 1 次重试（将发起第 2 次请求）"));
+
+    // 7. 超过 64 条断言全部执行并折叠明细 + 超长字段值隐藏
+    let long_val = "v".repeat(120);
+    let many_assertions: Vec<JsonAssertion> = (0..66)
+        .map(|i| JsonAssertion {
+            path: if i == 0 { "big".into() } else { "ok".into() },
+            op: JsonAssertOp::Equals(if i == 0 { long_val.clone() } else { "1".into() }),
+        })
+        .collect();
+    let cap_rec = run_with_curl(
+        "cap-test",
+        &format!(
+            r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '{{"big":"{long_val}","ok":1}}' > "$out"
+printf '200'
+"#
+        ),
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/many".into(),
+            expected_statuses: vec![200],
+            json_assertions: many_assertions,
+            ..Default::default()
+        },
+    )?;
+    assert!(cap_rec.passed);
+    let ch = cap_rec.jobs[0].steps[0]
+        .http
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing http"))?;
+    assert_eq!((ch.assertions_passed, ch.assertions_total), (66, 66));
+    let cl = fs::read_to_string(cap_rec.jobs[0].steps[0].log_path.as_deref().unwrap_or(""))?;
+    assert!(cl.contains("已隐藏"));
+    assert!(!cl.contains(&long_val));
+    assert!(cl.contains("已省略 2 条通过明细"));
+
+    // 8. 超过 4 MiB 响应体保留真实 HTTP 状态码并输出步骤失败摘要
+    let big_rec = run_with_curl(
+        "big-body",
+        r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+dd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\0' 'a' > "$out"
+printf '200'
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/huge".into(),
+            expected_statuses: vec![200],
+            ..Default::default()
+        },
+    )?;
+    assert!(!big_rec.passed);
+    let big_s = &big_rec.jobs[0].steps[0];
+    assert_eq!(big_s.effective_http_status(), Some(200));
+    assert!(big_s.http.as_ref().is_some_and(|h| h.business_failed));
+    let big_l = fs::read_to_string(big_s.log_path.as_deref().unwrap_or(""))?;
+    assert!(big_l.contains("超过 4 MiB 安全上限"));
+    assert!(big_l.contains("[ERROR] 步骤执行失败"));
+
+    // 9. 续跑时跳过已遮盖的 [已隐藏] 占位值，避免将占位符回灌给下游节点
+    let prior_masked = RunRecordV2 {
+        pipeline_id: "resume-mask".into(),
+        run_id: "r1".into(),
+        env_id: "prod".into(),
+        origin: RunOrigin {
+            fingerprint: Some(super::execution_fingerprint(
+                &PipelineSpec {
+                    id: "resume-mask".into(),
+                    name: "resume".into(),
+                    description: None,
+                    fail_fast: true,
+                    inputs: Vec::new(),
+                    lanes: Vec::new(),
+                    stages: Vec::new(),
+                    jobs: vec![
+                        JobSpec {
+                            id: "up".into(),
+                            name: "up".into(),
+                            enabled: true,
+                            stage_id: None,
+                            lane_id: None,
+                            group_key: None,
+                            ui_pos: None,
+                            needs: Vec::new(),
+                            repo_binding: None,
+                            resource_group: None,
+                            condition: None,
+                            timeout_secs: None,
+                            retry: RetryPolicy::default(),
+                            continue_on_error: false,
+                            steps: Vec::new(),
+                            artifacts: Vec::new(),
+                        },
+                        JobSpec {
+                            id: "down".into(),
+                            name: "down".into(),
+                            enabled: true,
+                            stage_id: None,
+                            lane_id: None,
+                            group_key: None,
+                            ui_pos: None,
+                            needs: vec![JobDependency {
+                                job_id: "up".into(),
+                                trigger: DependencyTrigger::OnSuccess,
+                            }],
+                            repo_binding: None,
+                            resource_group: None,
+                            condition: None,
+                            timeout_secs: None,
+                            retry: RetryPolicy::default(),
+                            continue_on_error: false,
+                            steps: vec![StepSpec {
+                                id: "s".into(),
+                                name: "s".into(),
+                                enabled: true,
+                                phase: StepPhase::Deploy,
+                                condition: None,
+                                continue_on_error: false,
+                                timeout_secs: None,
+                                kind: StepKind::HttpRequest(HttpRequestStep {
+                                    connection_id: Some("api".into()),
+                                    method: "POST".into(),
+                                    url: "/notify".into(),
+                                    body_json: Some(
+                                        r#"{"u":"${{ jobs.up.outputs.file_url }}"}"#.into(),
+                                    ),
+                                    expected_statuses: vec![200],
+                                    ..Default::default()
+                                }),
+                            }],
+                            artifacts: Vec::new(),
+                        },
+                    ],
+                },
+                &make_env(),
+                &BTreeMap::new(),
+            )),
+            ..Default::default()
+        },
+        passed: false,
+        jobs: vec![JobRunRecord {
+            id: "up".into(),
+            status: JobStatus::Passed,
+            steps: vec![StepRunRecord {
+                id: "upload".into(),
+                name: "上传".into(),
+                kind_label: "HTTP 请求".into(),
+                status: StepStatus::Passed,
+                outputs_public: BTreeMap::from([("file_url".into(), "[已隐藏]".into())]),
+                ..Default::default()
+            }],
+            outputs_public: BTreeMap::from([("file_url".into(), "[已隐藏]".into())]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let resume_pipe = PipelineSpec {
+        id: "resume-mask".into(),
+        name: "resume".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![
+            JobSpec {
+                id: "up".into(),
+                name: "up".into(),
+                enabled: true,
+                stage_id: None,
+                lane_id: None,
+                group_key: None,
+                ui_pos: None,
+                needs: Vec::new(),
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            JobSpec {
+                id: "down".into(),
+                name: "down".into(),
+                enabled: true,
+                stage_id: None,
+                lane_id: None,
+                group_key: None,
+                ui_pos: None,
+                needs: vec![JobDependency {
+                    job_id: "up".into(),
+                    trigger: DependencyTrigger::OnSuccess,
+                }],
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: vec![StepSpec {
+                    id: "s".into(),
+                    name: "s".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::HttpRequest(HttpRequestStep {
+                        connection_id: Some("api".into()),
+                        method: "POST".into(),
+                        url: "/notify".into(),
+                        body_json: Some(r#"{"u":"${{ jobs.up.outputs.file_url }}"}"#.into()),
+                        expected_statuses: vec![200],
+                        ..Default::default()
+                    }),
+                }],
+                artifacts: Vec::new(),
+            },
+        ],
+    };
+    let mut rctx = make_ctx(dir.path());
+    rctx.prior_run = Some(prior_masked);
+    rctx.only_job_ids = Some(BTreeSet::from(["down".into()]));
+    let body_probe = dir.path().join("resume-body.txt");
+    let stub_probe = dir.path().join("probe-curl.sh");
+    write_exec_script(
+        &stub_probe,
+        &format!(
+            r#"#!/bin/sh
+body=""; prev=""
+for a in "$@"; do if [ "$prev" = "--data-binary" ]; then body="${{a#@}}"; fi; prev="$a"; done
+if [ -n "$body" ]; then cp "$body" '{}'; fi
+printf '200'
+"#,
+            body_probe.display()
+        ),
+    )?;
+    rctx.cd_tools = CdToolOverrides {
+        curl_bin: Some(stub_probe),
+        ..Default::default()
+    };
+    let resume_rec = execute_pipeline_run(
+        rctx,
+        make_env(),
+        resume_pipe,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!resume_rec.passed);
+    assert!(!body_probe.exists());
+
+    // 10. 字段缺失 / null / 空串 / 类型不匹配独立实测 + 必选提取失败 + DNS / 拒连 + 重试最终失败(允许 0 不伪造状态码)
+    for (label, resp_json, assertion, expect_reason) in [
+        (
+            "miss",
+            r#"{"code":0,"data":{}}"#,
+            JsonAssertion {
+                path: "data.status".into(),
+                op: JsonAssertOp::Equals("1".into()),
+            },
+            "字段缺失",
+        ),
+        (
+            "nil",
+            r#"{"code":0,"data":{"status":null}}"#,
+            JsonAssertion {
+                path: "data.status".into(),
+                op: JsonAssertOp::NonEmpty,
+            },
+            "字段值为 null",
+        ),
+        (
+            "empty",
+            r#"{"code":0,"data":{"status":""}}"#,
+            JsonAssertion {
+                path: "data.status".into(),
+                op: JsonAssertOp::NonEmpty,
+            },
+            "字段值为空字符串",
+        ),
+        (
+            "obj",
+            r#"{"code":0,"data":{"status":{"k":"secret-obj-1"}}}"#,
+            JsonAssertion {
+                path: "data.status".into(),
+                op: JsonAssertOp::Equals("1".into()),
+            },
+            "实际为对象",
+        ),
+    ] {
+        let r = run_with_curl(
+            &format!("assert-{label}"),
+            &format!(
+                r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '%s' '{resp_json}' > "$out"
+printf '200'
+"#
+            ),
+            HttpRequestStep {
+                connection_id: Some("api".into()),
+                method: "GET".into(),
+                url: "/case".into(),
+                expected_statuses: vec![200],
+                json_assertions: vec![assertion],
+                ..Default::default()
+            },
+        )?;
+        assert!(!r.passed);
+        let l = fs::read_to_string(r.jobs[0].steps[0].log_path.as_deref().unwrap_or(""))?;
+        assert!(
+            l.contains(expect_reason),
+            "{label} missing `{expect_reason}`:\n{l}"
+        );
+        assert!(!l.contains("secret-obj-1"));
+    }
+
+    let ext_fail = run_with_curl(
+        "extract-miss",
+        r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '{"code":0,"data":{}}' > "$out"
+printf '200'
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/extract-miss".into(),
+            expected_statuses: vec![200],
+            json_assertions: vec![JsonAssertion {
+                path: "code".into(),
+                op: JsonAssertOp::Equals("0".into()),
+            }],
+            extract_outputs: vec![HttpExtractOutput {
+                output_key: "required_id".into(),
+                json_path: "data.id".into(),
+                fallback_by_env: BTreeMap::new(),
+                secret: false,
+            }],
+            ..Default::default()
+        },
+    )?;
+    assert!(!ext_fail.passed);
+    let eh = ext_fail.jobs[0].steps[0]
+        .http
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing http"))?;
+    assert!(eh.business_failed);
+    assert_eq!((eh.assertions_passed, eh.assertions_total), (1, 1));
+    let el = fs::read_to_string(ext_fail.jobs[0].steps[0].log_path.as_deref().unwrap_or(""))?;
+    assert!(el.contains("[FAIL] 输出变量 required_id（来源 data.id）提取失败"));
+
+    for (name, exit_code, expected_msg) in [
+        ("dns-fail", 6, "DNS 解析失败（curl 6）"),
+        ("conn-refused", 7, "无法连接目标服务（curl 7）"),
+    ] {
+        let nr = run_with_curl(
+            name,
+            &format!("#!/bin/sh\nprintf '000'\nexit {exit_code}\n"),
+            HttpRequestStep {
+                connection_id: Some("api".into()),
+                method: "GET".into(),
+                url: "/net".into(),
+                expected_statuses: vec![200],
+                ..Default::default()
+            },
+        )?;
+        assert!(!nr.passed);
+        let ns = &nr.jobs[0].steps[0];
+        assert_eq!(ns.effective_http_status(), None);
+        assert!(ns.http.as_ref().is_some_and(|h| h.transport_error));
+        assert!(
+            ns.error
+                .as_deref()
+                .is_some_and(|e| e.contains(expected_msg))
+        );
+    }
+
+    let retry_fail = run_with_curl(
+        "retry-exhaust-zero",
+        "#!/bin/sh\nprintf '000'\nexit 7\n",
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/dead".into(),
+            expected_statuses: vec![200],
+            wait_until_ready: Some(HttpWaitPolicy {
+                max_wait_secs: 1,
+                interval_secs: 1,
+                retry_statuses: vec![0],
+            }),
+            ..Default::default()
+        },
+    )?;
+    assert!(!retry_fail.passed);
+    let rfs = &retry_fail.jobs[0].steps[0];
+    assert_eq!(rfs.effective_http_status(), None);
+    assert!(rfs.http.as_ref().is_some_and(|h| h.transport_error));
+    let rfl = fs::read_to_string(rfs.log_path.as_deref().unwrap_or(""))?;
+    assert!(rfl.contains("进行第 1 次重试（将发起第 2 次请求）"));
+    assert!(rfl.contains("耗时"));
+    assert!(!rfl.contains("响应状态 0"));
+
+    // 11. 第 65 条断言失败仍必须在步骤日志摘要中保留具体失败字段
+    let mut fail_65: Vec<JsonAssertion> = (0..64)
+        .map(|_| JsonAssertion {
+            path: "ok".into(),
+            op: JsonAssertOp::Equals("1".into()),
+        })
+        .collect();
+    fail_65.push(JsonAssertion {
+        path: "data.item65".into(),
+        op: JsonAssertOp::Equals("1".into()),
+    });
+    let f65_rec = run_with_curl(
+        "fail-65",
+        r#"#!/bin/sh
+cfg=""; prev=""
+for a in "$@"; do if [ "$prev" = "-K" ]; then cfg="$a"; fi; prev="$a"; done
+out=$(grep '^output = ' "$cfg" | sed 's/^output = "//;s/"$//')
+printf '{"ok":1,"data":{"item65":0}}' > "$out"
+printf '200'
+"#,
+        HttpRequestStep {
+            connection_id: Some("api".into()),
+            method: "GET".into(),
+            url: "/f65".into(),
+            expected_statuses: vec![200],
+            json_assertions: fail_65,
+            ..Default::default()
+        },
+    )?;
+    assert!(!f65_rec.passed);
+    let f65_log = fs::read_to_string(f65_rec.jobs[0].steps[0].log_path.as_deref().unwrap_or(""))?;
+    assert!(f65_log.contains("[FAIL] data.item65 校验失败（equals）"));
+
+    // 12. 非 HTTP Command 步骤公开输出（如公开 URL 或含 key 的值）不得被 HTTP 规则误遮盖
+    let cmd_pipe = PipelineSpec {
+        id: "cmd-preserve".into(),
+        name: "命令保留".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![JobSpec {
+            id: "cmd-job".into(),
+            name: "cmd".into(),
+            enabled: true,
+            stage_id: None,
+            lane_id: None,
+            group_key: None,
+            ui_pos: None,
+            needs: Vec::new(),
+            repo_binding: None,
+            resource_group: None,
+            condition: None,
+            timeout_secs: None,
+            retry: RetryPolicy::default(),
+            continue_on_error: false,
+            steps: vec![StepSpec {
+                id: "c".into(),
+                name: "cmd".into(),
+                enabled: true,
+                phase: StepPhase::Build,
+                condition: None,
+                continue_on_error: false,
+                timeout_secs: None,
+                kind: StepKind::Command(CommandStep {
+                    argv: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "printf 'public_key_name=demo_val\\ndoc_url=https://docs.example.invalid/guide?tab=overview\\n' >> \"$GITSPACE_OUTPUT\"".into(),
+                    ],
+                    ..Default::default()
+                }),
+            }],
+            artifacts: Vec::new(),
+        }],
+    };
+    let cmd_rec = execute_pipeline_run(
+        make_ctx(dir.path()),
+        make_env(),
+        cmd_pipe,
+        CicdRunMode::BuildOnly,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(cmd_rec.passed);
+    assert_eq!(
+        cmd_rec.jobs[0].steps[0]
+            .outputs_public
+            .get("public_key_name")
+            .map(String::as_str),
+        Some("demo_val")
+    );
+    assert_eq!(
+        cmd_rec.jobs[0]
+            .outputs_public
+            .get("doc_url")
+            .map(String::as_str),
+        Some("https://docs.example.invalid/guide?tab=overview")
+    );
+    Ok(())
+}

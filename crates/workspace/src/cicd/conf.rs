@@ -204,6 +204,340 @@ impl SecretScrubber {
     }
 }
 
+/// 单字段安全展示字符上限，避免超长响应拖慢界面或泄漏大段内容。
+pub(crate) const MAX_SAFE_FIELD_CHARS: usize = 32;
+/// 安全 URL 展示最大字符长度。
+const MAX_SAFE_URL_CHARS: usize = 120;
+/// 持久化/回显公开输出中被隐藏值的统一占位文本（续跑时跳过，禁止回灌下游请求）。
+pub(crate) const REDACTED_OUTPUT_PLACEHOLDER: &str = "[已隐藏]";
+
+/// 判断 JSON 字段名、路径或查询参数名是否属于敏感信息类别（覆盖大小写、蛇形与驼峰变体）。
+pub(crate) fn is_sensitive_field_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    for seg in low.split(['.', '[', ']', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if matches!(
+            seg,
+            "sig"
+                | "sas"
+                | "jwt"
+                | "otp"
+                | "pin"
+                | "key"
+                | "pwd"
+                | "auth"
+                | "sign"
+                | "ticket"
+                | "cookie"
+                | "session"
+                | "email"
+                | "phone"
+                | "mobile"
+                | "idcard"
+                | "token"
+                | "secret"
+                | "passwd"
+                | "password"
+                | "x-amz-signature"
+                | "x-amz-credential"
+                | "x-amz-security-token"
+                | "x-goog-signature"
+                | "x-goog-credential"
+                | "x-obs-signature"
+                | "x-oss-signature"
+                | "ossaccesskeyid"
+                | "awsaccesskeyid"
+                | "googleaccessid"
+        ) {
+            return true;
+        }
+        for needle in [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "apikey",
+            "api_key",
+            "api-key",
+            "accesskey",
+            "access_key",
+            "access-key",
+            "privatekey",
+            "private_key",
+            "private-key",
+            "credential",
+            "signature",
+            "authorization",
+            "set-cookie",
+            "cookie",
+            "session",
+            "bearer",
+            "x-amz-",
+            "x-goog-",
+            "x-oss-",
+            "x-obs-",
+            "cert",
+            "ssh",
+            "key",
+            "pwd",
+        ] {
+            if seg.contains(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 将字符串截断到最多 `max_chars` 个 Unicode 字符并附省略号。
+pub(crate) fn truncate_safe_chars(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 清理日志标签（字段路径、输出键、环境名、上传名等）：移除控制字符、脱敏并限制长度。
+pub(crate) fn sanitize_log_label(raw: &str, max_chars: usize, scrubber: &SecretScrubber) -> String {
+    let scrubbed = scrubber.scrub(raw.trim());
+    let cleaned: String = scrubbed.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        return "[已隐藏]".into();
+    }
+    if scrubbed != raw.trim() {
+        return REDACTED_OUTPUT_PLACEHOLDER.into();
+    }
+    truncate_safe_chars(&cleaned, max_chars)
+}
+
+/// 清理上传文件名（去除换行与控制字符、脱敏并限制长度）。
+pub(crate) fn sanitize_upload_filename(raw: &str, scrubber: &SecretScrubber) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return "[未知文件]".into();
+    }
+    let scrubbed = scrubber.scrub(trimmed);
+    let safe: String = scrubbed.chars().filter(|c| !c.is_control()).collect();
+    if safe.is_empty()
+        || scrubbed != trimmed
+        || is_sensitive_field_name(&safe)
+        || safe.contains(['=', ';', '@', '?', '&'])
+    {
+        return "[文件名已隐藏]".into();
+    }
+    truncate_safe_chars(&safe, 64)
+}
+
+/// 判断单个静态路径段是否安全可展示（拒绝控制字符、编码符、参数符及疑似凭据）。
+fn is_safe_static_path_segment(seg: &str, scrubber: &SecretScrubber) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains("${{") {
+        return false;
+    }
+    if seg.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if seg.contains(['%', '=', ';', '@', ':', '?', '&', '#', '\\']) {
+        return false;
+    }
+    if scrubber.scrub(seg) != seg || is_sensitive_field_name(seg) {
+        return false;
+    }
+    seg.len() <= 40
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// 从 URL 文本剥离协议、主机、查询串与片段，返回 `(路径, 是否含查询串)`。
+fn extract_url_path_and_has_query(s: &str) -> (&str, bool) {
+    let no_frag = s.split('#').next().unwrap_or(s);
+    let after_auth = if let Some((_, rest)) = no_frag.split_once("://") {
+        let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+        &rest[cut..]
+    } else {
+        no_frag
+    };
+    match after_auth.split_once('?') {
+        Some((p, _)) => (p, true),
+        None => (after_auth, false),
+    }
+}
+
+/// 生成不含协议、主机、口令、查询串、片段及动态路径值的安全 HTTP URL 展示文本。
+///
+/// 传入可选 `raw_template` 时，仅当模板路径段为纯字面量才展示，包含 `${{ ... }}` 的段统一替换为 `[动态段]`。
+pub(crate) fn safe_http_url_display(
+    raw: &str,
+    raw_template: Option<&str>,
+    scrubber: &SecretScrubber,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "[地址已隐藏]".into();
+    }
+    let (resolved_path, has_query) = extract_url_path_and_has_query(trimmed);
+    let tmpl_segs: Option<Vec<&str>> = raw_template.map(|tpl| {
+        let (tp, _) = extract_url_path_and_has_query(tpl.trim());
+        tp.split('/').filter(|s| !s.is_empty()).collect()
+    });
+    let safe_segs: Vec<String> = if let Some(ref tsegs) = tmpl_segs {
+        // 模板存在时以模板段为准：任何包含表达式的段均输出 `[动态段]`，防止变量值泄漏进路径。
+        tsegs
+            .iter()
+            .map(|seg| {
+                if seg.contains("${{") {
+                    "[动态段]".to_owned()
+                } else if is_safe_static_path_segment(seg, scrubber) {
+                    (*seg).to_owned()
+                } else {
+                    REDACTED_OUTPUT_PLACEHOLDER.to_owned()
+                }
+            })
+            .collect()
+    } else {
+        resolved_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|seg| {
+                if is_safe_static_path_segment(seg, scrubber) {
+                    seg.to_owned()
+                } else {
+                    REDACTED_OUTPUT_PLACEHOLDER.to_owned()
+                }
+            })
+            .collect()
+    };
+    let path_part = if safe_segs.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", safe_segs.join("/"))
+    };
+    let query_suffix = if has_query { "?[参数已隐藏]" } else { "" };
+    let combined = scrubber.scrub(&format!("{path_part}{query_suffix}"));
+    truncate_safe_chars(&combined, MAX_SAFE_URL_CHARS)
+}
+
+/// 严格按正向白名单判断标量是否可安全展示（仅放行布尔、整数、版本号与大写枚举），未知值一律隐藏。
+pub(crate) fn safe_scalar_display(
+    field_name: &str,
+    raw: &str,
+    force_secret: bool,
+    scrubber: &SecretScrubber,
+) -> String {
+    if force_secret || is_sensitive_field_name(field_name) {
+        return REDACTED_OUTPUT_PLACEHOLDER.into();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "空字符串".into();
+    }
+    if raw.chars().any(|c| c.is_control()) || scrubber.scrub(raw) != raw {
+        return REDACTED_OUTPUT_PLACEHOLDER.into();
+    }
+    if trimmed.len() > MAX_SAFE_FIELD_CHARS {
+        return "[已隐藏（超长值）]".into();
+    }
+    // 1. 布尔字面量
+    if matches!(trimmed, "true" | "false") {
+        return trimmed.to_owned();
+    }
+    // 2. 纯整数（业务码、状态码、数字 ID、versionCode 等，限 24 位内）
+    let int_body = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if !int_body.is_empty() && int_body.len() <= 24 && int_body.bytes().all(|b| b.is_ascii_digit())
+    {
+        return trimmed.to_owned();
+    }
+    // 3. 标准版本号（如 `1.4.96`、`v2.0.1`、`1.2.3-rc.1`）
+    if is_safe_version_tag(trimmed) {
+        return trimmed.to_owned();
+    }
+    // 4. 大写枚举 / 状态标识（如 `CLIENT_A`、`OBJECT_STORE`、`LOCAL`）
+    if trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return trimmed.to_owned();
+    }
+    REDACTED_OUTPUT_PLACEHOLDER.into()
+}
+
+/// 判断字符串是否为标准版本号字面量（不含任意文本或凭据）。
+fn is_safe_version_tag(s: &str) -> bool {
+    let body = s.strip_prefix('v').unwrap_or(s);
+    let (core, pre) = match body.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (body, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=4).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match pre {
+        None => true,
+        Some(p) => {
+            !p.is_empty()
+                && p.len() <= 16
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
+                && matches!(
+                    p.split('.').next(),
+                    Some("alpha" | "beta" | "rc" | "dev" | "snapshot")
+                )
+        }
+    }
+}
+
+/// 对 HTTP 步骤产生的公开输出执行与 HTTP 日志一致的正向白名单脱敏（非 HTTP 步骤不调用）。
+///
+/// 无法确认安全的输出值（短凭据、带签名 URL、嵌套 JSON、自由文本等）统一替换为 `[已隐藏]`；
+/// 内存中 `expr_ctx.step_outputs` 与同次运行 `job_outputs_pub` 仍保留原值供下游消费。
+pub(crate) fn redact_http_public_outputs(
+    raw: &std::collections::BTreeMap<String, String>,
+    scrubber: &SecretScrubber,
+) -> std::collections::BTreeMap<String, String> {
+    raw.iter()
+        .map(|(k, v)| {
+            let safe = safe_scalar_display(k, v, false, scrubber);
+            let final_val = if safe == "空字符串" {
+                String::new()
+            } else if safe == "[已隐藏（超长值）]" {
+                REDACTED_OUTPUT_PLACEHOLDER.to_owned()
+            } else {
+                safe
+            };
+            (k.clone(), final_val)
+        })
+        .collect()
+}
+
+/// 为步骤输出徽章生成安全脱敏预览值（供战情步骤时间轴与 MCP 共享）。
+pub fn safe_output_badge_value(key: &str, value: &str) -> String {
+    let scrubber = SecretScrubber::default();
+    let preview = safe_scalar_display(key, value, false, &scrubber);
+    truncate_safe_chars(&preview, 28)
+}
+
 /// 规范化外部 `.conf` 的环境变量前缀（仅保留 `[A-Z0-9_]`，留空则由 `env_id` 大写生成）。
 pub fn normalize_conf_prefix(prefix: &str, env_id: &str) -> String {
     let clean = |raw: &str| -> String {

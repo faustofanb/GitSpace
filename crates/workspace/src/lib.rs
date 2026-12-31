@@ -37,9 +37,9 @@ pub use cicd::{
     parse_repos_lock_file, preflight_remote_server, read_bash_script_content, read_conf_tool_bins,
     read_external_conf, read_log_tail_lines, reconcile_cicd_targets, resolve_build_plan,
     resolve_deploy_plan, resolve_env_server_preview, resolve_executable_in_path,
-    resolve_remote_dest_path, resolve_shell_env_var, save_bash_script_content, seed_cicd_targets,
-    shell_quote, suggest_config_from_bash_script, sync_env_to_conf, upload_artifacts_parallel,
-    upsert_conf_entries,
+    resolve_remote_dest_path, resolve_shell_env_var, safe_output_badge_value,
+    save_bash_script_content, seed_cicd_targets, shell_quote, suggest_config_from_bash_script,
+    sync_env_to_conf, upload_artifacts_parallel, upsert_conf_entries,
     v2::{
         CicdRunContextV2, JobSourceBinding, JobTemplateKind, build_job_from_template,
         build_wgt_split_steps, execute_pipeline_run, extract_v2_from_deploy_dir, migrate_v1_to_v2,

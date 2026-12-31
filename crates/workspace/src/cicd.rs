@@ -37,8 +37,8 @@ pub use cd::{
 pub use conf::{
     EnvServerCredentials, EnvServerPreview, RemoteOpsTemplates, SecretScrubber, ServerSshConfig,
     SshAuthMode, check_conf_0600, fix_conf_0600, load_env_from_conf, normalize_conf_prefix,
-    read_conf_tool_bins, read_external_conf, resolve_env_server_preview, sync_env_to_conf,
-    upsert_conf_entries, validate_posix_remote_path, validate_server_ssh_config,
+    read_conf_tool_bins, read_external_conf, resolve_env_server_preview, safe_output_badge_value,
+    sync_env_to_conf, upsert_conf_entries, validate_posix_remote_path, validate_server_ssh_config,
 };
 pub use config::{
     CicdEvent, CicdResources, CicdRunContext, CicdRunMode, CicdRunRecord, CicdSource,

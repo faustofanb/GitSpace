@@ -15,7 +15,8 @@ use super::*;
 use gitspace_domain::cicd::{
     self as cicd_v2, CicdRunEventV2, CicdWorkspaceConfigV2, ConnectionKind, ConnectionProfile,
     DependencyTrigger, DirtyPolicyV2, EnvironmentProfile, JobDependency, JobRunRecord, JobSpec,
-    JobStatus, PipelineSpec, RunRecordV2, StepKind, StepPhase, StepRunRecord, StepSpec, StepStatus,
+    JobStatus, PipelineSpec, RunRecordV2, StepBadgeTone, StepKind, StepPhase, StepRunRecord,
+    StepSpec, StepStatus,
 };
 use gitspace_workspace::{
     CdToolOverrides, CicdRunContextV2, CicdRunMode, CicdRunRecord, CicdSource, CicdWorkspaceConfig,
@@ -24,7 +25,7 @@ use gitspace_workspace::{
     TargetRunRecord, TargetStage, build_job_from_template, discover_bash_deploy_scripts,
     discover_mise_tasks, execute_pipeline_run, extract_v2_from_deploy_dir, format_bytes,
     normalize_conf_prefix, project_v2_to_v1, read_log_tail_lines, reconcile_v2_config,
-    resolve_env_server_preview, seed_v2_config, sync_env_to_conf,
+    resolve_env_server_preview, safe_output_badge_value, seed_v2_config, sync_env_to_conf,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,

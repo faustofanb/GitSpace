@@ -16,6 +16,16 @@ pub(super) fn job_status_tone(status: JobStatus) -> shell::Tone {
     }
 }
 
+/// 将领域层 `StepBadgeTone` 映射为桌面外壳色调。
+fn step_badge_tone_to_shell(tone: StepBadgeTone) -> shell::Tone {
+    match tone {
+        StepBadgeTone::Success => shell::Tone::Success,
+        StepBadgeTone::Danger => shell::Tone::Danger,
+        StepBadgeTone::Warning => shell::Tone::Warning,
+        StepBadgeTone::Neutral => shell::Tone::Neutral,
+    }
+}
+
 /// 将 `StepStatus` 映射为语义徽章色调。
 fn step_status_tone(status: StepStatus) -> shell::Tone {
     match status {
@@ -91,7 +101,12 @@ impl WorkspacePreview {
                 if busy {
                     shell::badge("执行中", shell::Tone::Primary, cx)
                 } else if let Some(ref run) = state.active_run_v2 {
-                    let warnings=run.jobs.iter().flat_map(|j| &j.steps).filter_map(|s|s.delivery.as_ref()).map(|d|d.warnings.len()).sum::<usize>();
+                    let warnings = run
+                        .jobs
+                        .iter()
+                        .flat_map(|j| &j.steps)
+                        .map(StepRunRecord::warning_count)
+                        .sum::<usize>();
                     if run.passed && warnings>0 {
                         shell::badge(format!("通过 · {warnings} 条告警"),shell::Tone::Warning,cx)
                     } else if run.passed {
@@ -469,22 +484,20 @@ impl WorkspacePreview {
                                                     )
                                                     .child(shell::badge(
                                                         if jr.status == JobStatus::Passed
-                                                            && jr.steps.iter().any(|s| {
-                                                                s.delivery.as_ref().is_some_and(
-                                                                    |r| !r.warnings.is_empty(),
-                                                                )
-                                                            })
+                                                            && jr
+                                                                .steps
+                                                                .iter()
+                                                                .any(|s| s.warning_count() > 0)
                                                         {
                                                             "成功，有警告"
                                                         } else {
                                                             jr.status.label()
                                                         },
                                                         if jr.status == JobStatus::Passed
-                                                            && jr.steps.iter().any(|s| {
-                                                                s.delivery.as_ref().is_some_and(
-                                                                    |r| !r.warnings.is_empty(),
-                                                                )
-                                                            })
+                                                            && jr
+                                                                .steps
+                                                                .iter()
+                                                                .any(|s| s.warning_count() > 0)
                                                         {
                                                             shell::Tone::Warning
                                                         } else {
@@ -727,6 +740,7 @@ impl WorkspacePreview {
                                 .child(
                                     h_flex()
                                         .gap_1p5()
+                                        .flex_wrap()
                                         .items_center()
                                         .child(
                                             div()
@@ -734,17 +748,63 @@ impl WorkspacePreview {
                                                 .text_color(t.muted_foreground)
                                                 .child(st.kind_label.clone()),
                                         )
-                                        .when_some(st.exit_code, |r, code| {
-                                            r.child(shell::badge(
-                                                format!("exit {code}"),
-                                                if code == 0 {
-                                                    shell::Tone::Success
-                                                } else {
-                                                    shell::Tone::Danger
-                                                },
+                                        .children(st.code_badges().into_iter().map(|b| {
+                                            shell::badge(
+                                                b.label,
+                                                step_badge_tone_to_shell(b.tone),
                                                 cx,
-                                            ))
-                                        })
+                                            )
+                                        }))
+                                        .when_some(
+                                            st.http.as_ref().filter(|h| {
+                                                h.total_warnings.max(h.warnings.len()) > 0
+                                            }),
+                                            |r, h| {
+                                                r.child(shell::badge(
+                                                    format!(
+                                                        "{} 条告警",
+                                                        h.total_warnings.max(h.warnings.len())
+                                                    ),
+                                                    shell::Tone::Warning,
+                                                    cx,
+                                                ))
+                                            },
+                                        )
+                                        .when_some(
+                                            st.http.as_ref().filter(|h| h.assertions_total > 0),
+                                            |r, h| {
+                                                if !h.business_failed
+                                                    && st.status == StepStatus::Failed
+                                                    && h.assertions_passed == 0
+                                                {
+                                                    r.child(shell::badge(
+                                                        "断言未执行",
+                                                        shell::Tone::Neutral,
+                                                        cx,
+                                                    ))
+                                                } else {
+                                                    let tone = if h.assertions_passed
+                                                        == h.assertions_total
+                                                    {
+                                                        shell::Tone::Success
+                                                    } else if h.business_failed
+                                                        || st.status == StepStatus::Failed
+                                                    {
+                                                        shell::Tone::Danger
+                                                    } else {
+                                                        shell::Tone::Neutral
+                                                    };
+                                                    r.child(shell::badge(
+                                                        format!(
+                                                            "断言 {}/{}",
+                                                            h.assertions_passed, h.assertions_total
+                                                        ),
+                                                        tone,
+                                                        cx,
+                                                    ))
+                                                }
+                                            },
+                                        )
                                         .child(div().flex_1())
                                         .child(
                                             div()
@@ -756,16 +816,54 @@ impl WorkspacePreview {
                                         ),
                                 )
                                 .when(!st.outputs_public.is_empty(), |c| {
+                                    let is_http = st.is_http_request();
                                     c.child(h_flex().gap_1().flex_wrap().children(
                                         st.outputs_public.iter().take(4).map(|(k, val)| {
+                                            let shown = if is_http {
+                                                safe_output_badge_value(k, val)
+                                            } else {
+                                                truncate_chars(val, 18)
+                                            };
                                             shell::badge(
-                                                format!("{k}={}", truncate_chars(val, 18)),
+                                                format!("{k}={shown}"),
                                                 shell::Tone::Neutral,
                                                 cx,
                                             )
                                         }),
                                     ))
                                 })
+                                .when_some(
+                                    st.http.as_ref().filter(|h| {
+                                        !h.warnings.is_empty()
+                                            || h.total_warnings > h.warnings.len()
+                                    }),
+                                    |c, h| {
+                                        let omitted =
+                                            h.total_warnings.saturating_sub(h.warnings.len());
+                                        c.child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .children(h.warnings.iter().map(|line| {
+                                                    div()
+                                                        .text_size(ts.caption)
+                                                        .text_color(t.warning)
+                                                        .whitespace_normal()
+                                                        .child(format!("告警：{line}"))
+                                                }))
+                                                .when(omitted > 0, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_size(ts.caption)
+                                                            .text_color(t.warning)
+                                                            .whitespace_normal()
+                                                            .child(format!(
+                                                                "另有 {omitted} 条告警已折叠"
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                    },
+                                )
                                 .when_some(st.delivery.as_ref(), |c, r| {
                                     let mut detail = v_flex()
                                         .gap_1()
