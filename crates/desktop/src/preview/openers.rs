@@ -14,7 +14,8 @@ impl WorkspacePreview {
     /// 按当前仓库路径与工作区策略解析生效的默认编辑器、默认终端和可用软件清单。
     pub(super) fn resolved_openers_for(&self, repo_rel: &str) -> ResolvedOpeners {
         let cfg = self
-            .workspace_db()
+            .registry
+            .as_ref()
             .ok()
             .and_then(|db| db.load_external_apps().ok())
             .unwrap_or_default();
@@ -66,7 +67,7 @@ impl WorkspacePreview {
         features
     }
 
-    /// 按仓库相对路径从绝对检出路径推断所属仓库键（回退取末尾目录名）。
+    /// 按仓库相对路径从绝对检出路径推断所属仓库键（关联工作树优先经 `git_dir` 映射回主仓键，回退取末尾目录名）。
     pub(super) fn repo_rel_for_dir(&self, dir: &Path) -> String {
         if let Some(prof) = &self.session.profile {
             if let Ok(rel) = dir.strip_prefix(&prof.workspace.root.path) {
@@ -80,10 +81,29 @@ impl WorkspacePreview {
                 }
             }
             if let Some(repo) = prof.repositories.iter().find(|r| {
-                let primary = prof.workspace.root.path.join(&r.relative_path);
+                let primary =
+                    gitspace_workspace::resolve_checkout_dir(&prof.workspace.root.path, r);
                 dir == primary
             }) {
                 return repo.relative_path.display().to_string();
+            }
+            if let Ok(git_dir) = gitspace_workspace::resolve_git_dir(dir) {
+                let git_canon = git_dir.canonicalize().ok();
+                if let Some(repo) = prof.repositories.iter().find(|r| {
+                    let wt_root = r.repo.common.path.join("worktrees");
+                    if git_dir.starts_with(&wt_root) || git_dir == r.repo.common.path {
+                        return true;
+                    }
+                    matches!(
+                        (&git_canon, wt_root.canonicalize().ok()),
+                        (Some(gc), Some(wc)) if gc.starts_with(&wc)
+                    ) || matches!(
+                        (&git_canon, r.repo.common.path.canonicalize().ok()),
+                        (Some(gc), Some(cc)) if gc == &cc
+                    )
+                }) {
+                    return repo.relative_path.display().to_string();
+                }
             }
         }
         dir.file_name()
@@ -134,34 +154,30 @@ impl WorkspacePreview {
         cx.notify();
     }
 
+    /// 解析任意检出对象的真实磁盘绝对目录（统一覆盖主仓、受管工作树与外部手动工作树）。
+    pub(super) fn checkout_dir(
+        &self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+    ) -> Option<PathBuf> {
+        let prof = self.session.profile.as_ref()?;
+        Some(gitspace_workspace::resolve_checkout_dir(
+            &prof.workspace.root.path,
+            checkout,
+        ))
+    }
+
     /// 获取当前 Git 视图所处检出目录的绝对路径。
     pub(super) fn git_checkout_root(&self) -> Option<PathBuf> {
-        let prof = self.session.profile.as_ref()?;
         let p = self.git.as_ref()?;
-        Some(
-            prof.workspace
-                .root
-                .path
-                .join(&p.snapshot.checkout.relative_path),
-        )
+        self.checkout_dir(&p.snapshot.checkout)
     }
 
     /// 获取当前 Git 检出目录的外部打开上下文：`(绝对目录, 主仓策略键, 分支名)`。
     /// 工作树模式下按 `repo` 映射回主仓相对路径键，确保命中主仓配置的默认编辑器与终端策略。
     pub(super) fn git_checkout_open_context(&self) -> Option<(PathBuf, String, Option<String>)> {
-        let prof = self.session.profile.as_ref()?;
         let p = self.git.as_ref()?;
-        let cwd = prof
-            .workspace
-            .root
-            .path
-            .join(&p.snapshot.checkout.relative_path);
-        let rel = prof
-            .repositories
-            .iter()
-            .find(|co| co.repo == p.snapshot.checkout.repo)
-            .map(|co| co.relative_path.display().to_string())
-            .unwrap_or_else(|| p.snapshot.checkout.relative_path.display().to_string());
+        let cwd = self.checkout_dir(&p.snapshot.checkout)?;
+        let rel = self.primary_repo_rel(&p.snapshot.checkout);
         let branch = match &p.snapshot.head {
             gitspace_domain::Head::Branch(name) => Some(name.clone()),
             gitspace_domain::Head::Detached(_) => None,

@@ -434,33 +434,13 @@ impl WorkspacePreview {
                 let mut seen_git_dirs: BTreeSet<PathBuf> = BTreeSet::new();
                 let mut active: Option<CheckoutIdentity> = None;
                 for rel in &saved_tabs {
-                    if let Some(co) = primaries
-                        .iter()
-                        .find(|r| r.relative_path.to_str() == Some(rel.as_str()))
-                        .cloned()
+                    if let Some(co) = reader.resolve_saved_git_tab(&primaries, &ws_root, rel)
+                        && seen_git_dirs.insert(co.git_dir.clone())
                     {
-                        if seen_git_dirs.insert(co.git_dir.clone()) {
-                            if saved_active.as_deref() == Some(rel.as_str()) {
-                                active = Some(co.clone());
-                            }
-                            resolved.push(co);
+                        if saved_active.as_deref() == Some(rel.as_str()) {
+                            active = Some(co.clone());
                         }
-                        continue;
-                    }
-                    let abs = ws_root.join(rel);
-                    if !abs.exists() {
-                        continue;
-                    }
-                    for primary in &primaries {
-                        if let Ok(co) = reader.resolve_worktree(primary, &abs) {
-                            if seen_git_dirs.insert(co.git_dir.clone()) {
-                                if saved_active.as_deref() == Some(rel.as_str()) {
-                                    active = Some(co.clone());
-                                }
-                                resolved.push(co);
-                            }
-                            break;
-                        }
+                        resolved.push(co);
                     }
                 }
                 if let Some(first) = resolved.first().cloned() {
@@ -1695,6 +1675,9 @@ impl WorkspacePreview {
             move |db, cancel| {
                 let mut query = query;
                 let reader = LocalWorkspace::with_cancel(db.clone(), catalog, cancel);
+                if let Ok((live_co, _)) = reader.refresh_checkout_identity(&query.checkout) {
+                    query.checkout = live_co;
+                }
                 query.resolve(&reader)?;
                 let h = reader.history_tips(&query.checkout, &query.tips(), query.limit)?;
                 query.validate(&h)?;

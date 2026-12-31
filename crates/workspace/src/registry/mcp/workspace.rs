@@ -313,50 +313,97 @@ impl<'a> WorkspaceMcpHandler<'a> {
         false
     }
 
+    /// 返回面向脱敏诊断的工作区短名（绝不拼接或暴露本机完整绝对路径）。
+    fn workspace_short_name(path: &Path) -> String {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "当前工作区".into())
+    }
+
+    /// 脱敏描述当前锁定的工作区目标（命中登记返回 `「短名」（UUID）`，未命中且为绝对路径时仅取目录末段）。
+    fn describe_locked_workspace(catalog: &gitspace_application::Catalog, target: &str) -> String {
+        if let Some(entry) = catalog
+            .workspaces
+            .iter()
+            .find(|w| Self::matches_scope_target(w, target))
+        {
+            return format!(
+                "「{}」（{}）",
+                Self::workspace_short_name(&entry.root.path),
+                entry.key.0
+            );
+        }
+        let target_path = Path::new(target);
+        if target_path.is_absolute() {
+            format!("「{}」", Self::workspace_short_name(target_path))
+        } else {
+            format!("「{}」", target.trim())
+        }
+    }
+
+    /// 集中生成面向客户端与 AI 的作用域拒访说明（保留既有关键字并补齐常驻进程复用场景指引）。
+    fn scope_rejection_message(
+        scope: &WorkspaceMcpScope,
+        catalog: &gitspace_application::Catalog,
+    ) -> String {
+        match scope {
+            WorkspaceMcpScope::MultiWorkspace => String::new(),
+            WorkspaceMcpScope::Pinned(target) => {
+                let locked = Self::describe_locked_workspace(catalog, target);
+                format!(
+                    "超出当前 MCP 会话钉死的工作区{locked}范围，跨客户访问已拒绝（请在目标工作区单独配置 --workspace-key，或在 GitSpace「设置 → MCP 与运维自动化 → 导出默认作用域模式」切至「多工作区」并重新导出/重启 MCP 服务）"
+                )
+            }
+            WorkspaceMcpScope::PinnedByCwd(target) => {
+                let locked = Self::describe_locked_workspace(catalog, target);
+                format!(
+                    "当前 MCP 会话已按客户端工作目录自动隔离绑定到工作区{locked}，跨工作区访问已拒绝（如需跨区请在目标工作区启动，或在 GitSpace「设置 → MCP 与运维自动化」将导出模式切至「多工作区」（附加 --allow-multi-workspace）并重启 MCP 服务）"
+                )
+            }
+            WorkspaceMcpScope::PinnedByRoot(target) => {
+                let locked = Self::describe_locked_workspace(catalog, target);
+                format!(
+                    "当前 MCP 会话已按客户端 roots 自动隔离绑定到工作区{locked}，跨工作区访问已拒绝（如需切换请变更客户端工作区根并重启会话，或在 GitSpace「设置 → MCP 与运维自动化」切至「多工作区」（附加 --allow-multi-workspace）并重启 MCP 服务）"
+                )
+            }
+            WorkspaceMcpScope::PinnedBySession(target) => {
+                let locked = Self::describe_locked_workspace(catalog, target);
+                format!(
+                    "当前 MCP 会话已按首次调用的 workspace 参数自动锁定到工作区{locked}，跨工作区访问已拒绝（若客户端宿主跨对话复用同一常驻 MCP 进程，仅新建对话不会解除锁定；请重启 MCP 服务、按工作区分别配置 --workspace-key，或在 GitSpace「设置 → MCP 与运维自动化 → 导出默认作用域模式」切至「多工作区」（附加 --allow-multi-workspace）后重新同步配置并重启 MCP 服务）"
+                )
+            }
+            WorkspaceMcpScope::ActiveOnly => {
+                "当前 MCP 会话处于单活动工作区隔离模式（进程工作目录未命中已登记工作区，已跟随桌面端当前活动工作区；请传入目标工作区绝对路径或使用 --workspace-key / --allow-multi-workspace）".into()
+            }
+        }
+    }
+
     /// 校验解析出的工作区符合给定 MCP 作用域隔离边界。
     fn ensure_in_scope_for(
         scope: &WorkspaceMcpScope,
         entry: &WorkspaceRef,
         active: Option<WorkspaceKey>,
-        total_workspaces: usize,
+        catalog: &gitspace_application::Catalog,
     ) -> Result<(), String> {
-        match scope {
-            WorkspaceMcpScope::MultiWorkspace => Ok(()),
-            WorkspaceMcpScope::Pinned(target) => {
-                if Self::matches_scope_target(entry, target) {
-                    Ok(())
-                } else {
-                    Err("超出当前 MCP 会话钉死的工作区范围，跨客户访问已拒绝".into())
-                }
-            }
-            WorkspaceMcpScope::PinnedByCwd(target) => {
-                if Self::matches_scope_target(entry, target) {
-                    Ok(())
-                } else {
-                    Err("当前 MCP 会话已按客户端工作目录自动隔离绑定到所属工作区，跨工作区访问已拒绝（如需跨区请在目标工作区启动或使用 --allow-multi-workspace）".into())
-                }
-            }
-            WorkspaceMcpScope::PinnedByRoot(target) => {
-                if Self::matches_scope_target(entry, target) {
-                    Ok(())
-                } else {
-                    Err("当前 MCP 会话已按客户端 roots 自动隔离绑定到所属工作区，跨工作区访问已拒绝（如需切换请变更客户端工作区根或使用 --allow-multi-workspace）".into())
-                }
-            }
-            WorkspaceMcpScope::PinnedBySession(target) => {
-                if Self::matches_scope_target(entry, target) {
-                    Ok(())
-                } else {
-                    Err("当前 MCP 会话已按首次调用的 workspace 参数自动锁定到所属工作区，跨工作区访问已拒绝（如需访问其他工作区请新建会话或使用 --allow-multi-workspace）".into())
-                }
+        let total_workspaces = catalog.workspaces.len();
+        let allowed = match scope {
+            WorkspaceMcpScope::MultiWorkspace => true,
+            WorkspaceMcpScope::Pinned(target)
+            | WorkspaceMcpScope::PinnedByCwd(target)
+            | WorkspaceMcpScope::PinnedByRoot(target)
+            | WorkspaceMcpScope::PinnedBySession(target) => {
+                Self::matches_scope_target(entry, target)
             }
             WorkspaceMcpScope::ActiveOnly => {
-                if active == Some(entry.key) || (active.is_none() && total_workspaces == 1) {
-                    Ok(())
-                } else {
-                    Err("当前 MCP 会话处于单活动工作区隔离模式（进程工作目录未命中已登记工作区，已跟随桌面端当前活动工作区；请传入目标工作区绝对路径或使用 --workspace-key / --allow-multi-workspace）".into())
-                }
+                active == Some(entry.key) || (active.is_none() && total_workspaces == 1)
             }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(Self::scope_rejection_message(scope, catalog))
         }
     }
 
@@ -441,7 +488,6 @@ impl<'a> WorkspaceMcpHandler<'a> {
             return Err("当前尚未登记任何工作区，请先在 GitSpace 桌面端添加并登记工作区".into());
         }
         let active = self.db.effective_active_workspace(&catalog);
-        let total = catalog.workspaces.len();
         let query = spec.map(str::trim).filter(|s| !s.is_empty());
         let Some(q) = query else {
             let scope = self.current_scope();
@@ -487,7 +533,7 @@ impl<'a> WorkspaceMcpHandler<'a> {
             Ok(e) => e,
             Err(err) => {
                 if current.pinned_target().is_some() {
-                    return Err("超出当前 MCP 会话钉死的工作区范围，跨客户访问已拒绝".into());
+                    return Err(Self::scope_rejection_message(&current, &catalog));
                 }
                 return Err(err);
             }
@@ -497,10 +543,10 @@ impl<'a> WorkspaceMcpHandler<'a> {
             if *guard == WorkspaceMcpScope::ActiveOnly {
                 *guard = WorkspaceMcpScope::PinnedBySession(entry.key.0.to_string());
             } else {
-                Self::ensure_in_scope_for(&guard, entry, active, total)?;
+                Self::ensure_in_scope_for(&guard, entry, active, &catalog)?;
             }
         } else {
-            Self::ensure_in_scope_for(&current, entry, active, total)?;
+            Self::ensure_in_scope_for(&current, entry, active, &catalog)?;
         }
         Ok((entry.clone(), active))
     }
@@ -674,10 +720,9 @@ impl<'a> WorkspaceMcpHandler<'a> {
             .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
         let active = self.db.effective_active_workspace(&catalog);
         let scope = self.current_scope();
-        let total = catalog.workspaces.len();
         let mut items = Vec::with_capacity(catalog.workspaces.len());
         for entry in &catalog.workspaces {
-            if Self::ensure_in_scope_for(&scope, entry, active, total).is_err() {
+            if Self::ensure_in_scope_for(&scope, entry, active, &catalog).is_err() {
                 continue;
             }
             let scoped = self.db.scoped(entry.clone());
@@ -686,12 +731,7 @@ impl<'a> WorkspaceMcpHandler<'a> {
                 .map(|p| p.repositories.len())
                 .unwrap_or(0);
             let vault_ready = matches!(scoped.inspect_vault(entry), Ok(VaultStatus::Ready(_)));
-            let name = entry
-                .root
-                .path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| entry.root.path.display().to_string());
+            let name = Self::workspace_short_name(&entry.root.path);
             items.push(json!({
                 "id": entry.key.0.to_string(),
                 "name": name,
@@ -701,11 +741,35 @@ impl<'a> WorkspaceMcpHandler<'a> {
                 "vault_ready": vault_ready,
             }));
         }
-        Ok(json!({
+        let mut payload = json!({
             "workspaces": items,
             "total": items.len(),
             "scope_mode": scope.mode_name(),
-        }))
+        });
+        if let Some(target) = scope.pinned_target()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            if let Some(locked_entry) = catalog
+                .workspaces
+                .iter()
+                .find(|w| Self::matches_scope_target(w, target))
+            {
+                obj.insert(
+                    "locked_workspace".into(),
+                    json!({
+                        "id": locked_entry.key.0.to_string(),
+                        "name": Self::workspace_short_name(&locked_entry.root.path),
+                    }),
+                );
+            }
+            obj.insert(
+                "scope_hint".into(),
+                json!(
+                    "当前常驻 MCP 会话已锁定单一工作区；若宿主客户端跨工作区复用同一 MCP 进程，请重启 MCP 服务，或在 GitSpace「设置 → MCP 与运维自动化 → 导出默认作用域模式」切至「多工作区（--allow-multi-workspace）」后重新同步配置并重启 MCP 服务。"
+                ),
+            );
+        }
+        Ok(payload)
     }
 
     pub(super) fn tool_workspace_overview(&self, args: &Value) -> Result<Value, String> {

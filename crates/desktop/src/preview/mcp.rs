@@ -312,7 +312,7 @@ impl WorkspacePreview {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时按「启动目录 cwd → MCP roots → 首次调用 workspace 参数自动锁区 → 桌面最新活动页签」依次隔离绑定所属工作区，多项目并行互不串区。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭），在「设置 → MCP 与权限」调整导出作用域模式；不开放自动提交、推送或绕过验收门禁。"),
+                            .child("调用 workflow_guide_get 获取需求归档、交接、多仓核对及 CI/CD 指引，无需安装 Skill。未指定 --workspace-key 时按「启动目录 cwd → MCP roots → 首次调用 workspace 参数自动锁区 → 桌面最新活动页签」依次隔离绑定所属工作区，多项目并行互不串区；若宿主客户端跨工作区复用同一常驻 MCP 进程，请在「设置 → MCP 与运维自动化 → 导出默认作用域模式」切换为「多工作区（--allow-multi-workspace）」并重新同步后重启 MCP 服务。可在「设置 → 工作流与交付」配置是否强制人工审核立项（默认关闭）；不开放自动提交、推送或绕过验收门禁。"),
                     ),
             )
             .child(

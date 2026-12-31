@@ -369,10 +369,7 @@ impl WorkspacePreview {
                 Some(checkout.git_dir.join("index"))
             } else {
                 self.session.profile.as_ref().map(|pr| {
-                    pr.workspace
-                        .root
-                        .path
-                        .join(&checkout.relative_path)
+                    gitspace_workspace::resolve_checkout_dir(&pr.workspace.root.path, &checkout)
                         .join(&change.path)
                 })
             };
@@ -506,28 +503,26 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let primary_abs = self
-            .session
-            .profile
-            .as_ref()
-            .map(|prof| prof.workspace.root.path.join(&primary.relative_path));
+        let primary_abs = self.checkout_dir(&primary);
         if primary_abs.as_deref() == Some(path.as_path()) || primary.relative_path == path {
             let q = self.query_for_checkout(primary);
             self.open_or_switch_git(q, w, cx);
             return;
         }
         // 若目标工作树已在页签中打开则直接切换。
+        let path_canon = path.canonicalize().ok();
         if let Some(p) = &self.git
             && let Some(existing) = p
                 .tabs
                 .iter()
                 .find(|co| {
-                    let abs = self
-                        .session
-                        .profile
-                        .as_ref()
-                        .map(|prof| prof.workspace.root.path.join(&co.relative_path));
-                    abs.as_deref() == Some(path.as_path()) || co.relative_path == path
+                    let abs = self.checkout_dir(co);
+                    abs.as_deref() == Some(path.as_path())
+                        || matches!(
+                            (&path_canon, abs.as_ref().and_then(|a| a.canonicalize().ok())),
+                            (Some(pc), Some(ac)) if *pc == ac
+                        )
+                        || co.relative_path == path
                 })
                 .cloned()
         {
@@ -2877,7 +2872,7 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+        let Some(p) = &self.git else {
             return;
         };
         let existing = p
@@ -2903,7 +2898,9 @@ impl WorkspacePreview {
             return;
         }
         let checkout = p.snapshot.checkout.clone();
-        let cwd = prof.workspace.root.path.join(&checkout.relative_path);
+        let Some(cwd) = self.checkout_dir(&checkout) else {
+            return;
+        };
         let id = self.start_terminal_session(checkout, cwd, w, cx);
         if let Some(p) = &mut self.git {
             p.term.active_bg_run = Some(id);
@@ -2985,7 +2982,8 @@ impl WorkspacePreview {
             return;
         };
         let ws_key = prof.workspace.key;
-        let checkout_root = prof.workspace.root.path.join(&co.relative_path);
+        let checkout_root =
+            gitspace_workspace::resolve_checkout_dir(&prof.workspace.root.path, &co);
         let repo_rel = self.primary_repo_rel(&co);
         let order = self.ui_state.repo_command_order.get(&repo_rel).cloned();
         self.git_quick_cmds_seq = self.git_quick_cmds_seq.wrapping_add(1);

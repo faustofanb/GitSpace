@@ -26,11 +26,13 @@ impl WorkspacePreview {
         if args.is_empty() {
             return;
         }
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+        let Some(p) = &self.git else {
             return;
         };
         let checkout = p.snapshot.checkout.clone();
-        let cwd = prof.workspace.root.path.join(&checkout.relative_path);
+        let Some(cwd) = self.checkout_dir(&checkout) else {
+            return;
+        };
         let display = args.join(" ");
         self.spawn_git_terminal_exec(title, display, cwd, checkout, Ok(args), false, w, cx);
     }
@@ -767,14 +769,12 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+        let Some(p) = &self.git else {
             return;
         };
-        let cwd = prof
-            .workspace
-            .root
-            .path
-            .join(&p.snapshot.checkout.relative_path);
+        let Some(cwd) = self.checkout_dir(&p.snapshot.checkout) else {
+            return;
+        };
         let cmd_text = cmd.args.join(" ");
         if let Some(existing_id) = self
             .bg_runs
@@ -878,18 +878,8 @@ impl WorkspacePreview {
 
     /// 在当前仓库生效的自定义默认终端打开当前检出目录。
     pub(in crate::preview) fn open_external_terminal(&mut self, cx: &mut Context<Self>) {
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+        let Some((cwd, rel, branch)) = self.git_checkout_open_context() else {
             return;
-        };
-        let cwd = prof
-            .workspace
-            .root
-            .path
-            .join(&p.snapshot.checkout.relative_path);
-        let rel = p.snapshot.checkout.relative_path.display().to_string();
-        let branch = match &p.snapshot.head {
-            gitspace_domain::Head::Branch(name) => Some(name.clone()),
-            gitspace_domain::Head::Detached(_) => None,
         };
         self.open_path_in_external(cwd, &rel, branch.as_deref(), None, true, cx);
     }
@@ -914,18 +904,16 @@ impl WorkspacePreview {
         let Ok(db) = self.workspace_db() else {
             return;
         };
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+        let Some(p) = &self.git else {
             return;
         };
         let expected_checkout = p.snapshot.checkout.clone();
         if self.is_ai_generating_for(&expected_checkout) {
             return;
         }
-        let repo_root = prof
-            .workspace
-            .root
-            .path
-            .join(&expected_checkout.relative_path);
+        let Some(repo_root) = self.checkout_dir(&expected_checkout) else {
+            return;
+        };
         let job_key = expected_checkout.git_dir.clone();
         let repo_label = self.repo_short_name(expected_checkout.relative_path.as_path());
         let expected_ws_key = self.workspace_key();
@@ -1137,7 +1125,7 @@ impl WorkspacePreview {
         let Ok(db) = self.workspace_db() else {
             return;
         };
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+        let Some(p) = &self.git else {
             return;
         };
         let expected_checkout = p.snapshot.checkout.clone();
@@ -1147,11 +1135,9 @@ impl WorkspacePreview {
         ) {
             return;
         }
-        let repo_root = prof
-            .workspace
-            .root
-            .path
-            .join(&expected_checkout.relative_path);
+        let Some(repo_root) = self.checkout_dir(&expected_checkout) else {
+            return;
+        };
         let job_key = expected_checkout.git_dir.clone();
         let repo_label = self.repo_short_name(expected_checkout.relative_path.as_path());
         let expected_ws_key = self.workspace_key();

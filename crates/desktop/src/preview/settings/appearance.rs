@@ -2,28 +2,72 @@
 
 use super::*;
 
+/// 区分全局外观配置的保存操作类别，确保回执与错误提示准确对应真实触发项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AppearanceSaveKind {
+    /// 切换主题预设（附主题显示名）。
+    Theme(String),
+    /// 调整底图浓度、诗词印章或通知胶囊外观。
+    Appearance,
+    /// 调整页面/代码字体、字号、清晰度或字重。
+    Font,
+}
+
+/// 按操作类别返回准确的失败前缀，避免主题切换失败误报为字体配置失败。
+fn appearance_error_prefix(kind: &AppearanceSaveKind) -> &'static str {
+    match kind {
+        AppearanceSaveKind::Theme(_) => "保存主题配置失败",
+        AppearanceSaveKind::Appearance => "保存外观与通知胶囊配置失败",
+        AppearanceSaveKind::Font => "保存字体配置失败",
+    }
+}
+
+/// 按操作类别生成成功回执文案。
+fn appearance_success_receipt(
+    kind: &AppearanceSaveKind,
+    clean: &gitspace_workspace::AppearanceConfig,
+) -> String {
+    match kind {
+        AppearanceSaveKind::Theme(name) => format!("已切换主题 · {name}"),
+        AppearanceSaveKind::Appearance => "已更新外观与通知胶囊设置".to_owned(),
+        AppearanceSaveKind::Font => format!(
+            "已更新字体 · 页面 {}px / 代码 {}px",
+            clean.ui_font_size, clean.code_font_size
+        ),
+    }
+}
+
+/// 通过非受限全局登记句柄持久化外观配置（严禁走受限工作区句柄）。
+fn persist_global_appearance(
+    registry: &Result<LocalRegistry, String>,
+    next: &gitspace_workspace::AppearanceConfig,
+    kind: &AppearanceSaveKind,
+) -> Result<gitspace_workspace::AppearanceConfig, String> {
+    let prefix = appearance_error_prefix(kind);
+    let clean = next.normalized();
+    let db = registry.as_ref().map_err(|e| format!("{prefix} · {e}"))?;
+    db.save_appearance(&clean)
+        .map_err(|e| format!("{prefix} · {e}"))?;
+    Ok(clean)
+}
+
 impl WorkspacePreview {
     fn save_and_apply_appearance(
         &mut self,
         next: gitspace_workspace::AppearanceConfig,
+        kind: AppearanceSaveKind,
         sync_inputs: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clean = next.normalized();
-        if let Ok(db) = self.workspace_db()
-            && let Err(e) = db.save_appearance(&clean)
-        {
-            self.error = Some(format!("保存字体配置失败 · {e}"));
-            cx.notify();
-            return;
-        }
-        let font_changed = self.settings.as_ref().is_none_or(|page| {
-            page.appearance.ui_font_family != clean.ui_font_family
-                || page.appearance.code_font_family != clean.code_font_family
-                || page.appearance.ui_font_size != clean.ui_font_size
-                || page.appearance.code_font_size != clean.code_font_size
-        });
+        let clean = match persist_global_appearance(&self.registry, &next, &kind) {
+            Ok(cfg) => cfg,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
         if let Some(page) = &mut self.settings {
             page.appearance = clean.clone();
             if sync_inputs {
@@ -42,15 +86,39 @@ impl WorkspacePreview {
             }
         }
         self.error = None;
-        self.receipt = Some(if font_changed {
-            format!(
-                "已更新字体 · 页面 {}px / 代码 {}px",
-                clean.ui_font_size, clean.code_font_size
-            )
-        } else {
-            "已更新外观与通知胶囊设置".to_owned()
-        });
+        self.receipt = Some(appearance_success_receipt(&kind, &clean));
         Self::apply_appearance(&clean, Some(w), cx);
+        cx.emit(WorkspaceEvent::AppearanceChanged);
+        cx.notify();
+    }
+
+    /// 收到其他工作区标签页广播后从磁盘刷新本标签内存中的全局外观与字体设置。
+    pub(in crate::preview) fn sync_appearance_from_disk(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(db) = self.global_db() else {
+            return;
+        };
+        let Ok(clean) = db.load_appearance().map(|cfg| cfg.normalized()) else {
+            return;
+        };
+        if let Some(page) = &mut self.settings {
+            page.appearance = clean.clone();
+            let ui = clean.ui_font_family;
+            let code = clean.code_font_family;
+            let hex = clean.capsule_custom_hex;
+            page.inputs
+                .ui_font
+                .update(cx, |s, cx| s.set_value(ui, w, cx));
+            page.inputs
+                .code_font
+                .update(cx, |s, cx| s.set_value(code, w, cx));
+            page.inputs
+                .capsule_hex
+                .update(cx, |s, cx| s.set_value(hex, w, cx));
+        }
         cx.notify();
     }
 
@@ -59,11 +127,13 @@ impl WorkspacePreview {
         let cur_view = self.app_prefs.shell.default_view.clone();
         let cur_mb = self.ui_state.cache_budget_mb;
         let cur_c = self.ui_state.read_concurrency;
-        let app_cfg = self
+        let active_preset_id = crate::themes::active_preset_id(cx).to_owned();
+        let mut app_cfg = self
             .settings
             .as_ref()
             .map(|s| s.appearance.clone())
             .unwrap_or_default();
+        app_cfg.theme_preset = active_preset_id.clone();
         let installed_fonts = self
             .settings
             .as_ref()
@@ -72,8 +142,6 @@ impl WorkspacePreview {
         let ui_font_input = self.settings.as_ref().map(|s| s.inputs.ui_font.clone());
         let code_font_input = self.settings.as_ref().map(|s| s.inputs.code_font.clone());
         let capsule_hex_input = self.settings.as_ref().map(|s| s.inputs.capsule_hex.clone());
-
-        let active_preset_id = crate::themes::active_preset_id(cx).to_owned();
         let all_presets = crate::themes::all_presets(cx).to_vec();
         let diagnostics = crate::themes::theme_diagnostics(cx).to_vec();
         let custom_count = all_presets.iter().filter(|p| p.source.is_user()).count();
@@ -92,7 +160,7 @@ impl WorkspacePreview {
                 for preset in chunk {
                     let selected = active_preset_id == preset.id;
                     let preset_id = preset.id.clone();
-                    let c_theme = app_cfg.clone();
+                    let preset_name = preset.name.clone();
                     let border_c = if selected {
                         cx.theme().list_active_border
                     } else {
@@ -160,9 +228,22 @@ impl WorkspacePreview {
                                 })
                             })
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                let mut next = c_theme.clone();
+                                let mut next = v
+                                    .settings
+                                    .as_ref()
+                                    .map(|s| s.appearance.clone())
+                                    .or_else(|| {
+                                        v.global_db().ok().and_then(|d| d.load_appearance().ok())
+                                    })
+                                    .unwrap_or_default();
                                 next.theme_preset = preset_id.clone();
-                                v.save_and_apply_appearance(next, false, w, cx);
+                                v.save_and_apply_appearance(
+                                    next,
+                                    AppearanceSaveKind::Theme(preset_name.clone()),
+                                    false,
+                                    w,
+                                    cx,
+                                );
                             }))
                             .child({
                                 let (p_border, p_sidebar, p_bg, p_muted, p_accent) =
@@ -395,7 +476,9 @@ impl WorkspacePreview {
                     .tooltip("以当前主题为蓝本导出 JSON 模板，保存即自动热重载")
                     .on_click(cx.listener(|v, _, _, cx| {
                         let current = crate::themes::active_preset(cx).clone();
-                        let res = LocalRegistry::for_user()
+                        let res = v
+                            .global_db()
+                            .map_err(io::Error::other)
                             .and_then(|db| db.ensure_themes_dir())
                             .and_then(|dir| crate::themes::export_theme_to_dir(&dir, &current));
                         match res {
@@ -433,7 +516,10 @@ impl WorkspacePreview {
                     .label("打开主题目录")
                     .tooltip(format!("在访达中打开 {themes_dir_display}"))
                     .on_click(cx.listener(|v, _, _, cx| {
-                        let res = LocalRegistry::for_user().and_then(|db| db.ensure_themes_dir());
+                        let res = v
+                            .global_db()
+                            .map_err(io::Error::other)
+                            .and_then(|db| db.ensure_themes_dir());
                         match res {
                             Ok(dir) => {
                                 if let Err(e) = gitspace_workspace::reveal_in_file_manager(&dir) {
@@ -511,7 +597,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.backdrop_intensity = (*val).to_owned();
                         let _ = view.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Appearance,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     }
                 })
@@ -529,7 +621,13 @@ impl WorkspacePreview {
                     .on_change(cx.listener(move |v, on: &bool, w, cx| {
                         let mut next = c.clone();
                         next.show_theme_ornaments = *on;
-                        v.save_and_apply_appearance(next, false, w, cx);
+                        v.save_and_apply_appearance(
+                            next,
+                            AppearanceSaveKind::Appearance,
+                            false,
+                            w,
+                            cx,
+                        );
                     }))
             },
             true,
@@ -693,7 +791,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.capsule_shape = (*val).to_owned();
                         let _ = view.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Appearance,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     }
                 })
@@ -718,7 +822,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.capsule_surface = (*val).to_owned();
                         let _ = view.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Appearance,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     }
                 })
@@ -763,7 +873,13 @@ impl WorkspacePreview {
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 let mut next = c.clone();
                                 next.capsule_color = k_str.clone();
-                                v.save_and_apply_appearance(next, false, w, cx);
+                                v.save_and_apply_appearance(
+                                    next,
+                                    AppearanceSaveKind::Appearance,
+                                    false,
+                                    w,
+                                    cx,
+                                );
                             })),
                     );
                 }
@@ -787,7 +903,13 @@ impl WorkspacePreview {
                                         } else {
                                             format!("#{val}")
                                         };
-                                        v.save_and_apply_appearance(next, true, w, cx);
+                                        v.save_and_apply_appearance(
+                                            next,
+                                            AppearanceSaveKind::Appearance,
+                                            true,
+                                            w,
+                                            cx,
+                                        );
                                     } else {
                                         cx.emit(WorkspaceEvent::Notify {
                                             level: spatial::NotifyLevel::Warning,
@@ -822,7 +944,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.island_width = (*val).to_owned();
                         let _ = view.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Appearance,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     }
                 })
@@ -846,7 +974,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.capsule_duration_secs = *secs;
                         let _ = view.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Appearance,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     }
                 })
@@ -1076,7 +1210,7 @@ impl WorkspacePreview {
                         next.code_font_size = def.code_font_size;
                         next.text_clarity = def.text_clarity;
                         next.ui_font_weight = def.ui_font_weight;
-                        v.save_and_apply_appearance(next, true, w, cx);
+                        v.save_and_apply_appearance(next, AppearanceSaveKind::Font, true, w, cx);
                     }))
                     .into_any_element(),
             ),
@@ -1128,7 +1262,13 @@ impl WorkspacePreview {
                                     backdrop_intensity: bi.clone(),
                                     show_theme_ornaments: cur_show_ornaments,
                                 };
-                                v.save_and_apply_appearance(next, true, w, cx);
+                                v.save_and_apply_appearance(
+                                    next,
+                                    AppearanceSaveKind::Font,
+                                    true,
+                                    w,
+                                    cx,
+                                );
                             })),
                     );
                 }
@@ -1153,7 +1293,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.text_clarity = vals[ix].to_owned();
                         let _ = owner.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Font,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     },
                 )
@@ -1177,7 +1323,13 @@ impl WorkspacePreview {
                         let mut next = c.clone();
                         next.ui_font_weight = vals[ix].to_owned();
                         let _ = owner.update(cx, |v, cx| {
-                            v.save_and_apply_appearance(next, false, w, cx);
+                            v.save_and_apply_appearance(
+                                next,
+                                AppearanceSaveKind::Font,
+                                false,
+                                w,
+                                cx,
+                            );
                         });
                     },
                 )
@@ -1203,7 +1355,13 @@ impl WorkspacePreview {
                             if let Some(inp) = &ui_in_apply {
                                 let mut next = cfg_ui_apply.clone();
                                 next.ui_font_family = inp.read(cx).value().trim().to_owned();
-                                v.save_and_apply_appearance(next, true, w, cx);
+                                v.save_and_apply_appearance(
+                                    next,
+                                    AppearanceSaveKind::Font,
+                                    true,
+                                    w,
+                                    cx,
+                                );
                             }
                         })),
                 )
@@ -1223,7 +1381,13 @@ impl WorkspacePreview {
                                         let mut next = c_def.clone();
                                         next.ui_font_family.clear();
                                         let _ = o_def.update(cx, |v, cx| {
-                                            v.save_and_apply_appearance(next, true, w, cx);
+                                            v.save_and_apply_appearance(
+                                                next,
+                                                AppearanceSaveKind::Font,
+                                                true,
+                                                w,
+                                                cx,
+                                            );
                                         });
                                     }),
                             );
@@ -1241,7 +1405,13 @@ impl WorkspacePreview {
                                                 let mut next = c.clone();
                                                 next.ui_font_family = nm.clone();
                                                 let _ = o.update(cx, |v, cx| {
-                                                    v.save_and_apply_appearance(next, true, w, cx);
+                                                    v.save_and_apply_appearance(
+                                                        next,
+                                                        AppearanceSaveKind::Font,
+                                                        true,
+                                                        w,
+                                                        cx,
+                                                    );
                                                 });
                                             }),
                                     );
@@ -1261,7 +1431,13 @@ impl WorkspacePreview {
                                                 let mut next = c.clone();
                                                 next.ui_font_family = nm.clone();
                                                 let _ = o.update(cx, |v, cx| {
-                                                    v.save_and_apply_appearance(next, true, w, cx);
+                                                    v.save_and_apply_appearance(
+                                                        next,
+                                                        AppearanceSaveKind::Font,
+                                                        true,
+                                                        w,
+                                                        cx,
+                                                    );
                                                 });
                                             }),
                                     );
@@ -1292,7 +1468,13 @@ impl WorkspacePreview {
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     let mut next = cfg_ui_dec.clone();
                                     next.ui_font_size = next.ui_font_size.saturating_sub(1).clamp(11, 18);
-                                    v.save_and_apply_appearance(next, false, w, cx);
+                                    v.save_and_apply_appearance(
+                                        next,
+                                        AppearanceSaveKind::Font,
+                                        false,
+                                        w,
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
@@ -1312,7 +1494,13 @@ impl WorkspacePreview {
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     let mut next = cfg_ui_inc.clone();
                                     next.ui_font_size = next.ui_font_size.saturating_add(1).clamp(11, 18);
-                                    v.save_and_apply_appearance(next, false, w, cx);
+                                    v.save_and_apply_appearance(
+                                        next,
+                                        AppearanceSaveKind::Font,
+                                        false,
+                                        w,
+                                        cx,
+                                    );
                                 })),
                         ),
                 )
@@ -1329,7 +1517,13 @@ impl WorkspacePreview {
                             let mut next = c.clone();
                             next.ui_font_size = sizes[ix];
                             let _ = owner.update(cx, |v, cx| {
-                                v.save_and_apply_appearance(next, false, w, cx);
+                                v.save_and_apply_appearance(
+                                    next,
+                                    AppearanceSaveKind::Font,
+                                    false,
+                                    w,
+                                    cx,
+                                );
                             });
                         },
                     )
@@ -1357,7 +1551,13 @@ impl WorkspacePreview {
                                 if let Some(inp) = &code_in_apply {
                                     let mut next = cfg_code_apply.clone();
                                     next.code_font_family = inp.read(cx).value().trim().to_owned();
-                                    v.save_and_apply_appearance(next, true, w, cx);
+                                    v.save_and_apply_appearance(
+                                        next,
+                                        AppearanceSaveKind::Font,
+                                        true,
+                                        w,
+                                        cx,
+                                    );
                                 }
                             })),
                     )
@@ -1377,7 +1577,13 @@ impl WorkspacePreview {
                                             let mut next = c_def.clone();
                                             next.code_font_family.clear();
                                             let _ = o_def.update(cx, |v, cx| {
-                                                v.save_and_apply_appearance(next, true, w, cx);
+                                                v.save_and_apply_appearance(
+                                                    next,
+                                                    AppearanceSaveKind::Font,
+                                                    true,
+                                                    w,
+                                                    cx,
+                                                );
                                             });
                                         }),
                                 );
@@ -1396,7 +1602,11 @@ impl WorkspacePreview {
                                                     next.code_font_family = nm.clone();
                                                     let _ = o.update(cx, |v, cx| {
                                                         v.save_and_apply_appearance(
-                                                            next, true, w, cx,
+                                                            next,
+                                                            AppearanceSaveKind::Font,
+                                                            true,
+                                                            w,
+                                                            cx,
                                                         );
                                                     });
                                                 }),
@@ -1418,7 +1628,11 @@ impl WorkspacePreview {
                                                     next.code_font_family = nm.clone();
                                                     let _ = o.update(cx, |v, cx| {
                                                         v.save_and_apply_appearance(
-                                                            next, true, w, cx,
+                                                            next,
+                                                            AppearanceSaveKind::Font,
+                                                            true,
+                                                            w,
+                                                            cx,
                                                         );
                                                     });
                                                 }),
@@ -1451,7 +1665,13 @@ impl WorkspacePreview {
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     let mut next = cfg_code_dec.clone();
                                     next.code_font_size = next.code_font_size.saturating_sub(1).clamp(10, 20);
-                                    v.save_and_apply_appearance(next, false, w, cx);
+                                    v.save_and_apply_appearance(
+                                        next,
+                                        AppearanceSaveKind::Font,
+                                        false,
+                                        w,
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
@@ -1471,7 +1691,13 @@ impl WorkspacePreview {
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     let mut next = cfg_code_inc.clone();
                                     next.code_font_size = next.code_font_size.saturating_add(1).clamp(10, 20);
-                                    v.save_and_apply_appearance(next, false, w, cx);
+                                    v.save_and_apply_appearance(
+                                        next,
+                                        AppearanceSaveKind::Font,
+                                        false,
+                                        w,
+                                        cx,
+                                    );
                                 })),
                         ),
                 )
@@ -1488,7 +1714,13 @@ impl WorkspacePreview {
                             let mut next = c.clone();
                             next.code_font_size = sizes[ix];
                             let _ = owner.update(cx, |v, cx| {
-                                v.save_and_apply_appearance(next, false, w, cx);
+                                v.save_and_apply_appearance(
+                                    next,
+                                    AppearanceSaveKind::Font,
+                                    false,
+                                    w,
+                                    cx,
+                                );
                             });
                         },
                     )
@@ -1584,5 +1816,150 @@ impl WorkspacePreview {
             ],
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppearanceSaveKind, appearance_error_prefix, appearance_success_receipt,
+        persist_global_appearance,
+    };
+    use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef, review::Uuid};
+    use gitspace_domain::{CheckoutIdentity, DirectoryIdentity, RepoKey, WorkspaceKey};
+    use gitspace_workspace::{AppearanceConfig, LocalRegistry};
+    use std::{fs, io, path::PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dir_identity(path: &std::path::Path) -> io::Result<DirectoryIdentity> {
+        let canon = path.canonicalize()?;
+        let meta = canon.symlink_metadata()?;
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+        Ok(DirectoryIdentity {
+            path: canon,
+            inode,
+            created: meta.created().ok(),
+        })
+    }
+
+    /// 回归测试：切换主题/外观/字体均须通过非受限全局句柄持久化，且错误与回执文案精准对应触发项。
+    #[::core::prelude::v1::test]
+    fn persist_global_appearance_succeeds_under_scoped_workspace_and_matches_error_labels()
+    -> io::Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = TempDir(std::env::temp_dir().join(format!(
+            "gitspace-appearance-test-{}-{stamp}",
+            std::process::id()
+        )));
+        let ws_dir = temp.0.join("Volumes/ext-disk/workspace");
+        let git_dir = ws_dir.join("app/.git");
+        fs::create_dir_all(&git_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+        let git_canon = git_dir.canonicalize()?;
+        let db = LocalRegistry::at(temp.0.join("registry"));
+        let key = WorkspaceKey::fresh();
+        let entry = WorkspaceRef {
+            key,
+            root: dir_identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: RepoKey {
+                    workspace: key,
+                    common: dir_identity(&git_canon)?,
+                },
+                git_dir: git_canon,
+                relative_path: PathBuf::from("app"),
+            }],
+        };
+        let mut catalog = Catalog::default();
+        catalog.workspaces.push(entry.clone());
+        catalog.active = Some(key);
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+
+        let scoped = db.scoped(entry);
+        let cfg = AppearanceConfig {
+            theme_preset: "loushan-ink".into(),
+            ui_font_size: 14,
+            code_font_size: 13,
+            ..AppearanceConfig::default()
+        };
+
+        // registry 初始化失败时应明确报错且前缀精准，不得静默吞错或误报字体配置失败。
+        let reg_err: Result<LocalRegistry, String> = Err("数据目录不可用".into());
+        let theme_err =
+            persist_global_appearance(&reg_err, &cfg, &AppearanceSaveKind::Theme("娄山关".into()));
+        assert_eq!(
+            theme_err.err().as_deref(),
+            Some("保存主题配置失败 · 数据目录不可用")
+        );
+
+        // 若误传受限句柄，各类别错误前缀均与触发项一致。
+        let scoped_res = Ok(scoped);
+        for (kind, prefix) in [
+            (
+                AppearanceSaveKind::Theme("娄山关".into()),
+                "保存主题配置失败",
+            ),
+            (AppearanceSaveKind::Appearance, "保存外观与通知胶囊配置失败"),
+            (AppearanceSaveKind::Font, "保存字体配置失败"),
+        ] {
+            let err = persist_global_appearance(&scoped_res, &cfg, &kind)
+                .err()
+                .ok_or_else(|| io::Error::other("expected scoped handle error"))?;
+            assert!(err.starts_with(prefix), "unexpected prefix: {err}");
+            assert!(err.contains("受限工作区"), "unexpected error: {err}");
+        }
+
+        // 通过非受限全局句柄保存主题与字体均成功持久化，且回执文案准确。
+        let global_res = Ok(db.clone());
+        let theme_kind = AppearanceSaveKind::Theme("娄山关".into());
+        let saved_theme =
+            persist_global_appearance(&global_res, &cfg, &theme_kind).map_err(io::Error::other)?;
+        assert_eq!(saved_theme.theme_preset, "loushan-ink");
+        assert_eq!(db.load_appearance()?.theme_preset, "loushan-ink");
+        assert_eq!(
+            appearance_success_receipt(&theme_kind, &saved_theme),
+            "已切换主题 · 娄山关"
+        );
+        assert_eq!(
+            appearance_error_prefix(&AppearanceSaveKind::Appearance),
+            "保存外观与通知胶囊配置失败"
+        );
+        assert_eq!(
+            appearance_success_receipt(&AppearanceSaveKind::Appearance, &saved_theme),
+            "已更新外观与通知胶囊设置"
+        );
+        let mut font_cfg = saved_theme;
+        font_cfg.ui_font_size = 15;
+        font_cfg.code_font_size = 14;
+        let saved_font =
+            persist_global_appearance(&global_res, &font_cfg, &AppearanceSaveKind::Font)
+                .map_err(io::Error::other)?;
+        assert_eq!(saved_font.theme_preset, "loushan-ink");
+        assert_eq!(saved_font.ui_font_size, 15);
+        assert_eq!(
+            appearance_success_receipt(&AppearanceSaveKind::Font, &saved_font),
+            "已更新字体 · 页面 15px / 代码 14px"
+        );
+        Ok(())
     }
 }

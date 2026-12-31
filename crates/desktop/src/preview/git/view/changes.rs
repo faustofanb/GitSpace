@@ -2093,10 +2093,7 @@ impl WorkspacePreview {
             );
 
         let repo_rel = self.primary_repo_rel(&p.snapshot.checkout);
-        let checkout_path = self
-            .workspace_root_path()
-            .map(|r| r.join(&p.snapshot.checkout.relative_path))
-            .unwrap_or_default();
+        let checkout_path = self.checkout_dir(&p.snapshot.checkout).unwrap_or_default();
 
         if p.quick_cmds.is_empty() {
             let rel_cfg = repo_rel.clone();

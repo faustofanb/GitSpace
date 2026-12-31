@@ -173,7 +173,7 @@ cargo build --locked --release -j 1 -p gitspace-desktop --bin gitspace
 
 | 模式 | 启动参数 | 作用范围 | 典型用途 |
 | --- | --- | --- | --- |
-| **工作区常驻模式**（推荐） | `--mcp-workspace`（未指定 `--workspace-key` 时按 `cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签` 依次隔离绑定，会话钉死后拒绝 `roots/list_changed` 跨区跳转；可选 `--workspace-key <uuid\|path>` 钉选单区或 `--allow-multi-workspace` 显式放开多区；无参数 `--mcp-stdio` 等价） | 默认单区自动隔离（桌面导出配置默认钉选当前工作区，可切全局自动隔离） | 需求立项与流转、业务版本追踪、滚动交接、编码检查点、文档读写/检索、工作树与只读 Git、受控运维命令（三档策略与白名单校验）、CI/CD v2 诊断与配置维护 |
+| **工作区常驻模式**（推荐） | `--mcp-workspace`（未指定 `--workspace-key` 时按 `cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签` 依次隔离绑定，会话钉死后拒绝 `roots/list_changed` 跨区跳转；可选 `--workspace-key <uuid\|path>` 钉选单区，或 `--allow-multi-workspace` 显式放开多区——若宿主客户端跨工作区/跨对话复用单一全局常驻 MCP 进程，请在设置中选择「多工作区」导出并重启 MCP 服务；无参数 `--mcp-stdio` 等价） | 默认单区自动隔离（桌面导出配置默认钉选当前工作区，可切全局自动隔离或多工作区） | 需求立项与流转、业务版本追踪、滚动交接、编码检查点、文档读写/检索、工作树与只读 Git、受控运维命令（三档策略与白名单校验）、CI/CD v2 诊断与配置维护 |
 | **单工作树审阅协作模式** | `--mcp-stdio <session_id>` | 单一需求轮次与受管任务树（私有 Unix 套接字 + `0600` 短期令牌） | 读取审阅差异、回应打回批注、提交需人工一次性批准的单行修改提案 |
 
 ### 客户端配置示例（`--mcp-workspace`）

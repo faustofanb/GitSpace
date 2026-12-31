@@ -157,7 +157,7 @@ impl WorkspacePreview {
         } else {
             summary_raw
         };
-        let wt_path = ws_root.join(&checkout.relative_path);
+        let wt_path = gitspace_workspace::resolve_checkout_dir(&ws_root, &checkout);
         let repo_sig = repo_rel.clone();
         let req = CaptureCheckpointRequest {
             req_id,

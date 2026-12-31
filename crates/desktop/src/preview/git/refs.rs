@@ -1185,17 +1185,12 @@ impl WorkspacePreview {
         let owner_list = cx.weak_entity();
         let ticket = self.ticket;
         let state = p.nav.scroll.clone();
-        let cur_wt_abs = self.session.profile.as_ref().map(|prof| {
-            prof.workspace
-                .root
-                .path
-                .join(&p.snapshot.checkout.relative_path)
-        });
+        let cur_wt_abs = self.git_checkout_root();
         let primary_wt_abs = self.session.profile.as_ref().and_then(|prof| {
             prof.repositories
                 .iter()
                 .find(|co| co.repo == p.snapshot.checkout.repo)
-                .map(|co| prof.workspace.root.path.join(&co.relative_path))
+                .map(|co| gitspace_workspace::resolve_checkout_dir(&prof.workspace.root.path, co))
         });
         let ws_hidden_set: Arc<BTreeSet<String>> = Arc::new(
             self.ui_state
@@ -1739,7 +1734,13 @@ impl WorkspacePreview {
                                         let dir = wt_path.clone();
                                         move |_, w, cx| {
                                             let _ = o.update(cx, |v, cx| {
-                                                let rel = v.repo_rel_for_dir(&dir);
+                                                let rel = v
+                                                    .git
+                                                    .as_ref()
+                                                    .map(|p| {
+                                                        v.primary_repo_rel(&p.snapshot.checkout)
+                                                    })
+                                                    .unwrap_or_else(|| v.repo_rel_for_dir(&dir));
                                                 v.open_ops_for_checkout(rel, dir.clone(), w, cx);
                                             });
                                         }
@@ -1753,7 +1754,13 @@ impl WorkspacePreview {
                                         let dir = wt_path.clone();
                                         move |_, _, cx| {
                                             let _ = o.update(cx, |v, cx| {
-                                                let rel = v.repo_rel_for_dir(&dir);
+                                                let rel = v
+                                                    .git
+                                                    .as_ref()
+                                                    .map(|p| {
+                                                        v.primary_repo_rel(&p.snapshot.checkout)
+                                                    })
+                                                    .unwrap_or_else(|| v.repo_rel_for_dir(&dir));
                                                 v.open_path_in_external(
                                                     dir.clone(),
                                                     &rel,
@@ -1774,7 +1781,13 @@ impl WorkspacePreview {
                                         let dir = wt_path.clone();
                                         move |_, _, cx| {
                                             let _ = o.update(cx, |v, cx| {
-                                                let rel = v.repo_rel_for_dir(&dir);
+                                                let rel = v
+                                                    .git
+                                                    .as_ref()
+                                                    .map(|p| {
+                                                        v.primary_repo_rel(&p.snapshot.checkout)
+                                                    })
+                                                    .unwrap_or_else(|| v.repo_rel_for_dir(&dir));
                                                 v.open_path_in_external(
                                                     dir.clone(),
                                                     &rel,

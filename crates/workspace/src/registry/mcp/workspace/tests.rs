@@ -4648,3 +4648,80 @@ fn mcp_centralized_permissions_worktree_traversal_and_manual_shell_guard() -> io
     );
     Ok(())
 }
+
+/// 回归：单会话自动锁定（`pinned_by_session`）跨区访问或传入未登记路径均须拒绝且输出脱敏锁定信息与常驻进程指引；
+/// `workspace_list` 返回 `locked_workspace` 与 `scope_hint`；显式 `--allow-multi-workspace` 模式允许同会话跨区切换。
+#[test]
+fn pinned_by_session_reports_locked_workspace_guidance_and_multi_workspace_allows_switching()
+-> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_a = temp.path().join("WorkspaceAlpha");
+    let ws_b = temp.path().join("WorkspaceBeta");
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let entry_a = register_test_workspace(&db, &ws_a, true)?;
+    let entry_b = register_test_workspace(&db, &ws_b, true)?;
+
+    let replies = send(
+        &db,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":ws_a.display().to_string()}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"WorkspaceBeta"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"/nonexistent/other-ws"}}}),
+        ],
+    )?;
+
+    let listed = call_payload(&replies[2]).map_err(io::Error::other)?;
+    assert_eq!(listed["scope_mode"], "pinned_by_session");
+    assert_eq!(listed["locked_workspace"]["id"], entry_a.key.0.to_string());
+    assert_eq!(listed["locked_workspace"]["name"], "WorkspaceAlpha");
+    assert!(
+        listed["scope_hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("--allow-multi-workspace") && h.contains("重启 MCP"))
+    );
+
+    let ws_a_str = ws_a.display().to_string();
+    for idx in [3usize, 4usize] {
+        assert_eq!(replies[idx]["result"]["isError"], true);
+        let msg = replies[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(msg.contains("WorkspaceAlpha"), "{msg}");
+        assert!(msg.contains(&entry_a.key.0.to_string()), "{msg}");
+        assert!(msg.contains("跨工作区访问已拒绝"), "{msg}");
+        assert!(msg.contains("复用同一常驻 MCP 进程"), "{msg}");
+        assert!(msg.contains("重启 MCP 服务"), "{msg}");
+        assert!(msg.contains("设置 → MCP"), "{msg}");
+        assert!(msg.contains("--allow-multi-workspace"), "{msg}");
+        assert!(!msg.contains(&ws_a_str), "must redact absolute path: {msg}");
+    }
+
+    // 显式 MultiWorkspace 模式下同一会话可正常在 WorkspaceAlpha 与 WorkspaceBeta 之间切换。
+    let multi_input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"WorkspaceAlpha"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"WorkspaceBeta"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    let mut multi_out = Vec::new();
+    serve_workspace_multi(&db, io::Cursor::new(multi_input.as_bytes()), &mut multi_out)?;
+    let multi_replies: Vec<Value> = String::from_utf8_lossy(&multi_out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)?;
+    let ov_a = call_payload(&multi_replies[1]).map_err(io::Error::other)?;
+    let ov_b = call_payload(&multi_replies[2]).map_err(io::Error::other)?;
+    assert_eq!(ov_a["id"], entry_a.key.0.to_string());
+    assert_eq!(ov_b["id"], entry_b.key.0.to_string());
+    Ok(())
+}

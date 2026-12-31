@@ -2995,4 +2995,98 @@ mod tests {
         assert_eq!(reloaded.last().map(|a| a.body.as_str()), Some("n-2049"));
         Ok(())
     }
+
+    /// 回归测试：类外置卷/符号链接工作区激活且存在受限句柄时，受限句柄仍被拒绝写全局配置，
+    /// 而非受限全局句柄可正常持久化主题、外观/字体、应用偏好、外部软件与 AI Agent 配置。
+    #[test]
+    fn global_prefs_reject_scoped_handle_but_persist_via_unscoped_with_external_volume_style_workspace()
+    -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ext_real = temp.path().join("Volumes/ext-disk/demo-ws");
+        let git_dir = ext_real.join("app/.git");
+        fs::create_dir_all(&git_dir)?;
+        let ws_canon = ext_real.canonicalize()?;
+        let git_canon = git_dir.canonicalize()?;
+        let link_path = temp.path().join("ws-symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ws_canon, &link_path)?;
+
+        let db = LocalRegistry::at(temp.path().join("data"));
+        let key = WorkspaceKey::fresh();
+        let entry = WorkspaceRef {
+            key,
+            root: crate::identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: key,
+                    common: crate::identity(&git_canon)?,
+                },
+                git_dir: git_canon,
+                relative_path: PathBuf::from("app"),
+            }],
+        };
+        let mut catalog = Catalog::default();
+        catalog.workspaces.push(entry.clone());
+        catalog.active = Some(key);
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+
+        let scoped = db.scoped(entry);
+        let appearance = AppearanceConfig {
+            theme_preset: "jinggang-night".into(),
+            ui_font_size: 14,
+            code_font_size: 13,
+            ..AppearanceConfig::default()
+        };
+        let app_prefs = AppPrefsConfig::default();
+        let ext_apps = crate::ExternalAppsConfig {
+            schema_version: 1,
+            default_terminal: Some("terminal".into()),
+            ..crate::ExternalAppsConfig::default()
+        };
+        let ai_agents = crate::AiAgentsConfig::default();
+
+        // 受限句柄必须继续被拦截（安全边界不放松）。
+        assert!(
+            scoped
+                .save_appearance(&appearance)
+                .err()
+                .is_some_and(|e| e.to_string().contains("受限工作区"))
+        );
+        assert!(
+            scoped
+                .save_app_prefs(&app_prefs)
+                .err()
+                .is_some_and(|e| e.to_string().contains("受限工作区"))
+        );
+        assert!(
+            scoped
+                .save_external_apps(&ext_apps)
+                .err()
+                .is_some_and(|e| e.to_string().contains("受限工作区"))
+        );
+        assert!(
+            scoped
+                .save_ai_agents(&ai_agents)
+                .err()
+                .is_some_and(|e| e.to_string().contains("受限工作区"))
+        );
+
+        // 非受限全局句柄在同一外置卷风格工作区激活期间可正常保存并回读全部全局偏好。
+        db.save_appearance(&appearance)?;
+        assert_eq!(db.load_appearance()?.theme_preset, "jinggang-night");
+        assert_eq!(db.load_appearance()?.ui_font_size, 14);
+        db.save_app_prefs(&app_prefs)?;
+        db.save_external_apps(&ext_apps)?;
+        assert_eq!(
+            db.load_external_apps()?.default_terminal.as_deref(),
+            Some("terminal")
+        );
+        db.save_ai_agents(&ai_agents)?;
+        let _ = link_path;
+        Ok(())
+    }
 }

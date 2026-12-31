@@ -319,18 +319,7 @@ impl WorkspacePreview {
                             }
                             Destination::Files => v.git_palette(true, w, cx),
                             Destination::OpenEditor => {
-                                if let (Some(p), Some(prof)) = (&v.git, &v.session.profile) {
-                                    let cwd = prof
-                                        .workspace
-                                        .root
-                                        .path
-                                        .join(&p.snapshot.checkout.relative_path);
-                                    let rel =
-                                        p.snapshot.checkout.relative_path.display().to_string();
-                                    let br = match &p.snapshot.head {
-                                        gitspace_domain::Head::Branch(name) => Some(name.clone()),
-                                        gitspace_domain::Head::Detached(_) => None,
-                                    };
+                                if let Some((cwd, rel, br)) = v.git_checkout_open_context() {
                                     v.open_path_in_external(
                                         cwd,
                                         &rel,
@@ -757,16 +746,10 @@ impl WorkspacePreview {
             return;
         }
         let Some(p) = &self.git else { return };
-        let Some(ws_root) = self
-            .session
-            .profile
-            .as_ref()
-            .map(|pr| pr.workspace.root.path.clone())
-        else {
+        let checkout = p.query.checkout.clone();
+        let Some(co_dir) = self.checkout_dir(&checkout) else {
             return;
         };
-        let checkout = p.query.checkout.clone();
-        let co_dir = ws_root.join(&checkout.relative_path);
         let co_write = checkout.clone();
         let n_req = paths.len();
         self.run_repo_write(&co_write, "还原构建生成文件", w, cx, move |_| {
@@ -1356,7 +1339,7 @@ impl WorkspacePreview {
             prof.repositories
                 .iter()
                 .find(|co| co.repo == p.snapshot.checkout.repo)
-                .map(|co| prof.workspace.root.path.join(&co.relative_path))
+                .map(|co| gitspace_workspace::resolve_checkout_dir(&prof.workspace.root.path, co))
         });
         let ws_root_for_term = self
             .session
@@ -1364,6 +1347,10 @@ impl WorkspacePreview {
             .as_ref()
             .map(|prof| prof.workspace.root.path.clone());
         let wt_repo_key = p.snapshot.checkout.repo.clone();
+        let cur_checkout_abs = self.git_checkout_root();
+        let cur_checkout_canon = cur_checkout_abs
+            .as_ref()
+            .and_then(|abs| abs.canonicalize().ok());
         let worktree_items: Vec<(PathBuf, String, Option<String>, bool, bool, bool)> = p
             .snapshot
             .occupied
@@ -1372,17 +1359,11 @@ impl WorkspacePreview {
             .map(|wt| {
                 let is_primary_wt = primary_abs_path.as_ref().is_some_and(|abs| abs == &wt.path);
                 let is_tpl = !is_primary_wt && is_template_worktree_path(&wt.path);
-                let is_cur = self
-                    .session
-                    .profile
-                    .as_ref()
-                    .map(|prof| {
-                        prof.workspace
-                            .root
-                            .path
-                            .join(&p.snapshot.checkout.relative_path)
-                    })
-                    .is_some_and(|abs| abs == wt.path)
+                let is_cur = cur_checkout_abs.as_ref().is_some_and(|abs| abs == &wt.path)
+                    || matches!(
+                        (&cur_checkout_canon, wt.path.canonicalize().ok()),
+                        (Some(cc), Some(wc)) if cc == &wc
+                    )
                     || p.snapshot.checkout.relative_path == wt.path;
                 let branch_string = wt
                     .head
@@ -1967,44 +1948,32 @@ impl WorkspacePreview {
             .child(git_group)
             .child(pure_btn)
             .child(shell::divider_v(cx))
-            .when_some(self.session.profile.as_ref(), |b, prof| {
-                let cwd = prof
-                    .workspace
-                    .root
-                    .path
-                    .join(&p.snapshot.checkout.relative_path);
-                let rel = p.snapshot.checkout.relative_path.display().to_string();
-                let primary_rel = prof
-                    .repositories
-                    .iter()
-                    .find(|co| co.repo == p.snapshot.checkout.repo)
-                    .map(|co| co.relative_path.display().to_string())
-                    .unwrap_or_else(|| rel.clone());
-                let cwd_ops = cwd.clone();
-                let br = match &p.snapshot.head {
-                    gitspace_domain::Head::Branch(name) => Some(name.clone()),
-                    gitspace_domain::Head::Detached(_) => None,
-                };
-                b.child(
-                    Button::new("git-open-ops")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("cpu").size(px(12.)))
-                        .label("运维")
-                        .tooltip("在运维中针对当前仓库与工作树执行命令与构建")
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            v.open_ops_for_checkout(primary_rel.clone(), cwd_ops.clone(), w, cx);
-                        })),
-                )
-                .child(self.open_menu_button(
-                    "git-open-external",
-                    cwd,
-                    rel,
-                    br,
-                    true,
-                    cx,
-                ))
-            })
+            .when_some(
+                self.git_checkout_open_context(),
+                |b, (cwd, primary_rel, br)| {
+                    let cwd_ops = cwd.clone();
+                    let rel_ops = primary_rel.clone();
+                    b.child(
+                        Button::new("git-open-ops")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("cpu").size(px(12.)))
+                            .label("运维")
+                            .tooltip("在运维中针对当前仓库与工作树执行命令与构建")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_ops_for_checkout(rel_ops.clone(), cwd_ops.clone(), w, cx);
+                            })),
+                    )
+                    .child(self.open_menu_button(
+                        "git-open-external",
+                        cwd,
+                        primary_rel,
+                        br,
+                        true,
+                        cx,
+                    ))
+                },
+            )
             .when(p.mode != GitMode::Changes, |b| {
                 b.child(
                     shell::tool(
