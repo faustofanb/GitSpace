@@ -639,10 +639,7 @@ impl WorkspacePreview {
                 .map(|r| r.display_cmd.clone());
             let cwd_full = active_run
                 .map(|r| r.cwd.clone())
-                .or_else(|| {
-                    self.workspace_root_path()
-                        .map(|r| r.join(&p.snapshot.checkout.relative_path))
-                })
+                .or_else(|| self.checkout_dir(&p.snapshot.checkout))
                 .unwrap_or_else(|| p.snapshot.checkout.relative_path.clone());
             let cwd_full_str = cwd_full.display().to_string();
             let cwd_short_str = self
@@ -885,11 +882,13 @@ impl WorkspacePreview {
                     .icon(shell::icon("plus").size(px(12.)))
                     .tooltip("保持当前任务后台运行，新建交互式终端会话")
                     .on_click(cx.listener(|v, _, w, cx| {
-                        let (Some(p), Some(prof)) = (&v.git, &v.session.profile) else {
+                        let Some(p) = &v.git else {
                             return;
                         };
                         let checkout = p.snapshot.checkout.clone();
-                        let cwd = prof.workspace.root.path.join(&checkout.relative_path);
+                        let Some(cwd) = v.checkout_dir(&checkout) else {
+                            return;
+                        };
                         let id = v.start_terminal_session(checkout, cwd, w, cx);
                         if let Some(p) = &mut v.git {
                             p.term.active_bg_run = Some(id);

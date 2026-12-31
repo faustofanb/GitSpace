@@ -115,7 +115,7 @@ impl WorkspacePreview {
         )
         .child(card_row(
             "导出默认作用域模式",
-            "锁定本区最稳妥；自动隔离（全局）适合多工作区共用全局配置（按 cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签隔离）；多工作区模式附加 --allow-multi-workspace。",
+            "固定当前区（--workspace-key）适合单项目独立配置；自动隔离（全局）适合每次会话独立拉起进程的客户端（按 cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签隔离）；多工作区（--allow-multi-workspace）适合跨工作区/跨对话复用同一常驻 MCP 进程的宿主客户端，切换后需重新同步配置并重启 MCP 服务。",
             {
                 let vals = ["pinned", "auto_cwd", "multi_workspace"];
                 let sel = vals

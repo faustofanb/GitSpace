@@ -72,7 +72,9 @@ pub use gitspace_git::cicd::{
     BranchCompareReport, CommitBrief, CommitCompareItem, CommitDeployStatus, restore_tracked_paths,
 };
 pub use gitspace_git::history::RepoFilePreview;
-pub use history::{CheckoutOption, pick_default_checkout, ref_matches_exclusion};
+pub use history::{
+    CheckoutOption, pick_default_checkout, ref_matches_exclusion, resolve_checkout_dir,
+};
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
 pub use registry::actions::{
     ActionPlan, ActionPlanOptions, ActionRecord, ConflictThreeWay, MigrateWorktreeResult,

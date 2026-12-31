@@ -94,6 +94,153 @@ fn is_template_worktree_path(
     false
 }
 
+/// 读取普通小文本文件（拒绝符号链接且上限 8 KiB），用于安全校验 Git `gitdir` 双向指针。
+fn read_small_regular_text(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 8192 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// 判断两路径是否指向同一目录（优先直接比较，回退 `canonicalize` 后比较）。
+fn same_physical_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(ac), Ok(bc)) if ac == bc)
+}
+
+/// 判断 `path` 是否位于 `dir` 之下（兼容直接前缀与 `canonicalize` 后前缀）。
+fn path_starts_with_dir(path: &Path, dir: &Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    matches!((path.canonicalize(), dir.canonicalize()), (Ok(pc), Ok(dc)) if pc.starts_with(&dc))
+}
+
+/// 将绝对目录转换为相对工作区根的规范路径（根本身规范化为 `.`）。
+fn strip_workspace_relative(ws_root: &Path, abs_dir: &Path) -> PathBuf {
+    let stripped = ws_root
+        .canonicalize()
+        .ok()
+        .and_then(|canon| abs_dir.strip_prefix(&canon).ok().map(Path::to_path_buf))
+        .or_else(|| abs_dir.strip_prefix(ws_root).ok().map(Path::to_path_buf));
+    match stripped {
+        Some(rel) if rel.as_os_str().is_empty() => PathBuf::from("."),
+        Some(rel) => rel,
+        None => abs_dir.to_path_buf(),
+    }
+}
+
+/// 对不存在的离线路径做词法归一化（仅折叠 `.` 与可回退的 `..`）。
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 从关联工作树的 `<git_dir>/gitdir` 指针解析真实工作树目录及双向指针核验状态。
+/// 返回 `Some((dir, true))` 表示目录在线且双向指针已核实；`Some((dir, false))` 表示指针解析成功但目录离线。
+fn resolve_linked_worktree_dir_from_git_dir(
+    checkout: &CheckoutIdentity,
+) -> Option<(PathBuf, bool)> {
+    let worktrees_dir = checkout.repo.common.path.join("worktrees");
+    if !path_starts_with_dir(&checkout.git_dir, &worktrees_dir) {
+        return None;
+    }
+    let raw = read_small_regular_text(&checkout.git_dir.join("gitdir"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dot_git = checkout.git_dir.join(trimmed);
+    if dot_git.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+    let wt_dir = dot_git.parent()?.to_path_buf();
+    if wt_dir.is_dir() {
+        let marker = read_small_regular_text(&wt_dir.join(".git"))?;
+        let ptr = marker
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("gitdir: ")?
+            .trim();
+        if ptr.is_empty() {
+            return None;
+        }
+        let back = wt_dir.join(ptr);
+        if same_physical_dir(&back, &checkout.git_dir) {
+            return Some((wt_dir.canonicalize().unwrap_or(wt_dir), true));
+        }
+        return None;
+    }
+    Some((normalize_lexical(&wt_dir), false))
+}
+
+/// 解析检出对象的真实磁盘绝对目录（统一覆盖主仓、受管工作树、外部手动工作树及 `git worktree move` 迁移场景）。
+///
+/// 关联工作树优先从 `<git_dir>/gitdir` 双向指针核实真实位置，避免依赖可能陈旧或被误拼为
+/// `<repo>/<worktree_rel>` 复合键的 `checkout.relative_path`。
+pub fn resolve_checkout_dir(ws_root: &Path, checkout: &CheckoutIdentity) -> PathBuf {
+    if checkout.git_dir == checkout.repo.common.path {
+        if checkout.relative_path.as_os_str().is_empty() || checkout.relative_path == Path::new(".")
+        {
+            return ws_root.to_path_buf();
+        }
+        return ws_root.join(&checkout.relative_path);
+    }
+    let from_git_dir = resolve_linked_worktree_dir_from_git_dir(checkout);
+    if let Some((dir, true)) = &from_git_dir {
+        return dir.clone();
+    }
+    let direct = ws_root.join(&checkout.relative_path);
+    if direct.is_dir() {
+        return direct;
+    }
+    // 兼容历史或复合键 `<repo>/<worktree_rel>`：从主仓 common dir 推导主仓前缀并剥离后复核 `.git` 指针。
+    if let Some(primary_dir) = checkout.repo.common.path.parent() {
+        let primary_rel = strip_workspace_relative(ws_root, primary_dir);
+        if !primary_rel.as_os_str().is_empty()
+            && primary_rel != Path::new(".")
+            && let Ok(stripped) = checkout.relative_path.strip_prefix(&primary_rel)
+            && !stripped.as_os_str().is_empty()
+        {
+            let candidate = ws_root.join(stripped);
+            if candidate.is_dir()
+                && let Some(marker) = read_small_regular_text(&candidate.join(".git"))
+                && let Some(ptr) = marker
+                    .trim_end_matches(['\r', '\n'])
+                    .strip_prefix("gitdir: ")
+                    .map(str::trim)
+                && !ptr.is_empty()
+            {
+                let ptr_path = candidate.join(ptr);
+                let worktrees_dir = checkout.repo.common.path.join("worktrees");
+                if same_physical_dir(&ptr_path, &checkout.git_dir)
+                    || path_starts_with_dir(&ptr_path, &worktrees_dir)
+                {
+                    return candidate.canonicalize().unwrap_or(candidate);
+                }
+            }
+        }
+    }
+    if let Some((offline_dir, false)) = from_git_dir {
+        return offline_dir;
+    }
+    direct
+}
+
 /// 判断引用全名是否命中排除规则集合（精确匹配或以 `/` 结尾的目录前缀匹配）。
 pub fn ref_matches_exclusion(
     ref_name: &str,
@@ -437,13 +584,13 @@ impl LocalWorkspace {
         checkout: &CheckoutIdentity,
     ) -> io::Result<PathBuf> {
         let worktrees_dir = primary.repo.common.path.join("worktrees");
-        if !checkout.git_dir.starts_with(&worktrees_dir) {
+        if !path_starts_with_dir(&checkout.git_dir, &worktrees_dir) {
             return Err(io::Error::other("工作树控制目录不属于当前物理仓"));
         }
         let gitdir_file = checkout.git_dir.join("gitdir");
-        let raw = std::fs::read_to_string(&gitdir_file)
-            .map_err(|_| io::Error::other("无法读取工作树指向，请确认原目录是否在线"))?;
-        let dot_git = PathBuf::from(raw.trim());
+        let raw = read_small_regular_text(&gitdir_file)
+            .ok_or_else(|| io::Error::other("无法读取工作树指向，请确认原目录是否在线"))?;
+        let dot_git = checkout.git_dir.join(raw.trim());
         let root_candidate = dot_git
             .parent()
             .ok_or_else(|| io::Error::other("工作树路径无效"))?;
@@ -452,10 +599,70 @@ impl LocalWorkspace {
             .map_err(|_| io::Error::other("工作树目录不存在或已离线"))?;
         let (common_dir, git_dir) =
             gitspace_git::inspect_linked_cancellable(&root, Some(&self.cancel))?;
-        if identity(&common_dir)? != primary.repo.common || git_dir != checkout.git_dir {
+        if identity(&common_dir)? != primary.repo.common
+            || !same_physical_dir(&git_dir, &checkout.git_dir)
+        {
             return Err(io::Error::other("工作树身份与原物理仓不符"));
         }
         Ok(root)
+    }
+
+    /// 核验检出真实物理目录，并返回 `relative_path` 已同步至最新位置的检出身份与绝对路径。
+    pub fn refresh_checkout_identity(
+        &self,
+        checkout: &CheckoutIdentity,
+    ) -> io::Result<(CheckoutIdentity, PathBuf)> {
+        let root = self.checkout_root(checkout)?;
+        let entry = self.catalog.find(checkout.repo.workspace)?;
+        let mut updated = checkout.clone();
+        if updated.git_dir != updated.repo.common.path {
+            updated.relative_path = strip_workspace_relative(&entry.root.path, &root);
+        }
+        Ok((updated, root))
+    }
+
+    /// 从持久化页签键（支持主仓相对路径、工作树相对路径及复合键 `<repo>/<worktree_rel>`）恢复真实检出身份。
+    pub fn resolve_saved_git_tab(
+        &self,
+        primaries: &[CheckoutIdentity],
+        ws_root: &Path,
+        saved_tab: &str,
+    ) -> Option<CheckoutIdentity> {
+        if let Some(co) = primaries
+            .iter()
+            .find(|r| r.relative_path.to_str() == Some(saved_tab))
+            .cloned()
+        {
+            return Some(co);
+        }
+        let saved_path = Path::new(saved_tab);
+        let abs = ws_root.join(saved_path);
+        if abs.exists() {
+            for primary in primaries {
+                if let Ok(co) = self.resolve_worktree(primary, &abs) {
+                    return Some(co);
+                }
+            }
+        }
+        // 兼容历史或外部写入的 `<repo>/<worktree_rel>` 复合键：按主仓前缀剥离后重新核验物理归属。
+        for primary in primaries {
+            if primary.relative_path.as_os_str().is_empty()
+                || primary.relative_path == Path::new(".")
+            {
+                continue;
+            }
+            if let Ok(stripped) = saved_path.strip_prefix(&primary.relative_path)
+                && !stripped.as_os_str().is_empty()
+            {
+                let candidate = ws_root.join(stripped);
+                if candidate.exists()
+                    && let Ok(co) = self.resolve_worktree(primary, &candidate)
+                {
+                    return Some(co);
+                }
+            }
+        }
+        None
     }
 
     /// 将工作树实际磁盘路径解析并校验为同一物理仓下的只读检出身份。
@@ -478,10 +685,7 @@ impl LocalWorkspace {
         if identity(&common_dir)? != primary.repo.common {
             return Err(io::Error::other("该工作树不属于当前物理仓库"));
         }
-        let relative_path = root
-            .strip_prefix(&entry.root.path)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| root.clone());
+        let relative_path = strip_workspace_relative(&entry.root.path, &root);
         Ok(CheckoutIdentity {
             repo: primary.repo.clone(),
             relative_path,
@@ -754,5 +958,225 @@ mod tests {
             pick_default_checkout(primary, Some(ws), &opts, Some("missing/path")),
             0
         );
+    }
+
+    /// 回归测试：主仓、受管工作树、外部手动工作树（含复合键 `<repo>/<worktree_rel>` 污染）、
+    /// `git worktree move` 迁移及相对 `gitdir` 指针均须解析到真实工作树目录。
+    #[test]
+    fn resolve_checkout_dir_and_saved_tab_cover_primary_managed_external_and_moved_worktrees()
+    -> std::io::Result<()> {
+        use super::{LocalWorkspace, resolve_checkout_dir};
+        use crate::{ExternalApp, ExternalAppKind, LocalRegistry, identity, launch_external_app};
+        use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey, WorkspaceKey};
+        use std::{fs, path::PathBuf, process::Command};
+        use uuid::Uuid;
+
+        let temp = tempfile::tempdir()?;
+        let ws_raw = temp.path().join("ws");
+        let repo_raw = ws_raw.join("backend");
+        fs::create_dir_all(&repo_raw)?;
+        let ws_root = ws_raw.canonicalize()?;
+        let backend_dir = repo_raw.canonicalize()?;
+
+        let run_git = |cwd: &std::path::Path, args: &[&str]| -> std::io::Result<()> {
+            let status = Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                .status()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!("git {args:?} failed")));
+            }
+            Ok(())
+        };
+
+        run_git(&backend_dir, &["init", "-b", "main"])?;
+        fs::write(backend_dir.join("README.md"), "hello\n")?;
+        run_git(&backend_dir, &["add", "README.md"])?;
+        run_git(&backend_dir, &["commit", "-m", "init"])?;
+
+        // 创建受管路径工作树与外部手动工作树（二者均位于 `<ws>/.worktrees/.../backend`）。
+        let managed_wt = ws_root.join(".worktrees/REQ-1/backend");
+        let manual_wt = ws_root.join(".worktrees/manual/backend");
+        let moved_wt = ws_root.join(".worktrees/moved/backend");
+        fs::create_dir_all(ws_root.join(".worktrees/REQ-1"))?;
+        fs::create_dir_all(ws_root.join(".worktrees/manual"))?;
+        fs::create_dir_all(ws_root.join(".worktrees/moved"))?;
+        let managed_str = managed_wt
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("non-utf8 managed path"))?;
+        let manual_str = manual_wt
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("non-utf8 manual path"))?;
+        let moved_str = moved_wt
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("non-utf8 moved path"))?;
+        run_git(
+            &backend_dir,
+            &["worktree", "add", "-b", "feat/req-1", managed_str],
+        )?;
+        run_git(
+            &backend_dir,
+            &["worktree", "add", "-b", "feat/manual", manual_str],
+        )?;
+
+        // 登记多仓工作区（同时准备主仓 backend 与根目录单仓校验样本）。
+        let db = LocalRegistry::at(temp.path().join("data"));
+        let key = WorkspaceKey::fresh();
+        let entry = WorkspaceRef {
+            key,
+            root: identity(&ws_root)?,
+            version: Uuid::new_v4(),
+        };
+        let common = identity(&backend_dir.join(".git"))?;
+        let primary = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key,
+                common: common.clone(),
+            },
+            git_dir: backend_dir.join(".git"),
+            relative_path: PathBuf::from("backend"),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![primary.clone()],
+        };
+        let mut catalog = Catalog::default();
+        catalog.workspaces.push(entry.clone());
+        catalog.active = Some(key);
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        let reader = LocalWorkspace::new(db.clone(), catalog);
+
+        // 1. 主仓标签页（子仓 `backend` 与根仓 `.`）。
+        assert_eq!(resolve_checkout_dir(&ws_root, &primary), backend_dir);
+        let root_primary = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key,
+                common: identity(&ws_root)?,
+            },
+            git_dir: ws_root.clone(),
+            relative_path: PathBuf::from("."),
+        };
+        assert_eq!(resolve_checkout_dir(&ws_root, &root_primary), ws_root);
+
+        // 2. 受管工作树：按 `reader.tree_file` 写入 `trees-<fp>.json` 绑定与已核验凭据，校验受管分支与打开路径。
+        let managed_co = reader.resolve_worktree(&primary, &managed_wt)?;
+        let base_oid =
+            gitspace_domain::history::Oid::parse("1111111111111111111111111111111111111111")
+                .ok_or_else(|| std::io::Error::other("bad oid"))?;
+        let receipt_id = Uuid::new_v4();
+        let fp = gitspace_application::policy::Fingerprint::bytes(b"test-managed-binding");
+        let journal = gitspace_application::trees::Journal {
+            bindings: vec![gitspace_domain::trees::Binding {
+                owner: None,
+                checkout: managed_co.clone(),
+                location: identity(&managed_wt)?,
+                control: identity(&managed_co.git_dir)?,
+                branch: "feat/req-1".into(),
+                base: base_oid.clone(),
+                receipt: receipt_id,
+                claimed: false,
+            }],
+            steps: vec![gitspace_application::trees::Receipt {
+                operation: receipt_id,
+                task: fp.clone(),
+                plan: fp.clone(),
+                step: "fixed".into(),
+                signature: fp,
+                state: gitspace_application::trees::ResultState::Verified,
+                at: std::time::SystemTime::now(),
+                after: Some(base_oid),
+            }],
+        };
+        let journal_path = reader.tree_file(&primary)?;
+        crate::registry::write_json(&journal_path, &journal, false)?;
+        assert_eq!(
+            reader.bound_root(&primary, &managed_co)?,
+            managed_wt.canonicalize()?
+        );
+        let resolved_managed_dir = resolve_checkout_dir(&ws_root, &managed_co);
+        assert_eq!(resolved_managed_dir, managed_wt.canonicalize()?);
+        assert!(resolved_managed_dir.is_dir());
+
+        // 3. 外部手动工作树（确认不在绑定表中）+ 复合键 `<repo>/<worktree_rel>` 污染。
+        let manual_real = reader.resolve_worktree(&primary, &manual_wt)?;
+        assert!(reader.bound_root(&primary, &manual_real).is_err());
+        assert_eq!(
+            manual_real.relative_path,
+            PathBuf::from(".worktrees/manual/backend")
+        );
+        let mut polluted_manual = manual_real.clone();
+        polluted_manual.relative_path = PathBuf::from("backend/.worktrees/manual/backend");
+
+        let wrong_dir = ws_root.join(&polluted_manual.relative_path);
+        assert!(!wrong_dir.exists());
+        let dummy_app = ExternalApp {
+            id: "dummy".into(),
+            name: "Dummy".into(),
+            kind: ExternalAppKind::Terminal,
+            target: "/usr/bin/true".into(),
+            args: Vec::new(),
+            custom: true,
+        };
+        let err = launch_external_app(&dummy_app, &wrong_dir, "backend", None)
+            .err()
+            .ok_or_else(|| std::io::Error::other("expected NotFound for polluted path"))?;
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let fixed_manual_dir = resolve_checkout_dir(&ws_root, &polluted_manual);
+        assert_eq!(fixed_manual_dir, manual_wt.canonicalize()?);
+        assert!(fixed_manual_dir.is_dir());
+
+        let (healed_manual, healed_dir) = reader.refresh_checkout_identity(&polluted_manual)?;
+        assert_eq!(
+            healed_manual.relative_path,
+            PathBuf::from(".worktrees/manual/backend")
+        );
+        assert_eq!(healed_dir, manual_wt.canonicalize()?);
+
+        let restored_from_composite = reader
+            .resolve_saved_git_tab(
+                std::slice::from_ref(&primary),
+                &ws_root,
+                "backend/.worktrees/manual/backend",
+            )
+            .ok_or_else(|| std::io::Error::other("expected composite saved tab to resolve"))?;
+        assert_eq!(
+            restored_from_composite.relative_path,
+            PathBuf::from(".worktrees/manual/backend")
+        );
+        assert_eq!(
+            restored_from_composite.git_dir.canonicalize()?,
+            manual_real.git_dir.canonicalize()?
+        );
+
+        // 4. 外部 `git worktree move` 迁移后，持旧 CheckoutIdentity 仍可准确解析并自愈。
+        run_git(&backend_dir, &["worktree", "move", manual_str, moved_str])?;
+        assert!(!manual_wt.exists());
+        let moved_dir = resolve_checkout_dir(&ws_root, &manual_real);
+        assert_eq!(moved_dir, moved_wt.canonicalize()?);
+        let (healed_moved, healed_moved_dir) = reader.refresh_checkout_identity(&manual_real)?;
+        assert_eq!(
+            healed_moved.relative_path,
+            PathBuf::from(".worktrees/moved/backend")
+        );
+        assert_eq!(healed_moved_dir, moved_wt.canonicalize()?);
+
+        // 5. 相对路径 `gitdir` 指针文件（兼容 `worktree.useRelativePaths`）同样可准确解析。
+        let gitdir_file = manual_real.git_dir.join("gitdir");
+        fs::write(&gitdir_file, "../../../../.worktrees/moved/backend/.git\n")?;
+        let rel_resolved = resolve_checkout_dir(&ws_root, &polluted_manual);
+        assert_eq!(rel_resolved, moved_wt.canonicalize()?);
+        let (rel_healed, _) = reader.refresh_checkout_identity(&polluted_manual)?;
+        assert_eq!(
+            rel_healed.relative_path,
+            PathBuf::from(".worktrees/moved/backend")
+        );
+        Ok(())
     }
 }

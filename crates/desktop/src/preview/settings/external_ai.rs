@@ -71,7 +71,7 @@ impl WorkspacePreview {
         w: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let db = self.workspace_db();
+        let db = self.global_db();
         let Some(page) = &mut self.settings else {
             return;
         };
@@ -1208,7 +1208,7 @@ impl WorkspacePreview {
 
     /// 持久化第三方 AI Agent 全局配置（Unix `0600`）。
     fn save_ai_agents_cfg(&mut self, msg: &str, cx: &mut Context<Self>) {
-        let db = self.workspace_db();
+        let db = self.global_db();
         let Some(page) = &mut self.settings else {
             return;
         };

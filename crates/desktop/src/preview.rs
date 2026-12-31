@@ -264,6 +264,8 @@ pub(super) enum WorkspaceEvent {
     GlobalPolicyChanged,
     /// 全局应用偏好（`app-prefs.json`）已保存，通知其余已打开标签页重新加载。
     AppPrefsChanged,
+    /// 全局外观、主题或字体偏好（`appearance.json`）已保存，通知其余已打开标签页同步内存状态。
+    AppearanceChanged,
 }
 
 /// 顶栏标签页显示用的轻量状态摘要。
@@ -1075,6 +1077,11 @@ impl WorkspacePreview {
     /// 返回本会话绑定的登记引用（含快照版本与目录身份）。
     pub(super) fn workspace_ref(&self) -> Option<&WorkspaceRef> {
         self.session.profile.as_ref().map(|p| &p.workspace)
+    }
+
+    /// 获取非受限全局登记句柄（仅用于全局外观、应用偏好、外部软件、AI Agent 与全局策略读写）。
+    pub(super) fn global_db(&self) -> Result<LocalRegistry, String> {
+        self.registry.as_ref().cloned().map_err(Clone::clone)
     }
 
     /// 获取绑定到当前工作区快照版本的受限登记句柄。切到其他标签页不会使此句柄失效。
@@ -2481,12 +2488,8 @@ impl WorkspacePreview {
             let repo_short = self.repo_short_name(&p.snapshot.checkout.relative_path);
             let full_rel = self.repo_full_display(&p.snapshot.checkout.relative_path);
             let abs_copy = self
-                .workspace_root_path()
-                .map(|r| {
-                    r.join(&p.snapshot.checkout.relative_path)
-                        .display()
-                        .to_string()
-                })
+                .checkout_dir(&p.snapshot.checkout)
+                .map(|d| d.display().to_string())
                 .unwrap_or_else(|| full_rel.clone());
             let branch = crate::repositories::head(&p.snapshot.head);
             let ahead_behind = p.snapshot.status.ahead_behind;

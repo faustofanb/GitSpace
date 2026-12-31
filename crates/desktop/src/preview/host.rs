@@ -542,6 +542,20 @@ impl AppShell {
                         target.update(cx, |v, cx| v.sync_app_prefs_from_disk(window, cx));
                     }
                 }
+                WorkspaceEvent::AppearanceChanged => {
+                    let source_id = emitter.entity_id();
+                    let targets: Vec<_> = this
+                        .tabs
+                        .iter()
+                        .filter_map(|t| match &t.state {
+                            TabState::Active(e) if e.entity_id() != source_id => Some(e.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    for target in targets {
+                        target.update(cx, |v, cx| v.sync_appearance_from_disk(window, cx));
+                    }
+                }
             },
         )
     }

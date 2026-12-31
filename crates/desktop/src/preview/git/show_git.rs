@@ -46,8 +46,24 @@ impl WorkspacePreview {
                             && p.snapshot.commits.len() <= snapshot.commits.len()
                     });
                 if unchanged_silent {
+                    let mut path_healed = false;
                     if let Some(p) = &mut self.git {
                         let new_badges = GitPage::build_badges(&snapshot, &query.anchors);
+                        if p.query.checkout.relative_path != query.checkout.relative_path
+                            || p.snapshot.checkout.relative_path != snapshot.checkout.relative_path
+                        {
+                            path_healed = true;
+                            p.snapshot = snapshot.clone();
+                        }
+                        if let Some(existing) = p
+                            .tabs
+                            .iter_mut()
+                            .find(|co| Self::same_checkout(co, &query.checkout))
+                            && existing.relative_path != query.checkout.relative_path
+                        {
+                            *existing = query.checkout.clone();
+                            path_healed = true;
+                        }
                         p.query = query;
                         p.tree = tree;
                         p.tree_version = p.tree_version.wrapping_add(1);
@@ -82,6 +98,9 @@ impl WorkspacePreview {
                         let snap_for_bus = p.snapshot.clone();
                         let status_for_bus = p.status.clone();
                         self.publish_git_projection(&snap_for_bus, &status_for_bus);
+                    }
+                    if path_healed {
+                        self.persist_ui_state(cx);
                     }
                     if self
                         .git
@@ -263,10 +282,16 @@ impl WorkspacePreview {
                 if let Some(req_id) = req_of(&query.checkout) {
                     collapsed_tab_groups.remove(&req_id);
                 }
-                if !tabs
-                    .iter()
-                    .any(|co| Self::same_checkout(co, &query.checkout))
+                let mut loaded_path_healed = false;
+                if let Some(existing) = tabs
+                    .iter_mut()
+                    .find(|co| Self::same_checkout(co, &query.checkout))
                 {
+                    if existing.relative_path != query.checkout.relative_path {
+                        *existing = query.checkout.clone();
+                        loaded_path_healed = true;
+                    }
+                } else {
                     insert_tab_grouped(&mut tabs, query.checkout.clone(), req_of);
                 }
                 let old = inactive
@@ -607,6 +632,9 @@ impl WorkspacePreview {
                 let status_for_bus = page.status.clone();
                 self.git = Some(page);
                 self.publish_git_projection(&snap_for_bus, &status_for_bus);
+                if loaded_path_healed {
+                    self.persist_ui_state(cx);
+                }
                 if !silent {
                     self.set_active_view(PrimaryView::Git, cx);
                     self.focus_if_active(w, cx);

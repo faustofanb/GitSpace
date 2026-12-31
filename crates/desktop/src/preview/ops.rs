@@ -528,13 +528,8 @@ impl WorkspacePreview {
                     })
             });
         let preferred_checkout = explicit_checkout.or_else(|| {
-            let (g, prof) = (self.git.as_ref()?, self.session.profile.as_ref()?);
-            Some(
-                prof.workspace
-                    .root
-                    .path
-                    .join(&g.query.checkout.relative_path),
-            )
+            let g = self.git.as_ref()?;
+            self.checkout_dir(&g.query.checkout)
         });
         let catalog = self.session.catalog.clone();
         let dedup_key = format!(

@@ -77,7 +77,7 @@ impl WorkspacePreview {
                 },
             );
             let appearance = self
-                .workspace_db()
+                .global_db()
                 .ok()
                 .and_then(|db| db.load_appearance().ok())
                 .unwrap_or_default();
@@ -142,7 +142,7 @@ impl WorkspacePreview {
                 docs: DocSettingsDraft::default(),
                 doc_index_stats: None,
                 external_apps: self
-                    .workspace_db()
+                    .global_db()
                     .ok()
                     .and_then(|db| db.load_external_apps().ok())
                     .unwrap_or_default(),
@@ -150,7 +150,7 @@ impl WorkspacePreview {
                 cached_repo_openers: BTreeMap::new(),
                 probing_apps: false,
                 ai_agents: self
-                    .workspace_db()
+                    .global_db()
                     .ok()
                     .and_then(|db| db.load_ai_agents().ok())
                     .unwrap_or_default(),
