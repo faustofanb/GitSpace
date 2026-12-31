@@ -951,3 +951,197 @@ fn upgrade_pipeline_to_matrix_stages_converts_coarse_and_two_stage_pipelines_los
     assert_eq!(upgrade_pipeline_to_matrix_stages(&mut two_stage), 0);
     Ok(())
 }
+
+#[test]
+fn step_code_badges_distinguish_http_status_business_fail_transport_shell_and_history() {
+    // 1. 新版 HTTP 200 / 201 / 204 / 显式允许 409 通过 -> 绿色 HTTP xxx
+    for code in [200u16, 201, 204, 409] {
+        let st = StepRunRecord {
+            id: "req".into(),
+            name: "请求".into(),
+            kind_label: "HTTP 请求".into(),
+            status: StepStatus::Passed,
+            http: Some(HttpStepResult {
+                http_status: Some(code),
+                expected_statuses: vec![code],
+                assertions_passed: 2,
+                assertions_total: 2,
+                ..Default::default()
+            }),
+            exit_code: None,
+            ..Default::default()
+        };
+        assert_eq!(st.effective_http_status(), Some(code));
+        assert_eq!(
+            st.code_badges(),
+            vec![StepCodeBadge {
+                label: format!("HTTP {code}"),
+                tone: StepBadgeTone::Success,
+            }]
+        );
+    }
+
+    // 2. HTTP 400 / 401 / 403 / 404 / 500 未满足预期 -> 红色 HTTP xxx
+    for code in [400u16, 401, 403, 404, 500] {
+        let st = StepRunRecord {
+            id: "req".into(),
+            name: "请求".into(),
+            kind_label: "HTTP 请求".into(),
+            status: StepStatus::Failed,
+            http: Some(HttpStepResult {
+                http_status: Some(code),
+                expected_statuses: vec![200],
+                ..Default::default()
+            }),
+            exit_code: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            st.code_badges(),
+            vec![StepCodeBadge {
+                label: format!("HTTP {code}"),
+                tone: StepBadgeTone::Danger,
+            }]
+        );
+    }
+
+    // 3. HTTP 200 但业务校验失败 -> 中性 HTTP 200 + 红色「业务校验失败」
+    let biz_fail = StepRunRecord {
+        id: "detail".into(),
+        name: "回查".into(),
+        kind_label: "HTTP 请求".into(),
+        status: StepStatus::Failed,
+        http: Some(HttpStepResult {
+            http_status: Some(200),
+            expected_statuses: vec![200],
+            assertions_passed: 4,
+            assertions_total: 5,
+            business_failed: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        biz_fail.code_badges(),
+        vec![
+            StepCodeBadge {
+                label: "HTTP 200".into(),
+                tone: StepBadgeTone::Neutral,
+            },
+            StepCodeBadge {
+                label: "业务校验失败".into(),
+                tone: StepBadgeTone::Danger,
+            },
+        ]
+    );
+
+    // 4. 无 HTTP 响应（超时 / DNS / 连接拒绝）-> 红色「无 HTTP 响应」，不伪造 HTTP 0
+    let net_fail = StepRunRecord {
+        id: "net".into(),
+        name: "请求".into(),
+        kind_label: "HTTP 请求".into(),
+        status: StepStatus::Failed,
+        http: Some(HttpStepResult {
+            http_status: None,
+            expected_statuses: vec![200],
+            transport_error: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(net_fail.effective_http_status(), None);
+    assert_eq!(
+        net_fail.code_badges(),
+        vec![StepCodeBadge {
+            label: "无 HTTP 响应".into(),
+            tone: StepBadgeTone::Danger,
+        }]
+    );
+
+    // 5. Shell / 命令执行保留原有退出码语义
+    let sh_ok = StepRunRecord {
+        id: "build".into(),
+        name: "构建".into(),
+        kind_label: "命令执行".into(),
+        status: StepStatus::Passed,
+        exit_code: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(
+        sh_ok.code_badges(),
+        vec![StepCodeBadge {
+            label: "exit 0".into(),
+            tone: StepBadgeTone::Success,
+        }]
+    );
+    let sh_fail = StepRunRecord {
+        id: "build".into(),
+        name: "构建".into(),
+        kind_label: "命令执行".into(),
+        status: StepStatus::Failed,
+        exit_code: Some(127),
+        ..Default::default()
+    };
+    assert_eq!(
+        sh_fail.code_badges(),
+        vec![StepCodeBadge {
+            label: "exit 127".into(),
+            tone: StepBadgeTone::Danger,
+        }]
+    );
+
+    // 6. 历史 JSON（无 http 字段，exit_code=200）兼容渲染为绿色 HTTP 200；历史预演 0 不显示
+    let legacy_json = r#"{"id":"fileconfig","name":"读取配置","kind_label":"HTTP 请求","status":"passed","elapsed_ms":440,"error":null,"log_path":null,"outputs_public":{},"exit_code":200}"#;
+    let legacy: StepRunRecord = serde_json::from_str(legacy_json).unwrap_or_default();
+    assert_eq!(legacy.effective_http_status(), Some(200));
+    assert_eq!(
+        legacy.code_badges(),
+        vec![StepCodeBadge {
+            label: "HTTP 200".into(),
+            tone: StepBadgeTone::Success,
+        }]
+    );
+    let legacy_dry = StepRunRecord {
+        id: "dry".into(),
+        kind_label: "HTTP 请求".into(),
+        status: StepStatus::Passed,
+        exit_code: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(legacy_dry.effective_http_status(), None);
+    assert!(legacy_dry.code_badges().is_empty());
+
+    let legacy_fail = StepRunRecord {
+        id: "f".into(),
+        kind_label: "HTTP 请求".into(),
+        status: StepStatus::Failed,
+        exit_code: Some(500),
+        ..Default::default()
+    };
+    assert_eq!(
+        legacy_fail.code_badges(),
+        vec![StepCodeBadge {
+            label: "HTTP 500".into(),
+            tone: StepBadgeTone::Danger,
+        }]
+    );
+
+    // 7. 告警总数合并 SSH 交付告警与 HTTP 兜底/重试告警（且不受样例列表截断影响）
+    let with_warn = StepRunRecord {
+        id: "userinfo".into(),
+        kind_label: "HTTP 请求".into(),
+        status: StepStatus::Passed,
+        http: Some(HttpStepResult {
+            http_status: Some(200),
+            warnings: vec!["使用环境默认值".into()],
+            total_warnings: 20,
+            ..Default::default()
+        }),
+        delivery: Some(DeliveryReceipt {
+            warnings: vec!["清理警告".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(with_warn.warning_count(), 21);
+}

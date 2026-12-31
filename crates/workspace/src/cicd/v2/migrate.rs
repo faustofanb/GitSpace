@@ -974,6 +974,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
             if let Some(ref lp) = t.build_log_path {
                 steps.push(StepRunRecord {
                     delivery: None,
+                    http: None,
                     id: "build".into(),
                     name: "构建".into(),
                     kind_label: "命令执行".into(),
@@ -996,6 +997,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
             if let Some(ref lp) = t.upload_log_path {
                 steps.push(StepRunRecord {
                     delivery: None,
+                    http: None,
                     id: "upload".into(),
                     name: "SSH 上传".into(),
                     kind_label: "SSH 上传".into(),
@@ -1018,6 +1020,7 @@ pub fn project_run_v1_to_v2(r: &CicdRunRecord) -> RunRecordV2 {
             if let Some(ref lp) = t.cd_log_path {
                 steps.push(StepRunRecord {
                     delivery: None,
+                    http: None,
                     id: "deploy".into(),
                     name: "远端部署".into(),
                     kind_label: "SSH 执行".into(),

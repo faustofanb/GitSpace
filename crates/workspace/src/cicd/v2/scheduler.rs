@@ -279,9 +279,34 @@ pub fn execute_pipeline_run(
     let secret_bag = Arc::new(Mutex::new(Vec::<String>::new()));
     let scrubber = Arc::new(Mutex::new(SecretScrubber::default()));
     let logs_tail = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+    let run_log_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let run_log_truncated = Arc::new(AtomicBool::new(false));
+    const MAX_RUN_LOG_BYTES: usize = 8 * 1024 * 1024;
 
     let emit_log = |raw: String| {
+        let is_footer = raw.starts_with("=== 流水线结束");
         let line = scrubber.lock().map(|s| s.scrub(&raw)).unwrap_or(raw);
+        if !is_footer {
+            let line_bytes = line.len() + 1;
+            let after = run_log_bytes
+                .fetch_add(line_bytes, Ordering::Relaxed)
+                .saturating_add(line_bytes);
+            if after > MAX_RUN_LOG_BYTES {
+                if !run_log_truncated.swap(true, Ordering::AcqRel) {
+                    let note =
+                        "[WARN] 整次运行总日志已达 8 MiB 安全上限，后续非摘要行已省略".to_owned();
+                    append_line(&run_log_path, &note);
+                    if let Ok(mut buf) = logs_tail.lock() {
+                        while buf.len() >= 1000 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(note.clone());
+                    }
+                    on_event(CicdRunEventV2::Log(note));
+                }
+                return;
+            }
+        }
         append_line(&run_log_path, &line);
         if let Ok(mut buf) = logs_tail.lock() {
             while buf.len() >= 1000 {
@@ -884,7 +909,24 @@ pub fn execute_pipeline_run(
             if !pj.outputs_public.is_empty()
                 && let Ok(mut g) = shared_outputs.lock()
             {
-                g.insert(pj.id.clone(), pj.outputs_public.clone());
+                // 仅跳过由 HTTP 步骤写入且已在持久化阶段遮盖的占位值，非 HTTP 输出保持原样。
+                let usable: BTreeMap<String, String> = pj
+                    .outputs_public
+                    .iter()
+                    .filter(|(k, v)| {
+                        !(v.as_str() == crate::cicd::conf::REDACTED_OUTPUT_PLACEHOLDER
+                            && pj.steps.iter().any(|s| {
+                                s.is_http_request()
+                                    && s.outputs_public.get(*k).is_some_and(|sv| {
+                                        sv == crate::cicd::conf::REDACTED_OUTPUT_PLACEHOLDER
+                                    })
+                            }))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !usable.is_empty() {
+                    g.insert(pj.id.clone(), usable);
+                }
             }
             let mut art_map = BTreeMap::new();
             for a in &pj.artifacts {
@@ -1176,6 +1218,7 @@ pub fn execute_pipeline_run(
                     let mut job_cancelled = false;
                     let mut job_error: Option<String> = None;
                     let mut job_outputs_pub = BTreeMap::new();
+                    let mut http_output_keys: BTreeSet<String> = BTreeSet::new();
                     let mut job_artifacts_map = BTreeMap::<String, ArtifactExprValue>::new();
 
                     for attempt in 0..=max_retries {
@@ -1186,6 +1229,7 @@ pub fn execute_pipeline_run(
                             rec.artifacts.clear();
                             rec.steps = init_step_records(&job);
                             job_outputs_pub.clear();
+                            http_output_keys.clear();
                             job_artifacts_map.clear();
                             emit_job(job_idx, &rec);
                         }
@@ -1680,14 +1724,35 @@ pub fn execute_pipeline_run(
                                     };
                                     let timed_out = watchdog.is_timed_out();
                                     drop(watchdog);
-                                    // 在错误分支之前接收回执，脚本非零、失联和策略阻断均需保留独立证据。
-                                    let exec_res=exec_res.and_then(|mut out|{
-                                        if let Some(r)=out.delivery.take() {
-                                            let allowed=r.allows_downstream();
-                                            let msg=format!("{} · {}",r.label(),r.error.as_deref().unwrap_or("请核验清理与恢复条件"));
-                                            let kind=if r.cancelled {io::ErrorKind::Interrupted} else {io::ErrorKind::Other};
-                                            if let Some(sr)=rec.steps.get_mut(sidx){sr.exit_code=r.main_code;sr.delivery=Some(r);}
-                                            if !allowed {return Err(io::Error::new(kind,msg));}
+                                    // 在错误分支之前接收回执与 HTTP 结构化结果，非零/业务校验失败/失联和策略阻断均需保留独立证据。
+                                    let exec_res = exec_res.and_then(|mut out| {
+                                        if let Some(h) = out.http.take()
+                                            && let Some(sr) = rec.steps.get_mut(sidx)
+                                        {
+                                            sr.http = Some(h);
+                                        }
+                                        if let Some((kind, msg)) = out.step_error.take() {
+                                            return Err(io::Error::new(kind, msg));
+                                        }
+                                        if let Some(r) = out.delivery.take() {
+                                            let allowed = r.allows_downstream();
+                                            let msg = format!(
+                                                "{} · {}",
+                                                r.label(),
+                                                r.error.as_deref().unwrap_or("请核验清理与恢复条件")
+                                            );
+                                            let kind = if r.cancelled {
+                                                io::ErrorKind::Interrupted
+                                            } else {
+                                                io::ErrorKind::Other
+                                            };
+                                            if let Some(sr) = rec.steps.get_mut(sidx) {
+                                                sr.exit_code = r.main_code;
+                                                sr.delivery = Some(r);
+                                            }
+                                            if !allowed {
+                                                return Err(io::Error::new(kind, msg));
+                                            }
                                         }
                                         Ok(out)
                                     });
@@ -1763,8 +1828,15 @@ pub fn execute_pipeline_run(
                                                 rec.artifacts.retain(|x| x.name != art.name);
                                                 rec.artifacts.push(art);
                                             }
+                                            let is_http_step =
+                                                matches!(step.kind, StepKind::HttpRequest(_));
                                             if !outcome.outputs_public.is_empty() {
                                                 for (k, v) in &outcome.outputs_public {
+                                                    if is_http_step {
+                                                        http_output_keys.insert(k.clone());
+                                                    } else {
+                                                        http_output_keys.remove(k);
+                                                    }
                                                     job_outputs_pub.insert(k.clone(), v.clone());
                                                 }
                                                 step_ctx.expr_ctx.step_outputs.insert(
@@ -1781,7 +1853,16 @@ pub fn execute_pipeline_run(
                                             if let Some(sr) = rec.steps.get_mut(sidx) {
                                                 sr.status = StepStatus::Passed;
                                                 sr.elapsed_ms = elapsed;
-                                                sr.outputs_public = outcome.outputs_public;
+                                                // 仅对 HTTP 步骤公开输出执行正向白名单脱敏（内存原值仍供同次运行下游使用），
+                                                // 非 HTTP 步骤保持原公共输出与续跑数据不变。
+                                                sr.outputs_public = if is_http_step {
+                                                    crate::cicd::conf::redact_http_public_outputs(
+                                                        &outcome.outputs_public,
+                                                        &step_ctx.current_scrubber(),
+                                                    )
+                                                } else {
+                                                    outcome.outputs_public
+                                                };
                                                 sr.exit_code = outcome.exit_code;
                                                 on_event(CicdRunEventV2::Step {
                                                     job_id: job.id.clone(),
@@ -1964,7 +2045,33 @@ pub fn execute_pipeline_run(
                     }
 
                     rec.elapsed_ms = started.elapsed().as_millis() as u64;
-                    rec.outputs_public = job_outputs_pub.clone();
+                    if http_output_keys.is_empty() {
+                        rec.outputs_public = job_outputs_pub.clone();
+                    } else {
+                        let rec_scrubber = scrubber_ref
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let http_only: BTreeMap<String, String> = job_outputs_pub
+                            .iter()
+                            .filter(|(k, _)| http_output_keys.contains(*k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        let redacted_http =
+                            crate::cicd::conf::redact_http_public_outputs(&http_only, &rec_scrubber);
+                        rec.outputs_public = job_outputs_pub
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.clone(),
+                                    redacted_http
+                                        .get(k)
+                                        .cloned()
+                                        .unwrap_or_else(|| v.clone()),
+                                )
+                            })
+                            .collect();
+                    }
 
                     let final_status =
                         if rec.status == JobStatus::Skipped && !job_failed && !job_cancelled {

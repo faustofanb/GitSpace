@@ -19,24 +19,14 @@ pub(in crate::preview::ops) enum CicdLogEvent {
 pub(in crate::preview::ops) enum LogSeverity {
     /// 普通输出。
     Normal,
-    /// 错误或拦截输出。
+    /// 错误、断言失败或拦截输出。
     Error,
     /// 警告输出。
     Warning,
     /// 子阶段分隔标题。
     Stage,
-}
-
-impl LogSeverity {
-    /// 映射至旧版筛选下标（`0` 普通、`1` 错误、`2` 警告、`3` 子阶段）。
-    pub(super) fn code(self) -> usize {
-        match self {
-            Self::Normal => 0,
-            Self::Error => 1,
-            Self::Warning => 2,
-            Self::Stage => 3,
-        }
-    }
+    /// 校验或步骤成功输出。
+    Success,
 }
 
 /// 按关键字对单行 CI/CD 日志进行严重级别分类。
@@ -50,6 +40,7 @@ pub(in crate::preview::ops) fn classify_log_severity(line: &str) -> LogSeverity 
     } else if [
         "[error",
         "error:",
+        "[fail]",
         "[步骤失败]",
         "[预检拦截]",
         "permission denied",
@@ -61,6 +52,8 @@ pub(in crate::preview::ops) fn classify_log_severity(line: &str) -> LogSeverity 
         LogSeverity::Error
     } else if lower.contains("[子阶段]") {
         LogSeverity::Stage
+    } else if ["[pass]", "[success]"].iter().any(|k| lower.contains(k)) {
+        LogSeverity::Success
     } else {
         LogSeverity::Normal
     }
@@ -633,23 +626,26 @@ impl Render for CicdLogView {
                 self.tab_severities.as_slice(),
             )
         };
-        let tagged: Vec<(&str, usize)> = shown_logs
+        let tagged: Vec<(&str, LogSeverity)> = shown_logs
             .iter()
             .zip(severities.iter())
-            .map(|(s, sv)| (s.as_str(), sv.code()))
+            .map(|(s, sv)| (s.as_str(), *sv))
             .collect();
         let focus = match self.severity_view {
-            4 => tagged.iter().position(|(_, sv)| *sv == 1),
-            5 => tagged.iter().rposition(|(_, sv)| *sv == 1),
+            4 => tagged.iter().position(|(_, sv)| *sv == LogSeverity::Error),
+            5 => tagged.iter().rposition(|(_, sv)| *sv == LogSeverity::Error),
             _ => None,
         };
-        let shown_logs: Vec<(&str, usize)> = tagged
+        let shown_logs: Vec<(&str, LogSeverity)> = tagged
             .into_iter()
             .enumerate()
             .filter(|(idx, (_, sv))| match self.severity_view {
                 0 => true,
+                1 => *sv == LogSeverity::Error,
+                2 => *sv == LogSeverity::Warning,
+                3 => *sv == LogSeverity::Stage,
                 4 | 5 => focus.is_some_and(|n| n.abs_diff(*idx) <= 4),
-                v => *sv == v,
+                _ => true,
             })
             .map(|(_, pair)| pair)
             .collect();
@@ -1280,7 +1276,7 @@ impl Render for CicdLogView {
                 })
                 .into_any_element()
         } else {
-            let owned_logs: Vec<(String, usize)> = shown_logs
+            let owned_logs: Vec<(String, LogSeverity)> = shown_logs
                 .into_iter()
                 .map(|(line, sv)| (line.to_owned(), sv))
                 .collect();
@@ -1292,6 +1288,7 @@ impl Render for CicdLogView {
             let mono = cx.theme().mono_font_family.clone();
             let danger = cx.theme().danger;
             let warning = cx.theme().warning;
+            let success = cx.theme().success;
             let fg = cx.theme().foreground;
             uniform_list("cicd-log-list", count, move |range, _, _| {
                 range
@@ -1307,8 +1304,9 @@ impl Render for CicdLogView {
                             .text_xs()
                             .line_height(px(18.))
                             .text_color(match sv {
-                                1 => danger,
-                                2 => warning,
+                                LogSeverity::Error => danger,
+                                LogSeverity::Warning => warning,
+                                LogSeverity::Success => success,
                                 _ => fg,
                             })
                             .whitespace_nowrap()
@@ -1365,6 +1363,23 @@ mod tests {
         assert_eq!(
             classify_log_severity("[子阶段] 构建前端"),
             LogSeverity::Stage
+        );
+        assert_eq!(classify_log_severity("[PASS] code"), LogSeverity::Success);
+        assert_eq!(
+            classify_log_severity("[SUCCESS] 步骤执行成功"),
+            LogSeverity::Success
+        );
+        assert_eq!(
+            classify_log_severity("[FAIL] data.status 校验失败"),
+            LogSeverity::Error
+        );
+        assert_eq!(
+            classify_log_severity("[WARN] 兜底 [PASS] 仍按警告展示"),
+            LogSeverity::Warning
+        );
+        assert_eq!(
+            classify_log_severity("field password_hint unchanged"),
+            LogSeverity::Normal
         );
 
         let mut lines = Vec::new();

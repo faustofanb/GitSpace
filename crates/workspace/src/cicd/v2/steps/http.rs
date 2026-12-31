@@ -3,13 +3,21 @@
 //! 严禁把密码/Token 暴露在命令行参数 `argv` 中，临时文件随 RAII 守卫立即删除。
 
 use super::{
-    StepExecCtx, StepOutcome, evaluate_json_assertions, json_get_path, json_value_to_string,
+    StepExecCtx, StepOutcome, evaluate_json_assertions_detailed, json_get_path,
+    json_value_to_string,
 };
-use crate::cicd::{CicdRunMode, is_aborted};
-use gitspace_domain::cicd::{ConnectionKind, HttpRequestStep};
+use crate::cicd::{
+    CicdRunMode,
+    archive::file_sha256,
+    conf::{
+        safe_http_url_display, safe_scalar_display, sanitize_log_label, sanitize_upload_filename,
+    },
+    format_bytes, is_aborted,
+};
+use gitspace_domain::cicd::{ConnectionKind, HttpRequestStep, HttpStepResult, eval_template};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     io::Read,
     path::Path,
@@ -17,6 +25,72 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// 单步骤 HTTP 日志字节上限（保留尾部摘要缓冲，避免异常配置或超大断言集刷屏）。
+const MAX_HTTP_STEP_LOG_BYTES: usize = 32 * 1024;
+/// 预留给最终状态摘要行的日志字节预算。
+const SUMMARY_RESERVE_BYTES: usize = 1024;
+/// 单步骤最多逐条打印的断言明细条数（超出部分仍全部执行并汇总计数）。
+const MAX_HTTP_ASSERTION_LOGS: usize = 64;
+/// 单步骤最多逐条打印的输出提取明细条数。
+const MAX_HTTP_OUTPUT_LOGS: usize = 64;
+/// 单步骤最多写入结构化记录的警告条数。
+const MAX_HTTP_WARNINGS_LOGGED: usize = 16;
+/// 本地待上传文件自动计算 SHA-256 摘要的最大字节数（避免大文件阻塞）。
+const MAX_UPLOAD_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 带字节上限的步骤日志发射器（保证敏感脱敏在持久化前完成，且摘要不被截断）。
+struct HttpLogEmitter<'a, 'b> {
+    ctx: &'a StepExecCtx<'b>,
+    used_bytes: usize,
+    truncated: bool,
+}
+
+impl<'a, 'b> HttpLogEmitter<'a, 'b> {
+    fn new(ctx: &'a StepExecCtx<'b>) -> Self {
+        Self {
+            ctx,
+            used_bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn emit(&mut self, line: impl AsRef<str>) {
+        let raw = line.as_ref();
+        let clean = self.ctx.scrub_line(raw);
+        let next_bytes = self.used_bytes.saturating_add(clean.len() + 1);
+        if next_bytes > MAX_HTTP_STEP_LOG_BYTES.saturating_sub(SUMMARY_RESERVE_BYTES) {
+            if !self.truncated {
+                self.truncated = true;
+                self.ctx
+                    .emit("[WARN] 本步骤 HTTP 日志达到大小上限，后续明细已折叠");
+            }
+            return;
+        }
+        self.used_bytes = next_bytes;
+        self.ctx.emit(&clean);
+    }
+
+    fn emit_summary(&mut self, line: impl AsRef<str>) {
+        let clean = self.ctx.scrub_line(line.as_ref());
+        self.used_bytes = self.used_bytes.saturating_add(clean.len() + 1);
+        self.ctx.emit(&clean);
+    }
+}
+
+/// 单次 `curl` 调用结果（严格区分真实 HTTP 响应、响应体超限与无响应传输层错误）。
+struct CurlResult {
+    /// 仅当收到合法 HTTP 响应码（`100..600`）时为 `Some`。
+    http_status: Option<u16>,
+    /// 响应正文（仅在 `http_status.is_some()` 且未超限时有效）。
+    body: String,
+    /// 是否因响应体超过 4 MiB 安全上限而中止读取。
+    body_too_large: bool,
+    /// 未收到 HTTP 响应或响应体超限时的脱敏中文错误。
+    transport_error: Option<(io::ErrorKind, String)>,
+    /// 单次请求耗时（毫秒）。
+    elapsed_ms: u64,
+}
 
 /// 将值转义为 `curl -K` 配置文件双引号字符串。
 fn curl_cfg_quote(raw: &str) -> io::Result<String> {
@@ -42,11 +116,17 @@ fn write_private_temp(content: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     Ok(f)
 }
 
-/// 拼接目标 URL 与连接档案的 `base_url` 并验证协议白名单。
-fn resolve_url(
-    ctx: &StepExecCtx<'_>,
-    spec: &HttpRequestStep,
-) -> io::Result<(String, u64, bool, BTreeMap<String, String>)> {
+/// 解析连接档案与 URL 模板后的 HTTP 请求配置。
+struct ResolvedHttpRequest {
+    full_url: String,
+    timeout_secs: u64,
+    verify_tls: bool,
+    headers: BTreeMap<String, String>,
+    url_used_secret: bool,
+}
+
+/// 拼接目标 URL 与连接档案的 `base_url`，验证协议白名单并返回 [`ResolvedHttpRequest`]。
+fn resolve_url(ctx: &StepExecCtx<'_>, spec: &HttpRequestStep) -> io::Result<ResolvedHttpRequest> {
     let mut timeout_secs = 60u64;
     let mut verify_tls = true;
     let mut base_url = String::new();
@@ -90,8 +170,13 @@ fn resolve_url(
     }
     headers.extend(spec.headers.clone());
 
-    let raw_url = ctx.eval_str(&spec.url)?;
-    let trimmed = raw_url.trim();
+    let url_ev = eval_template(&spec.url, ctx.expr_ctx)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let url_used_secret = !url_ev.referenced_secrets.is_empty();
+    for s in url_ev.referenced_secrets {
+        ctx.register_secret(s);
+    }
+    let trimmed = url_ev.text.trim();
     let full_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_owned()
     } else if !base_url.is_empty() {
@@ -108,12 +193,16 @@ fn resolve_url(
     if !(full_url.starts_with("http://") || full_url.starts_with("https://")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "HTTP URL 必须为 http:// 或 https://（请配置连接 base_url 或填写完整地址）· {full_url}"
-            ),
+            "HTTP URL 必须为 http:// 或 https://（请配置连接 base_url 或填写完整地址）",
         ));
     }
-    Ok((full_url, timeout_secs, verify_tls, headers))
+    Ok(ResolvedHttpRequest {
+        full_url,
+        timeout_secs,
+        verify_tls,
+        headers,
+        url_used_secret,
+    })
 }
 
 /// 对 `curl -F` 参数中嵌入的双引号路径进行转义。
@@ -139,7 +228,43 @@ fn kill_curl_group(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// 执行单次 `curl` 调用并返回 `(HTTP 状态码, 响应体字符串)`。
+/// 将 curl 无 HTTP 响应时的退出码映射为标准中文传输层错误（绝不回显任意 stderr 以防泄漏 URL 或凭据）。
+fn describe_transport_error(exit_code: Option<i32>) -> (io::ErrorKind, String) {
+    match exit_code {
+        Some(6) => (io::ErrorKind::Other, "DNS 解析失败（curl 6）".to_owned()),
+        Some(7) => (
+            io::ErrorKind::ConnectionRefused,
+            "无法连接目标服务（curl 7）".to_owned(),
+        ),
+        Some(26) => (
+            io::ErrorKind::InvalidInput,
+            "读取待发送请求体或上传文件失败（curl 26）".to_owned(),
+        ),
+        Some(28) => (io::ErrorKind::TimedOut, "请求超时（curl 28）".to_owned()),
+        Some(c @ (35 | 51 | 58 | 60)) => (
+            io::ErrorKind::Other,
+            format!("TLS/SSL 握手或证书校验失败（curl {c}）"),
+        ),
+        Some(52) => (
+            io::ErrorKind::UnexpectedEof,
+            "服务器返回空响应（curl 52）".to_owned(),
+        ),
+        Some(56) => (
+            io::ErrorKind::ConnectionReset,
+            "接收响应数据时连接中断（curl 56）".to_owned(),
+        ),
+        Some(c) => (
+            io::ErrorKind::Other,
+            format!("HTTP 网络请求失败，未收到响应（curl {c}）"),
+        ),
+        None => (
+            io::ErrorKind::Other,
+            "HTTP 网络请求异常中止，未收到响应".to_owned(),
+        ),
+    }
+}
+
+/// 执行单次 `curl` 调用并返回结构化 [`CurlResult`]（区分真实 HTTP 状态码与无响应传输错误）。
 /// 全部请求头与 Multipart 字段统一写入 `0600` `-K` 配置文件，杜绝敏感值暴露于命令行 `argv`。
 #[allow(clippy::too_many_arguments)]
 fn execute_single_curl(
@@ -154,7 +279,8 @@ fn execute_single_curl(
     verify_tls: bool,
     cancel: &Arc<std::sync::atomic::AtomicBool>,
     fail_abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
-) -> io::Result<(u16, String)> {
+) -> io::Result<CurlResult> {
+    let started = Instant::now();
     let resp_file = write_private_temp(b"")?;
     let mut cfg = String::new();
     cfg.push_str("proto = \"=http,https\"\n");
@@ -210,7 +336,7 @@ fn execute_single_curl(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| io::Error::other(format!("无法执行 curl · {e}")))?;
+        .map_err(|_| io::Error::other("无法启动 curl 进程"))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     const MAX_CURL_PIPE_BYTES: u64 = 256 * 1024;
@@ -223,12 +349,9 @@ fn execute_single_curl(
         buf
     });
     let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
         if let Some(mut r) = stderr_pipe {
-            let _ = r.by_ref().take(MAX_CURL_PIPE_BYTES).read_to_end(&mut buf);
             let _ = std::io::copy(&mut r, &mut std::io::sink());
         }
-        buf
     });
 
     let status = loop {
@@ -246,11 +369,24 @@ fn execute_single_curl(
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     let stdout_bytes = out_reader.join().unwrap_or_default();
-    let stderr_bytes = err_reader.join().unwrap_or_default();
+    let _ = err_reader.join();
 
     let code_str = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
-    let status_code = code_str.parse::<u16>().unwrap_or(0);
+    let parsed_code = code_str
+        .parse::<u16>()
+        .ok()
+        .filter(|c| (100..600).contains(c));
+    if parsed_code.is_none() {
+        return Ok(CurlResult {
+            http_status: None,
+            body: String::new(),
+            body_too_large: false,
+            transport_error: Some(describe_transport_error(status.code())),
+            elapsed_ms,
+        });
+    }
     // 单次 HTTP 响应体读取上限设为 4 MiB，防止异常流响应体推高内存。
     const MAX_HTTP_BODY_BYTES: u64 = 4 * 1024 * 1024;
     let body = match fs::File::open(resp_file.path()) {
@@ -258,21 +394,28 @@ fn execute_single_curl(
             let mut raw = Vec::new();
             file.take(MAX_HTTP_BODY_BYTES + 1).read_to_end(&mut raw)?;
             if raw.len() as u64 > MAX_HTTP_BODY_BYTES {
-                return Err(io::Error::other(
-                    "HTTP 响应体超过 4 MiB 安全上限，已中止读取",
-                ));
+                return Ok(CurlResult {
+                    http_status: parsed_code,
+                    body: String::new(),
+                    body_too_large: true,
+                    transport_error: Some((
+                        io::ErrorKind::InvalidData,
+                        "HTTP 响应体超过 4 MiB 安全上限，已中止读取".into(),
+                    )),
+                    elapsed_ms,
+                });
             }
             String::from_utf8_lossy(&raw).into_owned()
         }
         Err(_) => String::new(),
     };
-    if status_code == 0 && !status.success() {
-        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-        if !err.is_empty() {
-            return Ok((0, err));
-        }
-    }
-    Ok((status_code, body))
+    Ok(CurlResult {
+        http_status: parsed_code,
+        body,
+        body_too_large: false,
+        transport_error: None,
+        elapsed_ms,
+    })
 }
 
 /// 文本位置按 JSON 字符串编码，非文本位置只接受单个完整 JSON 值。
@@ -385,13 +528,143 @@ fn extract_response(
     ))
 }
 
-/// 执行 `HttpRequest` 步骤：支持轮询等待、HTTP 状态码校验、JSON 业务断言与输出提取。
+/// 格式化期望的 HTTP 状态码列表（单项显示 `200`，多项显示 `[200, 201, 204]`）。
+fn format_expected_statuses(expected: &[u16]) -> String {
+    if let [single] = expected {
+        format!("期望 {single}")
+    } else {
+        let items: Vec<String> = expected.iter().map(u16::to_string).collect();
+        format!("期望属于 [{}]", items.join(", "))
+    }
+}
+
+/// 生成不含主机、查询串、片段及动态变量值的安全请求接口路径描述。
+fn format_safe_request_target(
+    raw_url_template: &str,
+    resolved_url: &str,
+    url_used_secret: bool,
+    scrubber: &crate::cicd::SecretScrubber,
+) -> String {
+    if url_used_secret
+        || raw_url_template.contains("secrets.")
+        || raw_url_template.contains("step_secrets")
+    {
+        return "[包含敏感变量的动态地址已隐藏]".into();
+    }
+    safe_http_url_display(resolved_url, Some(raw_url_template), scrubber)
+}
+
+/// 推算 HTTP 请求类型中文标签。
+fn request_kind_label(method: &str, has_json_body: bool, has_multipart: bool) -> String {
+    if has_multipart {
+        "Multipart".into()
+    } else if has_json_body {
+        "JSON".into()
+    } else {
+        format!("普通 {method}")
+    }
+}
+
+/// 在不暴露完整本地路径、控制字符或二进制内容的前提下采集上传文件元数据。
+fn summarize_upload_file(
+    ctx: &StepExecCtx<'_>,
+    path_str: &str,
+    scrubber: &crate::cicd::SecretScrubber,
+) -> (String, u64, Option<String>) {
+    let path = Path::new(path_str);
+    let file_name = sanitize_upload_filename(path_str, scrubber);
+    let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let cached_sha = ctx
+        .expr_ctx
+        .job_artifacts
+        .values()
+        .flat_map(|m| m.values())
+        .chain(ctx.expr_ctx.local_artifacts.values())
+        .find(|a| a.path == path_str)
+        .and_then(|a| a.sha256.clone());
+    let sha_opt = cached_sha.or_else(|| {
+        if bytes <= MAX_UPLOAD_HASH_BYTES {
+            file_sha256(path).ok()
+        } else {
+            None
+        }
+    });
+    let short_sha = sha_opt.map(|s| s.chars().take(12).collect::<String>());
+    (file_name, bytes, short_sha)
+}
+
+/// 早退失败时统一补写脱敏错误摘要，保证步骤日志闭合。
+fn emit_early_failure(
+    ctx: &StepExecCtx<'_>,
+    started: Instant,
+    expected: &[u16],
+    assertions_total: usize,
+    err: io::Error,
+) -> StepOutcome {
+    let total_ms = started.elapsed().as_millis() as u64;
+    let msg = ctx.scrub_line(&err.to_string());
+    let mut log = HttpLogEmitter::new(ctx);
+    log.emit_summary(format!("[ERROR] {msg}"));
+    log.emit_summary(format!(
+        "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 0 条）"
+    ));
+    StepOutcome {
+        http: Some(HttpStepResult {
+            http_status: None,
+            expected_statuses: expected.to_vec(),
+            assertions_passed: 0,
+            assertions_total,
+            business_failed: false,
+            transport_error: false,
+            warnings: Vec::new(),
+            total_warnings: 0,
+        }),
+        step_error: Some((err.kind(), msg)),
+        exit_code: None,
+        ..Default::default()
+    }
+}
+
+/// 执行 `HttpRequest` 步骤：支持就绪轮询、Multipart 元数据记录、HTTP 状态码校验、首错即停断言明细与变量提取。
 pub(super) fn run_http_request(
     ctx: &mut StepExecCtx<'_>,
     spec: &HttpRequestStep,
 ) -> io::Result<StepOutcome> {
-    super::super::settings::validate_http(spec)?;
-    let (url, timeout_secs, verify_tls, raw_headers) = resolve_url(ctx, spec)?;
+    let step_started = Instant::now();
+    let expected = if spec.expected_statuses.is_empty() {
+        vec![200u16, 201, 204]
+    } else {
+        spec.expected_statuses.clone()
+    };
+    let assertions_total = spec.json_assertions.len();
+    let outputs_total = spec.extract_outputs.len();
+    if let Err(e) = super::super::settings::validate_http(spec) {
+        return Ok(emit_early_failure(
+            ctx,
+            step_started,
+            &expected,
+            assertions_total,
+            e,
+        ));
+    }
+    let ResolvedHttpRequest {
+        full_url: url,
+        timeout_secs,
+        verify_tls,
+        headers: raw_headers,
+        url_used_secret,
+    } = match resolve_url(ctx, spec) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(emit_early_failure(
+                ctx,
+                step_started,
+                &expected,
+                assertions_total,
+                e,
+            ));
+        }
+    };
     let method = spec.method.trim().to_ascii_uppercase();
 
     // 在预演判断之前展开全部模板表达式，提前暴露缺失密钥或无效表达式。
@@ -401,7 +674,18 @@ pub(super) fn run_http_request(
         if k.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
-        headers.push((k, ctx.eval_str(&v)?));
+        match ctx.eval_str(&v) {
+            Ok(val) => headers.push((k, val)),
+            Err(e) => {
+                return Ok(emit_early_failure(
+                    ctx,
+                    step_started,
+                    &expected,
+                    assertions_total,
+                    e,
+                ));
+            }
+        }
     }
 
     let body_text = if let Some(ref tpl) = spec.body_json
@@ -410,20 +694,57 @@ pub(super) fn run_http_request(
         if !has_content_type {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
-        Some(render_body(tpl, |expr| ctx.eval_str(expr))?)
+        match render_body(tpl, |expr| ctx.eval_str(expr)) {
+            Ok(rendered) => Some(rendered),
+            Err(e) => {
+                return Ok(emit_early_failure(
+                    ctx,
+                    step_started,
+                    &expected,
+                    assertions_total,
+                    e,
+                ));
+            }
+        }
     } else {
         None
     };
 
     let mut mp_fields = Vec::with_capacity(spec.multipart_fields.len());
     for f in &spec.multipart_fields {
-        mp_fields.push((f.name.clone(), ctx.eval_str(&f.value)?));
+        match ctx.eval_str(&f.value) {
+            Ok(val) => mp_fields.push((f.name.clone(), val)),
+            Err(e) => {
+                return Ok(emit_early_failure(
+                    ctx,
+                    step_started,
+                    &expected,
+                    assertions_total,
+                    e,
+                ));
+            }
+        }
     }
     let mut mp_files = Vec::with_capacity(spec.multipart_files.len());
     for f in &spec.multipart_files {
-        let p = ctx.eval_str(&f.path)?;
-        mp_files.push((f.name.clone(), p, f.content_type.clone()));
+        match ctx.eval_str(&f.path) {
+            Ok(p) => mp_files.push((f.name.clone(), p, f.content_type.clone())),
+            Err(e) => {
+                return Ok(emit_early_failure(
+                    ctx,
+                    step_started,
+                    &expected,
+                    assertions_total,
+                    e,
+                ));
+            }
+        }
     }
+
+    let has_multipart = !mp_fields.is_empty() || !mp_files.is_empty();
+    let req_type = request_kind_label(&method, body_text.is_some(), has_multipart);
+    let scrubber_snap = ctx.current_scrubber();
+    let safe_target = format_safe_request_target(&spec.url, &url, url_used_secret, &scrubber_snap);
 
     if ctx.mode == CicdRunMode::DryRun {
         let mut outputs_public = BTreeMap::new();
@@ -436,42 +757,74 @@ pub(super) fn run_http_request(
                 outputs_public.insert(ext.output_key.clone(), placeholder);
             }
         }
-        ctx.emit(format!(
-            "预演 HTTP 请求：{method} [地址已隐藏]（{} 条业务断言，{} 个提取输出）",
-            spec.json_assertions.len(),
-            spec.extract_outputs.len()
+        let mut log = HttpLogEmitter::new(ctx);
+        log.emit(format!(
+            "[HTTP] 预演 {method} {safe_target}（{req_type}，{assertions_total} 条业务断言，{outputs_total} 个提取输出）"
         ));
         return Ok(StepOutcome {
             outputs_public,
             outputs_secret,
-            exit_code: Some(0),
+            exit_code: None,
             ..Default::default()
         });
     }
-    if gitspace_domain::cicd::StepKind::HttpRequest(spec.clone()).has_deploy_side_effect() {
-        super::ensure_deploy_authorized(ctx, "HTTP 变更请求")?;
+    if gitspace_domain::cicd::StepKind::HttpRequest(spec.clone()).has_deploy_side_effect()
+        && let Err(e) = super::ensure_deploy_authorized(ctx, "HTTP 变更请求")
+    {
+        return Ok(emit_early_failure(
+            ctx,
+            step_started,
+            &expected,
+            assertions_total,
+            e,
+        ));
     }
 
     let body_temp = match body_text {
-        Some(body) => Some(write_private_temp(body.as_bytes())?),
+        Some(body) => match write_private_temp(body.as_bytes()) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                return Ok(emit_early_failure(
+                    ctx,
+                    step_started,
+                    &expected,
+                    assertions_total,
+                    io::Error::new(e.kind(), "无法创建私有临时请求体文件"),
+                ));
+            }
+        },
         None => None,
     };
     for (_, p, _) in &mp_files {
         if !Path::new(p).is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Multipart 待上传文件不存在 · {p}"),
+            let safe_name = sanitize_upload_filename(p, &scrubber_snap);
+            return Ok(emit_early_failure(
+                ctx,
+                step_started,
+                &expected,
+                assertions_total,
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Multipart 待上传文件不存在 · {safe_name}"),
+                ),
             ));
         }
     }
 
     let curl_bin = ctx.cd_tools.curl();
-    let expected = if spec.expected_statuses.is_empty() {
-        vec![200u16, 201, 204]
-    } else {
-        spec.expected_statuses.clone()
+    let mut warnings: Vec<String> = Vec::new();
+    let mut total_warnings = 0usize;
+    let mut push_warning = |msg: String, scrubber: &crate::cicd::SecretScrubber| {
+        total_warnings += 1;
+        if warnings.len() < MAX_HTTP_WARNINGS_LOGGED {
+            warnings.push(scrubber.scrub(&msg));
+        }
     };
 
+    let poll_enabled = spec
+        .wait_until_ready
+        .as_ref()
+        .is_some_and(|_| matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS"));
     let deadline = spec
         .wait_until_ready
         .as_ref()
@@ -482,17 +835,54 @@ pub(super) fn run_http_request(
         .map(|w| Duration::from_secs(w.interval_secs.max(1)))
         .unwrap_or_else(|| Duration::from_secs(1));
 
+    let mut log = HttpLogEmitter::new(ctx);
+    log.emit(format!("[HTTP] {method} {safe_target}（{req_type}）"));
+    for (_, p, _) in &mp_files {
+        let (file_name, bytes, short_sha) = summarize_upload_file(ctx, p, &scrubber_snap);
+        log.emit(format!("[UPLOAD] 文件 {file_name}"));
+        log.emit(format!("[UPLOAD] 文件大小 {}", format_bytes(bytes)));
+        if let Some(prefix) = short_sha {
+            log.emit(format!("[UPLOAD] 文件摘要 sha256:{prefix}…"));
+        }
+    }
+
     let mut attempt = 0u32; // 写请求不得因轮询配置被盲目重复执行。
-    let (status_code, body) = loop {
+    let curl_res = loop {
         if is_aborted(ctx.cancel, ctx.fail_abort.map(Arc::as_ref)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "HTTP 请求已中止",
+            let total_ms = step_started.elapsed().as_millis() as u64;
+            log.emit_summary("[ERROR] HTTP 请求已中止");
+            log.emit_summary(format!(
+                "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
             ));
+            return Ok(StepOutcome {
+                http: Some(HttpStepResult {
+                    http_status: None,
+                    expected_statuses: expected,
+                    assertions_passed: 0,
+                    assertions_total,
+                    business_failed: false,
+                    transport_error: false,
+                    warnings,
+                    total_warnings,
+                }),
+                step_error: Some((io::ErrorKind::Interrupted, "HTTP 请求已中止".into())),
+                exit_code: None,
+                ..Default::default()
+            });
         }
         attempt += 1;
-        ctx.emit(format!("[HTTP] {method} [地址已隐藏]（第 {attempt} 次）"));
-        let (code, body) = execute_single_curl(
+        if poll_enabled {
+            let max_wait = spec
+                .wait_until_ready
+                .as_ref()
+                .map_or(0, |w| w.max_wait_secs.max(1));
+            log.emit(format!(
+                "[HTTP] 第 {attempt} 次请求（已启用就绪轮询，最长等待 {max_wait}s）"
+            ));
+        } else {
+            log.emit(format!("[HTTP] 第 {attempt} 次请求"));
+        }
+        let res = match execute_single_curl(
             &curl_bin,
             &method,
             &url,
@@ -504,72 +894,517 @@ pub(super) fn run_http_request(
             verify_tls,
             ctx.cancel,
             ctx.fail_abort,
-        )?;
-        let should_retry = spec.wait_until_ready.as_ref().is_some_and(|w| {
-            matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
-                && w.retry_statuses.contains(&code)
-                && deadline.is_some_and(|d| Instant::now() < d)
-        });
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let total_ms = step_started.elapsed().as_millis() as u64;
+                let safe_err = if e.kind() == io::ErrorKind::Interrupted {
+                    "HTTP 请求已中止".to_owned()
+                } else {
+                    "无法执行或等待 curl 请求（详情已隐藏）".to_owned()
+                };
+                log.emit_summary(format!("[ERROR] {safe_err}"));
+                log.emit_summary(format!(
+                    "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+                ));
+                return Ok(StepOutcome {
+                    http: Some(HttpStepResult {
+                        http_status: None,
+                        expected_statuses: expected,
+                        assertions_passed: 0,
+                        assertions_total,
+                        business_failed: false,
+                        transport_error: e.kind() != io::ErrorKind::Interrupted,
+                        warnings,
+                        total_warnings,
+                    }),
+                    step_error: Some((e.kind(), safe_err)),
+                    exit_code: None,
+                    ..Default::default()
+                });
+            }
+        };
+        let retry_code = res.http_status.unwrap_or(0);
+        let should_retry = !res.body_too_large
+            && spec.wait_until_ready.as_ref().is_some_and(|w| {
+                poll_enabled
+                    && w.retry_statuses.contains(&retry_code)
+                    && deadline.is_some_and(|d| Instant::now() < d)
+            });
         if should_retry {
-            ctx.emit(format!("[HTTP] 服务尚未就绪（状态 {code}），等待重试…"));
+            let reason = match res.http_status {
+                Some(code) => format!("HTTP {code}"),
+                None => res
+                    .transport_error
+                    .as_ref()
+                    .map(|(_, m)| m.clone())
+                    .unwrap_or_else(|| "连接未就绪".into()),
+            };
+            // 第 1 次请求失败后发起的是「第 1 次重试（第 2 次请求）」，同时记录本次耗时与失败原因。
+            let warn_line = format!(
+                "服务尚未就绪（{reason}，耗时 {}ms），{}s 后进行第 {attempt} 次重试（将发起第 {} 次请求）",
+                res.elapsed_ms,
+                interval.as_secs(),
+                attempt + 1
+            );
+            log.emit(format!("[WARN] {warn_line}"));
+            push_warning(warn_line, &scrubber_snap);
             let sleep_end = Instant::now() + interval;
             while Instant::now() < sleep_end {
                 if is_aborted(ctx.cancel, ctx.fail_abort.map(Arc::as_ref)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "HTTP 轮询已中止",
+                    let total_ms = step_started.elapsed().as_millis() as u64;
+                    log.emit_summary("[ERROR] HTTP 轮询已中止");
+                    log.emit_summary(format!(
+                        "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
                     ));
+                    return Ok(StepOutcome {
+                        http: Some(HttpStepResult {
+                            http_status: res.http_status,
+                            expected_statuses: expected,
+                            assertions_passed: 0,
+                            assertions_total,
+                            business_failed: false,
+                            transport_error: res.http_status.is_none(),
+                            warnings,
+                            total_warnings,
+                        }),
+                        step_error: Some((io::ErrorKind::Interrupted, "HTTP 轮询已中止".into())),
+                        exit_code: None,
+                        ..Default::default()
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             continue;
         }
-        break (code, body);
+        break res;
     };
 
-    ctx.emit(format!("[HTTP] 响应状态 {status_code}"));
-    if !expected.contains(&status_code) {
-        // 未完成提取的响应可能包含新令牌，不进入诊断与运行日志。
-        return Err(io::Error::other(format!(
-            "HTTP 状态校验失败：期望 {:?}，实际 {status_code}，响应正文已隐藏",
-            expected
-        )));
+    if attempt > 1 {
+        let retry_note = format!("共发起 {attempt} 次请求（重试 {} 次）", attempt - 1);
+        push_warning(retry_note, &scrubber_snap);
     }
 
-    let need_json = !spec.json_assertions.is_empty() || !spec.extract_outputs.is_empty();
+    // 分支 1：无 HTTP 响应的网络 / 超时 / DNS / TLS 错误（禁止伪造 HTTP 0）。
+    let Some(status_code) = curl_res.http_status else {
+        let (err_kind, err_msg) = curl_res
+            .transport_error
+            .unwrap_or_else(|| (io::ErrorKind::Other, "HTTP 请求未收到有效响应".to_owned()));
+        let total_ms = step_started.elapsed().as_millis() as u64;
+        log.emit("[HTTP] 未收到 HTTP 响应");
+        log.emit(format!("[HTTP] 请求耗时 {}ms", curl_res.elapsed_ms));
+        if has_multipart && !mp_files.is_empty() {
+            log.emit("[UPLOAD] 文件上传失败");
+        }
+        log.emit_summary(format!("[ERROR] {err_msg}"));
+        log.emit_summary(format!(
+            "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+        ));
+        return Ok(StepOutcome {
+            http: Some(HttpStepResult {
+                http_status: None,
+                expected_statuses: expected,
+                assertions_passed: 0,
+                assertions_total,
+                business_failed: false,
+                transport_error: true,
+                warnings,
+                total_warnings,
+            }),
+            step_error: Some((err_kind, err_msg)),
+            exit_code: None,
+            ..Default::default()
+        });
+    };
+
+    log.emit(format!("[HTTP] 响应状态 {status_code}"));
+    log.emit(format!("[HTTP] 请求耗时 {}ms", curl_res.elapsed_ms));
+
+    // 分支 1b：已收到 HTTP 状态码但响应体超过 4 MiB 安全上限。
+    if curl_res.body_too_large {
+        let (err_kind, err_msg) = curl_res.transport_error.unwrap_or_else(|| {
+            (
+                io::ErrorKind::InvalidData,
+                "HTTP 响应体超过 4 MiB 安全上限，已中止读取".into(),
+            )
+        });
+        let total_ms = step_started.elapsed().as_millis() as u64;
+        log.emit_summary(format!("[ERROR] {err_msg}"));
+        log.emit_summary(format!(
+            "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+        ));
+        return Ok(StepOutcome {
+            http: Some(HttpStepResult {
+                http_status: Some(status_code),
+                expected_statuses: expected,
+                assertions_passed: 0,
+                assertions_total,
+                business_failed: true,
+                transport_error: false,
+                warnings,
+                total_warnings,
+            }),
+            step_error: Some((err_kind, err_msg)),
+            exit_code: None,
+            ..Default::default()
+        });
+    }
+
+    let status_op = if expected.len() == 1 { "equals" } else { "in" };
+    let expected_desc = format_expected_statuses(&expected);
+    if !expected.contains(&status_code) {
+        let total_ms = step_started.elapsed().as_millis() as u64;
+        log.emit_summary(format!("[FAIL] HTTP 状态码（{status_op}）"));
+        log.emit_summary(format!("       {expected_desc}"));
+        log.emit_summary(format!("       实际 {status_code}"));
+        if has_multipart && !mp_files.is_empty() {
+            log.emit_summary("[UPLOAD] 文件上传失败");
+        }
+        log.emit_summary("[ERROR] HTTP 状态校验失败（响应正文已隐藏）");
+        log.emit_summary(format!(
+            "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+        ));
+        // 未完成提取的响应可能包含新令牌，不进入诊断与运行日志。
+        return Ok(StepOutcome {
+            http: Some(HttpStepResult {
+                http_status: Some(status_code),
+                expected_statuses: expected.clone(),
+                assertions_passed: 0,
+                assertions_total,
+                business_failed: false,
+                transport_error: false,
+                warnings,
+                total_warnings,
+            }),
+            step_error: Some((
+                io::ErrorKind::Other,
+                format!("HTTP 状态校验失败：{expected_desc}，实际 {status_code}，响应正文已隐藏"),
+            )),
+            exit_code: None,
+            ..Default::default()
+        });
+    }
+
+    log.emit(format!("[PASS] HTTP 状态码（{status_op}）"));
+    log.emit(format!("       {expected_desc}"));
+    log.emit(format!("       实际 {status_code}"));
+
+    let need_json = assertions_total > 0 || outputs_total > 0;
     let mut outputs_public = BTreeMap::new();
     let mut outputs_secret = BTreeMap::new();
+    let mut assertions_passed = 0usize;
+    let mut outputs_ok = 0usize;
+    let mut fallback_count = 0usize;
+
     if need_json {
-        let json: Value = serde_json::from_str(&body).map_err(|e| {
-            let line = e.line();
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("HTTP 响应不是合法 JSON（第 {line} 行）"),
-            )
-        })?;
-        // 严格校验业务码与全部自定义断言（防 HTTP 200 但业务体失败假阳性）
-        evaluate_json_assertions(&json, &spec.json_assertions, &|tpl| ctx.eval_str(tpl))?;
+        let json: Value = match serde_json::from_str(&curl_res.body) {
+            Ok(v) => v,
+            Err(e) => {
+                let line = e.line();
+                let total_ms = step_started.elapsed().as_millis() as u64;
+                log.emit(format!(
+                    "[FAIL] JSON 响应解析失败（第 {line} 行，响应正文已隐藏）"
+                ));
+                log.emit_summary("[ERROR] HTTP 请求成功，业务校验失败");
+                log.emit_summary(format!(
+                    "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+                ));
+                return Ok(StepOutcome {
+                    http: Some(HttpStepResult {
+                        http_status: Some(status_code),
+                        expected_statuses: expected,
+                        assertions_passed: 0,
+                        assertions_total,
+                        business_failed: true,
+                        transport_error: false,
+                        warnings,
+                        total_warnings,
+                    }),
+                    step_error: Some((
+                        io::ErrorKind::InvalidData,
+                        format!("业务校验失败：HTTP 响应不是合法 JSON（第 {line} 行）"),
+                    )),
+                    exit_code: None,
+                    ..Default::default()
+                });
+            }
+        };
+
+        // 在执行任何断言前先保护全部声明为 secret（或字段名敏感）的响应路径及其别名值。
+        let mut secret_paths = BTreeSet::new();
         for ext in &spec.extract_outputs {
-            let (val, used_default) = extract_response(&json, ext, &ctx.env.id)?;
-            if used_default {
-                ctx.emit(format!(
-                    "[WARN] HTTP 响应缺少 {}，输出 {} 使用环境 {} 的已配置缺省值",
-                    ext.json_path, ext.output_key, ctx.env.id
+            if ext.secret
+                || crate::cicd::conf::is_sensitive_field_name(&ext.output_key)
+                || crate::cicd::conf::is_sensitive_field_name(&ext.json_path)
+            {
+                secret_paths.insert(super::canonical_json_path(&ext.json_path));
+                secret_paths.insert(ext.json_path.clone());
+                secret_paths.insert(ext.output_key.clone());
+                if let Some(found) = json_get_path(&json, &ext.json_path) {
+                    let s = json_value_to_string(found);
+                    if !s.is_empty() {
+                        ctx.register_secret(s);
+                    }
+                }
+            }
+        }
+
+        // 逐条执行断言并在首条失败后立即停止（保留既有短路语义，避免后续模板异常掩盖首错）。
+        let cur_scrubber = ctx.current_scrubber();
+        let (results, unexecuted) = match evaluate_json_assertions_detailed(
+            &json,
+            &spec.json_assertions,
+            &secret_paths,
+            &|tpl| {
+                let ev = eval_template(tpl, ctx.expr_ctx)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let used_secret = !ev.referenced_secrets.is_empty();
+                for s in ev.referenced_secrets {
+                    ctx.register_secret(s);
+                }
+                Ok((ev.text, used_secret))
+            },
+            &cur_scrubber,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let total_ms = step_started.elapsed().as_millis() as u64;
+                let msg = cur_scrubber.scrub(&e.to_string());
+                log.emit_summary(format!("[ERROR] 断言表达式求值失败：{msg}"));
+                log.emit_summary(format!(
+                    "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+                ));
+                return Ok(StepOutcome {
+                    http: Some(HttpStepResult {
+                        http_status: Some(status_code),
+                        expected_statuses: expected,
+                        assertions_passed: 0,
+                        assertions_total,
+                        business_failed: true,
+                        transport_error: false,
+                        warnings,
+                        total_warnings,
+                    }),
+                    step_error: Some((e.kind(), msg)),
+                    exit_code: None,
+                    ..Default::default()
+                });
+            }
+        };
+
+        let mut first_fail_msg: Option<String> = None;
+        let mut logged_failure = false;
+        for (idx, r) in results.iter().enumerate() {
+            let safe_path = sanitize_log_label(&r.path, 64, &cur_scrubber);
+            if r.passed {
+                assertions_passed += 1;
+            } else if first_fail_msg.is_none() {
+                let why = r.reason.as_deref().unwrap_or("校验不通过");
+                first_fail_msg = Some(format!(
+                    "业务校验失败：字段 `{safe_path}`（{}）· {why}（期望 {}，实际 {}）",
+                    r.op_label, r.expected_display, r.actual_display
                 ));
             }
-            if ext.secret {
-                ctx.register_secret(val.clone());
-                outputs_secret.insert(ext.output_key.clone(), val);
-            } else {
-                outputs_public.insert(ext.output_key.clone(), val);
+            if !r.passed {
+                // 失败项无论是否超过逐条上限或日志预算，都强制写入摘要以精确定位具体字段。
+                logged_failure = true;
+                log.emit_summary(format!("[FAIL] {safe_path} 校验失败（{}）", r.op_label));
+                log.emit_summary(format!("       比较方式 {}", r.op_label));
+                log.emit_summary(format!("       期望 {}", r.expected_display));
+                log.emit_summary(format!("       实际 {}", r.actual_display));
+                if let Some(ref why) = r.reason {
+                    log.emit_summary(format!("       原因 {why}"));
+                }
+            } else if idx < MAX_HTTP_ASSERTION_LOGS {
+                log.emit(format!("[PASS] {safe_path}（{}）", r.op_label));
+                let exp_line = match r.op_label {
+                    "in" => format!("       期望属于 {}", r.expected_display),
+                    _ => format!("       期望 {}", r.expected_display),
+                };
+                log.emit(exp_line);
+                log.emit(format!("       实际 {}", r.actual_display));
             }
+        }
+        if results.len() > MAX_HTTP_ASSERTION_LOGS {
+            let passed_omitted = results
+                .len()
+                .saturating_sub(MAX_HTTP_ASSERTION_LOGS)
+                .saturating_sub(usize::from(logged_failure));
+            if passed_omitted > 0 {
+                log.emit_summary(format!(
+                    "[WARN] 业务断言明细超过 {MAX_HTTP_ASSERTION_LOGS} 条，已省略 {passed_omitted} 条通过明细（已执行断言均已完成校验）"
+                ));
+            }
+        }
+        if unexecuted > 0 {
+            log.emit_summary(format!(
+                "[INFO] 遇首条断言失败已停止后续校验（其余 {unexecuted} 条未执行）"
+            ));
+        }
+
+        if let Some(fail_msg) = first_fail_msg {
+            let total_ms = step_started.elapsed().as_millis() as u64;
+            if has_multipart && !mp_files.is_empty() {
+                log.emit("[UPLOAD] 文件上传未通过业务校验");
+            }
+            log.emit_summary("[ERROR] HTTP 请求成功，业务校验失败");
+            log.emit_summary(format!(
+                "[ERROR] 业务断言 {assertions_passed}/{assertions_total} 通过（未执行 {unexecuted} 条）"
+            ));
+            log.emit_summary(format!(
+                "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+            ));
+            return Ok(StepOutcome {
+                http: Some(HttpStepResult {
+                    http_status: Some(status_code),
+                    expected_statuses: expected,
+                    assertions_passed,
+                    assertions_total,
+                    business_failed: true,
+                    transport_error: false,
+                    warnings,
+                    total_warnings,
+                }),
+                step_error: Some((io::ErrorKind::Other, fail_msg)),
+                exit_code: None,
+                ..Default::default()
+            });
+        }
+
+        // 业务断言全部通过后，逐项提取输出变量（遇错即停，拒绝部分写入或继续吞错）。
+        let mut extract_err: Option<String> = None;
+        let safe_env = sanitize_log_label(&ctx.env.id, 32, &cur_scrubber);
+        for (idx, ext) in spec.extract_outputs.iter().enumerate() {
+            let safe_key = sanitize_log_label(&ext.output_key, 48, &cur_scrubber);
+            let safe_path = sanitize_log_label(&ext.json_path, 64, &cur_scrubber);
+            match extract_response(&json, ext, &ctx.env.id) {
+                Ok((val, used_default)) => {
+                    outputs_ok += 1;
+                    if used_default {
+                        fallback_count += 1;
+                        let safe_def =
+                            safe_scalar_display(&ext.output_key, &val, ext.secret, &cur_scrubber);
+                        let warn_text = format!(
+                            "响应缺少 {safe_path}，输出 {safe_key} 使用环境 {safe_env} 配置的默认值"
+                        );
+                        if idx < MAX_HTTP_OUTPUT_LOGS {
+                            log.emit(format!("[WARN] 未找到响应字段 {safe_path}"));
+                            log.emit(format!(
+                                "[WARN] {safe_key} 使用环境 {safe_env} 配置的默认值（值 {safe_def}）"
+                            ));
+                            log.emit(format!(
+                                "[OUTPUT] {safe_key}（来源 {safe_path}）已就绪（使用环境 {safe_env} 默认值）"
+                            ));
+                        }
+                        push_warning(warn_text, &cur_scrubber);
+                    } else if idx < MAX_HTTP_OUTPUT_LOGS {
+                        if ext.secret {
+                            log.emit(format!(
+                                "[OUTPUT] {safe_key}（来源 {safe_path}）提取成功（敏感值已隐藏）"
+                            ));
+                        } else {
+                            let safe_val =
+                                safe_scalar_display(&ext.output_key, &val, false, &cur_scrubber);
+                            log.emit(format!(
+                                "[OUTPUT] {safe_key}（来源 {safe_path}）提取成功，值 {safe_val}"
+                            ));
+                        }
+                    }
+                    if ext.secret {
+                        ctx.register_secret(val.clone());
+                        outputs_secret.insert(ext.output_key.clone(), val);
+                    } else {
+                        outputs_public.insert(ext.output_key.clone(), val);
+                    }
+                }
+                Err(e) => {
+                    let msg = sanitize_log_label(&e.to_string(), 160, &cur_scrubber);
+                    log.emit_summary(format!(
+                        "[FAIL] 输出变量 {safe_key}（来源 {safe_path}）提取失败：{msg}"
+                    ));
+                    extract_err = Some(msg);
+                    break;
+                }
+            }
+        }
+        if spec.extract_outputs.len() > MAX_HTTP_OUTPUT_LOGS {
+            log.emit(format!(
+                "[WARN] 输出变量共 {} 个，已省略 {} 条明细",
+                spec.extract_outputs.len(),
+                spec.extract_outputs.len() - MAX_HTTP_OUTPUT_LOGS
+            ));
+        }
+
+        if let Some(msg) = extract_err {
+            let total_ms = step_started.elapsed().as_millis() as u64;
+            log.emit_summary("[ERROR] HTTP 请求成功，业务校验失败");
+            if assertions_total > 0 {
+                log.emit_summary(format!(
+                    "[ERROR] 业务断言 {assertions_passed}/{assertions_total} 通过"
+                ));
+            }
+            log.emit_summary(format!(
+                "[ERROR] 输出变量 {outputs_ok}/{outputs_total} 提取成功"
+            ));
+            log.emit_summary(format!(
+                "[ERROR] 步骤执行失败（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+            ));
+            return Ok(StepOutcome {
+                http: Some(HttpStepResult {
+                    http_status: Some(status_code),
+                    expected_statuses: expected,
+                    assertions_passed,
+                    assertions_total,
+                    business_failed: true,
+                    transport_error: false,
+                    warnings,
+                    total_warnings,
+                }),
+                step_error: Some((io::ErrorKind::InvalidData, msg)),
+                exit_code: None,
+                ..Default::default()
+            });
         }
     }
 
+    let total_ms = step_started.elapsed().as_millis() as u64;
+    if has_multipart && !mp_files.is_empty() {
+        log.emit_summary("[UPLOAD] 文件上传成功");
+    }
+    log.emit_summary("[SUCCESS] HTTP 请求成功");
+    if assertions_total > 0 {
+        log.emit_summary(format!(
+            "[SUCCESS] 业务断言 {assertions_passed}/{assertions_total} 通过"
+        ));
+    }
+    if outputs_total > 0 {
+        let fb_suffix = if fallback_count > 0 {
+            format!("（含 {fallback_count} 个默认值兜底）")
+        } else {
+            String::new()
+        };
+        log.emit_summary(format!(
+            "[SUCCESS] 输出变量 {outputs_ok}/{outputs_total} 提取成功{fb_suffix}"
+        ));
+    }
+    log.emit_summary(format!(
+        "[SUCCESS] 步骤执行成功（总耗时 {total_ms}ms，警告 {total_warnings} 条）"
+    ));
+
     Ok(StepOutcome {
+        http: Some(HttpStepResult {
+            http_status: Some(status_code),
+            expected_statuses: expected,
+            assertions_passed,
+            assertions_total,
+            business_failed: false,
+            transport_error: false,
+            warnings,
+            total_warnings,
+        }),
         outputs_public,
         outputs_secret,
-        exit_code: Some(status_code as i32),
+        exit_code: None,
         ..Default::default()
     })
 }
@@ -606,7 +1441,7 @@ fn delivery_regression_http_fallback() -> io::Result<()> {
     assert_eq!(extract_response(&real, ext, "blue")?, ("42".into(), false));
     assert!(extract_response(&json!({"code":0}), ext, "blue").is_err());
     assert!(
-        evaluate_json_assertions(
+        super::evaluate_json_assertions(
             &json!({"code":9,"data":{}}),
             &spec.json_assertions,
             &|s| Ok(s.to_owned())

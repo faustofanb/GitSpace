@@ -230,13 +230,17 @@ impl StepExecCtx<'_> {
 pub struct StepOutcome {
     /// 由调度器在判定步骤成功或失败前持久化。
     pub delivery: Option<gitspace_domain::cicd::DeliveryReceipt>,
+    /// HTTP 步骤结构化结果（无论成功或失败均由调度器在错误返回前接收并落盘）。
+    pub http: Option<gitspace_domain::cicd::HttpStepResult>,
+    /// 携带结构化回执后仍需将本步标记为失败的错误描述（与 `http` 配合，避免丢弃状态码）。
+    pub step_error: Option<(io::ErrorKind, String)>,
     /// 公开输出键值（写入 `StepRunRecord.outputs_public` 与下游上下文）。
     pub outputs_public: BTreeMap<String, String>,
     /// 敏感输出键值（仅驻留内存上下文，绝不落盘或打印）。
     pub outputs_secret: BTreeMap<String, String>,
     /// 本步产生并校验通过的具名制品列表。
     pub artifacts: Vec<ArtifactRecord>,
-    /// 退出码（命令/SSH/HTTP 状态码）。
+    /// 进程退出码（命令/SSH；新 HTTP 步骤固定为 `None`，状态码统一放入 `http.http_status`）。
     pub exit_code: Option<i32>,
     /// 若本步为 `GitCheckout`，返回更新后的 `(work_dir, branch, commit_oid, dirty, tmp_guard, cleanup_branch)`。
     pub checkout_update: Option<CheckoutUpdate>,
@@ -447,64 +451,258 @@ pub(super) fn json_value_to_string(val: &Value) -> String {
     }
 }
 
-/// 对 JSON 文档执行全部断言规则，任一条不通过立即返回精确中文错误（Fail-Closed）。
+/// 单条 JSON 断言的执行明细（用于结构化安全日志输出与定位失败字段）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct JsonAssertionResult {
+    /// 断言字段路径。
+    pub path: String,
+    /// 比较操作符名称。
+    pub op_label: &'static str,
+    /// 经安全脱敏后的期望值描述。
+    pub expected_display: String,
+    /// 经安全脱敏后的实际值描述。
+    pub actual_display: String,
+    /// 本条断言是否通过。
+    pub passed: bool,
+    /// 失败时的明确原因（字段缺失、为 null、类型不匹配、值不匹配等）。
+    pub reason: Option<String>,
+}
+
+/// 将 JSON 节点分类并格式化为安全可读文本（对象与数组仅展示类型与规模，不展开原始载荷）。
+fn format_json_actual_safe(
+    field_path: &str,
+    found: Option<&Value>,
+    force_secret: bool,
+    scrubber: &SecretScrubber,
+) -> (String, &'static str) {
+    match found {
+        None => ("缺失".into(), "缺失"),
+        Some(Value::Null) => ("null".into(), "null"),
+        Some(Value::Bool(b)) => (
+            if force_secret || super::super::conf::is_sensitive_field_name(field_path) {
+                "[已隐藏]".into()
+            } else {
+                b.to_string()
+            },
+            "布尔",
+        ),
+        Some(Value::Number(n)) => (
+            if force_secret || super::super::conf::is_sensitive_field_name(field_path) {
+                "[已隐藏]".into()
+            } else {
+                n.to_string()
+            },
+            "数字",
+        ),
+        Some(Value::String(s)) => (
+            super::super::conf::safe_scalar_display(field_path, s, force_secret, scrubber),
+            "字符串",
+        ),
+        Some(Value::Object(_)) => ("[对象已隐藏]".into(), "对象"),
+        Some(Value::Array(arr)) => (format!("[数组({}项)已隐藏]", arr.len()), "数组"),
+    }
+}
+
+/// 规范化用于敏感路径别名比对的 JSON 路径文本。
+pub(super) fn canonical_json_path(raw: &str) -> String {
+    normalize_json_path(raw).join(".")
+}
+
+/// 逐条执行 JSON 断言并遇首错即停（保留原有比较与短路语义，绝不二次求值或把未执行项计为通过）。
+pub(super) fn evaluate_json_assertions_detailed(
+    root: &Value,
+    assertions: &[JsonAssertion],
+    secret_paths: &BTreeSet<String>,
+    eval_expected_meta: &dyn Fn(&str) -> io::Result<(String, bool)>,
+    scrubber: &SecretScrubber,
+) -> io::Result<(Vec<JsonAssertionResult>, usize)> {
+    let mut results = Vec::with_capacity(assertions.len());
+    for (idx, assertion) in assertions.iter().enumerate() {
+        let found = json_get_path(root, &assertion.path);
+        let canon = canonical_json_path(&assertion.path);
+        let path_is_secret = secret_paths.contains(&canon)
+            || secret_paths.contains(&assertion.path)
+            || super::super::conf::is_sensitive_field_name(&assertion.path);
+        let item = match &assertion.op {
+            JsonAssertOp::Exists => {
+                let (actual_display, kind) =
+                    format_json_actual_safe(&assertion.path, found, path_is_secret, scrubber);
+                let passed = found.is_some_and(|v| !v.is_null());
+                let reason = (!passed).then(|| {
+                    if found.is_none() {
+                        "字段缺失".into()
+                    } else {
+                        format!("字段值为 {kind}")
+                    }
+                });
+                JsonAssertionResult {
+                    path: assertion.path.clone(),
+                    op_label: "exists",
+                    expected_display: "存在（非 null）".into(),
+                    actual_display,
+                    passed,
+                    reason,
+                }
+            }
+            JsonAssertOp::NotExists => {
+                let (actual_display, kind) =
+                    format_json_actual_safe(&assertion.path, found, path_is_secret, scrubber);
+                let passed = found.is_none_or(Value::is_null);
+                let reason = (!passed).then(|| format!("字段不应存在（实际类型为 {kind}）"));
+                JsonAssertionResult {
+                    path: assertion.path.clone(),
+                    op_label: "not_exists",
+                    expected_display: "不存在或为 null".into(),
+                    actual_display,
+                    passed,
+                    reason,
+                }
+            }
+            JsonAssertOp::NonEmpty => {
+                let (actual_display, _) =
+                    format_json_actual_safe(&assertion.path, found, path_is_secret, scrubber);
+                let s = found.map(json_value_to_string).unwrap_or_default();
+                let passed = !s.trim().is_empty();
+                let reason = (!passed).then(|| match found {
+                    None => "字段缺失".into(),
+                    Some(Value::Null) => "字段值为 null".into(),
+                    Some(Value::String(_)) => "字段值为空字符串".into(),
+                    _ => "字段值为空".into(),
+                });
+                JsonAssertionResult {
+                    path: assertion.path.clone(),
+                    op_label: "non_empty",
+                    expected_display: "非空值".into(),
+                    actual_display,
+                    passed,
+                    reason,
+                }
+            }
+            JsonAssertOp::Equals(expected_tpl) => {
+                let (expected, exp_secret) = eval_expected_meta(expected_tpl)?;
+                let force_secret = exp_secret || path_is_secret;
+                let (actual_display, kind) =
+                    format_json_actual_safe(&assertion.path, found, force_secret, scrubber);
+                let expected_display = super::super::conf::safe_scalar_display(
+                    &assertion.path,
+                    &expected,
+                    force_secret,
+                    scrubber,
+                );
+                // 严格保留既有 json_value_to_string 比较语义（含容器序列化）。
+                let actual_raw = found.map(json_value_to_string).unwrap_or_default();
+                let passed = actual_raw == expected;
+                let reason = (!passed).then(|| match found {
+                    None => "字段缺失".into(),
+                    Some(Value::Null) => "字段值为 null".into(),
+                    Some(Value::Object(_)) | Some(Value::Array(_)) => {
+                        format!("与期望不符（实际为{kind}）")
+                    }
+                    Some(Value::String(s)) if s.trim().is_empty() => "字段值为空字符串".into(),
+                    _ => "值不匹配".into(),
+                });
+                JsonAssertionResult {
+                    path: assertion.path.clone(),
+                    op_label: "equals",
+                    expected_display,
+                    actual_display,
+                    passed,
+                    reason,
+                }
+            }
+            JsonAssertOp::In(candidates) => {
+                let mut expanded = Vec::with_capacity(candidates.len());
+                let mut any_secret = path_is_secret;
+                for c in candidates {
+                    let (val, is_sec) = eval_expected_meta(c)?;
+                    any_secret |= is_sec;
+                    expanded.push(val);
+                }
+                let (actual_display, kind) =
+                    format_json_actual_safe(&assertion.path, found, any_secret, scrubber);
+                let expected_display = if any_secret {
+                    super::super::conf::REDACTED_OUTPUT_PLACEHOLDER.into()
+                } else {
+                    let shown: Vec<String> = expanded
+                        .iter()
+                        .take(8)
+                        .map(|v| {
+                            super::super::conf::safe_scalar_display(
+                                &assertion.path,
+                                v,
+                                false,
+                                scrubber,
+                            )
+                        })
+                        .collect();
+                    if expanded.len() > 8 {
+                        format!("[{}, …（共 {} 项）]", shown.join(", "), expanded.len())
+                    } else {
+                        format!("[{}]", shown.join(", "))
+                    }
+                };
+                // 严格保留既有 json_value_to_string 比较语义（含容器序列化）。
+                let actual_raw = found.map(json_value_to_string).unwrap_or_default();
+                let passed = expanded.iter().any(|e| e == &actual_raw);
+                let reason = (!passed).then(|| match found {
+                    None => "字段缺失".into(),
+                    Some(Value::Null) => "字段值为 null".into(),
+                    Some(Value::Object(_)) | Some(Value::Array(_)) => {
+                        format!("不在允许值集合中（实际为{kind}）")
+                    }
+                    Some(Value::String(s)) if s.trim().is_empty() => "字段值为空字符串".into(),
+                    _ => "不在允许值集合中".into(),
+                });
+                JsonAssertionResult {
+                    path: assertion.path.clone(),
+                    op_label: "in",
+                    expected_display,
+                    actual_display,
+                    passed,
+                    reason,
+                }
+            }
+        };
+        let failed = !item.passed;
+        results.push(item);
+        if failed {
+            let unexecuted = assertions.len().saturating_sub(idx + 1);
+            return Ok((results, unexecuted));
+        }
+    }
+    Ok((results, 0))
+}
+
+/// 对 JSON 文档执行全部断言规则，任一条不通过立即返回脱敏中文错误（Fail-Closed，供 `Verify` 复用）。
 pub(super) fn evaluate_json_assertions(
     root: &Value,
     assertions: &[JsonAssertion],
     eval_expected: &dyn Fn(&str) -> io::Result<String>,
 ) -> io::Result<()> {
-    for assertion in assertions {
-        let found = json_get_path(root, &assertion.path);
-        match &assertion.op {
-            JsonAssertOp::Exists => {
-                if found.is_none_or(Value::is_null) {
-                    return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 缺失或为 null",
-                        assertion.path
-                    )));
-                }
-            }
-            JsonAssertOp::NotExists => {
-                if found.is_some_and(|v| !v.is_null()) {
-                    return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 不应存在",
-                        assertion.path
-                    )));
-                }
-            }
-            JsonAssertOp::NonEmpty => {
-                let s = found.map(json_value_to_string).unwrap_or_default();
-                if s.trim().is_empty() {
-                    return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 为空或不存在",
-                        assertion.path
-                    )));
-                }
-            }
-            JsonAssertOp::Equals(expected_tpl) => {
-                let expected = eval_expected(expected_tpl)?;
-                let actual = found.map(json_value_to_string).unwrap_or_default();
-                if actual != expected {
-                    return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 与期望不符（响应值已隐藏）",
-                        assertion.path
-                    )));
-                }
-            }
-            JsonAssertOp::In(candidates) => {
-                let actual = found.map(json_value_to_string).unwrap_or_default();
-                let mut expanded = Vec::with_capacity(candidates.len());
-                for c in candidates {
-                    expanded.push(eval_expected(c)?);
-                }
-                if !expanded.iter().any(|e| e == &actual) {
-                    return Err(io::Error::other(format!(
-                        "JSON 断言失败：字段 `{}` 不在允许值集合中（响应值已隐藏）",
-                        assertion.path
-                    )));
-                }
-            }
-        }
+    let scrubber = SecretScrubber::default();
+    let empty = BTreeSet::new();
+    let (results, _) = evaluate_json_assertions_detailed(
+        root,
+        assertions,
+        &empty,
+        &|tpl| Ok((eval_expected(tpl)?, false)),
+        &scrubber,
+    )?;
+    if let Some(first_fail) = results.into_iter().find(|r| !r.passed) {
+        let msg = match first_fail.op_label {
+            "exists" => format!("JSON 断言失败：字段 `{}` 缺失或为 null", first_fail.path),
+            "not_exists" => format!("JSON 断言失败：字段 `{}` 不应存在", first_fail.path),
+            "non_empty" => format!("JSON 断言失败：字段 `{}` 为空或不存在", first_fail.path),
+            "equals" => format!(
+                "JSON 断言失败：字段 `{}` 与期望不符（响应值已隐藏）",
+                first_fail.path
+            ),
+            _ => format!(
+                "JSON 断言失败：字段 `{}` 不在允许值集合中（响应值已隐藏）",
+                first_fail.path
+            ),
+        };
+        return Err(io::Error::other(msg));
     }
     Ok(())
 }

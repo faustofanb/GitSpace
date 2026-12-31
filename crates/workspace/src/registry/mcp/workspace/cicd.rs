@@ -598,7 +598,14 @@ impl WorkspaceMcpHandler<'_> {
             let (scrub, _) = self.collect_cicd_scrubber_and_roots(key, &cfg);
             let jobs=r.jobs.iter().filter(|j|matches("job_id",&j.id)).map(|j|{
                 let steps=j.steps.iter().filter(|s|matches("step_id",&s.id)).map(|s|json!({
-                    "id":s.id,"status":s.status,"elapsed_ms":s.elapsed_ms,"exit_code":s.exit_code,
+                    "id":s.id,"name":s.name,"kind_label":s.kind_label,"status":s.status,"elapsed_ms":s.elapsed_ms,
+                    // 保留历史记录既有 exit_code 值以兼容旧客户端；新字段区分 HTTP 状态码与进程退出码。
+                    "exit_code":s.exit_code,
+                    "process_exit_code":if s.is_http_request(){None}else{s.exit_code},
+                    "http_status":s.effective_http_status(),
+                    "http":s.http,
+                    "warning_count":s.warning_count(),
+                    "code_badges":s.code_badges(),
                     "error":s.error,"delivery":s.delivery,"verdict":s.delivery.as_ref().map(DeliveryReceipt::verdict)
                 })).collect::<Vec<_>>();
                 json!({"id":j.id,"status":j.status,"commit":j.commit_oid,"error":j.error,"steps":steps,"artifacts":j.artifacts})
@@ -784,6 +791,7 @@ impl WorkspaceMcpHandler<'_> {
                     "name": j.name,
                     "status": j.status.label(),
                     "failed_step_id": j.failed_step_id,
+                    "warning_count": j.steps.iter().map(|s| s.warning_count()).sum::<usize>(),
                     "error": j.error,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),

@@ -34,6 +34,12 @@ impl WorkspacePreview {
                     .iter()
                     .find(|x| x.status == JobStatus::Failed)
                     .map(|x| x.name.clone());
+                let warn_cnt: usize = rec
+                    .jobs
+                    .iter()
+                    .flat_map(|j| &j.steps)
+                    .map(StepRunRecord::warning_count)
+                    .sum();
                 body = body.child(
                     v_flex()
                         .id(SharedString::from(format!("cicd-hist-{}", rec.run_id)))
@@ -121,14 +127,18 @@ impl WorkspacePreview {
                                 .gap_2()
                                 .items_center()
                                 .child(shell::badge(
-                                    if rec.passed {
-                                        "通过"
+                                    if rec.passed && warn_cnt > 0 {
+                                        format!("通过 · {warn_cnt} 条告警")
+                                    } else if rec.passed {
+                                        "通过".into()
                                     } else if rec.cancelled {
-                                        "中止"
+                                        "中止".into()
                                     } else {
-                                        "失败"
+                                        "失败".into()
                                     },
-                                    if rec.passed {
+                                    if rec.passed && warn_cnt > 0 {
+                                        shell::Tone::Warning
+                                    } else if rec.passed {
                                         shell::Tone::Success
                                     } else if rec.cancelled {
                                         shell::Tone::Warning
