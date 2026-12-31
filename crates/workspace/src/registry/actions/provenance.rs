@@ -140,6 +140,8 @@ impl LocalWorkspace {
         let started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        file.entries.retain(|git_dir, _| git_dir.exists());
+        const MAX_PROVENANCE_ENTRIES: usize = 128;
         file.entries.insert(
             canonical_git_dir(&co.git_dir),
             OpProvenanceEntry {
@@ -151,6 +153,17 @@ impl LocalWorkspace {
                 started_at,
             },
         );
+        if file.entries.len() > MAX_PROVENANCE_ENTRIES {
+            let mut order: Vec<(u64, PathBuf)> = file
+                .entries
+                .iter()
+                .map(|(p, e)| (e.started_at, p.clone()))
+                .collect();
+            order.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+            for (_, p) in order.into_iter().skip(MAX_PROVENANCE_ENTRIES) {
+                file.entries.remove(&p);
+            }
+        }
         write_json(&path, &file, true)
     }
 
@@ -291,13 +304,13 @@ impl LocalWorkspace {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
-        if pure_git {
-            return Ok(());
-        }
         if self.registry.manual(co.repo.workspace)? {
             return Err(io::Error::other(
                 "当前工作区处于人工验收保护期，已阻止改写冲突文件",
             ));
+        }
+        if pure_git {
+            return Ok(());
         }
         let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
         active_policy

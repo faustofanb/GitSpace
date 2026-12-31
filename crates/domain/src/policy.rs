@@ -129,6 +129,26 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// 桌面、应用层与 MCP 共用的默认项目权限上限（16 项，不含模板变基 `Operation::Rebase`）。
+    pub const ALL_DEFAULT_CEILING: &[Self] = &[
+        Self::Mount,
+        Self::Sync,
+        Self::SingleGit,
+        Self::Reorder,
+        Self::Install,
+        Self::Compile,
+        Self::Check,
+        Self::Test,
+        Self::Package,
+        Self::McpRead,
+        Self::McpReply,
+        Self::McpEdit,
+        Self::Pipeline,
+        Self::Trigger,
+        Self::Service,
+        Self::Terminal,
+    ];
+
     /// 文件中的稳定键。
     pub fn key(self) -> &'static str {
         match self {
@@ -220,6 +240,9 @@ impl Effective {
     }
 }
 
+/// 桌面、应用层与 MCP 共用的默认项目权限上限常量（不含 `Operation::Rebase`）。
+pub const DEFAULT_PROJECT_CEILING: &[Operation] = Operation::ALL_DEFAULT_CEILING;
+
 /// 角色 ID 可扩展，作用域固定为预设、工作区、单仓与本需求内的单仓。
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -310,7 +333,16 @@ impl Policy {
             if !valid_id(&p.id)
                 || !ids.insert(p.id.clone())
                 || !field_supported(&p.field)
-                || matches!(p.field.as_str(), "permissions" | "git.actions")
+                || matches!(
+                    p.field.as_str(),
+                    "permissions"
+                        | "git.actions"
+                        | "mcp.tools"
+                        | "ops.command_policy"
+                        | "ops.allowed_executables"
+                        | "workflow.require_manual_project_approval"
+                        | "ops.require_command_activation"
+                )
                 || p.values.is_empty()
             {
                 return Err("策略提供方 ID 重复、字段越界或值为空，请核对 providers".into());
@@ -324,7 +356,16 @@ impl Policy {
                     .chain(&deps.conflicts_with)
                     .any(|key| {
                         !field_supported(key)
-                            || matches!(key.as_str(), "permissions" | "git.actions")
+                            || matches!(
+                                key.as_str(),
+                                "permissions"
+                                    | "git.actions"
+                                    | "mcp.tools"
+                                    | "ops.command_policy"
+                                    | "ops.allowed_executables"
+                                    | "workflow.require_manual_project_approval"
+                                    | "ops.require_command_activation"
+                            )
                     })
             {
                 return Err("依赖声明引用了未知提供方或越界能力".into());
@@ -364,7 +405,13 @@ impl Policy {
         &self,
         global: Option<&Layer>,
     ) -> Result<(WorkflowMode, String), String> {
-        let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
+        let eff = self.resolve_with_global(
+            global,
+            ".",
+            None,
+            &Evidence::default(),
+            DEFAULT_PROJECT_CEILING,
+        )?;
         workflow_mode_from_effective(&eff)
     }
 
@@ -373,7 +420,13 @@ impl Policy {
         &self,
         global: Option<&Layer>,
     ) -> Result<(bool, String), String> {
-        let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
+        let eff = self.resolve_with_global(
+            global,
+            ".",
+            None,
+            &Evidence::default(),
+            DEFAULT_PROJECT_CEILING,
+        )?;
         require_manual_project_approval(&eff)
     }
 
@@ -383,7 +436,13 @@ impl Policy {
         global: Option<&Layer>,
         repo: &str,
     ) -> Result<(crate::jobs::CommandPolicy, String), String> {
-        let eff = self.resolve_with_global(global, repo, None, &Evidence::default(), &[])?;
+        let eff = self.resolve_with_global(
+            global,
+            repo,
+            None,
+            &Evidence::default(),
+            DEFAULT_PROJECT_CEILING,
+        )?;
         ops_command_policy_from_effective(&eff)
     }
 
@@ -392,7 +451,13 @@ impl Policy {
         &self,
         global: Option<&Layer>,
     ) -> Result<(bool, String), String> {
-        let eff = self.resolve_with_global(global, ".", None, &Evidence::default(), &[])?;
+        let eff = self.resolve_with_global(
+            global,
+            ".",
+            None,
+            &Evidence::default(),
+            DEFAULT_PROJECT_CEILING,
+        )?;
         require_ops_command_activation(&eff)
     }
 
@@ -423,14 +488,17 @@ impl Policy {
         if requirement.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
             return Err("未知需求策略字段".into());
         }
-        if requirement.is_some_and(|l| l.contains_key("workflow.require_manual_project_approval")) {
-            return Err("workflow.require_manual_project_approval 仅支持全局或工作区级配置".into());
-        }
-        if requirement.is_some_and(|l| l.contains_key("workflow.mode")) {
-            return Err("workflow.mode 仅支持全局或工作区级配置".into());
-        }
-        if requirement.is_some_and(|l| l.contains_key("ops.require_command_activation")) {
-            return Err("ops.require_command_activation 仅支持全局或工作区级配置".into());
+        if requirement.is_some_and(|l| {
+            l.contains_key("workflow.require_manual_project_approval")
+                || l.contains_key("workflow.mode")
+                || l.contains_key("ops.require_command_activation")
+                || l.contains_key("ops.command_policy")
+                || l.contains_key("ops.allowed_executables")
+                || l.contains_key("mcp.tools")
+        }) {
+            return Err(
+                "安全与工作流门禁字段（workflow.*/ops.*/mcp.tools）禁止在需求层覆盖".into(),
+            );
         }
         let defaults = defaults::providers();
         let patch = defaults::patch(self.pack);
@@ -465,8 +533,8 @@ impl Policy {
             keys.extend(layer.keys().map(String::as_str));
         }
         let mut result = Effective::default();
-        for key in keys {
-            if !matches!(key, "permissions" | "git.actions") {
+        for &key in &keys {
+            if !matches!(key, "permissions" | "git.actions" | "mcp.tools") {
                 let r = if key == "workflow.mode" {
                     let wf_layers = [
                         ("预设包", Some(&patch)),
@@ -478,8 +546,8 @@ impl Policy {
                     if self.preset.contains_key("workflow.mode")
                         || self
                             .repositories
-                            .get(repo)
-                            .is_some_and(|l| l.contains_key("workflow.mode"))
+                            .values()
+                            .any(|l| l.contains_key("workflow.mode"))
                     {
                         res.trace.push(
                             "兼容提示 · 已忽略历史预设/单仓层 workflow.mode（仅全局与工作区层生效）"
@@ -495,6 +563,21 @@ impl Policy {
         }
         result.permissions(ceiling, &layers);
         result.git_actions(&layers);
+        if keys.contains("mcp.tools") {
+            result.mcp_tools(&layers);
+        }
+        result.enforce_monotonic_command_policy(&layers);
+        result.enforce_monotonic_allowed_executables(&layers);
+        result.enforce_monotonic_true_gate(
+            "workflow.require_manual_project_approval",
+            &layers,
+            "上层已启用强制人工立项审核，低层禁止关闭",
+        );
+        result.enforce_monotonic_true_gate(
+            "ops.require_command_activation",
+            &layers,
+            "上层已启用命令激活门禁，低层禁止关闭",
+        );
         if result.value("installer").is_some()
             && (raw.is_some_and(|r| r.conflict.is_some())
                 || tool.is_some_and(|r| r.conflict.is_some())
@@ -544,7 +627,7 @@ impl Policy {
             ("仓库", self.repositories.get(repo)),
         ];
         let mut result = Effective::default();
-        result.permissions(&[Operation::SingleGit], &layers);
+        result.permissions(DEFAULT_PROJECT_CEILING, &layers);
         result.git_actions(&layers);
         let allowed = result.allowed.contains(&Operation::SingleGit)
             && !result.conflicted()
@@ -635,5 +718,195 @@ impl Effective {
         }
         r.values = names(&self.allowed);
         self.fields.insert("permissions".into(), r);
+    }
+
+    /// `mcp.tools` 只允许逐层取交集收窄；上层禁用或清空后，低层不得重新放开。
+    /// 历史停用工具 `codegraph` 静默过滤以免旧配置阻断。
+    fn mcp_tools(&mut self, layers: &[(&str, Option<&Layer>)]) {
+        let mut restricted = false;
+        let mut field = Resolution::default();
+        for &(source, layer) in layers {
+            let Some(op) = layer.and_then(|l| l.get("mcp.tools")) else {
+                continue;
+            };
+            field.trace.push(format!("{source} · {op:?}"));
+            match op {
+                Override::Inherit => {
+                    field.trace.push(format!("{source} · 恢复继承"));
+                }
+                Override::Set(raw_values) => {
+                    let mut clean: Vec<String> = Vec::new();
+                    for v in raw_values {
+                        if v == "codegraph" {
+                            field.trace.push("已忽略停用工具 · codegraph".into());
+                            continue;
+                        }
+                        if !clean.contains(v) {
+                            clean.push(v.clone());
+                        }
+                    }
+                    if restricted {
+                        if field.disabled || clean.iter().any(|v| !field.values.contains(v)) {
+                            field.conflict.get_or_insert_with(|| {
+                                format!("{source} 试图放宽上层 mcp.tools 限制，请移除越界工具")
+                            });
+                        }
+                        field.values.retain(|v| clean.contains(v));
+                    } else {
+                        field.values = clean;
+                        restricted = true;
+                    }
+                }
+                Override::Clear | Override::Disable => {
+                    field.values.clear();
+                    field.disabled |= *op == Override::Disable;
+                    restricted = true;
+                }
+                Override::Use(_) => {
+                    field.values.clear();
+                    field.conflict = Some("mcp.tools 不能由提供方赋予".into());
+                    restricted = true;
+                }
+            }
+        }
+        if restricted {
+            self.fields.insert("mcp.tools".into(), field);
+        }
+    }
+
+    /// `ops.command_policy` 只允许逐层收紧（`unrestricted -> dev -> strict`），低层不得放宽上层。
+    fn enforce_monotonic_command_policy(&mut self, layers: &[(&str, Option<&Layer>)]) {
+        let mut strictest: Option<crate::jobs::CommandPolicy> = None;
+        for &(source, layer) in layers {
+            let Some(op) = layer.and_then(|l| l.get("ops.command_policy")) else {
+                continue;
+            };
+            match op {
+                Override::Inherit => {}
+                Override::Disable | Override::Clear => {
+                    strictest = Some(crate::jobs::CommandPolicy::Strict);
+                }
+                Override::Set(values) => {
+                    if let Some(raw) = values.first()
+                        && let Some(cur) = crate::jobs::CommandPolicy::parse(raw)
+                    {
+                        if let Some(upper) = strictest
+                            && cur.rank() > upper.rank()
+                        {
+                            self.block(
+                                "ops.command_policy",
+                                format!(
+                                    "{source} 试图将命令策略放宽为「{}」（上层限制为「{}」）",
+                                    cur.label(),
+                                    upper.label()
+                                ),
+                            );
+                            let entry = self.fields.entry("ops.command_policy".into()).or_default();
+                            entry.values = vec![upper.key().into()];
+                            entry.disabled = false;
+                        } else {
+                            strictest = Some(cur);
+                        }
+                    }
+                }
+                Override::Use(_) => {
+                    self.block("ops.command_policy", "ops.command_policy 不能由提供方赋予");
+                }
+            }
+        }
+    }
+
+    /// 若上层已显式限制 `ops.allowed_executables`，低层仅允许取子集或禁用/清空，不得新增越界程序。
+    fn enforce_monotonic_allowed_executables(&mut self, layers: &[(&str, Option<&Layer>)]) {
+        let mut upper_set: Option<BTreeSet<String>> = None;
+        let mut upper_values: Option<Vec<String>> = None;
+        for &(source, layer) in layers {
+            let Some(op) = layer.and_then(|l| l.get("ops.allowed_executables")) else {
+                continue;
+            };
+            match op {
+                Override::Inherit => {}
+                Override::Clear | Override::Disable => {
+                    upper_set = Some(BTreeSet::new());
+                    upper_values = Some(Vec::new());
+                }
+                Override::Set(values) => {
+                    let cur: BTreeSet<String> = values
+                        .iter()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .collect();
+                    if let Some(upper) = &upper_set {
+                        if cur.iter().any(|v| !upper.contains(v)) {
+                            self.block(
+                                "ops.allowed_executables",
+                                format!(
+                                    "{source} 试图放宽上层 ops.allowed_executables 白名单，请删除越界程序"
+                                ),
+                            );
+                            if let Some(prev) = &upper_values {
+                                self.fields
+                                    .entry("ops.allowed_executables".into())
+                                    .or_default()
+                                    .values = prev.clone();
+                            }
+                        } else {
+                            upper_set = Some(cur);
+                            upper_values = Some(values.clone());
+                        }
+                    } else {
+                        upper_set = Some(cur);
+                        upper_values = Some(values.clone());
+                    }
+                }
+                Override::Use(_) => {
+                    self.block(
+                        "ops.allowed_executables",
+                        "ops.allowed_executables 不能由提供方赋予",
+                    );
+                }
+            }
+        }
+    }
+
+    /// 布尔安全门禁字段：一旦上层显式设置为 `"true"`，低层不得关闭（设为 `"false"` 或 `Disable`）。
+    fn enforce_monotonic_true_gate(
+        &mut self,
+        field: &str,
+        layers: &[(&str, Option<&Layer>)],
+        reason: &str,
+    ) {
+        let mut locked_true = false;
+        for &(source, layer) in layers {
+            let Some(op) = layer.and_then(|l| l.get(field)) else {
+                continue;
+            };
+            match op {
+                Override::Inherit => {}
+                Override::Disable | Override::Clear | Override::Use(_) => {
+                    if locked_true {
+                        self.block(field, format!("{source} · {reason}"));
+                        let entry = self.fields.entry(field.into()).or_default();
+                        entry.values = vec!["true".into()];
+                        entry.disabled = false;
+                    }
+                }
+                Override::Set(values) => {
+                    match values
+                        .first()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("true") => locked_true = true,
+                        _ if locked_true => {
+                            self.block(field, format!("{source} · {reason}"));
+                            let entry = self.fields.entry(field.into()).or_default();
+                            entry.values = vec!["true".into()];
+                            entry.disabled = false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }

@@ -183,12 +183,17 @@ impl WorkspacePreview {
         let cur_fetch_scope = action.fetch_scope();
         let cur_pull_strategy = action.pull_strategy();
         let is_pure_git = action.pure_git();
+        let has_hard_lock = plan.reasons.iter().any(|r| {
+            r.contains("本区人工验收保护中")
+                || r.contains("当前或目标分支存在进行中任务或绑定")
+                || r.contains("审阅锁定")
+                || r.contains("受保护暂存")
+        });
         let can_retry_pure = !is_pure_git
+            && !has_hard_lock
             && plan.reasons.iter().any(|r| {
                 r.contains("当前项目或仓库策略不允许该操作")
                     || r.contains("改写未推送本地历史超出当前执行权限")
-                    || r.contains("本区人工验收保护中")
-                    || r.contains("当前或目标分支存在进行中任务或绑定")
             });
         let show_tech = cx.new(|_| false);
         w.open_dialog(cx, move |dialog, _, cx| {

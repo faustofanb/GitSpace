@@ -34,14 +34,18 @@ pub(super) fn save_snapshot(
     id: Uuid,
     bytes: &[u8],
 ) -> io::Result<()> {
+    let dir = registry.folder(task.key.workspace);
     let dest = snapshot_path(registry, task, id)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(registry.folder(task.key.workspace))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(&dest).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(&dir)?.sync_all()?;
     if read_regular(&dest, 1024 * 1024)? != bytes {
         return Err(io::Error::other("前像回读失败"));
     }
+    crate::registry::prune_prefixed_files(&dir, "before-", "", 64, Some(32 * 1024 * 1024), &dest);
     Ok(())
 }
 

@@ -163,6 +163,7 @@ pub struct Session {
     target: Scope,
     context: Option<Uuid>,
     started: Instant,
+    timeout_secs: u64,
     phase: u8,
     replies: bool,
     edits: bool,
@@ -185,10 +186,16 @@ impl Session {
             target,
             context: None,
             started: Instant::now(),
+            timeout_secs: 3600,
             phase: 0,
             replies,
             edits: false,
         }
+    }
+    /// 覆盖会话有效期（秒，限定 `300..=28_800`）。
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs.clamp(300, 28_800);
+        self
     }
     /// 用于审计关联，无认证能力。
     pub fn client(&self) -> Uuid {
@@ -196,7 +203,7 @@ impl Session {
     }
     /// 桌面为当前原授权创建独立调试连接，实际指令仍经全部作用域检查。
     pub fn debug_context(&mut self) -> io::Result<Uuid> {
-        if self.started.elapsed() >= Duration::from_secs(3600) {
+        if self.started.elapsed() >= Duration::from_secs(self.timeout_secs) {
             return Err(invalid("调试会话过期"));
         }
         self.phase = 2;
@@ -238,7 +245,7 @@ impl Session {
         if !t.valid(args) {
             return Err("INVALID_PARAMS");
         }
-        if self.started.elapsed() >= Duration::from_secs(3600)
+        if self.started.elapsed() >= Duration::from_secs(self.timeout_secs)
             || (t.bound
                 && !self
                     .context

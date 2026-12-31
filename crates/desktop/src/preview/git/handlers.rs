@@ -357,7 +357,7 @@ impl WorkspacePreview {
         };
         let checkout = p.query.checkout.clone();
         let ignore_ws = p.layout.ignore_ws;
-        let tab_width = self.ui_state.git_tab_width;
+        let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8);
         let syntax_on = self.ui_state.git_syntax_highlight;
         p.detail.row = Some(row);
         p.files_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
@@ -632,7 +632,7 @@ impl WorkspacePreview {
         let oid = p.repo_files.loaded_oid.clone();
         let catalog = self.session.catalog.clone();
         let syntax_on = self.ui_state.git_syntax_highlight;
-        let tab_width = self.ui_state.git_tab_width.clamp(2, 8);
+        let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8);
         let dedup = Some(format!(
             "file:{}:{}:{}",
             checkout.git_dir.display(),
@@ -1042,7 +1042,7 @@ impl WorkspacePreview {
                                 .unwrap_or_default();
                             if p.repo_files.selection.select_all(
                                 &lines,
-                                self.ui_state.git_tab_width.clamp(2, 8) as usize,
+                                self.app_prefs.git.default_tab_width.clamp(2, 8) as usize,
                             ) {
                                 cx.stop_propagation();
                                 cx.notify();

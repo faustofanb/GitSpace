@@ -349,6 +349,14 @@ impl LocalWorkspace {
         &self,
         checkout: &CheckoutIdentity,
     ) -> io::Result<Option<ManagedReviewContext>> {
+        self.resolve_managed_review_context_inner(checkout, false)
+    }
+
+    fn resolve_managed_review_context_inner(
+        &self,
+        checkout: &CheckoutIdentity,
+        locked: bool,
+    ) -> io::Result<Option<ManagedReviewContext>> {
         if self.catalog.active != Some(checkout.repo.workspace) {
             return Ok(None);
         }
@@ -376,7 +384,12 @@ impl LocalWorkspace {
         let Some(task) = binding.owner.clone() else {
             return Ok(None);
         };
-        let VaultStatus::Ready(vault) = self.registry.inspect_vault(entry)? else {
+        let vault_status = if locked {
+            self.registry.inspect_vault_locked(entry)?
+        } else {
+            self.registry.inspect_vault(entry)?
+        };
+        let VaultStatus::Ready(vault) = vault_status else {
             return Ok(None);
         };
         let fast_page = vault
@@ -506,15 +519,17 @@ impl LocalWorkspace {
         Ok(true)
     }
 
-    /// 备份并重置被外部修改导致校验失败的 `review-notes.md`，返回备份文件路径。
+    /// 备份并重置被外部修改导致校验失败的 `review-notes.md`，返回备份文件路径（持工作区与物理仓锁）。
     pub fn recover_external_review_notes(
         &self,
         checkout: &CheckoutIdentity,
     ) -> io::Result<PathBuf> {
+        let _guard = self.registry.lock_workspace(checkout.repo.workspace)?;
+        let _repo = self.repo_lock(checkout)?;
         let ctx = self
-            .resolve_managed_review_context(checkout)?
+            .resolve_managed_review_context_inner(checkout, true)?
             .ok_or_else(|| io::Error::other("当前检出不是受管需求任务树，无需重置审阅文档"))?;
-        let vault = self.review_vault(&ctx.page)?;
+        let vault = self.review_vault_locked(&ctx.page)?;
         vault.recover_external_review_notes(&ctx.page)
     }
 
@@ -560,6 +575,15 @@ impl LocalWorkspace {
             .registry
             .folder(task.key.workspace)
             .join(format!("review-{}.json", Fingerprint::of(task)?.0)))
+    }
+
+    /// 重用文档根的布局和身份校验（调用方须已持有工作区锁）。
+    pub(super) fn review_vault_locked(&self, page: &Page) -> io::Result<LocalVault> {
+        let entry = self.catalog.find(page.document.key.workspace)?;
+        match self.registry.inspect_vault_locked(entry)? {
+            VaultStatus::Ready(vault) => Ok(vault),
+            _ => Err(io::Error::other("批注文档根不可用")),
+        }
     }
 
     /// 重用文档根的布局和身份校验。
@@ -746,7 +770,7 @@ impl ReviewPort for LocalWorkspace {
                 .collect();
         }
         if let Some(notes) = update.notes {
-            let vault = self.review_vault(approved.page())?;
+            let vault = self.review_vault_locked(approved.page())?;
             if let Some((id, bytes)) = update.snapshot {
                 notes::save_snapshot(&self.registry, &r.task, id, &bytes)?;
             }

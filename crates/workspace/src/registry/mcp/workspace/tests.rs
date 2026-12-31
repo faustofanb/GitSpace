@@ -1472,7 +1472,11 @@ fn mcp_worktree_status_diff_summary_and_create_guards() -> io::Result<()> {
     let mut pol = Policy::default();
     pol.workspace.insert(
         "permissions".into(),
-        Override::Set(vec!["git_write".into()]),
+        Override::Set(vec![
+            "mcp_read".into(),
+            "mcp_edit".into(),
+            "git_write".into(),
+        ]),
     );
     let raw_pol = LocalRegistry::format_policy(&pol);
     fs::write(db.policy_path(ws_key), raw_pol)?;
@@ -1732,7 +1736,11 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
     let mut no_mount_pol = Policy::default();
     no_mount_pol.workspace.insert(
         "permissions".into(),
-        Override::Set(vec!["git_write".into()]),
+        Override::Set(vec![
+            "mcp_read".into(),
+            "mcp_edit".into(),
+            "git_write".into(),
+        ]),
     );
     fs::write(
         db.policy_path(ws_key),
@@ -3850,12 +3858,12 @@ fn active_only_prefers_tabs_json_and_falls_back_to_index_json() -> io::Result<()
 #[test]
 fn file_uri_to_path_decodes_utf8_percent_encoding_and_rejects_remote_hosts() {
     assert_eq!(
-        file_uri_to_path("file:///Volumes/%E7%A7%BB%E5%8A%A8%E7%A1%AC%E7%9B%98/My%20WS"),
-        Some(PathBuf::from("/Volumes/移动硬盘/My WS"))
+        file_uri_to_path("file:///mnt/%E6%BC%94%E7%A4%BA%E7%A3%81%E7%9B%98/My%20WS"),
+        Some(PathBuf::from("/mnt/演示磁盘/My WS"))
     );
     assert_eq!(
-        file_uri_to_path("file:///Volumes/移动硬盘/GitSpace"),
-        Some(PathBuf::from("/Volumes/移动硬盘/GitSpace"))
+        file_uri_to_path("file:///mnt/演示磁盘/DemoSpace"),
+        Some(PathBuf::from("/mnt/演示磁盘/DemoSpace"))
     );
     assert_eq!(
         file_uri_to_path("file://localhost/tmp/ws-a?ignored=1#frag"),
@@ -3883,7 +3891,7 @@ fn mcp_roots_list_binds_workspace_from_subdir_and_updates_on_list_changed() -> i
     let db = LocalRegistry::at(data_dir);
     db.initialize()?;
     let entry_a = register_test_workspace(&db, &ws_a, true)?;
-    let entry_b = register_test_workspace(&db, &ws_b, true)?;
+    let _entry_b = register_test_workspace(&db, &ws_b, true)?;
 
     // 将中文与空格编码为 RFC 8089 file:// URI，验证子目录与多根去重。
     let encode_uri = |p: &Path| -> String {
@@ -3900,7 +3908,7 @@ fn mcp_roots_list_binds_workspace_from_subdir_and_updates_on_list_changed() -> i
     };
     let uri_a_sub1 = encode_uri(&ws_a_sub1);
     let uri_a_sub2 = encode_uri(&ws_a_sub2);
-    let uri_b = encode_uri(&ws_b);
+    let _uri_b = encode_uri(&ws_b);
 
     let (server_sock, client_sock) = UnixStream::pair()?;
     let server_reader = io::BufReader::new(server_sock.try_clone()?);
@@ -3979,31 +3987,22 @@ fn mcp_roots_list_binds_workspace_from_subdir_and_updates_on_list_changed() -> i
     )?;
     assert_eq!(read_msg(&mut client_r)?["result"]["isError"], true);
 
-    // 3. 发送 roots/list_changed 切换到 B，服务端重新询问 roots/list 并更新绑定。
+    // 3. 发送 roots/list_changed 尝试切换到 B；已钉死会话严禁通过 roots/list_changed 跳区。
     write_msg(
         &mut client_w,
         &json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
-    )?;
-    let roots_req2 = read_msg(&mut client_r)?;
-    assert_eq!(roots_req2["method"], "roots/list");
-    write_msg(
-        &mut client_w,
-        &json!({
-            "jsonrpc":"2.0","id":roots_req2["id"],
-            "result":{"roots":[{"uri":uri_b}]}
-        }),
     )?;
 
     write_msg(
         &mut client_w,
         &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
     )?;
-    let ov_b = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
-    assert_eq!(ov_b["id"], entry_b.key.0.to_string());
+    let ov_still_a = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
+    assert_eq!(ov_still_a["id"], entry_a.key.0.to_string());
 
     write_msg(
         &mut client_w,
-        &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":ws_a.display().to_string()}}}),
+        &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":ws_b.display().to_string()}}}),
     )?;
     assert_eq!(read_msg(&mut client_r)?["result"]["isError"], true);
 
@@ -4085,7 +4084,7 @@ fn mcp_roots_timeout_and_error_degrade_gracefully_without_blocking() -> io::Resu
         &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
     )?;
     let listed = call_payload(&read_msg(&mut client_r)?).map_err(io::Error::other)?;
-    assert_eq!(listed["scope_mode"], "active_only");
+    assert_eq!(listed["scope_mode"], "pinned_by_session");
     drop(client_w);
     drop(client_r);
     srv_handle
@@ -4499,6 +4498,153 @@ fn mcp_append_repositories_to_approved_managed_requirement_and_create_worktree()
             .as_ref()
             .map(|p| p.repositories.len()),
         Some(1)
+    );
+    Ok(())
+}
+
+/// 验证集中 `McpRead`/`McpEdit` 门禁、`worktree_create` 路径穿越拒绝及 `manual=true` 壳程序拦截。
+#[test]
+fn mcp_centralized_permissions_worktree_traversal_and_manual_shell_guard() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("PermGuardWS");
+    let db = LocalRegistry::at(data_dir);
+    db.initialize()?;
+    let entry = register_test_workspace(&db, &ws_dir, true)?;
+    let repo_dir = ws_dir.join("repo");
+    fs::write(repo_dir.join("README.md"), "# guard\n")?;
+    run_git(&repo_dir, &["add", "README.md"])?;
+    run_git(&repo_dir, &["commit", "-m", "init"])?;
+
+    struct StaticReader(Registration);
+    impl gitspace_application::WorkspaceReader for StaticReader {
+        fn inspect(&self, _root: &Path) -> io::Result<gitspace_domain::Preview> {
+            let item = &self.0.repositories[0];
+            Ok(gitspace_domain::Preview {
+                root: self.0.workspace.root.clone(),
+                config: Default::default(),
+                entries: vec![gitspace_domain::Observation {
+                    relative_path: item.relative_path.clone(),
+                    state: gitspace_domain::RepositoryState::Independent(Box::new(
+                        gitspace_domain::Repository {
+                            common: item.repo.common.clone(),
+                            git_dir: item.git_dir.clone(),
+                            head: gitspace_domain::Head::Branch("main".into()),
+                            oid: None,
+                            remotes: vec![],
+                            occupied: vec![],
+                            evidence: Default::default(),
+                        },
+                    )),
+                }],
+            })
+        }
+    }
+    let reg = db.read(&entry)?;
+    let reader = StaticReader(reg);
+    let apply_policy = |pol: &gitspace_domain::policy::Policy| -> io::Result<()> {
+        let raw = LocalRegistry::format_policy(pol);
+        db.save_policy_draft_text(entry.key, &raw)?;
+        let cat = db.load()?;
+        let plan = gitspace_application::policy::preview_policy(
+            &db,
+            &reader,
+            &cat,
+            gitspace_application::policy::Source::Draft,
+        )?;
+        gitspace_application::policy::confirm_policy(&db, &reader, plan)?;
+        Ok(())
+    };
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}});
+
+    // 1. 移除 mcp_read 与 mcp_edit：workspace_list/workflow_guide_get 仍可读，workspace_overview 与写工具必须拒绝。
+    let mut no_read = gitspace_domain::policy::Policy::default();
+    no_read
+        .workspace
+        .insert("permissions".into(), Override::Set(vec!["mount".into()]));
+    apply_policy(&no_read)?;
+    let r1 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workflow_guide_get","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"noop","kind":"compile","args":["cargo","--version"],"temporary":true}}}),
+        ],
+    )?;
+    assert_ne!(r1[1]["result"]["isError"], true);
+    assert_ne!(r1[2]["result"]["isError"], true);
+    assert_eq!(r1[3]["result"]["isError"], true);
+    assert_eq!(r1[4]["result"]["isError"], true);
+
+    // 2. 仅授予 mcp_read（无 mcp_edit）：workspace_overview 恢复可用，ops_command_upsert 仍被拒。
+    let mut read_only = gitspace_domain::policy::Policy::default();
+    read_only.workspace.insert(
+        "permissions".into(),
+        Override::Set(vec!["mount".into(), "mcp_read".into()]),
+    );
+    apply_policy(&read_only)?;
+    let r2 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"noop","kind":"compile","args":["cargo","--version"],"temporary":true}}}),
+        ],
+    )?;
+    assert_ne!(r2[1]["result"]["isError"], true);
+    assert_eq!(r2[2]["result"]["isError"], true);
+
+    // 3. 授权全部所需权限并启用 unrestricted + job.bad_sh，校验路径穿越拒绝与 manual=true 硬拦截 sh。
+    let mut full = gitspace_domain::policy::Policy::default();
+    full.workspace.insert(
+        "permissions".into(),
+        Override::Set(vec![
+            "mount".into(),
+            "mcp_read".into(),
+            "mcp_edit".into(),
+            "compile".into(),
+        ]),
+    );
+    full.workspace.insert(
+        "ops.command_policy".into(),
+        Override::Set(vec!["unrestricted".into()]),
+    );
+    full.workspace.insert(
+        "job.bad_sh".into(),
+        Override::Set(vec![
+            "compile".into(),
+            "sh".into(),
+            "-c".into(),
+            "echo hi".into(),
+        ]),
+    );
+    apply_policy(&full)?;
+    let r3 = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261231-001","repo":"../escape","slug":"bad"}}}),
+        ],
+    )?;
+    assert_eq!(r3[1]["result"]["isError"], true);
+
+    db.protect_acceptance(entry.key, false)?;
+    let r4 = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.bad_sh"}}}),
+        ],
+    )?;
+    assert_eq!(r4[1]["result"]["isError"], true);
+    let err_txt = r4[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        err_txt.contains("人工验收保护期") && err_txt.contains("壳或系统包装程序"),
+        "unexpected manual shell error: {err_txt}"
     );
     Ok(())
 }

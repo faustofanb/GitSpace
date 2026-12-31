@@ -181,7 +181,7 @@ impl LocalRegistry {
         self.directory().join("ai-agents.json")
     }
 
-    /// 读取第三方 AI Agent 配置；缺失或损坏时回退默认值。
+    /// 读取第三方 AI Agent 配置；缺失返回默认值，损坏或版本不符时先备份再回退默认值。
     pub fn load_ai_agents(&self) -> io::Result<AiAgentsConfig> {
         let path = self.ai_agents_path();
         if require_directory(self.directory()).is_err() {
@@ -194,16 +194,22 @@ impl LocalRegistry {
                 }
                 Ok(cfg)
             }
-            Ok(_) | Err(_) => Ok(AiAgentsConfig::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AiAgentsConfig::default()),
+            Ok(_) | Err(_) => {
+                crate::registry::backup_corrupt_json(&path);
+                Ok(AiAgentsConfig::default())
+            }
         }
     }
 
-    /// 原子保存第三方 AI Agent 配置，并在 Unix 上强制创建 `0600` 临时文件保护密钥。
+    /// 原子保存第三方 AI Agent 配置（持登记锁、禁受限句柄写入），并在 Unix 上强制 `0600` 与父目录 `sync_all`。
     pub fn save_ai_agents(&self, cfg: &AiAgentsConfig) -> io::Result<()> {
-        let dir = self.directory();
-        if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
+        if self.pinned.is_some() {
+            return Err(io::Error::other("受限工作区句柄不可修改全局 AI Agent 配置"));
         }
+        self.ensure_registry_initialized()?;
+        let _guard = self.lock_registry()?;
+        let dir = self.directory();
         let mut clean = cfg.clone();
         clean.schema_version = 1;
         let path = self.ai_agents_path();
@@ -223,6 +229,9 @@ impl LocalRegistry {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            if let Ok(parent) = std::fs::File::open(dir) {
+                let _ = parent.sync_all();
+            }
         }
         Ok(())
     }
@@ -554,12 +563,13 @@ fn summarize_cli_failure(stderr: &str, stdout: &str) -> String {
         None
     };
     if let Some(msg) = extract_json_error(&clean_err).or_else(|| extract_json_error(&clean_out)) {
-        return msg;
+        return redact_secret_line(&msg);
     }
     let collect_non_noise = |src: &str| -> String {
         src.lines()
             .map(str::trim_end)
             .filter(|l| !is_noise(l))
+            .map(redact_secret_line)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -578,11 +588,11 @@ fn summarize_cli_failure(stderr: &str, stdout: &str) -> String {
             }
         }
         (true, true) => {
-            let e = clean_err.trim();
-            let o = clean_out.trim();
+            let e = redact_secret_line(clean_err.trim());
+            let o = redact_secret_line(clean_out.trim());
             match (e.is_empty(), o.is_empty()) {
-                (false, true) => e.to_owned(),
-                (true, false) => o.to_owned(),
+                (false, true) => e,
+                (true, false) => o,
                 (false, false) => format!("{e}\n{o}"),
                 (true, true) => String::new(),
             }
@@ -1278,8 +1288,8 @@ fn is_deferred_diff_path(path: &str) -> bool {
         || lower.ends_with(".snap")
 }
 
-/// 对单行文本执行常见凭据与密钥模式脱敏，避免将真实密钥发送到外部 AI Agent。
-fn redact_secret_line(line: &str) -> String {
+/// 对单行文本执行常见凭据与密钥模式脱敏，避免将真实密钥发送到外部 AI Agent 或回传至 MCP。
+pub(crate) fn redact_secret_line(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     if lower.contains("-----begin ") && lower.contains("private key-----") {
         return "[REDACTED_PRIVATE_KEY_HEADER]".to_owned();
@@ -1315,7 +1325,7 @@ fn redact_secret_line(line: &str) -> String {
         }
         url_cursor = auth_start + end_rel;
     }
-    // 脱敏 `key=value` / `key = value` / `key: value` 单值凭据（仅替换值片段，保留同行其余良性内容）。
+    // 脱敏带可选前缀的 `key=value` / `key: value` 单值凭据（覆盖 `DB_PASSWORD`、`JWT_SECRET`、`OPENAI_API_KEY`、`dbPassword` 等，同时跳过 `tokenizer=`/`secret_count=` 等非敏感后缀）。
     for kv_name in [
         "password",
         "passwd",
@@ -1324,6 +1334,7 @@ fn redact_secret_line(line: &str) -> String {
         "api_key",
         "apikey",
         "access_key",
+        "private_key",
     ] {
         let mut cursor = 0usize;
         while cursor < out.len() {
@@ -1332,15 +1343,18 @@ fn redact_secret_line(line: &str) -> String {
                 break;
             };
             let pos = cursor + rel_pos;
-            let preceded_by_ident = out[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
             let after_name = pos + kv_name.len();
-            if preceded_by_ident || after_name >= out.len() || !out.is_char_boundary(after_name) {
+            if after_name >= out.len() || !out.is_char_boundary(after_name) {
                 cursor = after_name.min(out.len());
                 continue;
             }
+            // 仅要求敏感关键词紧邻值分隔符（或空白后接分隔符），避免误伤 `tokenizer=`/`secret_count=`。
+            let next_ch = out[after_name..].chars().next();
+            if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                cursor = after_name;
+                continue;
+            }
+            // 往前检查前缀仅允许合法标识符字符，若前缀结尾含 `_` 或驼峰/字母数字则视作同一敏感键名。
             let pre_ws = out[after_name..]
                 .chars()
                 .take_while(|c| *c == ' ' || *c == '\t')
@@ -1358,7 +1372,7 @@ fn redact_secret_line(line: &str) -> String {
             let key_end = sep_pos + sep.len_utf8();
             let ws_len = out[key_end..]
                 .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
+                .take_while(|c| c.is_whitespace() && !matches!(c, '\n' | '\r'))
                 .map(char::len_utf8)
                 .sum::<usize>();
             let val_start = key_end + ws_len;
@@ -1379,7 +1393,8 @@ fn redact_secret_line(line: &str) -> String {
                 val_start + len
             };
             if val_end <= val_start || &out[val_start..val_end] == "[REDACTED]" {
-                cursor = val_end.max(val_start + 1).min(out.len());
+                let step = out[val_start..].chars().next().map_or(1, char::len_utf8);
+                cursor = val_end.max(val_start + step).min(out.len());
                 continue;
             }
             out.replace_range(val_start..val_end, "[REDACTED]");
@@ -2419,7 +2434,16 @@ fn invoke_cli_once(
         .unwrap_or_default();
 
     if !status.success() {
-        let msg = summarize_cli_failure(&err, &out);
+        let mut msg = summarize_cli_failure(&err, &out);
+        if !agent.api_key.trim().is_empty() {
+            msg = msg.replace(agent.api_key.trim(), "[REDACTED]");
+        }
+        for val in agent.extra_env.values() {
+            let vt = val.trim();
+            if vt.len() >= 6 {
+                msg = msg.replace(vt, "[REDACTED]");
+            }
+        }
         let code = status.code().unwrap_or(-1);
         return Err(io::Error::other(if msg.is_empty() {
             format!("「{}」（{resolved_prog}）返回退出码 {code}", agent.name)
@@ -2433,7 +2457,8 @@ fn invoke_cli_once(
 
     let from_file = output_guard
         .as_ref()
-        .and_then(|g| std::fs::read_to_string(&g.path).ok())
+        .and_then(|g| crate::registry::read_regular(&g.path, 1024 * 1024).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     let candidate = if !from_file.trim().is_empty() {
         from_file
@@ -2713,8 +2738,7 @@ fn invoke_http_api(
     let start = Instant::now();
     let status = loop {
         if cancel.is_some_and(gitspace_git::CancelToken::is_cancelled) {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::cicd::terminate_child_process_group(&mut child);
             if let Some(t) = so_t {
                 let _ = t.join();
             }
@@ -2728,8 +2752,7 @@ fn invoke_http_api(
             break st;
         }
         if start.elapsed() >= timeout + Duration::from_secs(5) {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::cicd::terminate_child_process_group(&mut child);
             if let Some(t) = so_t {
                 let _ = t.join();
             }
@@ -3180,6 +3203,26 @@ diff --git a/src/main.rs b/src/main.rs
         assert!(!redacted.contains("second789012"));
         assert!(!redacted.contains("abc123"));
         assert_eq!(redacted.matches("[REDACTED]").count(), 3);
+    }
+
+    #[test]
+    fn redact_secret_line_handles_prefixed_secret_keys() {
+        let line = "DB_PASSWORD=supersecret OPENAI_API_KEY=sk-proj-99999 dbPassword: camelVal ok=1";
+        let redacted = redact_secret_line(line);
+        assert!(!redacted.contains("supersecret"));
+        assert!(!redacted.contains("sk-proj-99999"));
+        assert!(!redacted.contains("camelVal"));
+        assert!(redacted.contains("ok=1"));
+        assert_eq!(redacted.matches("[REDACTED]").count(), 3);
+    }
+
+    #[test]
+    fn redact_secret_line_handles_unicode_whitespace_without_panic() {
+        let line = "token:\u{3000}secret123 secret:\u{00a0}val456 ok=1";
+        let redacted = redact_secret_line(line);
+        assert!(!redacted.contains("secret123"));
+        assert!(!redacted.contains("val456"));
+        assert!(redacted.contains("ok=1"));
     }
 
     #[test]

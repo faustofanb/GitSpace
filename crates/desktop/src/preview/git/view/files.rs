@@ -240,7 +240,7 @@ impl WorkspacePreview {
                 .filter(|prev| !prev.binary)
                 .and_then(|prev| prev.text.as_deref())
                 .map(|t| t.lines().map(str::to_owned).collect())?;
-            let tab_width = self.ui_state.git_tab_width.clamp(2, 8) as usize;
+            let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8) as usize;
             let text = p
                 .repo_files
                 .selection
@@ -300,7 +300,7 @@ impl WorkspacePreview {
         };
         let Some(snippet) = files.selection.selected_text(
             &files.preview_lines,
-            self.ui_state.git_tab_width.clamp(2, 8) as usize,
+            self.app_prefs.git.default_tab_width.clamp(2, 8) as usize,
         ) else {
             return;
         };
@@ -609,7 +609,7 @@ impl WorkspacePreview {
         let line_count = raw_lines.len();
         let lang = syntax::Lang::from_path(path);
         let syntax_on = self.ui_state.git_syntax_highlight;
-        let tab_width = self.ui_state.git_tab_width.clamp(2, 8) as usize;
+        let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8) as usize;
         let cached_tokens = if syntax_on && lang != syntax::Lang::Plain {
             p.repo_files
                 .preview_syntax

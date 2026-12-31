@@ -19,8 +19,21 @@ static HANDLES: LazyLock<Mutex<BTreeMap<Uuid, Handle>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 /// 直接使用已批准工具的绝对路径和独立参数，不通过 shell 拼接。
-fn program(plan: &Launch, workspace: &Path) -> io::Result<Command> {
-    let mut cmd = run::command(plan.cwd(), workspace, &plan.args())?;
+fn program(
+    plan: &Launch,
+    workspace: &Path,
+    ops_prefs: &crate::OpsPrefs,
+    cmd_policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> io::Result<Command> {
+    let mut cmd = run::command_with_policy(
+        plan.cwd(),
+        workspace,
+        &plan.args(),
+        ops_prefs,
+        cmd_policy,
+        extra_allowed,
+    )?;
     if plan.instance().terminal {
         if !cfg!(target_os = "macos") {
             return Err(io::Error::other("当前平台没有已验证的 PTY 适配器"));
@@ -103,9 +116,15 @@ pub(super) fn reserve(port: u16) -> io::Result<TcpListener> {
 }
 
 /// 确认 PTY 或服务的进程句柄、启动时间及组。失败时仅回收刚创建的子进程。
-pub(super) fn spawn(plan: &Launch, workspace: &Path) -> io::Result<Process> {
+pub(super) fn spawn(
+    plan: &Launch,
+    workspace: &Path,
+    ops_prefs: &crate::OpsPrefs,
+    cmd_policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> io::Result<Process> {
     let lease = plan.instance().port.map(reserve).transpose()?;
-    let mut cmd = program(plan, workspace)?;
+    let mut cmd = program(plan, workspace, ops_prefs, cmd_policy, extra_allowed)?;
     let mut live = HANDLES
         .lock()
         .map_err(|_| io::Error::other("进程表需要核对"))?;

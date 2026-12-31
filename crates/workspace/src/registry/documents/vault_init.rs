@@ -25,16 +25,19 @@ impl LocalRegistry {
         require_directory(&self.folder(entry.key))
     }
 
-    /// 校验并保存 `document-settings.json`；若本区已存在 `vault.json`，同步更新其 `layout` 并清理旧索引以便立即生效。
-    pub(in crate::registry) fn apply_documents_settings(
+    /// 带可选前像指纹校验（CAS）的文档设置保存入口；若本区已存在 `vault.json`，同步更新其 `layout` 并清理旧索引以便立即生效。
+    pub(in crate::registry) fn apply_documents_settings_checked(
         &self,
         key: WorkspaceKey,
         raw: &str,
+        expected: Option<&Fingerprint>,
     ) -> io::Result<()> {
         let _guard = self.lock_workspace(key)?;
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
+        let settings_path = self.document_settings(key);
+        super::super::check_optional_file_cas(&settings_path, expected)?;
         let settings: Settings = serde_json::from_str(raw.trim()).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,

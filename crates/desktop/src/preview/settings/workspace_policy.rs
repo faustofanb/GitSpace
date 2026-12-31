@@ -1,6 +1,7 @@
 //! 设置页「工作区、工作树与文档策略」分区视图。
 
 use super::*;
+use gitspace_application::Registry as _;
 
 impl WorkspacePreview {
     /// 返回当前作用域下可供下拉选择的本地分支（工作区/全局层合并各仓去重并限制前 40 项）。
@@ -134,11 +135,15 @@ impl WorkspacePreview {
             return;
         };
         let Ok(db) = self.workspace_db() else { return };
-        let catalog = self.session.catalog.clone();
+        let expected_catalog = self.session.catalog.clone();
         let Some(prof) = self.session.profile.clone() else {
             return;
         };
         if let Some(s) = &mut self.settings {
+            if s.preset_applying {
+                return;
+            }
+            s.preset_applying = true;
             s.notice = Some((
                 format!("正在按当前仓库自动生成「{}」…", kind.title()),
                 false,
@@ -146,7 +151,13 @@ impl WorkspacePreview {
             cx.notify();
         }
         let task = cx.background_spawn(async move {
-            let port = LocalWorkspace::new(db.clone(), catalog);
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请刷新后重试",
+                ));
+            }
+            let port = LocalWorkspace::new(db.clone(), live_catalog);
             let mut repos = Vec::new();
             for co in &prof.repositories {
                 let rel = co.relative_path.display().to_string();
@@ -167,6 +178,10 @@ impl WorkspacePreview {
             let disc_text = LocalRegistry::format_discovery(&generated.discovery);
             let pol_text = LocalRegistry::format_policy(&generated.policy);
             // 已存在的流水线由 CI/CD 编辑器维护，工作区预设只为首次初始化提供配置。
+            let live_before_write = db.load()?;
+            if !live_before_write.same_workspace_entry(&expected_catalog, key) {
+                return Err(io::Error::other("扫描期间工作区登记已变化，已中止套用预设"));
+            }
             let existing = db.load_cicd_config_v2(key)?;
             let mut summary = generated.summary.clone();
             if existing.revision.is_some() {
@@ -178,9 +193,23 @@ impl WorkspacePreview {
             db.save_discovery_text(key, &disc_text)?;
             db.save_policy_draft_text(key, &pol_text)?;
             let mut bound_docs = None;
+            let docs_settings_exists = db.document_settings(key).exists();
             let knowledge_dir = prof.workspace.root.path.join("knowledge");
-            if knowledge_dir.is_dir()
-                && knowledge_dir.canonicalize().ok().as_deref() == Some(knowledge_dir.as_path())
+            let expected_knowledge_canon = prof
+                .workspace
+                .root
+                .path
+                .canonicalize()
+                .ok()
+                .map(|r| r.join("knowledge"));
+            if !docs_settings_exists
+                && matches!(
+                    db.inspect_vault(&prof.workspace),
+                    Ok(gitspace_workspace::VaultStatus::Proposed(_))
+                )
+                && knowledge_dir.is_dir()
+                && expected_knowledge_canon.is_some()
+                && knowledge_dir.canonicalize().ok() == expected_knowledge_canon
             {
                 let layout = gitspace_domain::documents::Layout {
                     id_prefix: "REQ".into(),
@@ -205,6 +234,12 @@ impl WorkspacePreview {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
+                    if v.workspace_key() != Some(key) {
+                        return;
+                    }
+                    if let Some(page) = &mut v.settings {
+                        page.preset_applying = false;
+                    }
                     match res {
                         Ok((generated, disc_text, pol_text, summary, bound_docs)) => {
                             if let Some((draft, doc_text)) = bound_docs {
@@ -780,48 +815,57 @@ impl WorkspacePreview {
         let cur_auto_sync = layer.and_then(|l| l.get("worktree.auto_sync_init_files"));
         let cur_slug_style = layer.and_then(|l| l.get("task.slug_style"));
 
-        let preset_card = card(
-            "预设与模板挂载",
-            None,
-            Some(
-                Button::new("wt-quick-preset")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("rocket").size(px(12.)))
-                    .label("一键装配全栈多仓预设")
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.confirm_apply_preset(
-                            gitspace_workspace::PresetProfile::FullstackFixedTemplate,
-                            w,
-                            cx,
-                        );
-                    }))
-                    .into_any_element(),
-            ),
-            cx,
-        )
-        .child(card_row(
-            "基础预设包",
-            "提供开箱即用的分支角色与默认命名规则，可按仓差量覆盖。",
-            {
-                let packs = [Pack::General, Pack::Fixed, Pack::GitFlow, Pack::TrunkBased];
-                let cur_idx = packs.iter().position(|&p| p == pack).unwrap_or(0);
-                let owner = cx.weak_entity();
-                shell::segmented_bar(
-                    "wt-pack-seg",
-                    &["通用", "固定模板", "Git Flow", "主干开发"],
-                    cur_idx,
-                    move |ix, w, cx| {
-                        let pk = packs[ix];
-                        let _ = owner.update(cx, |v, cx| {
-                            v.mutate_policy(w, cx, |_, pol, _| pol.pack = pk);
-                        });
-                    },
-                )
-            },
-            false,
-            cx,
-        ))
+        let preset_card = if page.scope.is_global() {
+            card(
+                "全局默认工作树策略",
+                Some("预设包与一键多仓装配仅作用于具体工作区；在此处维护跨工作区默认继承项。"),
+                None,
+                cx,
+            )
+        } else {
+            card(
+                "预设与模板挂载",
+                None,
+                Some(
+                    Button::new("wt-quick-preset")
+                        .xsmall()
+                        .outline()
+                        .icon(shell::icon("rocket").size(px(12.)))
+                        .label("一键装配全栈多仓预设")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.confirm_apply_preset(
+                                gitspace_workspace::PresetProfile::FullstackFixedTemplate,
+                                w,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                ),
+                cx,
+            )
+            .child(card_row(
+                "基础预设包",
+                "提供开箱即用的分支角色与默认命名规则，可按仓差量覆盖。",
+                {
+                    let packs = [Pack::General, Pack::Fixed, Pack::GitFlow, Pack::TrunkBased];
+                    let cur_idx = packs.iter().position(|&p| p == pack).unwrap_or(0);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "wt-pack-seg",
+                        &["通用", "固定模板", "Git Flow", "主干开发"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let pk = packs[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |_, pol, _| pol.pack = pk);
+                            });
+                        },
+                    )
+                },
+                false,
+                cx,
+            ))
+        }
         .child(card_row(
             "模板放置方式",
             "选择仅引用、固定模板树、主目录或直取上游。",
@@ -987,7 +1031,7 @@ impl WorkspacePreview {
                                                     policy_layer_mut_from(global, pol, scope)
                                                         .insert(
                                                             "checkout.default".into(),
-                                                            Override::Use(v_str.clone()),
+                                                            Override::Set(vec![v_str.clone()]),
                                                         );
                                                 });
                                             });
@@ -1017,9 +1061,9 @@ impl WorkspacePreview {
                                                                     )
                                                                     .insert(
                                                                         "checkout.default".into(),
-                                                                        Override::Use(
+                                                                        Override::Set(vec![
                                                                             rel_s.clone(),
-                                                                        ),
+                                                                        ]),
                                                                     );
                                                                 },
                                                             );

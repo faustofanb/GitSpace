@@ -2054,7 +2054,35 @@ pub fn append_gitignore(
         }
         content.push_str(&pattern);
         content.push('\n');
-        std::fs::write(&ignore_path, content)?;
+        // 拒绝软链并采用同目录临时文件 + fsync + 原子重命名写入，避免崩溃截断 .gitignore。
+        if let Ok(meta) = std::fs::symlink_metadata(&ignore_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(action_err("拒绝写入符号链接 .gitignore"));
+        }
+        use std::io::Write as _;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = root.join(format!(".gitignore.tmp-{}-{seq}", std::process::id()));
+        let mut tmp = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let write_res = (|| -> io::Result<()> {
+            tmp.write_all(content.as_bytes())?;
+            tmp.sync_all()?;
+            drop(tmp);
+            std::fs::rename(&tmp_path, &ignore_path)?;
+            #[cfg(unix)]
+            if let Ok(dir) = std::fs::File::open(root) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
     super::history::read_status_after_filter_check(root, git_dir, None)
 }

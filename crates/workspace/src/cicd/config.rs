@@ -805,24 +805,30 @@ impl LocalRegistry {
         write_json(&dir.join("cicd-config.json"), &clean, true)
     }
 
-    /// 读取本区最近 CI/CD 运行记录（最多 30 条，最新在前）。
+    /// 读取本区最近 CI/CD 运行记录（最多 30 条，最新在前；损坏时自动备份）。
     pub fn load_cicd_runs(&self, key: WorkspaceKey) -> io::Result<Vec<CicdRunRecord>> {
         self.check_scope(key)?;
         let dir = self.folder(key);
         if require_directory(&dir).is_err() {
             return Ok(Vec::new());
         }
-        match read_json::<Vec<CicdRunRecord>>(&dir.join("cicd-runs.json")) {
+        let path = dir.join("cicd-runs.json");
+        match read_json::<Vec<CicdRunRecord>>(&path) {
             Ok(runs) => Ok(runs),
-            Err(_) => Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => {
+                crate::registry::backup_corrupt_json(&path);
+                Ok(Vec::new())
+            }
         }
     }
 
-    /// 追加一条运行记录并保留最近 30 条。
+    /// 追加一条运行记录并保留最近 30 条（受 `cicd-runs.lock` 文件锁串行保护）。
     pub fn append_cicd_run(&self, key: WorkspaceKey, mut rec: CicdRunRecord) -> io::Result<()> {
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
+        let _guard = super::DirLockGuard::acquire(dir.join("cicd-runs.lock"))?;
         if rec.log_tail.len() > 1000 {
             let drop_n = rec.log_tail.len() - 1000;
             rec.log_tail.drain(..drop_n);

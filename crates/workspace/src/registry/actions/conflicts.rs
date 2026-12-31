@@ -245,6 +245,8 @@ impl LocalWorkspace {
         }
         tmp.as_file().sync_all()?;
         tmp.persist(&target_path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
         if mark_resolved {
             actions::resolve_conflict(&root, rel_path, "mark")?;
         }
@@ -334,14 +336,14 @@ impl LocalWorkspace {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止接管外部 Git 操作",
+            ));
+        }
         let policy_ctx = if pure_git {
             None
         } else {
-            if self.registry.manual(co.repo.workspace)? {
-                return Err(io::Error::other(
-                    "当前工作区处于人工验收保护期，已阻止接管外部 Git 操作",
-                ));
-            }
             Some(self.checkout_policy_context(co)?)
         };
         let root = self.checkout_root(co)?;
@@ -423,14 +425,14 @@ impl LocalWorkspace {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止变更仓库操作状态",
+            ));
+        }
         let policy_ctx = if pure_git {
             None
         } else {
-            if self.registry.manual(co.repo.workspace)? {
-                return Err(io::Error::other(
-                    "当前工作区处于人工验收保护期，已阻止变更仓库操作状态",
-                ));
-            }
             Some(self.checkout_policy_context(co)?)
         };
         let root = self.checkout_root(co)?;

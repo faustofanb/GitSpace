@@ -27,7 +27,8 @@ use gitspace_domain::{
     history::Side,
     policy::{Operation, branch_name},
     trees::{
-        Layout, Task, expand_template, resolve_slug, safe_relative, slug_policy, today_yyyymmdd,
+        Baseline, Layout, Task, expand_template, resolve_slug, safe_relative, slug_policy,
+        today_yyyymmdd_from_unix_secs,
     },
 };
 use serde::Deserialize;
@@ -47,6 +48,37 @@ enum ManagedTargetLookup {
     ),
     Blocked(String),
     Unmanaged,
+}
+
+/// 在创建工作树父目录前逐级检查已存在的祖先目录，拒绝符号链接与嵌套 Git 仓。
+fn ensure_safe_parent_components(ws_root: &Path, target_path: &Path) -> Result<(), String> {
+    let rel = target_path
+        .strip_prefix(ws_root)
+        .map_err(|_| "工作树路径越出工作区边界，拒绝创建".to_owned())?;
+    let mut cur = ws_root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for comp in components.iter().take(components.len().saturating_sub(1)) {
+        cur.push(comp);
+        match cur.symlink_metadata() {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "工作树祖先路径不是普通目录（禁止符号链接）：{}",
+                        cur.display()
+                    ));
+                }
+                if cur.join(".git").symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "工作树祖先目录包含嵌套 Git 仓，拒绝创建：{}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("检查工作树祖先目录失败 · {e}")),
+        }
+    }
+    Ok(())
 }
 
 impl WorkspaceMcpHandler<'_> {
@@ -271,13 +303,39 @@ impl WorkspaceMcpHandler<'_> {
                 ManagedTargetLookup::Unmanaged => {}
             }
 
-            let (policy, effective) =
-                self.resolve_effective_policy(&entry, &repo_rel, None, &[Operation::Mount])?;
-            if !effective.allowed.contains(&Operation::Mount) || effective.conflicted() {
+            let (policy, effective) = self.resolve_effective_policy(
+                &entry,
+                &repo_rel,
+                None,
+                gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+            )?;
+            let perms_conflicted = effective
+                .fields
+                .get("permissions")
+                .is_some_and(|f| f.conflict.is_some());
+            if perms_conflicted
+                || !effective.allowed.contains(&Operation::Mount)
+                || !effective.allowed.contains(&Operation::McpEdit)
+                || effective.conflicted()
+            {
                 return Err(
-                    "当前项目或仓库策略不允许挂载工作树（permissions 未包含 mount）".into(),
+                    "当前项目或仓库策略不允许挂载工作树（permissions 须同时包含 mount 与 mcp_edit 且无冲突）"
+                        .into(),
                 );
             }
+            let inputs = gitspace_application::policy::PolicyStore::inputs(
+                self.db,
+                entry.key,
+                gitspace_application::policy::Source::Active,
+            )
+            .map_err(|e| format!("读取已激活策略失败 · {e}"))?;
+            policy
+                .allows_git_action_with_global(
+                    Some(&inputs.global),
+                    &repo_rel,
+                    gitspace_domain::history::GitAction::WorktreeAdd,
+                )
+                .map_err(|e| format!("当前策略不允许新建分支/工作树 · {e}"))?;
             let (style, max_chars) = slug_policy(&effective)?;
             let (doc_slug, doc_title, round) = lookup_requirement_meta(self.db, &entry, req_id);
             let mut slug = resolve_slug(
@@ -296,7 +354,11 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 &repo_rel
             };
-            let date = today_yyyymmdd();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let date = today_yyyymmdd_from_unix_secs(now_secs);
             let rel_path = if has_explicit_field(&policy, &repo_rel, "task.path") {
                 let raw = effective_scalar(&effective, "task.path")?;
                 PathBuf::from(expand_template(
@@ -398,6 +460,9 @@ impl WorkspaceMcpHandler<'_> {
                     target_path.display()
                 ));
             }
+            port.ensure_path_vacant(entry.key, &rel_path)
+                .map_err(|e| format!("目标工作树路径不可用 · {e}"))?;
+            ensure_safe_parent_components(&ws_root, &target_path)?;
 
             let snap = gitspace_git::inspect(&primary_root)
                 .map_err(|e| format!("读取主检出状态失败 · {e}"))?;
@@ -577,11 +642,15 @@ impl WorkspaceMcpHandler<'_> {
         let chosen_slug = validated_explicit
             .as_deref()
             .or(page.document.slug.as_deref());
-        let layout = Layout::resolve_with_slug(
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let layout = Layout::resolve_with_slug_at(
             &task,
             chosen_slug,
             Some(page.document.title.as_str()),
             &proposed,
+            now_secs,
         )?;
         let rel_str = layout.path.display().to_string();
         if !safe_relative(&rel_str) {
@@ -644,7 +713,7 @@ impl WorkspaceMcpHandler<'_> {
             return Ok(payload);
         }
 
-        TreePort::vacant(&port, &task, &layout.path)
+        port.ensure_path_vacant_locked(task.key.workspace, &layout.path)
             .map_err(|e| format!("受管目标路径不可用 · {e}"))?;
         let target_path = ws_root.join(&layout.path);
         if target_path.symlink_metadata().is_ok() {
@@ -655,10 +724,17 @@ impl WorkspaceMcpHandler<'_> {
         }
         let snap =
             gitspace_git::inspect(primary_root).map_err(|e| format!("读取主检出状态失败 · {e}"))?;
+        let history_for_base =
+            gitspace_application::history::HistoryReader::history(&port, primary, None, 1).ok();
         let base_branch = base_branch_arg
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
+            .or_else(|| {
+                history_for_base
+                    .as_ref()
+                    .and_then(|h| Baseline::resolve(h, &proposed, false).ok().map(|b| b.name))
+            })
             .or_else(|| match &snap.head {
                 Head::Branch(name) => Some(name.clone()),
                 Head::Detached(_) => None,
@@ -676,6 +752,7 @@ impl WorkspaceMcpHandler<'_> {
         let base_oid = gitspace_git::trees::resolve(primary_root, &base_branch)
             .map_err(|e| format!("解析基准分支 {base_branch} 失败 · {e}"))?;
 
+        ensure_safe_parent_components(ws_root, &target_path)?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建工作树父目录失败 · {e}"))?;
             let parent_canon = parent

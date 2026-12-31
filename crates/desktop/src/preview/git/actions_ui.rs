@@ -718,7 +718,7 @@ impl WorkspacePreview {
             let show_sign =
                 diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style).show_sign();
             let syntax_on = self.ui_state.git_syntax_highlight;
-            let tab_width = self.ui_state.git_tab_width;
+            let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8);
             p.reflow(show_sign, syntax_on, tab_width, w, cx);
             if let Some(row_idx) = p
                 .detail

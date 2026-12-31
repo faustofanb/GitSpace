@@ -414,8 +414,6 @@ impl Effective {
                         | "cicd.build"
                         | "cicd.extra_build"
                         | "cicd.deploy"
-                        | "cicd.deploy_cmd"
-                        | "cicd.precheck"
                         | "open.apps"
                         | "ops.allowed_executables"
                 ) || key.starts_with("job.")
@@ -737,12 +735,13 @@ impl Effective {
                             Err("须为 4–32 之间的字符数".into())
                         }
                     }
-                    "cicd.build" | "cicd.extra_build" | "cicd.deploy" | "cicd.deploy_cmd"
-                    | "cicd.precheck" => crate::jobs::validate_command_with_policy(
-                        &r.values,
-                        cmd_policy,
-                        &extra_allowed,
-                    ),
+                    "cicd.build" | "cicd.extra_build" | "cicd.deploy" => {
+                        crate::jobs::validate_command_with_policy(
+                            &r.values,
+                            cmd_policy,
+                            &extra_allowed,
+                        )
+                    }
                     "cicd.artifact" | "cicd.extra_artifact" => {
                         if crate::trees::safe_relative(value) {
                             Ok(())
@@ -781,25 +780,11 @@ impl Effective {
                             Err("须为 256–16384 之间的 MB 数值".into())
                         }
                     }
-                    "cicd.remote_dir" | "cicd.key" => {
-                        if !value.is_empty() && value.len() <= 260 {
-                            Ok(())
-                        } else {
-                            Err("路径须非空且不超过 260 字节".into())
-                        }
-                    }
-                    "cicd.host" | "cicd.user" | "open.editor" | "open.terminal" => {
+                    "open.editor" | "open.terminal" => {
                         if !value.is_empty() && value.len() <= 160 {
                             Ok(())
                         } else {
                             Err("取值须非空且不超过 160 字节".into())
-                        }
-                    }
-                    "cicd.port" => {
-                        if value.parse::<u16>().is_ok_and(|p| p > 0) {
-                            Ok(())
-                        } else {
-                            Err("端口须为 1–65535 的整数".into())
                         }
                     }
                     "ops.allowed_executables" => {
@@ -944,12 +929,15 @@ impl Effective {
     }
 }
 
-/// 提取某字段在溯源链中的最新来源层名称。
+/// 提取某字段在溯源链中的最新实际生效来源层名称（跳过 `Override::Inherit` 恢复继承记录）。
 fn latest_origin(trace: &[String]) -> String {
     trace
         .iter()
         .rev()
         .find_map(|line| {
+            if line.contains("恢复继承") || line.contains("Inherit") {
+                return None;
+            }
             let prefix = line.split(" · ").next()?.trim();
             matches!(
                 prefix,
@@ -1004,6 +992,11 @@ impl WorkflowMode {
     /// 未显式指定工作流与分工仓时是否默认创建轻量需求。
     pub fn defaults_to_lightweight(self) -> bool {
         matches!(self, Self::Lite)
+    }
+
+    /// 严格受管模式是否禁止创建轻量需求。
+    pub fn forbids_lightweight(self) -> bool {
+        matches!(self, Self::Strict)
     }
 }
 

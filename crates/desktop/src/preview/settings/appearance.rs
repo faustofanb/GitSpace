@@ -56,7 +56,7 @@ impl WorkspacePreview {
 
     /// 通用与外观设置（原生 Switch + 分段控件 + 分组卡片 + 对称三列画卷主题廊）。
     pub(super) fn settings_appearance(&self, cx: &Context<Self>) -> Div {
-        let cur_view = self.ui_state.default_view.clone();
+        let cur_view = self.app_prefs.shell.default_view.clone();
         let cur_mb = self.ui_state.cache_budget_mb;
         let cur_c = self.ui_state.read_concurrency;
         let app_cfg = self
@@ -582,8 +582,6 @@ impl WorkspacePreview {
                     if let Some(k) = keys.get(ix) {
                         let key = (*k).to_owned();
                         let _ = view.update(cx, |v, cx| {
-                            v.ui_state.default_view = key.clone();
-                            v.persist_ui_state(cx);
                             let mut next = v.app_prefs.clone();
                             next.shell.default_view = key;
                             v.save_app_prefs(next, cx);

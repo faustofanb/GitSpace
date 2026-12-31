@@ -147,9 +147,9 @@ impl LocalWorkspace {
         self.publish_delivery(page, &update)
     }
 
-    /// 主记录只使用已有的受控发布和独立收据校验。
+    /// 主记录只使用已有的受控发布和独立收据校验（调用方须已持有工作区锁）。
     fn publish_delivery(&self, page: Arc<Page>, update: &Update) -> io::Result<Arc<Page>> {
-        let vault = self.review_vault(&page)?;
+        let vault = self.review_vault_locked(&page)?;
         let write = update.write(&vault, page)?;
         let result = write.proposed().clone();
         vault.publish_locked(write).map_err(|_| {
@@ -387,19 +387,28 @@ impl DeliveryPort for LocalWorkspace {
         }
         p.recheck(self)?;
         let file = self.delivery_file(&page)?;
-        if p.command().is_some() {
+        let is_git = p.command().is_some();
+        let _lock = if is_git {
             write_json(
                 &file,
                 &Receipt::Started(p.operation(), page.version.clone()),
                 true,
             )?;
-        }
-        // 意图落盘后释放工作区锁，避免 Git 写入阻塞文档与其他仓库；物理仓锁 `_repo` 仍独占保护。
-        drop(_lock);
+            // 意图落盘后释放工作区锁，避免 Git 写入阻塞文档与其他仓库；物理仓锁 `_repo` 仍独占保护。
+            drop(_lock);
+            None
+        } else {
+            Some(_lock)
+        };
         let update = match self.perform_delivery(p) {
             Ok(result) => result,
             Err(DeliveryErr::BeforeOrGitFailed(e)) => {
-                if p.command().is_some() {
+                if is_git {
+                    // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁写入失败收据，避免 AB-BA 死锁。
+                    drop(_repo);
+                    let _relock = self
+                        .registry
+                        .lock_workspace(p.row().tree.checkout.repo.workspace)?;
                     write_json(&file, &Receipt::Failed(p.operation()), true)?;
                 }
                 return Err(e);
@@ -410,13 +419,21 @@ impl DeliveryPort for LocalWorkspace {
                 )));
             }
         };
-        write_json(&file, &Receipt::Landed(Box::new(update.clone())), true)?;
-        // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁写入需求原文。
-        drop(_repo);
-        let _lock = self
-            .registry
-            .lock_workspace(p.row().tree.checkout.repo.workspace)?;
-        self.publish_delivery(page, &update)
+        if is_git {
+            // 严格遵守加锁顺序：先释放物理仓锁，再重获工作区锁写入共享收据与需求原文。
+            drop(_repo);
+            let _relock = self
+                .registry
+                .lock_workspace(p.row().tree.checkout.repo.workspace)?;
+            write_json(&file, &Receipt::Landed(Box::new(update.clone())), true)?;
+            self.publish_delivery(page, &update)
+        } else {
+            write_json(&file, &Receipt::Landed(Box::new(update.clone())), true)?;
+            let res = self.publish_delivery(page, &update);
+            drop(_repo);
+            drop(_lock);
+            res
+        }
     }
 }
 
@@ -577,11 +594,15 @@ impl LocalWorkspace {
                 b.branch.clone()
             } else {
                 let row = &policy.repositories()[0];
-                Layout::resolve_with_slug(
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                Layout::resolve_with_slug_at(
                     &task,
                     doc.slug.as_deref(),
                     Some(doc.title.as_str()),
                     &row.proposed,
+                    now_secs,
                 )
                 .map(|l| l.branch)
                 .unwrap_or_default()

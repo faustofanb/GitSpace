@@ -110,7 +110,9 @@ impl WorkspacePreview {
                         .child("暂无条目"),
                 );
             } else {
-                for (ri, e) in items.into_iter().enumerate() {
+                const MAX_VISIBLE_CARDS: usize = 100;
+                let total_items = items.len();
+                for (ri, e) in items.into_iter().take(MAX_VISIBLE_CARDS).enumerate() {
                     let focus = e.focus.clone();
                     let id_str = e.id.clone();
                     let title_str = e.title.clone();
@@ -188,6 +190,18 @@ impl WorkspacePreview {
                             v.pick_work(focus.clone(), w, cx);
                         }));
                     list = list.child(card);
+                }
+                if total_items > MAX_VISIBLE_CARDS {
+                    list = list.child(
+                        div()
+                            .py_2()
+                            .text_center()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "仅展示前 {MAX_VISIBLE_CARDS} 项（共 {total_items} 项），请使用筛选收窄"
+                            )),
+                    );
                 }
             }
             grid = grid.child(

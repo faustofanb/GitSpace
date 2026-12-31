@@ -570,91 +570,110 @@ impl WorkspacePreview {
                 let o_prev = owner.clone();
                 let prev_drop_copy = prev_dropped_snapshot.clone();
 
-                let mut commit_rows = v_flex().w_full().min_w_0();
-
-                for (cidx, item) in report.commits.iter().enumerate() {
-                    let oid = item.commit.oid.clone();
-                    let short = if oid.len() >= 8 { &oid[..8] } else { &oid };
-                    let included = !state_snap.dropped_oids.contains(&oid);
-                    let d_chk = draft.clone();
-                    let o_chk = owner.clone();
-                    let oid_chk = oid.clone();
-                    let (status_text, status_tone) = if item.previously_dropped {
-                        ("上次已剔除", shell::Tone::Warning)
-                    } else {
-                        match item.status {
-                            CommitDeployStatus::DeployedExact => {
-                                ("精确已部署", shell::Tone::Success)
-                            }
-                            CommitDeployStatus::DeployedPatchMatch => {
-                                ("补丁已部署", shell::Tone::Success)
-                            }
-                            CommitDeployStatus::PendingNew => ("待部署", shell::Tone::Primary),
-                            CommitDeployStatus::ServerOnly => ("仅线上", shell::Tone::Warning),
-                        }
-                    };
-                    commit_rows = commit_rows.child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_2()
-                            .items_center()
-                            .when(cidx > 0, |r| {
-                                r.border_t_1().border_color(cx.theme().border.opacity(0.6))
-                            })
-                            .child(Checkbox::new(("rel-c", cidx)).checked(included).on_click(
-                                move |checked, w, cx| {
-                                    let mut dr = d_chk.borrow_mut();
-                                    if *checked {
-                                        dr.dropped_oids.remove(&oid_chk);
-                                    } else {
-                                        dr.dropped_oids.insert(oid_chk.clone());
-                                    }
-                                    drop(dr);
-                                    let _ = o_chk.update(cx, |_, cx| cx.notify());
-                                    w.refresh();
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(short.to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .child(item.commit.subject.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(item.commit.author.clone()),
-                            )
-                            .child(shell::badge(status_text, status_tone, cx)),
-                    );
-                }
+                let commits_data = report.commits.clone();
+                let commit_count = commits_data.len();
+                let dropped_snap = state_snap.dropped_oids.clone();
+                let draft_list = draft.clone();
+                let owner_list = owner.clone();
+                let list_h = ((commit_count.min(7) * 32) as f32).max(32.);
                 let commit_list = div()
                     .id("rel-commit-list")
                     .w_full()
+                    .h(px(list_h))
                     .flex_shrink_0()
-                    .max_h(px(230.))
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
+                    .overflow_hidden()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .child(commit_rows);
+                    .child(
+                        uniform_list("rel-commit-uniform", commit_count, move |range, _, cx| {
+                            let mut out = Vec::with_capacity(range.len());
+                            for cidx in range {
+                                let Some(item) = commits_data.get(cidx) else {
+                                    continue;
+                                };
+                                let oid = item.commit.oid.clone();
+                                let short = if oid.len() >= 8 { &oid[..8] } else { &oid };
+                                let included = !dropped_snap.contains(&oid);
+                                let d_chk = draft_list.clone();
+                                let o_chk = owner_list.clone();
+                                let oid_chk = oid.clone();
+                                let (status_text, status_tone) = if item.previously_dropped {
+                                    ("上次已剔除", shell::Tone::Warning)
+                                } else {
+                                    match item.status {
+                                        CommitDeployStatus::DeployedExact => {
+                                            ("精确已部署", shell::Tone::Success)
+                                        }
+                                        CommitDeployStatus::DeployedPatchMatch => {
+                                            ("补丁已部署", shell::Tone::Success)
+                                        }
+                                        CommitDeployStatus::PendingNew => {
+                                            ("待部署", shell::Tone::Primary)
+                                        }
+                                        CommitDeployStatus::ServerOnly => {
+                                            ("仅线上", shell::Tone::Warning)
+                                        }
+                                    }
+                                };
+                                out.push(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(32.))
+                                        .min_w_0()
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(cidx > 0, |r| {
+                                            r.border_t_1()
+                                                .border_color(cx.theme().border.opacity(0.6))
+                                        })
+                                        .child(
+                                            Checkbox::new(("rel-c", cidx))
+                                                .checked(included)
+                                                .on_click(move |checked, w, cx| {
+                                                    let mut dr = d_chk.borrow_mut();
+                                                    if *checked {
+                                                        dr.dropped_oids.remove(&oid_chk);
+                                                    } else {
+                                                        dr.dropped_oids.insert(oid_chk.clone());
+                                                    }
+                                                    drop(dr);
+                                                    let _ = o_chk.update(cx, |_, cx| cx.notify());
+                                                    w.refresh();
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(short.to_owned()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .child(item.commit.subject.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(item.commit.author.clone()),
+                                        )
+                                        .child(shell::badge(status_text, status_tone, cx)),
+                                );
+                            }
+                            out
+                        })
+                        .size_full(),
+                    );
 
                 body_inner = body_inner
                     .child(
@@ -1285,6 +1304,7 @@ impl WorkspacePreview {
                         })
                         .unwrap_or(false);
                     if !still_current {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
                         break;
                     }
                     continue;
@@ -1460,6 +1480,7 @@ impl WorkspacePreview {
                         })
                         .unwrap_or(false);
                     if !still_current {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
                         break;
                     }
                     continue;
@@ -1939,6 +1960,7 @@ impl WorkspacePreview {
                         })
                         .unwrap_or(false);
                     if !still_current {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
                         break;
                     }
                     continue;

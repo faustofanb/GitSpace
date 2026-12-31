@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Security
+- **Full Spec Compliance & Governance Remediation (`REQ-20261230-002`)**:
+  - Enforced monotonic policy tightening (`mcp.tools`, `ops.command_policy`, `ops.allowed_executables`, `workflow.require_manual_project_approval`, `ops.require_command_activation`), banned `requirement`-layer overrides on `workflow.*`/`ops.*`/`mcp.tools`, exported `DEFAULT_PROJECT_CEILING` (16 ops, excluding `Operation::Rebase`), and fixed `mcp.tools` `Override::Inherit`-only resolution and fail-closed transport handling.
+  - Removed raw shells and wrappers (`sh`, `bash`, `zsh`, `env`, `xargs`, `docker`, `docker-compose`) from `DEV_ALLOWED_EXECUTABLES` into `DEV_FORBIDDEN_EXECUTABLES`, added `CommandPolicy::rank()` and `is_hard_forbidden_shell_or_system()`, and enforced active-only checks plus shell bans on `ops_command_run` `manual=true`.
+  - Replaced `mkdir`-based `DirLockGuard` with `flock` (`<path>.flock`, `0600`, `O_NOFOLLOW | O_NONBLOCK`), standardized `open_private_log_file` (`0700` dir / `0600` file), added `sanitized_host_env()` (`cmd.env_clear()` + toolchain/proxy allowlist) and bounded line/ring output readers (64 KiB / 4,096 lines).
+  - Hardened MCP session pinning (`ActiveOnly` refuses `roots/list_changed` cross-workspace pivots, auto-pins on `spec=None`, hides out-of-scope existence oracles, removes basename fallback), centralized `McpRead`/`McpEdit` enforcement, wired `mcp.timeout_minutes` into session timeouts, guarded `worktree_create` against symlink/traversal/non-vacant targets, and blocked `http_fallback` under `production || require_approval`.
+  - Enforced four hard invariants even in pure Git mode (manual guard, `Started` journal steps, active branch bindings, accepted/protected review locks), rejected symlink `.gitignore` in `append_gitignore`, redacted prefixed secret keys (`DB_PASSWORD`, `OPENAI_API_KEY`, `dbPassword`), and rejected symlink temp image caches with bounded LRU pruning (128 files / 64 MiB).
 - Enforced build-tool executable allowlist (`DEFAULT_ALLOWED_EXECUTABLES` + `ops.allowed_executables`) and hard-forbidden shells/interpreters (`HARD_FORBIDDEN_EXECUTABLES`) for `ops_command`.
 - Tightened `--mcp-workspace` default scope to `ActiveOnly`, with explicit `--workspace-key <uuid|path>` and `--allow-multi-workspace` flags; desktop MCP export now pins the active workspace.
 - Hardened single-session MCP Unix socket transport (`0600` permissions, constant-time `ct_eq`, 5-strike auth lockout, `SUN_LEN` fallback).

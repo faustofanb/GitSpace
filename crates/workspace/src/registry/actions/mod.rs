@@ -422,4 +422,98 @@ impl LocalWorkspace {
             let _ = std::fs::remove_file(path);
         }
     }
+
+    /// 硬不变量守卫（纯净 Git 模式下亦强制生效）：阻止改写受管绑定中已纳入 `book.accepted` 或 `book.protected` 的文件。
+    pub(super) fn ensure_review_book_unlocked(
+        &self,
+        journal: &gitspace_application::trees::Journal,
+        co: &CheckoutIdentity,
+        target_paths: Option<&[&Path]>,
+        block_all: bool,
+    ) -> io::Result<()> {
+        let co_git_canon = canonical_git_dir(&co.git_dir);
+        let Some(binding) = journal
+            .bindings
+            .iter()
+            .find(|b| canonical_git_dir(&b.checkout.git_dir) == co_git_canon)
+        else {
+            return Ok(());
+        };
+        let Some(task) = &binding.owner else {
+            return Ok(());
+        };
+        let book = <Self as ReviewPort>::book(self, task)?;
+        let mut protected_paths: BTreeSet<&Path> = BTreeSet::new();
+        for c in &book.accepted {
+            protected_paths.insert(c.path.as_path());
+            if let Some(prev) = &c.previous {
+                protected_paths.insert(prev.as_path());
+            }
+        }
+        for p in &book.protected {
+            protected_paths.insert(p.as_path());
+        }
+        if protected_paths.is_empty() {
+            return Ok(());
+        }
+        let blocked = block_all
+            || target_paths.is_some_and(|ps| ps.iter().any(|p| protected_paths.contains(*p)));
+        if blocked {
+            return Err(io::Error::other(
+                "目标文件已纳入需求审阅锁定或受保护暂存，请在需求审阅视图中核对变更",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 为工作流破坏性动作写入 `started` 审计收据。
+    pub(super) fn begin_workflow_receipt(
+        &self,
+        co: &CheckoutIdentity,
+        root: &Path,
+        action_key: &str,
+        status_before: &gitspace_domain::history::Status,
+        plan_fp: Fingerprint,
+    ) -> io::Result<(PathBuf, Receipt)> {
+        let before_stamp = Stamp::capture_quick(root, &co.git_dir, status_before)?;
+        let operation = Uuid::new_v4();
+        let co_fp = Fingerprint::of(co)?;
+        let file = self
+            .registry
+            .folder(co.repo.workspace)
+            .join(format!("action-{}-{operation}.json", co_fp.0));
+        let receipt = Receipt {
+            checkout: co_fp,
+            operation,
+            action: action_key.into(),
+            before: before_stamp,
+            after: None,
+            plan: plan_fp,
+            target: None,
+            started: SystemTime::now(),
+            state: "started".into(),
+        };
+        write_json(&file, &receipt, false)?;
+        Self::prune_action_receipts(
+            &self.registry.folder(co.repo.workspace),
+            &receipt.checkout,
+            &file,
+        );
+        Ok((file, receipt))
+    }
+
+    /// 更新工作流审计收据终态（`verified` / `failed`）。
+    pub(super) fn finish_workflow_receipt(
+        file: &Path,
+        receipt: &mut Receipt,
+        root: &Path,
+        co: &CheckoutIdentity,
+        state: &str,
+    ) {
+        receipt.after = gitspace_git::history::read_status(root, &co.git_dir)
+            .ok()
+            .and_then(|st| Stamp::capture_quick(root, &co.git_dir, &st).ok());
+        receipt.state = state.into();
+        let _ = write_json(file, receipt, true);
+    }
 }

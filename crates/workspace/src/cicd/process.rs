@@ -6,21 +6,218 @@ use super::{
 };
 use gitspace_git::cicd::ReleaseCheckoutMode;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// RAII 并发锁守卫（基于目录原子创建）。
+/// 子进程单行输出读取上限（字节），防止恶意或异常无换行输出打爆内存。
+pub(crate) const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+/// 子进程异步输出缓冲上限（行数），防止消费滞后导致无界增长。
+pub(crate) const MAX_BUFFERED_OUTPUT_LINES: usize = 4096;
+
+/// 以私有权限（父目录 `0700`、文件 `0600`）创建或追加打开日志文件。
+pub(crate) fn open_private_log_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// 判断环境变量名是否属于应从子进程默认继承中剔除的敏感或 AI 凭据变量。
+pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "COOKIE"
+            | "SSH_AUTH_SOCK"
+            | "GH_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GITLAB_TOKEN"
+            | "NPM_TOKEN"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "AWS_",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "CLAUDE_",
+        "CODEX_",
+        "GEMINI_",
+    ] {
+        if upper.starts_with(prefix) {
+            return true;
+        }
+    }
+    for needle in [
+        "KEY",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+    ] {
+        if upper.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断宿主环境变量名是否允许在清洗后透传给研发工具链与构建命令。
+pub(crate) fn is_allowed_host_env_key(key: &str) -> bool {
+    if is_sensitive_env_key(key) {
+        return false;
+    }
+    if matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TERM"
+            | "TMPDIR"
+            | "LANG"
+            | "TZ"
+            | "JAVA_HOME"
+            | "M2_HOME"
+            | "RUSTFLAGS"
+            | "GOPATH"
+            | "GOROOT"
+            | "GOBIN"
+            | "COLORTERM"
+            | "NO_COLOR"
+            | "FORCE_COLOR"
+            | "CI"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "NO_PROXY"
+            | "ALL_PROXY"
+            | "http_proxy"
+            | "https_proxy"
+            | "no_proxy"
+            | "all_proxy"
+    ) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    [
+        "LC_",
+        "MAVEN_",
+        "GRADLE_",
+        "NODE_",
+        "NPM_CONFIG_",
+        "PNPM_",
+        "YARN_",
+        "BUN_",
+        "CARGO_",
+        "RUSTUP_",
+        "FLUTTER_",
+        "PUB_",
+        "MISE_",
+        "ASDF_",
+        "VOLTA_",
+        "NVM_",
+        "XDG_",
+        "SSL_CERT_",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+}
+
+/// 采集经白名单与敏感变量黑名单双重清洗后的宿主环境变量映射。
+pub(crate) fn sanitized_host_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let key = k.into_string().ok()?;
+            if !is_allowed_host_env_key(&key) {
+                return None;
+            }
+            Some((key, v.into_string().ok()?))
+        })
+        .collect()
+}
+
+/// 以单行字节上限读取管道输出并回调处理，避免单条超长无换行输出触发 OOM。
+pub(crate) fn for_each_bounded_line(stream: impl Read, mut on_line: impl FnMut(String)) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limited = reader.by_ref().take((MAX_OUTPUT_LINE_BYTES + 1) as u64);
+        match limited.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let has_newline = buf.ends_with(b"\n");
+                let truncated = buf.len() > MAX_OUTPUT_LINE_BYTES;
+                if truncated {
+                    buf.truncate(MAX_OUTPUT_LINE_BYTES);
+                }
+                if truncated && !has_newline {
+                    // 仅当本行未见换行时才消费 BufReader 剩余字节，并精准在 `\n` 处截停，避免丢弃后续行。
+                    loop {
+                        let available = match reader.fill_buf() {
+                            Ok(chunk) if !chunk.is_empty() => chunk,
+                            Ok(_) => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        };
+                        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = available.len();
+                        reader.consume(len);
+                    }
+                }
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let mut clean = String::from_utf8_lossy(&buf).into_owned();
+                if truncated {
+                    clean.push_str(" …（单行过长已截断）");
+                }
+                on_line(clean);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// RAII 并发锁守卫（基于内核 `flock` 文件锁 `<path>.flock`，避免进程异常退出后永久死锁）。
 pub(crate) struct DirLockGuard {
-    pub(super) path: PathBuf,
+    _file: File,
 }
 
 impl DirLockGuard {
@@ -28,15 +225,65 @@ impl DirLockGuard {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::create_dir(&path)
-            .map_err(|_| io::Error::other("已有本地 CI/CD 任务在运行，请等待结束或中止后再试"))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for DirLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.path);
+        let mut lock_os = path.into_os_string();
+        lock_os.push(".flock");
+        let lock_path = PathBuf::from(lock_os);
+        if let Ok(meta) = lock_path.symlink_metadata()
+            && !meta.is_file()
+        {
+            return Err(io::Error::other("锁文件不是普通文件"));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .mode(0o600);
+        }
+        let file = options.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let is_run_lock = lock_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("cicd.lock"));
+        let max_wait = if is_run_lock {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(1500)
+        };
+        let busy_msg = if is_run_lock {
+            "已有本地 CI/CD 任务在运行，请等待结束或中止后再试"
+        } else {
+            "CI/CD 账本正在写入，请稍后重试"
+        };
+        let started = Instant::now();
+        let mut step_ms = 10u64;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= max_wait {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, busy_msg));
+                    }
+                    let remain = max_wait.saturating_sub(elapsed);
+                    std::thread::sleep(Duration::from_millis(step_ms).min(remain));
+                    step_ms = (step_ms + 10).min(50);
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("获取 CI/CD 文件锁失败 · {err}"),
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -544,8 +791,7 @@ pub(crate) fn run_streaming_cmd_with_env(
     let (effective_path, mut tool_env) =
         build_effective_toolchain_env_for_dir(toolchain, extra_tool_bins, Some(cwd));
 
-    let mut target_file: Option<File> =
-        target_log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+    let mut target_file: Option<File> = target_log.and_then(|p| open_private_log_file(p).ok());
 
     let prog = if raw_prog.contains('/') {
         let p = Path::new(raw_prog);
@@ -694,9 +940,18 @@ pub(crate) fn run_streaming_cmd_with_env(
     };
 
     tool_env.insert("PATH".into(), effective_path);
+    cmd.env_clear();
+    for (k, v) in sanitized_host_env() {
+        cmd.env(k, v);
+    }
+    for (k, v) in tool_env {
+        if !is_sensitive_env_key(&k) {
+            cmd.env(k, v);
+        }
+    }
     if let Some(extras) = extra_env {
         for (k, v) in extras {
-            tool_env.insert(k.clone(), v.clone());
+            cmd.env(k, v);
         }
     }
     if let Some(env_summary) = build_resource_summary {
@@ -706,9 +961,6 @@ pub(crate) fn run_streaming_cmd_with_env(
         }
         log(env_summary);
     }
-    for (k, v) in tool_env {
-        cmd.env(k, v);
-    }
 
     configure_child_process_group(&mut cmd);
     let mut child = cmd
@@ -716,28 +968,32 @@ pub(crate) fn run_streaming_cmd_with_env(
         .map_err(|e| io::Error::other(format!("无法启动命令「{prog}」· {e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let log_buf = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+    let log_buf = Arc::new(Mutex::new(VecDeque::<(bool, String)>::new()));
     let mut handles = Vec::new();
     if let Some(out) = stdout {
         let buf = Arc::clone(&log_buf);
         handles.push(std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let clean = line.trim_end_matches('\r').to_owned();
+            for_each_bounded_line(out, |clean| {
                 if let Ok(mut b) = buf.lock() {
-                    b.push((false, clean));
+                    if b.len() >= MAX_BUFFERED_OUTPUT_LINES {
+                        b.pop_front();
+                    }
+                    b.push_back((false, clean));
                 }
-            }
+            });
         }));
     }
     if let Some(err) = stderr {
         let buf = Arc::clone(&log_buf);
         handles.push(std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                let clean = line.trim_end_matches('\r').to_owned();
+            for_each_bounded_line(err, |clean| {
                 if let Ok(mut b) = buf.lock() {
-                    b.push((true, clean));
+                    if b.len() >= MAX_BUFFERED_OUTPUT_LINES {
+                        b.pop_front();
+                    }
+                    b.push_back((true, clean));
                 }
-            }
+            });
         }));
     }
     let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(500);
@@ -759,7 +1015,7 @@ pub(crate) fn run_streaming_cmd_with_env(
         }
         log(line);
     };
-    let drain_batch = |buf: &Arc<Mutex<Vec<(bool, String)>>>| -> Vec<(bool, String)> {
+    let drain_batch = |buf: &Arc<Mutex<VecDeque<(bool, String)>>>| -> VecDeque<(bool, String)> {
         buf.lock()
             .map(|mut b| std::mem::take(&mut *b))
             .unwrap_or_default()

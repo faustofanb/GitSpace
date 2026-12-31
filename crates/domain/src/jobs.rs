@@ -109,16 +109,25 @@ impl State {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandPolicy {
-    /// 严格白名单：仅允许标准构建工具及显式 `ops.allowed_executables`，硬禁 Shell/解释器与系统高危工具。
+    /// 严格白名单：仅允许标准构建工具及显式 `ops.allowed_executables`，硬禁 Shell、解释器与系统高危工具。
     #[default]
     Strict,
-    /// 开发脚本放行：在默认白名单基础上放行常用开发解释器与脚本工具，仍拦截提权、删除、网络外传与 Git 等高危工具。
+    /// 开发脚本放行：在默认白名单基础上放行常用开发脚本运行时与辅助工具（如 `node`/`python3`/`rtk`），但硬禁 Shell（`sh`/`bash`/`zsh`）、包装逃逸（`env`/`xargs`/`docker`）、提权、删除、网络外传与 Git 等高危工具。
     Dev,
-    /// 自由模式：不限可执行文件名，允许纯文件名或安全相对/工具路径（仍拒绝空值与控制字符）。
+    /// 自由模式（显式用户自选）：不限可执行文件名，允许纯文件名或安全相对/工具路径（仍拒绝空值与控制字符；MCP 人工验收保护期仍硬禁 Shell/系统高危工具）。
     Unrestricted,
 }
 
 impl CommandPolicy {
+    /// 返回策略宽松度等级（数值越小越严格，用于单调收紧校验）。
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Strict => 0,
+            Self::Dev => 1,
+            Self::Unrestricted => 2,
+        }
+    }
+
     /// 解析策略键名（未知值返回 `None`，不做隐式降级）。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
@@ -203,30 +212,26 @@ const HARD_FORBIDDEN_EXECUTABLES: &[&str] = &[
     "sqlite3",
 ];
 
-/// 开发脚本放行模式下默认额外允许的解释器、包装器与辅助脚本工具。
+/// 开发脚本放行模式下默认额外允许的开发脚本运行时与辅助工具（不包含原始 Shell 与逃逸包装器）。
 const DEV_ALLOWED_EXECUTABLES: &[&str] = &[
-    "node",
-    "deno",
-    "python",
-    "python3",
-    "env",
-    "rtk",
+    "node", "deno", "python", "python3", "rtk", "ruby", "perl", "php", "awk", "sed", "sqlite3",
+];
+
+/// 开发脚本放行模式下仍然拦截的原始 Shell、逃逸包装器、提权、破坏性文件操作、网络外传与 Git 等高危工具。
+const DEV_FORBIDDEN_EXECUTABLES: &[&str] = &[
     "sh",
-    "bash",
     "zsh",
-    "ruby",
-    "perl",
-    "php",
-    "awk",
-    "sed",
-    "sqlite3",
+    "bash",
+    "fish",
+    "csh",
+    "dash",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "env",
     "xargs",
     "docker",
     "docker-compose",
-];
-
-/// 开发脚本放行模式下仍然拦截的提权、破坏性文件操作、网络外传与 Git 等高危工具。
-const DEV_FORBIDDEN_EXECUTABLES: &[&str] = &[
     "sudo",
     "su",
     "doas",
@@ -258,6 +263,21 @@ const DEV_FORBIDDEN_EXECUTABLES: &[&str] = &[
     "exec",
     "source",
 ];
+
+/// 判断可执行文件（剥离路径前缀、空白与 Windows 常见扩展名并转小写）是否属于原始 Shell 或系统高危逃逸工具。
+pub fn is_hard_forbidden_shell_or_system(exe: &str) -> bool {
+    let trimmed = exe.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext))
+        .unwrap_or(&base);
+    DEV_FORBIDDEN_EXECUTABLES.contains(&stem)
+}
 
 /// 默认允许的非交互构建、检查、测试与打包工具白名单（其余可执行文件须通过已激活策略 `ops.allowed_executables` 显式扩展）。
 pub const DEFAULT_ALLOWED_EXECUTABLES: &[&str] = &[
@@ -707,5 +727,23 @@ mod tests {
             &["bash".into(), "-c".into(), "echo hi".into()],
             &["bash".into()]
         ));
+    }
+
+    #[test]
+    fn hard_forbidden_shell_catches_windows_suffixes_and_whitespace() {
+        for exe in [
+            "cmd.exe",
+            "powershell.exe",
+            "sh.exe",
+            "/bin/sh ",
+            r"C:\Windows\System32\CMD.BAT",
+        ] {
+            assert!(
+                is_hard_forbidden_shell_or_system(exe),
+                "should forbid {exe:?}"
+            );
+        }
+        assert!(!is_hard_forbidden_shell_or_system("cargo"));
+        assert!(!is_hard_forbidden_shell_or_system("pnpm.cmd"));
     }
 }

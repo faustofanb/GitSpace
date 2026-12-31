@@ -29,7 +29,7 @@ pub use app_prefs::{
 pub use refresh_signal::WorkspaceRefreshSignal;
 pub use ui_state::{SavedBgSession, WorkspaceUiState};
 
-use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
+use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef, policy::Fingerprint};
 use gitspace_domain::{WorkspaceKey, discovery::DiscoveryConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -37,7 +37,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// 全局索引与工作区数据分离。启动或预览不会创建文件。
@@ -461,7 +461,11 @@ impl LocalRegistry {
         }
         let raw: WindowTabs = match read_json::<WindowTabs>(&self.directory.join("tabs.json")) {
             Ok(value) if value.schema_version == 1 => value,
-            Ok(_) | Err(_) => return Ok(fallback()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(fallback()),
+            Ok(_) | Err(_) => {
+                backup_corrupt_json(&self.directory.join("tabs.json"));
+                return Ok(fallback());
+            }
         };
         let mut seen = std::collections::BTreeSet::new();
         let tabs: Vec<WorkspaceKey> = raw
@@ -515,6 +519,7 @@ impl LocalRegistry {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
+        let _guard = self.lock_registry()?;
         let mut seen = std::collections::BTreeSet::new();
         let clean_tabs: Vec<WorkspaceKey> = tabs
             .tabs
@@ -836,6 +841,16 @@ impl LocalRegistry {
 
     /// 校验并原子保存本区发现配置（`discovery.json`）。
     pub fn save_discovery_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        self.save_discovery_text_checked(key, raw, None)
+    }
+
+    /// 带可选前像指纹校验（CAS）的发现配置保存入口。
+    pub fn save_discovery_text_checked(
+        &self,
+        key: WorkspaceKey,
+        raw: &str,
+        expected: Option<&Fingerprint>,
+    ) -> io::Result<()> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
@@ -854,7 +869,9 @@ impl LocalRegistry {
         };
         config.validate().map_err(io::Error::other)?;
         let _guard = self.lock_workspace(key)?;
-        write_json(&self.settings_path(key), &config, true)
+        let path = self.settings_path(key);
+        check_optional_file_cas(&path, expected)?;
+        write_json(&path, &config, true)
     }
 
     /// 读取本区策略草稿（`policy.json`）文本，缺失时返回最小合法草稿。
@@ -863,17 +880,28 @@ impl LocalRegistry {
         self.read_optional_config(key, self.policy_path(key), fallback)
     }
 
-    /// 校验 JSON 对象并原子保存策略草稿（调用方须已持有 `lock_workspace(key)`）。
+    /// 校验完整 `Policy` 结构并原子保存策略草稿（调用方须已持有 `lock_workspace(key)`）。
     pub(crate) fn save_policy_draft_text_locked(
         &self,
         key: WorkspaceKey,
         raw: &str,
+    ) -> io::Result<()> {
+        self.save_policy_draft_text_locked_checked(key, raw, None)
+    }
+
+    /// 校验完整 `Policy` 结构并按可选前像指纹（CAS）保存策略草稿（调用方须已持有 `lock_workspace(key)`）。
+    pub(crate) fn save_policy_draft_text_locked_checked(
+        &self,
+        key: WorkspaceKey,
+        raw: &str,
+        expected: Option<&Fingerprint>,
     ) -> io::Result<()> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
         let dir = self.folder(key);
         require_directory(&dir)?;
+        let parsed = Self::parse_policy(raw)?;
         let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -886,13 +914,26 @@ impl LocalRegistry {
                 "策略草稿必须是 JSON 对象",
             ));
         }
-        write_json(&self.policy_path(key), &value, true)
+        let _ = parsed;
+        let path = self.policy_path(key);
+        check_optional_file_cas(&path, expected)?;
+        write_json(&path, &value, true)
     }
 
-    /// 校验 JSON 对象并原子保存策略草稿（不直接启用，仍须通过策略预览与确认）。
+    /// 校验完整 `Policy` 结构并原子保存策略草稿（不直接启用，仍须通过策略预览与确认）。
     pub fn save_policy_draft_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        self.save_policy_draft_text_checked(key, raw, None)
+    }
+
+    /// 带可选前像指纹校验（CAS）的策略草稿保存入口。
+    pub fn save_policy_draft_text_checked(
+        &self,
+        key: WorkspaceKey,
+        raw: &str,
+        expected: Option<&Fingerprint>,
+    ) -> io::Result<()> {
         let _guard = self.lock_workspace(key)?;
-        self.save_policy_draft_text_locked(key, raw)
+        self.save_policy_draft_text_locked_checked(key, raw, expected)
     }
 
     /// 读取本区文档库设置（`documents.json`）文本，缺失时返回默认模板。
@@ -903,7 +944,17 @@ impl LocalRegistry {
 
     /// 校验并原子保存本区文档库设置（`documents.json`），若已绑定 `vault.json` 则同步更新其 `layout` 并失效旧索引。
     pub fn save_documents_settings_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
-        self.apply_documents_settings(key, raw)
+        self.apply_documents_settings_checked(key, raw, None)
+    }
+
+    /// 带可选前像指纹校验（CAS）的文档库设置保存入口。
+    pub fn save_documents_settings_text_checked(
+        &self,
+        key: WorkspaceKey,
+        raw: &str,
+        expected: Option<&Fingerprint>,
+    ) -> io::Result<()> {
+        self.apply_documents_settings_checked(key, raw, expected)
     }
 
     /// 供桌面端设置表单使用的发现配置解析与校验。
@@ -1103,14 +1154,52 @@ impl LocalRegistry {
         }
     }
 
-    /// 原子保存全局外观与字体偏好（持登记锁防止并发写入覆盖）。
-    pub fn save_appearance(&self, cfg: &AppearanceConfig) -> io::Result<()> {
-        if !self.directory.exists() {
-            fs::create_dir_all(&self.directory)?;
+    /// 确保登记目录以 `0700` 创建，且在缺失 `index.json` 时原子补齐空索引，防止预写全局配置破坏 `load()`/`initialize()`。
+    pub(crate) fn ensure_registry_initialized(&self) -> io::Result<()> {
+        if !self.directory.is_absolute() {
+            return Err(io::Error::other("登记目录必须是绝对路径"));
+        }
+        if let Some(parent) = self.directory.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match private_directory(&self.directory) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                require_directory(&self.directory)?;
+            }
+            Err(e) => return Err(e),
         }
         let _guard = self.lock_registry()?;
+        let idx_path = self.directory.join("index.json");
+        match fs::symlink_metadata(&idx_path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                write_json(&idx_path, &Index::new(&Catalog::default()), false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 原子保存全局外观与字体偏好（先确保目录与空索引就绪，再持登记锁防止并发写入覆盖）。
+    pub fn save_appearance(&self, cfg: &AppearanceConfig) -> io::Result<()> {
+        self.save_appearance_checked(cfg, None)
+    }
+
+    /// 带可选前像指纹校验（CAS）的全局外观偏好保存入口。
+    pub fn save_appearance_checked(
+        &self,
+        cfg: &AppearanceConfig,
+        expected: Option<&Fingerprint>,
+    ) -> io::Result<()> {
+        if self.pinned.is_some() {
+            return Err(io::Error::other("受限工作区句柄不可修改全局外观偏好"));
+        }
+        self.ensure_registry_initialized()?;
+        let _guard = self.lock_registry()?;
+        let path = self.appearance_path();
+        check_optional_file_cas(&path, expected)?;
         let clean = cfg.normalized();
-        write_json(&self.appearance_path(), &clean, true)
+        write_json(&path, &clean, true)
     }
 
     /// 全局自定义主题配置目录路径（`<data_dir>/themes`，不绑定单一客户工作区）。
@@ -1118,11 +1207,16 @@ impl LocalRegistry {
         self.directory.join("themes")
     }
 
-    /// 确保全局自定义主题配置目录存在并返回其路径。
+    /// 确保全局自定义主题配置目录存在并返回其路径（先确保登记目录与 `index.json` 已初始化）。
     pub fn ensure_themes_dir(&self) -> io::Result<PathBuf> {
+        self.ensure_registry_initialized()?;
         let dir = self.themes_dir();
         if !dir.exists() {
-            fs::create_dir_all(&dir)?;
+            match private_directory(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_directory(&dir)?,
+                Err(e) => return Err(e),
+            }
         }
         Ok(dir)
     }
@@ -1293,7 +1387,44 @@ impl LocalRegistry {
                 &Index::new(&Catalog::default()),
                 false,
             ),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.load().map(|_| ()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                require_directory(&self.directory)?;
+                let idx_path = self.directory.join("index.json");
+                match fs::symlink_metadata(&idx_path) {
+                    Ok(_) => self.load().map(|_| ()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let mut has_known = false;
+                        let mut has_unknown = false;
+                        for ent in fs::read_dir(&self.directory)? {
+                            let ent = ent?;
+                            let name = ent.file_name();
+                            match name.to_str() {
+                                Some(
+                                    "global-policy.json"
+                                    | "global-policy-audit.json"
+                                    | "app-prefs.json"
+                                    | "appearance.json"
+                                    | "tabs.json"
+                                    | "external-apps.json"
+                                    | "ai-agents.json"
+                                    | "themes",
+                                ) => has_known = true,
+                                Some("registry.lock" | "global-policy.lock") => {}
+                                _ => has_unknown = true,
+                            }
+                        }
+                        if has_known && !has_unknown {
+                            let _guard = self.lock_registry()?;
+                            write_json(&idx_path, &Index::new(&Catalog::default()), false)
+                        } else {
+                            Err(io::Error::other(
+                                "目标目录已存在但不是已初始化的 GitSpace 数据目录",
+                            ))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         }
     }
@@ -1575,6 +1706,76 @@ pub fn write_atomic_json<T: Serialize>(path: &Path, value: &T, overwrite: bool) 
 }
 
 /// 当 JSON 状态文件损坏或版本不兼容时，将其无覆写备份为 `<name>.corrupt-<epoch>.bak` 以保留现场。
+/// 校验目标配置文件当前内容指纹是否与调用方持有的前像一致（`expected == None` 时跳过检查）。
+pub(super) fn check_optional_file_cas(
+    path: &Path,
+    expected: Option<&Fingerprint>,
+) -> io::Result<()> {
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    let actual_bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let actual = Fingerprint::bytes(&actual_bytes);
+    if &actual != exp {
+        return Err(io::Error::other(
+            "配置在编辑期间已被其他窗口或外部工具修改，请保留当前输入并重新载入核对",
+        ));
+    }
+    Ok(())
+}
+
+/// 按前缀、后缀、文件数量与可选总字节上限淘汰最旧的历史辅助文件（永远保留 `keep_path`）。
+pub(super) fn prune_prefixed_files(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    keep_count: usize,
+    max_total_bytes: Option<u64>,
+    keep_path: &Path,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut rows: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut keep_size = keep_path.metadata().map(|m| m.len()).unwrap_or(0);
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if !name.starts_with(prefix) || (!suffix.is_empty() && !name.ends_with(suffix)) {
+            continue;
+        }
+        let path = entry.path();
+        if path == keep_path {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        rows.push((modified, meta.len(), path));
+    }
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+    let other_budget = keep_count.saturating_sub(1);
+    for (idx, (_, len, path)) in rows.into_iter().enumerate() {
+        let over_count = idx >= other_budget;
+        let over_bytes = max_total_bytes.is_some_and(|cap| keep_size.saturating_add(len) > cap);
+        if over_count || over_bytes {
+            let _ = fs::remove_file(path);
+        } else {
+            keep_size = keep_size.saturating_add(len);
+        }
+    }
+}
+
 pub(super) fn backup_corrupt_json(path: &Path) {
     let Ok(meta) = path.symlink_metadata() else {
         return;

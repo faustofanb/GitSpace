@@ -186,15 +186,70 @@ fn strip_svg_scripts(svg_text: &str) -> String {
     out
 }
 
-/// 创建私有缓存目录（Unix 上强制 `0700` 权限）。
+/// 临时缓存目录最大文件数与总字节预算（128 文件 / 64 MiB，按修改时间 LRU 淘汰）。
+const MAX_CACHE_FILES: usize = 128;
+const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 创建私有缓存目录（Unix 上强制 `0700` 且拒绝符号链接）。
 fn ensure_private_cache_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::other(
+                    "图片缓存路径不是普通目录（已拒绝符号链接）",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+/// 对临时图片缓存目录执行有界 LRU 清理（最多保留 128 个文件且总体积不超过 64 MiB，永远保留 `keep_path`）。
+fn prune_cache_dir(dir: &Path, keep_path: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut keep_bytes = keep_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut rows: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_path {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let ts = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        rows.push((ts, meta.len(), path));
+    }
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
+    let other_budget = MAX_CACHE_FILES.saturating_sub(1);
+    for (idx, (_, len, path)) in rows.into_iter().enumerate() {
+        if idx >= other_budget || keep_bytes.saturating_add(len) > MAX_CACHE_BYTES {
+            let _ = fs::remove_file(path);
+        } else {
+            keep_bytes = keep_bytes.saturating_add(len);
+        }
+    }
 }
 
 /// 在 macOS 上通过禁用 JS 且附带严格 CSP 的原生 `WKWebView` 将 SVG 离屏栅格化为高清 PNG。
@@ -351,6 +406,7 @@ pub(in crate::preview) fn prepare_display_image_path(abs_path: &Path) -> PathBuf
         let ok = rasterize_svg_with_webkit(&tmp_svg, &tmp_png, w, h);
         let _ = fs::remove_file(&tmp_svg);
         if ok && fs::rename(&tmp_png, &target_png).is_ok() {
+            prune_cache_dir(&cache_dir, &target_png);
             return target_png;
         }
         let _ = fs::remove_file(&tmp_png);
@@ -396,6 +452,7 @@ pub(in crate::preview) fn prepare_git_blob_image(
             let _ = fs::remove_file(&tmp);
             return None;
         }
+        prune_cache_dir(&cache_dir, &target);
     }
     if clean_ext == "svg" {
         Some(prepare_display_image_path(&target))
@@ -473,5 +530,44 @@ mod tests {
             assert_eq!(fs::read(pb).ok().as_deref(), Some(img_b.as_slice()));
             let _ = fs::remove_file(pb);
         }
+    }
+
+    #[test]
+    fn ensure_private_cache_dir_rejects_symlink_and_prune_caps_files() -> std::io::Result<()> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("gitspace-img-test-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let _guard = TempDirGuard(root.clone());
+        let real_dir = root.join("real-cache");
+        ensure_private_cache_dir(&real_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&real_dir)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let link_dir = root.join("link-cache");
+            std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+            assert!(ensure_private_cache_dir(&link_dir).is_err());
+        }
+
+        // 写入超过 MAX_CACHE_FILES 的文件，验证裁剪后不超过上限且永远保留 keep_path。
+        let keep = real_dir.join("keep.png");
+        fs::write(&keep, b"keep")?;
+        for i in 0..(MAX_CACHE_FILES + 12) {
+            fs::write(real_dir.join(format!("item-{i:04}.png")), b"x")?;
+        }
+        prune_cache_dir(&real_dir, &keep);
+        let remaining: usize = fs::read_dir(&real_dir)?.flatten().count();
+        assert!(keep.is_file());
+        assert!(remaining <= MAX_CACHE_FILES);
+        Ok(())
     }
 }

@@ -841,7 +841,7 @@ impl WorkspacePreview {
             change.path.display(),
             change.side
         ));
-        let tab_width = self.ui_state.git_tab_width;
+        let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8);
         self.run_read(
             Lane::GitCopy,
             "读取文件差异",

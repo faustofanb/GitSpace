@@ -527,16 +527,24 @@ impl LocalRegistry {
 
     /// 原子保存全局应用偏好（先归一化参数并在登记锁下写盘）。
     pub fn save_app_prefs(&self, cfg: &AppPrefsConfig) -> io::Result<()> {
+        self.save_app_prefs_checked(cfg, None)
+    }
+
+    /// 带可选前像指纹校验（CAS）的全局应用偏好保存入口。
+    pub fn save_app_prefs_checked(
+        &self,
+        cfg: &AppPrefsConfig,
+        expected: Option<&gitspace_application::policy::Fingerprint>,
+    ) -> io::Result<()> {
         if self.pinned.is_some() {
             return Err(io::Error::other("受限工作区句柄不可修改全局应用偏好"));
         }
-        if !self.directory.exists() {
-            std::fs::create_dir_all(&self.directory)?;
-        }
+        self.ensure_registry_initialized()?;
         let mut normalized = cfg.clone();
         normalized.normalize();
         let _guard = self.lock_registry()?;
         let path = self.app_prefs_path();
+        super::check_optional_file_cas(&path, expected)?;
         let overwrite = path.exists();
         write_json(&path, &normalized, overwrite)
     }

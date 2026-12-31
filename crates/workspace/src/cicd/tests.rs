@@ -2365,8 +2365,10 @@ fn read_log_tail_lines_handles_multibyte_across_64k_chunks() -> io::Result<()> {
 
 #[test]
 fn resolve_effective_node_options_covers_all_sources_and_clamps_heap() {
-    let mut resources = CicdResources::default();
-    resources.node_heap_mb = 8192;
+    let mut resources = CicdResources {
+        node_heap_mb: 8192,
+        ..Default::default()
+    };
     let empty = std::collections::BTreeMap::new();
 
     // 1. 全局 runner.node_heap_mb
@@ -2456,9 +2458,11 @@ fn resolve_effective_node_options_covers_all_sources_and_clamps_heap() {
 fn run_streaming_cmd_with_env_logs_effective_build_resources() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let log_path = temp.path().join("step.log");
-    let mut resources = CicdResources::default();
-    resources.build_workers = 2;
-    resources.node_heap_mb = 8192;
+    let resources = CicdResources {
+        build_workers: 2,
+        node_heap_mb: 8192,
+        ..Default::default()
+    };
     let mut target = base_target_config("web", "web".into());
     target.workers_override = Some(1);
     let mut extra_env = std::collections::BTreeMap::new();
@@ -2498,4 +2502,67 @@ fn run_streaming_cmd_with_env_logs_effective_build_resources() -> io::Result<()>
         "unexpected step log file: {file_text}"
     );
     Ok(())
+}
+
+#[test]
+fn open_private_log_file_env_sanitization_and_flock_contention() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let log_path = tmp.path().join("private").join("run.log");
+    let mut f = super::process::open_private_log_file(&log_path)?;
+    use std::io::Write as _;
+    writeln!(f, "ok")?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(tmp.path().join("private"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(&log_path)?.permissions().mode() & 0o777, 0o600);
+    }
+
+    // 工具链与代理环境变量应保留，AI / 云凭据必须剔除。
+    for keep in ["JAVA_HOME", "PNPM_HOME", "MISE_DATA_DIR", "HTTP_PROXY"] {
+        assert!(
+            super::process::is_allowed_host_env_key(keep),
+            "should keep {keep}"
+        );
+    }
+    for strip in [
+        "OPENAI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "GH_TOKEN",
+        "DB_PASSWORD",
+    ] {
+        assert!(
+            !super::process::is_allowed_host_env_key(strip),
+            "should strip {strip}"
+        );
+    }
+
+    // flock 争用：先持有 `cicd.lock`（250ms 超时），第二次获取必须失败；释放后恢复成功。
+    let lock_base = tmp.path().join("cicd.lock");
+    let g1 = super::process::DirLockGuard::acquire(lock_base.clone())?;
+    assert!(super::process::DirLockGuard::acquire(lock_base.clone()).is_err());
+    drop(g1);
+    let _g2 = super::process::DirLockGuard::acquire(lock_base)?;
+    Ok(())
+}
+
+#[test]
+fn for_each_bounded_line_preserves_lines_after_overlong_and_exact_limit() {
+    let overlong = "a".repeat(super::process::MAX_OUTPUT_LINE_BYTES + 200);
+    let exact = "b".repeat(super::process::MAX_OUTPUT_LINE_BYTES);
+    let input = format!("{overlong}\nafter_overlong\n{exact}\nafter_exact\n");
+    let mut lines = Vec::new();
+    super::process::for_each_bounded_line(input.as_bytes(), |line| lines.push(line));
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("单行过长已截断"));
+    assert_eq!(lines[1], "after_overlong");
+    assert!(lines[2].contains("单行过长已截断"));
+    assert_eq!(lines[3], "after_exact");
 }

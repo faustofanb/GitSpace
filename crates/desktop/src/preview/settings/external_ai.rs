@@ -569,20 +569,20 @@ impl WorkspacePreview {
             );
         }
 
+        let mut cards = vec![
+            self.scope_bar(page, cx).into_any_element(),
+            defaults_card.into_any_element(),
+            scope_open_card.into_any_element(),
+            apps_card.into_any_element(),
+        ];
+        if !page.scope.is_global() {
+            cards.push(repos_card.into_any_element());
+        }
+
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(scroll_column(
-                "settings-external-apps-scroll",
-                vec![
-                    self.scope_bar(page, cx).into_any_element(),
-                    defaults_card.into_any_element(),
-                    scope_open_card.into_any_element(),
-                    apps_card.into_any_element(),
-                    repos_card.into_any_element(),
-                ],
-                cx,
-            ))
+            .child(scroll_column("settings-external-apps-scroll", cards, cx))
             .child(self.policy_footer(page, cx))
     }
 

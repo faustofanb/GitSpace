@@ -683,7 +683,10 @@ fn unrelated_job_conflict_does_not_block_git_preview_and_pure_mode_ignores_polic
     let reg_plan =
         prepare_registration(&db, &catalog, &base, &["backend"].map(PathBuf::from).into())?;
     let session = confirm_registration(&db, &reader, reg_plan)?;
-    let prof = session.profile.as_ref().expect("已登记工作区");
+    let prof = session
+        .profile
+        .as_ref()
+        .ok_or_else(|| io::Error::other("已登记工作区"))?;
     let ws = prof.workspace.key;
     let co = prof.repositories[0].clone();
 

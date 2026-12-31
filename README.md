@@ -38,7 +38,7 @@
 | --- | --- |
 | **需求工作台** | 默认平静三栏（左队列 + 中五层工作面 + 右可折检视器），一键切换五列状态看板（`待分诊 / 已立项 / 进行中 / 验收中 / 已完成`，共用 `WorkBucket` 去重口径，禁止拖拽绕过门禁）；支持受管立项（含可配置 `workflow.require_manual_project_approval`）、多仓分工、工作树按需建树与失效/分支残留恢复、双阶段外部工作树认领与安全清理、`原始需求.md` 只追加归档、`assets/` 附件、业务版本追踪（`spec_versions`）、三层滚动 `handoff.md`、外部结案与多目标交付矩阵。 |
 | **多仓 Git 工作台** | 顶部 `提交历史 / 工作区变更 / 仓库文件` 三态切换；多泳道增量提交图（上限 128 泳道 + 过滤虚线连通 + `path:` / `diff:` 检索）；`File → Hunk → Line` 三级对称暂存/取消暂存/丢弃；零依赖语法高亮与可配置差异标记（颜色 + `+-`）；全模式 Blame（工作区/索引/HEAD）与 `--follow` 文件历史；真三方冲突工作台（Base / Ours / Theirs）；首父链可视化交互式变基编排；变更行持久批注与 Markdown 导出；影子库 AI 编码检查点（`checkpoints`）；内置单仓异步终端。 |
-| **运维与 CI/CD v2** | 默认「仓库命令」模式自动探测 Maven / Gradle / pnpm / npm / Cargo / Go 装配命令，叠加 `policy.json` 覆写与 `ops.allowed_executables` 可执行文件白名单（硬禁止 shell/解释器）及 AI 临时命令来源管理，支持 `LiveLogBuffer` 实时流式日志与 `路径:行号` 只读源码跳转；本地/远端一体化 **CI/CD v2 DAG 编排引擎**（v1 执行器已退役），支持 `${{ ... }}` 表达式、步骤组捕获/挂载/升级、外部 `0600` `.conf` 凭据同步与全局脱敏、原生 SSH/SCP/sudo 原子落盘与部署、部分恢复计划、内置 Bash 脚本编辑器与交互式登录 Shell + `mise` 工具链环境装配；受管服务、端口探针与 macOS PTY 终端。 |
+| **运维与 CI/CD v2** | 默认「仓库命令」模式自动探测 Maven / Gradle / pnpm / npm / Cargo / Go 装配命令，叠加 `policy.json` 覆写与 `ops.command_policy` 三档策略（`strict` / `dev` / `unrestricted`，`dev` 档移除原始 Shell/包装器，全局→工作区→仓单调收紧，`ops.allowed_executables` 白名单与 AI 临时命令来源管理），支持 `sanitized_host_env()` 环境清洗、有界 `LiveLogBuffer` 实时流式日志与 `路径:行号` 只读源码跳转；本地/远端一体化 **CI/CD v2 DAG 编排引擎**（v1 执行器已退役），支持 `${{ ... }}` 表达式、步骤组捕获/挂载/升级、外部 `0600` `.conf` 凭据同步与全局脱敏、原生 SSH/SCP/sudo 原子落盘与部署、部分恢复计划、内置 Bash 脚本编辑器与交互式登录 Shell + `mise` 工具链环境装配；受管服务、端口探针与 macOS PTY 终端。 |
 | **知识库与文档中心** | 语义四组默认侧栏树（知识库 / 需求文档 / 挂载目录 / 项目与架构只读，可切物理树或平铺，自动识别 `.gitspace-vault` 与已有 `knowledge/`）；纯领域 `markdown_ast` 两阶段编译（GFM 表格、可折叠 Callout、双链悬停预览、失效波浪线、安全本地图片与剪贴板粘贴落盘 `assets/`）；`阅读 \| 分屏 \| 源码` 三态与 2 秒静默分离草稿（`editor-drafts.json`）；块级三方冲突裁决；右侧四页签（大纲 / 属性安全编辑 / 关联与 1-hop、2-hop Canvas 局部图谱 / 体检与一键修复）；`⌘P` 快速切换器；SQLite FTS5 v2 多字段 BM25 章节切片索引。 |
 | **双模 MCP 与 AI 协作** | 提供 `--mcp-workspace` 常驻工作区模式（**42 项工具** + **5 套内置指引**）与 `--mcp-stdio <session_id>` 单工作树审阅协作模式（私有 Unix 套接字 + 一次性单行修改审批 + 脱敏审计）；内置第三方 AI Agent 管理（CLI / OpenAI Chat / OpenAI Responses / Anthropic Messages），自动继承交互式登录 Shell 与 `mise` 环境，支持只读导入本机 `~/.codex` 与 `~/.claude` 配置，驱动流式提交说明生成与按需提交前自检。 |
 | **四级自动配置** | 借鉴条件装配与默认实现退让机制，按 `预设 < 工作区 < 单仓 < 单需求` 四层差量合成，支持显式禁用、清空与恢复继承；内置 4 套策略包（`general` / `fixed` / `git_flow` / `trunk_based`）与 4 套开箱场景预设；设置页将「文档与知识库」与「工作流与交付」彻底拆分并支持原地热重载。 |
@@ -173,7 +173,7 @@ cargo build --locked --release -j 1 -p gitspace-desktop --bin gitspace
 
 | 模式 | 启动参数 | 作用范围 | 典型用途 |
 | --- | --- | --- | --- |
-| **工作区常驻模式**（推荐） | `--mcp-workspace`（未指定 `--workspace-key` 时按 `cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签` 依次隔离绑定；可选 `--workspace-key <uuid\|path>` 钉选单区或 `--allow-multi-workspace` 显式放开多区；无参数 `--mcp-stdio` 等价） | 默认单区自动隔离（桌面导出配置默认钉选当前工作区，可切全局自动隔离） | 需求立项与流转、业务版本追踪、滚动交接、编码检查点、文档读写/检索、工作树与只读 Git、受控运维命令（白名单校验）、CI/CD v2 诊断与配置维护 |
+| **工作区常驻模式**（推荐） | `--mcp-workspace`（未指定 `--workspace-key` 时按 `cwd → MCP roots → 首次 workspace 参数自动锁区 → tabs.json 活动页签` 依次隔离绑定，会话钉死后拒绝 `roots/list_changed` 跨区跳转；可选 `--workspace-key <uuid\|path>` 钉选单区或 `--allow-multi-workspace` 显式放开多区；无参数 `--mcp-stdio` 等价） | 默认单区自动隔离（桌面导出配置默认钉选当前工作区，可切全局自动隔离） | 需求立项与流转、业务版本追踪、滚动交接、编码检查点、文档读写/检索、工作树与只读 Git、受控运维命令（三档策略与白名单校验）、CI/CD v2 诊断与配置维护 |
 | **单工作树审阅协作模式** | `--mcp-stdio <session_id>` | 单一需求轮次与受管任务树（私有 Unix 套接字 + `0600` 短期令牌） | 读取审阅差异、回应打回批注、提交需人工一次性批准的单行修改提案 |
 
 ### 客户端配置示例（`--mcp-workspace`）

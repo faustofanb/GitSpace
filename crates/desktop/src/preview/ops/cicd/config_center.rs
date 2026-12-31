@@ -1892,8 +1892,19 @@ impl WorkspacePreview {
         });
     }
 
-    /// 原生文件选择：绑定外部 `0600` 凭据文件。
+    /// 原生文件选择：绑定外部 `0600` 凭据文件（按 `expected_ws` 与 `env_id` 防错写）。
     fn pick_env_credentials_file(&self, env_idx: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(expected_ws) = self.workspace_key() else {
+            return;
+        };
+        let Some(env_id) = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.cicd.config_v2.environments.get(env_idx))
+            .map(|e| e.id.clone())
+        else {
+            return;
+        };
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1907,10 +1918,20 @@ impl WorkspacePreview {
             {
                 let _ = cx.update(|_, cx| {
                     let _ = owner.update(cx, |v, cx| {
+                        if v.workspace_key() != Some(expected_ws) {
+                            return;
+                        }
                         if let Some(o) = &mut v.ops
-                            && let Some(e) = o.cicd.config_v2.environments.get_mut(env_idx)
+                            && let Some(e) = o
+                                .cicd
+                                .config_v2
+                                .environments
+                                .iter_mut()
+                                .find(|e| e.id == env_id)
                         {
                             e.credentials_file = Some(p.display().to_string());
+                        } else {
+                            return;
                         }
                         v.persist_cicd_config_v2("已绑定外部凭据文件", cx);
                     });
@@ -1920,8 +1941,11 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 原生目录选择：更新执行器存储路径（0=日志 / 1=产物 / 2=部署克隆根）。
+    /// 原生目录选择：更新执行器存储路径（0=日志 / 1=产物 / 2=部署克隆根，按 `expected_ws` 防串写）。
     fn pick_runner_dir(&self, kind: u8, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(expected_ws) = self.workspace_key() else {
+            return;
+        };
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1936,6 +1960,9 @@ impl WorkspacePreview {
                 let display = p.display().to_string();
                 let _ = cx.update(|_, cx| {
                     let _ = owner.update(cx, |v, cx| {
+                        if v.workspace_key() != Some(expected_ws) {
+                            return;
+                        }
                         if let Some(o) = &mut v.ops {
                             match kind {
                                 0 => o.cicd.config_v2.runner.log_dir = Some(display),

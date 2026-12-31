@@ -518,7 +518,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "ops_command_upsert",
-        description: "先读 gitspace-ops-commands 并查重。按用途显式传 temporary。MCP 新建自动记为 AI 新增，编辑保留来源。仅保存草稿，禁止 shell 包装器、sudo、git、ssh。",
+        description: "先读 gitspace-ops-commands 并查重。按用途显式传 temporary。MCP 新建自动记为 AI 新增，编辑保留来源。仅保存草稿；可执行文件受已激活策略 ops.command_policy 约束（strict 硬禁 Shell/解释器与系统高危工具，dev 放行常用脚本运行时但仍禁 Shell/提权/Git/网络，unrestricted 仅允许显式配置且人工验收保护期仍硬禁 Shell/高危工具）。",
         write: true,
         params: &[
             p_str(
@@ -1378,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn initializes_lists_all_twelve_tools_and_validates_params() {
+    fn initializes_lists_all_tools_and_validates_params() {
         let mut session = WorkspaceSession::new();
         let handler = EchoHandler;
 

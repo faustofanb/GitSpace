@@ -209,34 +209,68 @@ impl LocalWorkspace {
                     .push("储藏说明不能包含控制字符且最多 200 字节".into());
             }
         }
-        let journal = if pure_git {
-            None
-        } else {
-            let primary_co = self
-                .catalog
-                .find(co.repo.workspace)
-                .ok()
-                .and_then(|entry| self.registry.read(entry).ok())
-                .and_then(|profile| profile.repositories.into_iter().find(|r| r.repo == co.repo))
-                .unwrap_or_else(|| co.clone());
-            let j = self.journal(&primary_co)?;
-            if j.steps
-                .iter()
-                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-                || (action == DeleteBranch
-                    && j.bindings
-                        .iter()
-                        .any(|b| preview.intent.parameter == b.branch))
-            {
-                preview
-                    .reasons
-                    .push("当前或目标分支存在进行中任务或绑定，请核对后再操作".into());
+        let primary_co = self
+            .catalog
+            .find(co.repo.workspace)
+            .ok()
+            .and_then(|entry| self.registry.read(entry).ok())
+            .and_then(|profile| profile.repositories.into_iter().find(|r| r.repo == co.repo))
+            .unwrap_or_else(|| co.clone());
+        let j = self.journal(&primary_co)?;
+        // 四项硬不变量在纯净 Git 模式下同样强制生效：manual、进行中受管步骤、活跃绑定分支删除、审阅锁定路径。
+        if j.steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+            || (action == DeleteBranch
+                && j.bindings
+                    .iter()
+                    .any(|b| preview.intent.parameter == b.branch))
+        {
+            preview
+                .reasons
+                .push("当前或目标分支存在进行中任务或绑定，请核对后再操作".into());
+        }
+        if self.registry.manual(co.repo.workspace)? {
+            preview.reasons.push("本区人工验收保护中".into());
+        }
+        if matches!(
+            action,
+            Stage
+                | Unstage
+                | StageAll
+                | UnstageAll
+                | DiscardFile
+                | CommitIndex
+                | ResetHard
+                | ResetMixed
+                | SaveStash
+                | PopStash
+                | ApplyStash
+                | Switch
+                | Pull
+                | Merge
+                | Rebase
+                | Pick
+                | Revert
+                | AmendCommit
+        ) {
+            let target_owned = PathBuf::from(&preview.intent.parameter);
+            let block_all = !matches!(action, Stage | Unstage | DiscardFile);
+            let target_slice = if block_all {
+                None
+            } else {
+                Some([target_owned.as_path()])
+            };
+            if let Err(err) = self.ensure_review_book_unlocked(
+                &j,
+                co,
+                target_slice.as_ref().map(|s| s.as_slice()),
+                block_all,
+            ) {
+                preview.reasons.push(err.to_string());
             }
-            if self.registry.manual(co.repo.workspace)? {
-                preview.reasons.push("本区人工验收保护中".into())
-            }
-            Some(j)
-        };
+        }
+        let journal = if pure_git { None } else { Some(j) };
         let hooks = delivery::hooks_with_common(&root, &co.repo.common.path)?;
         let config = settings(&co.repo.common.path, &[hooks.clone(), hooks.clone()])?;
         let stamp = Stamp::capture_for_action(&root, &shown, action)?;

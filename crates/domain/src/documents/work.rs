@@ -264,11 +264,8 @@ impl Project {
         let mut next_repos = self.repositories.clone();
         next_repos.extend(added.iter().cloned());
         let candidate = Project {
-            opened_by: if self.delivery.is_some() {
-                self.opened_by
-            } else {
-                operation
-            },
+            // `opened_by` 是轮次内工作树绑定、审阅与交付台账的不可变锚点，追加分工仓绝不可改写。
+            opened_by: self.opened_by,
             repositories: next_repos.clone(),
             approval: Some(approval),
             ..self.clone()
@@ -276,23 +273,38 @@ impl Project {
         candidate.validate()?;
         let next =
             frontmatter::update_value(source, layout.field("repositories"), json!(next_repos))?;
+        let names: Vec<&str> = added.iter().map(|r| r.repo.as_str()).collect();
+        let entry = format!("追加分工仓（{}）：{}", approval.label(), names.join("、"));
         if let Some(mut flow) = self.delivery.clone() {
             flow.operation = operation;
-            let names: Vec<&str> = added.iter().map(|r| r.repo.as_str()).collect();
-            flow.log.push(format!(
-                "追加分工仓（{}）：{}",
-                approval.label(),
-                names.join("、")
-            ));
+            flow.log.push(entry);
             let value = serde_json::to_string(&flow).map_err(|_| "交付记录无法序列化")?;
-            frontmatter::replace(&next, layout.field("delivery"), &value)
-        } else {
-            let next =
-                frontmatter::replace(&next, layout.field("opened_by"), &operation.to_string())?;
+            let next = frontmatter::replace(&next, layout.field("delivery"), &value)?;
             if self.approval.is_some() {
                 frontmatter::replace(&next, layout.field("approval_mode"), approval.key())
             } else {
                 append_fields(&next, layout, &[("approval_mode", json!(approval))])
+            }
+        } else {
+            let flow = crate::delivery::Flow {
+                operation,
+                repos: std::collections::BTreeMap::new(),
+                log: vec![entry],
+            };
+            let value = serde_json::to_string(&flow).map_err(|_| "交付记录无法序列化")?;
+            if self.approval.is_some() {
+                let next =
+                    frontmatter::replace(&next, layout.field("approval_mode"), approval.key())?;
+                append_fields(&next, layout, &[("delivery", json!(value))])
+            } else {
+                append_fields(
+                    &next,
+                    layout,
+                    &[
+                        ("approval_mode", json!(approval)),
+                        ("delivery", json!(value)),
+                    ],
+                )
             }
         }
     }
@@ -496,7 +508,7 @@ mod delivery_tests {
             overrides: Layer::default(),
         };
 
-        // 1. `delivery == None` 且旧文档无 `approval_mode`：追加后补齐 `approval_mode` 并更新 `opened_by`。
+        // 1. `delivery == None` 且旧文档无 `approval_mode`：追加后补齐 `approval_mode` 与 `delivery`，且 `opened_by` 保持不可变。
         let legacy_raw = init_project.initiate(&base_source, &layout)?;
         let op1 = Uuid::new_v4();
         let appended_new = init_project.append_repositories(
@@ -510,15 +522,17 @@ mod delivery_tests {
         let doc1 = Document::parse(key, &layout, &path, &appended_new)?;
         let p1 = doc1.project.ok_or("缺少 project")?;
         assert_eq!(p1.repositories.len(), 2);
-        assert_eq!(p1.opened_by, op1);
+        assert_eq!(p1.opened_by, init_project.opened_by);
+        assert_eq!(p1.decision(), op1);
         assert_eq!(p1.approval, Some(ProjectApproval::AutoPolicy));
+        assert!(p1.delivery.is_some());
         assert!(appended_new.contains("custom: keep # note\n"));
         assert_eq!(
             &appended_new[doc1.body_start..],
             "# 追加分工仓\n\n原始正文\n"
         );
 
-        // 2. 已有 `approval_mode` 再次追加（Human）替换 `approval_mode` 并保持正文不变。
+        // 2. 已有 `approval_mode` 再次追加（Human）替换 `approval_mode`、更新 `flow.operation` 并保持 `opened_by` 与正文不变。
         let extra_web = Assignment {
             repo: "web".into(),
             checkout: "c".repeat(64),
@@ -537,7 +551,8 @@ mod delivery_tests {
         let doc2 = Document::parse(key, &layout, &path, &appended_human)?;
         let p2 = doc2.project.ok_or("缺少 project")?;
         assert_eq!(p2.repositories.len(), 3);
-        assert_eq!(p2.opened_by, op2);
+        assert_eq!(p2.opened_by, init_project.opened_by);
+        assert_eq!(p2.decision(), op2);
         assert_eq!(p2.approval, Some(ProjectApproval::Human));
 
         // 3. `delivery == Some(...)`（active）：保留既有 `flow.repos` 与 `state`，更新 `flow.operation` 并追加日志。

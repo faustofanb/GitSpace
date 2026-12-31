@@ -344,7 +344,17 @@ impl WorkspacePreview {
                 return;
             };
             let raw_res = cx
-                .background_spawn(async move { std::fs::read_to_string(&path) })
+                .background_spawn(async move {
+                    const MAX_YAML_BYTES: u64 = 1024 * 1024;
+                    let meta = std::fs::symlink_metadata(&path)?;
+                    if !meta.file_type().is_file() || meta.len() > MAX_YAML_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "YAML 文件须为普通文件且不超过 1 MiB",
+                        ));
+                    }
+                    std::fs::read_to_string(&path)
+                })
                 .await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
@@ -1846,6 +1856,7 @@ impl WorkspacePreview {
                             .and_then(Result::ok)
                             .unwrap_or(false);
                         if !still_current {
+                            cancel_poll.store(true, std::sync::atomic::Ordering::Release);
                             break;
                         }
                     }

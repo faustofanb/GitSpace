@@ -249,9 +249,10 @@ impl<'a> WorkspaceMcpHandler<'a> {
         self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 仅当初始作用域为未钉死的 `ActiveOnly` 时，允许通过 MCP `roots/list` 动态绑定工作区。
+    /// 仅当初始作用域为未钉死且当前仍为 `ActiveOnly` 时，允许通过 MCP `roots/list` 动态绑定工作区。
     fn accepts_root_binding(&self) -> bool {
         self.base_scope == WorkspaceMcpScope::ActiveOnly
+            && self.current_scope() == WorkspaceMcpScope::ActiveOnly
     }
 
     /// 当前是否仍处于尚未被 `roots` 或首次参数锁定的 `ActiveOnly` 状态。
@@ -260,7 +261,7 @@ impl<'a> WorkspaceMcpHandler<'a> {
             && self.current_scope() == WorkspaceMcpScope::ActiveOnly
     }
 
-    /// 根据客户端返回的 `roots/list` URI 列表更新会话作用域。
+    /// 根据客户端返回的 `roots/list` URI 列表绑定工作区（会话已钉死后禁止经 `roots/list_changed` 跳区）。
     /// 同一工作区的多个子目录去重后视为唯一命中；0 个或多个不同工作区不猜测。
     fn apply_client_roots(&self, uris: &[String]) {
         if !self.accepts_root_binding() {
@@ -276,16 +277,17 @@ impl<'a> WorkspaceMcpHandler<'a> {
             .map(|entry| entry.key)
             .collect();
         let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+        if *guard != WorkspaceMcpScope::ActiveOnly {
+            return;
+        }
         if matched.len() == 1
             && let Some(only) = matched.iter().next()
         {
             *guard = WorkspaceMcpScope::PinnedByRoot(only.0.to_string());
-        } else if matches!(*guard, WorkspaceMcpScope::PinnedByRoot(_)) {
-            *guard = WorkspaceMcpScope::ActiveOnly;
         }
     }
 
-    /// 判断 `entry` 是否匹配当前单区钉死目标表达式。
+    /// 判断 `entry` 是否匹配当前单区钉死目标表达式（仅匹配 UUID 或规范绝对路径，避免同名目录歧义）。
     fn matches_scope_target(entry: &WorkspaceRef, target: &str) -> bool {
         let q = target.trim();
         if q.is_empty() {
@@ -297,6 +299,9 @@ impl<'a> WorkspaceMcpHandler<'a> {
             return true;
         }
         let q_path = Path::new(q);
+        if !q_path.is_absolute() {
+            return false;
+        }
         if entry.root.path == q_path {
             return true;
         }
@@ -305,12 +310,7 @@ impl<'a> WorkspaceMcpHandler<'a> {
         {
             return true;
         }
-        entry
-            .root
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(q))
+        false
     }
 
     /// 校验解析出的工作区符合给定 MCP 作用域隔离边界。
@@ -460,17 +460,38 @@ impl<'a> WorkspaceMcpHandler<'a> {
             if let Some(key) = active
                 && let Some(entry) = catalog.workspaces.iter().find(|w| w.key == key)
             {
+                if scope == WorkspaceMcpScope::ActiveOnly {
+                    let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+                    if *guard == WorkspaceMcpScope::ActiveOnly {
+                        *guard = WorkspaceMcpScope::PinnedBySession(entry.key.0.to_string());
+                    }
+                }
                 return Ok((entry.clone(), active));
             }
             if catalog.workspaces.len() == 1 {
-                return Ok((catalog.workspaces[0].clone(), active));
+                let entry = &catalog.workspaces[0];
+                if scope == WorkspaceMcpScope::ActiveOnly {
+                    let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+                    if *guard == WorkspaceMcpScope::ActiveOnly {
+                        *guard = WorkspaceMcpScope::PinnedBySession(entry.key.0.to_string());
+                    }
+                }
+                return Ok((entry.clone(), active));
             }
             return Err(
                 "存在多个已登记工作区，请先调用 workspace_list 并传入 workspace 参数".into(),
             );
         };
-        let entry = Self::find_workspace_in_catalog(&catalog, q)?;
         let current = self.current_scope();
+        let entry = match Self::find_workspace_in_catalog(&catalog, q) {
+            Ok(e) => e,
+            Err(err) => {
+                if current.pinned_target().is_some() {
+                    return Err("超出当前 MCP 会话钉死的工作区范围，跨客户访问已拒绝".into());
+                }
+                return Err(err);
+            }
+        };
         if current == WorkspaceMcpScope::ActiveOnly {
             let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
             if *guard == WorkspaceMcpScope::ActiveOnly {
@@ -489,16 +510,21 @@ impl<'a> WorkspaceMcpHandler<'a> {
         entry: &WorkspaceRef,
         repo_rel: &str,
     ) -> Result<(Policy, Effective), String> {
-        self.resolve_effective_policy(entry, repo_rel, None, &[])
+        self.resolve_effective_policy(
+            entry,
+            repo_rel,
+            None,
+            gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+        )
     }
 
-    /// 统一按含全局默认层的四级已激活策略求值（Fail-Closed：绝不回退至未审批草稿）。
+    /// 统一按含全局默认层的四级已激活策略求值（Fail-Closed：绝不回退至未审批草稿；默认使用 `DEFAULT_PROJECT_CEILING`）。
     pub(super) fn resolve_effective_policy(
         &self,
         entry: &WorkspaceRef,
         repo_rel: &str,
         req_overrides: Option<&BTreeMap<String, gitspace_domain::discovery::Override>>,
-        ceiling: &[gitspace_domain::policy::Operation],
+        _ceiling: &[gitspace_domain::policy::Operation],
     ) -> Result<(Policy, Effective), String> {
         let policy = PolicyStore::inputs(self.db, entry.key, Source::Active)
             .map_err(|e| format!("读取已激活策略失败 · {e}"))?
@@ -512,9 +538,68 @@ impl<'a> WorkspaceMcpHandler<'a> {
             repo_rel,
             req_overrides,
             &Evidence::default(),
-            ceiling,
+            gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
         )?;
         Ok((policy, effective))
+    }
+
+    /// 集中校验 MCP 只读权限（`Operation::McpRead`）。
+    pub(super) fn ensure_mcp_read_allowed(
+        &self,
+        entry: &WorkspaceRef,
+        repo_rel: &str,
+    ) -> Result<(), String> {
+        let (_, eff) = self.resolve_effective_policy(
+            entry,
+            repo_rel,
+            None,
+            gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+        )?;
+        let perms_conflicted = eff
+            .fields
+            .get("permissions")
+            .is_some_and(|f| f.conflict.is_some());
+        if perms_conflicted
+            || !eff
+                .allowed
+                .contains(&gitspace_domain::policy::Operation::McpRead)
+        {
+            return Err("当前已激活策略不允许通过 MCP 读取工作区内容（需 mcp_read 权限）".into());
+        }
+        Ok(())
+    }
+
+    /// 集中校验 MCP 修改权限（`Operation::McpEdit`）与人工验收保护门禁。
+    pub(super) fn ensure_mcp_edit_allowed(
+        &self,
+        entry: &WorkspaceRef,
+        repo_rel: &str,
+    ) -> Result<(), String> {
+        if self
+            .db
+            .manual(entry.key)
+            .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?
+        {
+            return Err("当前工作区处于人工验收保护期，禁止通过 MCP 执行写操作".into());
+        }
+        let (_, eff) = self.resolve_effective_policy(
+            entry,
+            repo_rel,
+            None,
+            gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+        )?;
+        let perms_conflicted = eff
+            .fields
+            .get("permissions")
+            .is_some_and(|f| f.conflict.is_some());
+        if perms_conflicted
+            || !eff
+                .allowed
+                .contains(&gitspace_domain::policy::Operation::McpEdit)
+        {
+            return Err("当前已激活策略不允许通过 MCP 修改工作区内容（需 mcp_edit 权限）".into());
+        }
+        Ok(())
     }
 
     pub(super) fn open_vault_only(&self, entry: &WorkspaceRef) -> Result<LocalVault, String> {
@@ -773,12 +858,43 @@ impl<'a> WorkspaceMcpHandler<'a> {
 
 impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
     fn invoke(&self, client: Uuid, name: &str, args: &Value) -> Result<Value, String> {
-        if !is_readonly_tool_name(name)
-            && name != "workspace_refresh"
-            && let Ok((entry, _)) = self.resolve_workspace(helpers::opt_str(args, "workspace"))
-        {
-            super::audit::check_workspace_audit_writable(self.db, entry.key)
-                .map_err(|e| e.to_string())?;
+        let is_write = WorkspaceSession::is_write_tool(name);
+        if !matches!(name, "workspace_list" | "workflow_guide_get") {
+            let (entry, _) = self.resolve_workspace(helpers::opt_str(args, "workspace"))?;
+            let raw_repo = helpers::opt_str(args, "repo")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let repo_rel_owned = self
+                .db
+                .read(&entry)
+                .ok()
+                .and_then(|reg| {
+                    if let Ok(co) = helpers::pick_repo(&reg.repositories, raw_repo) {
+                        return Some(co.relative_path.display().to_string());
+                    }
+                    let want = raw_repo?;
+                    let mut matches = reg.repositories.iter().filter(|co| {
+                        co.relative_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == want)
+                    });
+                    let first = matches.next()?;
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    Some(first.relative_path.display().to_string())
+                })
+                .or_else(|| raw_repo.map(str::to_owned));
+            let repo_rel = repo_rel_owned.as_deref().unwrap_or(".");
+            self.ensure_mcp_read_allowed(&entry, repo_rel)?;
+            if is_write {
+                if name != "ops_command_run" {
+                    self.ensure_mcp_edit_allowed(&entry, repo_rel)?;
+                }
+                super::audit::check_workspace_audit_writable(self.db, entry.key)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         let mut result = match name {
             "workspace_list" => self.tool_workspace_list(),
@@ -824,7 +940,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "cicd_run_logs" => self.tool_cicd_run_logs(args),
             _ => Err(format!("未知工具：{name}")),
         };
-        if !is_readonly_tool_name(name) {
+        if is_write {
             invalidate_mcp_shelf_cache();
         }
         if let Ok(ref val) = result {
@@ -1017,35 +1133,6 @@ fn dir_stamps_unchanged(stamps: &[(std::path::PathBuf, i128)]) -> bool {
     true
 }
 
-/// 判断工具名是否严格只读（可用于 `serve_workspace` 并发派发与写后缓存失效判断）。
-fn is_readonly_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "workspace_list"
-            | "workspace_overview"
-            | "doc_config_get"
-            | "doc_read"
-            | "doc_search"
-            | "requirement_list"
-            | "requirement_get"
-            | "requirement_doc_list"
-            | "requirement_handoff_get"
-            | "requirement_version_history"
-            | "repo_status"
-            | "git_sync_status"
-            | "git_diff_summary"
-            | "git_log_recent"
-            | "worktree_list"
-            | "checkpoint_list"
-            | "checkpoint_diff"
-            | "ops_command_list"
-            | "cicd_status"
-            | "cicd_run_get"
-            | "cicd_run_logs"
-            | "workflow_guide_get"
-    )
-}
-
 /// 判断 JSON-RPC 请求是否可安全与其他只读请求并发执行。
 fn is_readonly_mcp_request(msg: &Value) -> bool {
     match msg.get("method").and_then(Value::as_str) {
@@ -1054,7 +1141,7 @@ fn is_readonly_mcp_request(msg: &Value) -> bool {
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
-            .is_some_and(is_readonly_tool_name),
+            .is_some_and(|n| !WorkspaceSession::is_write_tool(n)),
         _ => false,
     }
 }
@@ -1326,14 +1413,13 @@ fn serve_workspace_with_scope_and_timeout(
                 && session.client_supports_roots()
                 && !roots_probed
                 && is_tools_call;
+            let tool_name = msg
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str);
             let might_auto_pin = handler.is_unpinned_active_only()
                 && is_tools_call
-                && msg
-                    .get("params")
-                    .and_then(|p| p.get("arguments"))
-                    .and_then(|a| a.get("workspace"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
+                && !matches!(tool_name, Some("workspace_list" | "workflow_guide_get"));
             let use_barrier = !is_readonly_mcp_request(&msg)
                 || is_server_resp
                 || needs_roots_probe
@@ -1395,7 +1481,8 @@ fn serve_workspace_with_scope_and_timeout(
                     }
                 }
                 if handler.accepts_root_binding()
-                    && ((is_initialized && session.client_supports_roots()) || is_roots_changed)
+                    && session.client_supports_roots()
+                    && (is_initialized || is_roots_changed)
                 {
                     roots_probed = true;
                     probe_client_roots(

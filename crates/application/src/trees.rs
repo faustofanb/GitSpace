@@ -418,11 +418,15 @@ fn preview_scope(
     } else {
         (None, None)
     };
-    let layout = Layout::resolve_with_slug(
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let layout = Layout::resolve_with_slug_at(
         &task,
         page.document.slug.as_deref(),
         Some(page.document.title.as_str()),
         &row.proposed,
+        now_secs,
     )
     .map_err(invalid)?;
     let scope = Fingerprint::of(&task)?;
@@ -1415,11 +1419,15 @@ pub fn preview_reattach_existing_branch(
             Some(binding),
         )
     } else {
-        let layout = Layout::resolve_with_slug(
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let layout = Layout::resolve_with_slug_at(
             &task,
             page.document.slug.as_deref(),
             Some(page.document.title.as_str()),
             &row.proposed,
+            now_secs,
         )
         .map_err(invalid)?;
         (layout.branch, layout.path, None, None)

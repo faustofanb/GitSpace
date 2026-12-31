@@ -51,7 +51,7 @@ pub fn export_snapshot(
     } else {
         None
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     tmp.write_all(body.as_bytes())?;
     tmp.as_file().sync_all()?;
     if let Some(old) = existing {
@@ -63,6 +63,10 @@ pub fn export_snapshot(
         tmp.persist_noclobber(&path)
     }
     .map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Ok(dir_f) = fs::File::open(&dir) {
+        let _ = dir_f.sync_all();
+    }
     if fs::read_to_string(&path)? != body {
         return Err(io::Error::other("YAML 写后内容不一致"));
     }
@@ -636,7 +640,8 @@ pub(crate) fn plan(cfg: &mut CicdWorkspaceConfigV2, raw: &str) -> Result<Value, 
                 return Err("目标缺省值未变化".into());
             }
             diffs.push(json!({"pipeline_id":c.pipeline_id,"job_id":c.job_id,"step_id":c.step_id,
-                "field":field,"environment":env,"production":profile.production,"output_key":key,
+                "field":field,"environment":env,"production":profile.production,
+                "require_approval":profile.require_approval,"output_key":key,
                 "before":before,"after":after,"precedence":"响应非空值优先，仅业务断言通过后允许回退"}));
             continue;
         }

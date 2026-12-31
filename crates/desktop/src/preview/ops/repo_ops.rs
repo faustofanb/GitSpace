@@ -1410,8 +1410,8 @@ impl WorkspacePreview {
                                                     v.update_repo_policy_override(
                                                     rel_set.clone(),
                                                     "checkout.default",
-                                                    Some(gitspace_domain::discovery::Override::Use(
-                                                        rule.clone(),
+                                                    Some(gitspace_domain::discovery::Override::Set(
+                                                        vec![rule.clone()],
                                                     )),
                                                     w,
                                                     cx,

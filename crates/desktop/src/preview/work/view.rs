@@ -54,7 +54,12 @@ impl WorkspacePreview {
                 ));
         } else {
             let mut modes = h_flex().gap_2().flex_shrink_0();
-            if draft.action == Action::Create {
+            if draft.action == Action::Create
+                && self
+                    .board
+                    .as_ref()
+                    .is_none_or(|b| !b.data.workflow_mode.forbids_lightweight())
+            {
                 modes = modes.child(
                     shell::pill("lightweight", "轻量跟踪".into(), form.lightweight)
                         .disabled(busy)

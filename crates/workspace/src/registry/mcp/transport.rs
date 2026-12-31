@@ -246,21 +246,12 @@ impl Server {
             .and_then(|s| s.parse().ok())
             .filter(|n| (5..=480).contains(n))
             .unwrap_or(60);
-        let allowed_tools = current
-            .policy
-            .fields
-            .get("mcp.tools")
-            .filter(|v| v.conflict.is_none())
-            .and_then(|v| {
-                if v.disabled {
-                    Some(std::collections::BTreeSet::new())
-                } else if v.values.is_empty() {
-                    None
-                } else {
-                    Some(v.values.iter().cloned().collect())
-                }
-            });
-        let debug = Mutex::new(Session::new(current.scope.clone(), replies).with_edits(edits));
+        let allowed_tools = resolve_allowed_tools(&current.policy.fields);
+        let debug = Mutex::new(
+            Session::new(current.scope.clone(), replies)
+                .with_edits(edits)
+                .with_timeout_secs(timeout_mins * 60),
+        );
         let grant = Arc::new(Grant {
             edits,
             days,
@@ -563,6 +554,19 @@ pub fn relay(
     Ok(())
 }
 
+/// 按 `mcp.tools` 解析字段计算单树 MCP 工具白名单（缺省不限制；冲突、禁用或显式空集按 fail-closed 拒绝全部）。
+fn resolve_allowed_tools(
+    fields: &BTreeMap<String, gitspace_domain::discovery::Resolution>,
+) -> Option<std::collections::BTreeSet<String>> {
+    fields.get("mcp.tools").map(|v| {
+        if v.conflict.is_some() || v.disabled || v.values.is_empty() {
+            std::collections::BTreeSet::new()
+        } else {
+            v.values.iter().cloned().collect()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +589,61 @@ mod tests {
             assert_eq!(content.contains("test-only"), session.contains(path));
         }
         Ok(())
+    }
+
+    /// 构造用于工具白名单 fail-closed 校验的最小解析字段。
+    fn make_tool_res(
+        values: &[&str],
+        disabled: bool,
+        conflict: Option<&str>,
+    ) -> gitspace_domain::discovery::Resolution {
+        gitspace_domain::discovery::Resolution {
+            provider: None,
+            values: values.iter().map(|s| (*s).to_owned()).collect(),
+            trace: vec![],
+            conflict: conflict.map(str::to_owned),
+            disabled,
+        }
+    }
+
+    /// 校验 `mcp.tools` 缺省不限制，冲突、禁用或显式空集按 fail-closed 拒绝全部。
+    #[test]
+    fn resolve_allowed_tools_fails_closed_on_conflict_disabled_or_empty() {
+        let absent = BTreeMap::new();
+        assert_eq!(resolve_allowed_tools(&absent), None);
+
+        let mut conflict = BTreeMap::new();
+        conflict.insert(
+            "mcp.tools".into(),
+            make_tool_res(&["request"], false, Some("escalation")),
+        );
+        assert_eq!(
+            resolve_allowed_tools(&conflict),
+            Some(std::collections::BTreeSet::new())
+        );
+
+        let mut disabled = BTreeMap::new();
+        disabled.insert("mcp.tools".into(), make_tool_res(&["request"], true, None));
+        assert_eq!(
+            resolve_allowed_tools(&disabled),
+            Some(std::collections::BTreeSet::new())
+        );
+
+        let mut empty = BTreeMap::new();
+        empty.insert("mcp.tools".into(), make_tool_res(&[], false, None));
+        assert_eq!(
+            resolve_allowed_tools(&empty),
+            Some(std::collections::BTreeSet::new())
+        );
+
+        let mut valid = BTreeMap::new();
+        valid.insert(
+            "mcp.tools".into(),
+            make_tool_res(&["request", "diff"], false, None),
+        );
+        let expected: std::collections::BTreeSet<String> =
+            ["request", "diff"].into_iter().map(str::to_owned).collect();
+        assert_eq!(resolve_allowed_tools(&valid), Some(expected));
     }
 
     /// 不以换行后的片段挽救一条越界指令。

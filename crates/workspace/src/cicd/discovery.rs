@@ -6,26 +6,42 @@ use super::{
         CicdResources, CicdTargetConfig, CicdWorkspaceConfig, default_environments, default_origin,
     },
 };
-use gitspace_domain::{discovery::Override, policy::Policy};
+use gitspace_domain::{
+    discovery::{Layer, Override},
+    policy::Policy,
+};
 use std::path::{Path, PathBuf};
 
-/// 从策略读取某字段的覆写字符串列表（单仓 > 工作区 > 预设）。
-fn policy_list(policy: Option<&Policy>, repo_rel: &str, field: &str) -> Option<Vec<String>> {
-    let p = policy?;
-    for layer in [
-        p.repositories.get(repo_rel),
-        Some(&p.workspace),
-        Some(&p.preset),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(ov) = layer.get(field) {
-            match ov {
-                Override::Set(v) => return Some(v.clone()),
-                Override::Clear | Override::Disable => return Some(Vec::new()),
-                Override::Inherit | Override::Use(_) => {}
+/// 从策略读取某字段的覆写字符串列表（单仓 > 工作区 > 预设 > 全局）。
+fn policy_list(
+    global: Option<&Layer>,
+    policy: Option<&Policy>,
+    repo_rel: &str,
+    field: &str,
+) -> Option<Vec<String>> {
+    if let Some(p) = policy {
+        for layer in [
+            p.repositories.get(repo_rel),
+            Some(&p.workspace),
+            Some(&p.preset),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(ov) = layer.get(field) {
+                match ov {
+                    Override::Set(v) => return Some(v.clone()),
+                    Override::Clear | Override::Disable => return Some(Vec::new()),
+                    Override::Inherit | Override::Use(_) => {}
+                }
             }
+        }
+    }
+    if let Some(ov) = global.and_then(|l| l.get(field)) {
+        match ov {
+            Override::Set(v) => return Some(v.clone()),
+            Override::Clear | Override::Disable => return Some(Vec::new()),
+            Override::Inherit | Override::Use(_) => {}
         }
     }
     None
@@ -35,6 +51,16 @@ fn policy_list(policy: Option<&Policy>, repo_rel: &str, field: &str) -> Option<V
 pub fn seed_cicd_targets(
     workspace_root: &Path,
     repos: &[(String, PathBuf)],
+    policy: Option<&Policy>,
+) -> CicdWorkspaceConfig {
+    seed_cicd_targets_with_global(workspace_root, repos, None, policy)
+}
+
+/// 只读探测仓库清单并叠加全局策略层生成默认 CI/CD 目标配置。
+pub fn seed_cicd_targets_with_global(
+    workspace_root: &Path,
+    repos: &[(String, PathBuf)],
+    global: Option<&Layer>,
     policy: Option<&Policy>,
 ) -> CicdWorkspaceConfig {
     let mut envs = default_environments();
@@ -49,22 +75,22 @@ pub fn seed_cicd_targets(
     let mut targets = Vec::new();
     for (rel, root) in repos {
         let mut target = infer_repo_target(rel, root);
-        if let Some(cmd) = policy_list(policy, rel, "cicd.build")
+        if let Some(cmd) = policy_list(global, policy, rel, "cicd.build")
             && !cmd.is_empty()
         {
             target.build_cmd = cmd;
         }
-        if let Some(art) = policy_list(policy, rel, "cicd.artifact")
+        if let Some(art) = policy_list(global, policy, rel, "cicd.artifact")
             && let Some(first) = art.first()
         {
             target.artifact_path = first.clone();
         }
-        if let Some(ecmd) = policy_list(policy, rel, "cicd.extra_build")
+        if let Some(ecmd) = policy_list(global, policy, rel, "cicd.extra_build")
             && !ecmd.is_empty()
         {
             target.extra_build_cmd = ecmd;
         }
-        if let Some(eart) = policy_list(policy, rel, "cicd.extra_artifact")
+        if let Some(eart) = policy_list(global, policy, rel, "cicd.extra_artifact")
             && let Some(first) = eart.first()
         {
             target.extra_artifact_path = first.clone();
@@ -72,17 +98,17 @@ pub fn seed_cicd_targets(
                 target.extra_label = Some("附属产物".into());
             }
         }
-        if let Some(req) = policy_list(policy, rel, "cicd.extra_requires_primary")
+        if let Some(req) = policy_list(global, policy, rel, "cicd.extra_requires_primary")
             && let Some(v) = req.first()
         {
             target.extra_requires_primary = v != "false" && v != "0";
         }
-        if let Some(dep) = policy_list(policy, rel, "cicd.deploy")
+        if let Some(dep) = policy_list(global, policy, rel, "cicd.deploy")
             && !dep.is_empty()
         {
             target.deploy_cmd_override = dep;
         }
-        if let Some(key) = policy_list(policy, rel, "cicd.target")
+        if let Some(key) = policy_list(global, policy, rel, "cicd.target")
             && let Some(first) = key.first()
         {
             target.deploy_target_key = first.clone();
@@ -90,12 +116,12 @@ pub fn seed_cicd_targets(
         targets.push(target);
     }
     let mut resources = CicdResources::default();
-    if let Some(w) = policy_list(policy, "", "cicd.workers")
+    if let Some(w) = policy_list(global, policy, "", "cicd.workers")
         .and_then(|v| v.first().and_then(|s| s.parse::<usize>().ok()))
     {
         resources.build_workers = w.clamp(1, 8);
     }
-    if let Some(h) = policy_list(policy, "", "cicd.node_heap_mb")
+    if let Some(h) = policy_list(global, policy, "", "cicd.node_heap_mb")
         .and_then(|v| v.first().and_then(|s| s.parse::<usize>().ok()))
     {
         resources.node_heap_mb = h.clamp(512, 16384);

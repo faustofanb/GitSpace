@@ -120,12 +120,12 @@ pub(super) enum Reply {
         key: WorkspaceKey,
         groups: Vec<Group>,
         light_groups: Vec<LightReqGroup>,
-        current: usize,
+        preferred_current: Option<usize>,
         loaded_shelf: Option<Arc<gitspace_workspace::Shelf>>,
         cicd_branches: Option<std::collections::BTreeMap<String, Vec<String>>>,
         cicd_scripts: Option<Vec<gitspace_workspace::ParsedBashScript>>,
     },
-    Finished(usize, Report),
+    Finished(String, Option<u64>, Report),
     Reload,
     File(String, String, usize),
 }
@@ -369,15 +369,16 @@ impl Ops {
             });
         }
         light_groups.sort_by(|a, b| b.id.cmp(&a.id));
-        let current = groups
-            .iter()
-            .position(|g| Some(&g.board.page.document.key.id) == preferred_req_id.as_ref())
-            .unwrap_or_default();
+        let preferred_current = preferred_req_id.as_ref().and_then(|pid| {
+            groups
+                .iter()
+                .position(|g| &g.board.page.document.key.id == pid)
+        });
         Ok(Reply::DetailLoaded {
             key,
             groups,
             light_groups,
-            current,
+            preferred_current,
             loaded_shelf,
             cicd_branches,
             cicd_scripts,
@@ -536,11 +537,18 @@ impl WorkspacePreview {
             )
         });
         let catalog = self.session.catalog.clone();
+        let dedup_key = format!(
+            "{}:{all}:{}:{}:{}",
+            key.0,
+            target_mode.map_or(255u8, |m| m as u8),
+            preferred_repo.as_deref().unwrap_or(""),
+            switch_view as u8,
+        );
         self.tasks.invalidate_read_lane(Lane::OpsDetail);
         self.run_read(
             Lane::Ops,
             "读取运维仓库与配置",
-            Some(format!("{}:{all}", key.0)),
+            Some(dedup_key),
             w,
             cx,
             move |db, cancel| {
@@ -616,7 +624,10 @@ impl WorkspacePreview {
     /// 使陈旧的运维检出/策略快照失效：若当前正在查看运维或 CI/CD 正在运行则后台静默重扫，否则清空以便下次切入重读。
     pub(super) fn invalidate_ops_cache(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let should_reload_now = self.active_view == PrimaryView::Ops
-            || self.ops.as_ref().is_some_and(|o| o.cicd.running);
+            || self
+                .ops
+                .as_ref()
+                .is_some_and(|o| o.cicd.running || o.owned_count() > 0 || o.running.is_some());
         if should_reload_now {
             if let Some(mode) = self.ops.as_ref().map(|o| o.mode) {
                 self.open_ops_with_mode_opt(Some(mode), None, None, false, w, cx);
@@ -822,7 +833,7 @@ impl WorkspacePreview {
                 key,
                 groups,
                 light_groups,
-                current,
+                preferred_current,
                 loaded_shelf,
                 cicd_branches,
                 cicd_scripts,
@@ -856,7 +867,9 @@ impl WorkspacePreview {
                     });
                     ops.groups = groups;
                     ops.light_groups = light_groups;
-                    ops.current = current;
+                    ops.current = preferred_current
+                        .unwrap_or(ops.current)
+                        .min(ops.groups.len().saturating_sub(1));
                     ops.detail_loaded = true;
                     if let (Some(branches), Some(scripts)) = (cicd_branches, cicd_scripts) {
                         ops.cicd.apply_detail_extras(branches, scripts);
@@ -864,10 +877,13 @@ impl WorkspacePreview {
                     }
                 }
             }
-            Reply::Finished(i, result) => {
+            Reply::Finished(req_id, round, result) => {
                 if let Some(ops) = &mut self.ops {
                     ops.running = None;
-                    if let Some(group) = ops.groups.get_mut(i) {
+                    if let Some(group) = ops.groups.iter_mut().find(|g| {
+                        g.board.page.document.key.id == req_id
+                            && g.board.page.document.round == round
+                    }) {
                         group.result.records.extend(result.records);
                         group.result.states = result.states;
                         group.result.output = result.output;
@@ -1183,10 +1199,15 @@ impl WorkspacePreview {
         let Some(ops) = &mut self.ops else {
             return;
         };
+        let Some(group) = ops.groups.get(i) else {
+            return;
+        };
+        let req_id = group.board.page.document.key.id.clone();
+        let round = group.board.page.document.round;
         let port = LocalWorkspace::new(db, self.session.catalog.clone());
         ops.running = Some(port.clone());
         self.run("运行已批准任务", None, w, cx, move |_| {
-            Ok(Reply::Finished(i, port.execute_jobs(&plan)?).outcome())
+            Ok(Reply::Finished(req_id, round, port.execute_jobs(&plan)?).outcome())
         });
     }
 }

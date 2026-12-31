@@ -287,8 +287,8 @@ mod tests {
     #[test]
     fn capsule_idle_width_stays_compact_and_respects_bounds() {
         let base = 212.0;
-        let short_no_unread = capsule_idle_width(base, "haomei", "5 仓", 0);
-        let short_unread = capsule_idle_width(base, "haomei", "5 仓", 4);
+        let short_no_unread = capsule_idle_width(base, "demo-a", "5 仓", 0);
+        let short_unread = capsule_idle_width(base, "demo-a", "5 仓", 4);
         assert!((166.0..=222.0).contains(&short_no_unread));
         assert!((166.0..=222.0).contains(&short_unread));
         assert!(short_unread > short_no_unread);

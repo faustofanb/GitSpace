@@ -70,7 +70,7 @@ impl LocalWorkspace {
         let _lock = self
             .registry
             .lock_workspace(plan.page().document.key.workspace)?;
-        let vault = self.review_vault(plan.page())?;
+        let vault = self.review_vault_locked(plan.page())?;
         let write = plan.recheck(self, &vault)?;
         let dest = vault.archived_path(plan.prior())?;
         if !dest.try_exists()? {
