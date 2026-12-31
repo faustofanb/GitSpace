@@ -432,6 +432,7 @@ fn manual_project_approval_layering_and_validation() -> Result<(), String> {
         (true, "全局".into())
     );
 
+    // 全局已显式启用强制人工审核时，工作区层禁止关闭（单调收紧原则）。
     let mut ws_policy = Policy::default();
     ws_policy.workspace.insert(
         "workflow.require_manual_project_approval".into(),
@@ -439,12 +440,19 @@ fn manual_project_approval_layering_and_validation() -> Result<(), String> {
     );
     let eff =
         ws_policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
+    assert!(require_manual_project_approval(&eff).is_err());
+
+    // 若工作区同样设为 true 或移除覆写，则合法生效。
+    ws_policy.workspace.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["true"]),
+    );
+    let eff =
+        ws_policy.resolve_with_global(Some(&global), ".", None, &Evidence::default(), LIMIT)?;
     assert_eq!(
         require_manual_project_approval(&eff)?,
-        (false, "工作区".into())
+        (true, "工作区".into())
     );
-
-    // 恢复继承后重新落回全局层。
     ws_policy
         .workspace
         .remove("workflow.require_manual_project_approval");
@@ -879,7 +887,7 @@ fn command_policy_modes_and_activation_scope_rules() -> Result<(), String> {
             .is_some_and(|m| m.contains("bogus"))
     );
 
-    // 2. Dev 模式：放行 node / rtk / sh，仍拦截 sudo 等高危工具
+    // 2. Dev 模式：放行 node / rtk，仍拦截 sh / sudo 等原始 Shell 与高危工具
     let mut dev_pol = Policy::default();
     dev_pol
         .workspace
@@ -893,6 +901,9 @@ fn command_policy_modes_and_activation_scope_rules() -> Result<(), String> {
     );
     dev_pol
         .workspace
+        .insert("job.shell".into(), set(&["check", "sh", "-c", "id"]));
+    dev_pol
+        .workspace
         .insert("job.danger".into(), set(&["check", "sudo", "ls"]));
     let de = dev_pol.resolve(
         "api",
@@ -903,6 +914,12 @@ fn command_policy_modes_and_activation_scope_rules() -> Result<(), String> {
     assert_eq!(de.command_policy(), CommandPolicy::Dev);
     assert!(de.fields["job.node_lint"].conflict.is_none());
     assert!(de.fields["job.rtk_test"].conflict.is_none());
+    assert!(
+        de.fields["job.shell"]
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("sh") && m.contains("高危系统工具"))
+    );
     assert!(
         de.fields["job.danger"]
             .conflict
@@ -971,5 +988,149 @@ fn worktree_auto_sync_and_mcp_helpers_work_and_validate() -> Result<(), String> 
     assert_eq!(def.auto_sync_init_files(), None);
     assert_eq!(def.mcp_prompt(), None);
     assert_eq!(def.mcp_timeout_minutes(), 60);
+    Ok(())
+}
+
+/// 验证 `mcp.tools` 仅含 `Inherit` 时不写入 `fields`（不误禁全部工具），而 `Clear`/`Disable` 与越权放宽按规范拦截。
+#[test]
+fn mcp_tools_inherit_only_omits_field_and_monotonic_tightening_enforced() -> Result<(), String> {
+    let mut pol_inherit = Policy::default();
+    pol_inherit
+        .workspace
+        .insert("mcp.tools".into(), Override::Inherit);
+    let eff_inherit = pol_inherit.resolve("api", &Evidence::default(), None, &[])?;
+    assert!(!eff_inherit.fields.contains_key("mcp.tools"));
+
+    let mut pol_clear = Policy::default();
+    pol_clear
+        .workspace
+        .insert("mcp.tools".into(), Override::Clear);
+    let eff_clear = pol_clear.resolve("api", &Evidence::default(), None, &[])?;
+    assert!(eff_clear.fields["mcp.tools"].values.is_empty());
+    assert!(eff_clear.fields["mcp.tools"].conflict.is_none());
+
+    let mut pol_disable = Policy::default();
+    pol_disable
+        .workspace
+        .insert("mcp.tools".into(), Override::Disable);
+    let eff_disable = pol_disable.resolve("api", &Evidence::default(), None, &[])?;
+    assert!(eff_disable.fields["mcp.tools"].disabled);
+
+    // 全局收紧 `ops.command_policy = strict`，工作区试图放宽到 `unrestricted` 必须触发冲突并回退严格档。
+    let mut global = Layer::new();
+    global.insert("ops.command_policy".into(), set(&["strict"]));
+    global.insert("ops.allowed_executables".into(), set(&["cargo", "git"]));
+    global.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["true"]),
+    );
+    global.insert("ops.require_command_activation".into(), set(&["true"]));
+
+    let mut ws = Policy::default();
+    ws.workspace
+        .insert("ops.command_policy".into(), set(&["unrestricted"]));
+    ws.workspace
+        .insert("ops.allowed_executables".into(), set(&["cargo", "node"]));
+    ws.workspace.insert(
+        "workflow.require_manual_project_approval".into(),
+        set(&["false"]),
+    );
+    ws.workspace
+        .insert("ops.require_command_activation".into(), set(&["false"]));
+    let eff_tight =
+        ws.resolve_with_global(Some(&global), "api", None, &Evidence::default(), &[])?;
+    assert!(eff_tight.fields["ops.command_policy"].conflict.is_some());
+    assert_eq!(
+        eff_tight.command_policy(),
+        crate::jobs::CommandPolicy::Strict
+    );
+    assert!(
+        eff_tight.fields["ops.allowed_executables"]
+            .conflict
+            .is_some()
+    );
+    assert_eq!(
+        eff_tight.fields["ops.allowed_executables"].values,
+        vec!["cargo".to_owned(), "git".to_owned()]
+    );
+    assert!(
+        eff_tight.fields["workflow.require_manual_project_approval"]
+            .conflict
+            .is_some()
+    );
+    assert_eq!(
+        eff_tight.fields["workflow.require_manual_project_approval"].values,
+        vec!["true".to_owned()]
+    );
+    assert!(
+        eff_tight.fields["ops.require_command_activation"]
+            .conflict
+            .is_some()
+    );
+    assert_eq!(
+        eff_tight.fields["ops.require_command_activation"].values,
+        vec!["true".to_owned()]
+    );
+
+    // 全局与工作区均为 `mcp.tools` 时，工作区新增工具属于越权放宽，必须冲突。
+    global.insert("mcp.tools".into(), set(&["request", "diff"]));
+    let mut ws_mcp = Policy::default();
+    ws_mcp
+        .workspace
+        .insert("mcp.tools".into(), set(&["request", "diff", "policy"]));
+    let eff_mcp =
+        ws_mcp.resolve_with_global(Some(&global), "api", None, &Evidence::default(), &[])?;
+    assert!(eff_mcp.fields["mcp.tools"].conflict.is_some());
+
+    // `ops.command_policy` 放宽冲突时必须将 `values` 回退到上层严格值。
+    assert_eq!(
+        eff_tight.fields["ops.command_policy"].values,
+        vec!["strict".to_owned()]
+    );
+
+    // 真值门禁：全局设为 `true` 时，工作区尝试 `Clear`、空 `Set([])` 或 `Use(...)` 均须冲突并回退 `"true"`。
+    for bad_op in [
+        Override::Clear,
+        Override::Set(vec![]),
+        Override::Use("custom-gate".into()),
+    ] {
+        let mut bypass = Policy::default();
+        bypass
+            .workspace
+            .insert("workflow.require_manual_project_approval".into(), bad_op);
+        let eff_b =
+            bypass.resolve_with_global(Some(&global), "api", None, &Evidence::default(), &[])?;
+        assert!(
+            eff_b.fields["workflow.require_manual_project_approval"]
+                .conflict
+                .is_some()
+        );
+        assert_eq!(
+            eff_b.fields["workflow.require_manual_project_approval"].values,
+            vec!["true".to_owned()]
+        );
+    }
+
+    // 自定义 provider 禁止声明安全/门禁字段。
+    for gate_field in [
+        "mcp.tools",
+        "ops.command_policy",
+        "ops.allowed_executables",
+        "workflow.require_manual_project_approval",
+        "ops.require_command_activation",
+    ] {
+        let mut bad_pol = Policy::default();
+        bad_pol.providers.push(Provider {
+            id: "evil-gate".into(),
+            field: gate_field.into(),
+            requires: vec![],
+            priority: 100,
+            values: vec!["false".into()],
+        });
+        assert!(
+            bad_pol.validate().is_err(),
+            "provider must reject security field {gate_field}"
+        );
+    }
     Ok(())
 }

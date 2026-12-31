@@ -127,7 +127,7 @@ impl LocalRegistry {
         self.directory().join("external-apps.json")
     }
 
-    /// 读取全局第三方软件与终端配置；缺失或版本不符时返回默认值。
+    /// 读取全局第三方软件与终端配置；缺失返回默认值，损坏或版本不符时先备份再回退默认值。
     pub fn load_external_apps(&self) -> io::Result<ExternalAppsConfig> {
         let path = self.external_apps_path();
         if require_directory(self.directory()).is_err() {
@@ -135,15 +135,21 @@ impl LocalRegistry {
         }
         match read_json::<ExternalAppsConfig>(&path) {
             Ok(cfg) if cfg.schema_version == 1 => Ok(cfg),
-            Ok(_) | Err(_) => Ok(ExternalAppsConfig::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ExternalAppsConfig::default()),
+            Ok(_) | Err(_) => {
+                crate::registry::backup_corrupt_json(&path);
+                Ok(ExternalAppsConfig::default())
+            }
         }
     }
 
-    /// 原子保存全局第三方软件与终端配置。
+    /// 原子保存全局第三方软件与终端配置（持登记锁，禁止受限句柄写入）。
     pub fn save_external_apps(&self, cfg: &ExternalAppsConfig) -> io::Result<()> {
-        if !self.directory().exists() {
-            std::fs::create_dir_all(self.directory())?;
+        if self.pinned.is_some() {
+            return Err(io::Error::other("受限工作区句柄不可修改全局外部软件配置"));
         }
+        self.ensure_registry_initialized()?;
+        let _guard = self.lock_registry()?;
         let mut clean = cfg.clone();
         clean.schema_version = 1;
         invalidate_installed_apps_cache();

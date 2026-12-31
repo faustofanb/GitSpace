@@ -19,12 +19,12 @@ impl WorkspacePreview {
         let refs_visible = self.ui_state.git_refs_visible.unwrap_or(true);
         let wrap_wt = self.ui_state.git_worktree_wrap;
         let rel_time = self.ui_state.git_relative_time;
-        let tab_w = self.ui_state.git_tab_width;
-        let page_size = self.ui_state.git_page_size;
+        let git_prefs = self.app_prefs.git.clone();
+        let tab_w = git_prefs.default_tab_width;
+        let page_size = git_prefs.default_page_size;
         let sort = self.ui_state.git_ref_sort.clone();
         let hidden = self.ui_state.git_ref_hidden.clone();
-        let ignore_ws = self.ui_state.git_ignore_ws;
-        let git_prefs = self.app_prefs.git.clone();
+        let ignore_ws = git_prefs.diff_ignore_whitespace;
 
         let diff_card = card("差异与文件展示", None, None, cx)
             .child(card_row(
@@ -146,11 +146,9 @@ impl WorkspacePreview {
                         move |ix, _, cx| {
                             let n = vals[ix];
                             let _ = owner.update(cx, |v, cx| {
-                                v.ui_state.git_tab_width = n;
                                 if let Some(p) = &mut v.git {
                                     p.apply_tab_width(n);
                                 }
-                                v.persist_ui_state(cx);
                                 let mut next = v.app_prefs.clone();
                                 next.git.default_tab_width = n;
                                 v.save_app_prefs(next, cx);
@@ -196,11 +194,9 @@ impl WorkspacePreview {
                 Switch::new("sw-ignore-ws")
                     .checked(ignore_ws)
                     .on_change(cx.listener(|v, on: &bool, _, cx| {
-                        v.ui_state.git_ignore_ws = *on;
                         if let Some(p) = &mut v.git {
                             p.layout.ignore_ws = *on;
                         }
-                        v.persist_ui_state(cx);
                         let mut next = v.app_prefs.clone();
                         next.git.diff_ignore_whitespace = *on;
                         v.save_app_prefs(next, cx);
@@ -268,8 +264,6 @@ impl WorkspacePreview {
                         move |ix, _, cx| {
                             let n = vals[ix];
                             let _ = owner.update(cx, |v, cx| {
-                                v.ui_state.git_page_size = n;
-                                v.persist_ui_state(cx);
                                 let mut next = v.app_prefs.clone();
                                 next.git.default_page_size = n;
                                 v.save_app_prefs(next, cx);
@@ -530,16 +524,14 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
-            "纯净 Git 模式（不受仓库策略与需求锁定影响）",
-            "开启后单仓 Git 操作跳过仓库策略、构建生成文件过滤、人工验收保护与需求锁定；不影响需求交付与 MCP 权限边界。",
+            "纯净 Git 模式（跳过仓库策略与生成文件过滤）",
+            "开启后单仓 Git 操作跳过仓库策略与构建生成文件过滤；仍强制保留人工验收保护、进行中受管步骤、活跃绑定分支删除拦截与审阅锁定等四项硬不变量。",
             Switch::new("sw-git-pure-mode")
                 .checked(self.ui_state.git_pure_mode)
                 .on_change(cx.listener(|v, on: &bool, _, cx| {
                     v.ui_state.git_pure_mode = *on;
                     v.persist_ui_state(cx);
-                    let mut next = v.app_prefs.clone();
-                    next.git.default_pure_mode = *on;
-                    v.save_app_prefs(next, cx);
+                    cx.notify();
                 })),
             false,
             cx,
@@ -603,9 +595,7 @@ impl WorkspacePreview {
                             let _ = owner.update(cx, |v, cx| {
                                 v.ui_state.git_pull_strategy = strategy;
                                 v.persist_ui_state(cx);
-                                let mut next = v.app_prefs.clone();
-                                next.git.default_pull_strategy = strategy;
-                                v.save_app_prefs(next, cx);
+                                cx.notify();
                             });
                         },
                     )

@@ -830,7 +830,8 @@ impl WorkspacePreview {
         if draft.workspace != profile.workspace.key {
             return;
         }
-        let default_lightweight = b.data.workflow_mode.defaults_to_lightweight();
+        let default_lightweight = b.data.workflow_mode.defaults_to_lightweight()
+            && !b.data.workflow_mode.forbids_lightweight();
         match Form::new(draft, profile, default_lightweight, window, cx) {
             Ok(form) => {
                 if form.draft.action == Action::Create {
@@ -946,8 +947,8 @@ impl WorkspacePreview {
         b.inline_saving = true;
         let vault = b.data.vault.clone();
         let expected_ws = page.document.key.workspace;
-        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
-        let op_seq = self.inline_op_seq;
+        self.inline_save_seq = self.inline_save_seq.wrapping_add(1).max(1);
+        let save_seq = self.inline_save_seq;
         let changes = DocChanges {
             title: None,
             body: Some(body),
@@ -958,7 +959,7 @@ impl WorkspacePreview {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_save_seq != save_seq {
                         return;
                     }
                     if let Some(b) = &mut v.board {
@@ -1106,8 +1107,8 @@ impl WorkspacePreview {
         };
         b.inline_saving = true;
         let expected_ws = ws_ref.key;
-        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
-        let op_seq = self.inline_op_seq;
+        self.inline_save_seq = self.inline_save_seq.wrapping_add(1).max(1);
+        let save_seq = self.inline_save_seq;
         let expected_version = expected_before
             .as_deref()
             .map(|s| gitspace_application::sha256_hex(s.as_bytes()));
@@ -1135,7 +1136,7 @@ impl WorkspacePreview {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_save_seq != save_seq {
                         return;
                     }
                     if let Some(b) = &mut v.board {
@@ -1185,15 +1186,16 @@ impl WorkspacePreview {
             }
         };
         let expected_ws = ws_ref.key;
-        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
-        let op_seq = self.inline_op_seq;
+        self.inline_prefill_seq = self.inline_prefill_seq.wrapping_add(1).max(1);
+        let prefill_seq = self.inline_prefill_seq;
         let task =
             cx.background_spawn(async move { registry.prefill_handoff_state(&ws_ref, &req_id) });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
+                    if v.workspace_key() != Some(expected_ws) || v.inline_prefill_seq != prefill_seq
+                    {
                         return;
                     }
                     match res {
@@ -1363,8 +1365,8 @@ impl WorkspacePreview {
             }
         };
         let expected_ws = ws_ref.key;
-        self.inline_op_seq = self.inline_op_seq.wrapping_add(1).max(1);
-        let op_seq = self.inline_op_seq;
+        self.spec_version_seq = self.spec_version_seq.wrapping_add(1).max(1);
+        let spec_seq = self.spec_version_seq;
         let task = cx.background_spawn(async move {
             let rec = registry.record_spec_version(&ws_ref, &req)?;
             let sig_seq = registry
@@ -1383,7 +1385,7 @@ impl WorkspacePreview {
             let res = task.await;
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if v.workspace_key() != Some(expected_ws) || v.inline_op_seq != op_seq {
+                    if v.workspace_key() != Some(expected_ws) || v.spec_version_seq != spec_seq {
                         return;
                     }
                     match res {
@@ -1725,6 +1727,15 @@ impl WorkspacePreview {
                 ws_key,
                 gitspace_application::policy::Source::Active,
             )?;
+            let (wf_mode, wf_origin) = inputs
+                .active
+                .effective_workflow_mode(Some(&inputs.global))
+                .map_err(io::Error::other)?;
+            if wf_mode.forbids_lightweight() {
+                return Err(io::Error::other(format!(
+                    "当前生效策略（来源：{wf_origin}）为严格模式，禁止创建轻量需求"
+                )));
+            }
             let effective = inputs
                 .active
                 .resolve_with_global(
@@ -1732,7 +1743,7 @@ impl WorkspacePreview {
                     ".",
                     None,
                     &gitspace_domain::discovery::Evidence::default(),
-                    &[],
+                    gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
                 )
                 .map_err(io::Error::other)?;
             let (style, max_chars) =
@@ -1979,7 +1990,7 @@ impl WorkspacePreview {
                                 .small()
                                 .primary()
                                 .disabled(confirm_empty)
-                                .label("确认追加分工仓")
+                                .label("预览并核对")
                                 .on_click(move |_, w, cx| {
                                     let chosen: Vec<String> =
                                         sel_ok.read(cx).iter().cloned().collect();
@@ -1992,7 +2003,7 @@ impl WorkspacePreview {
                                         if v.ticket != ticket {
                                             return;
                                         }
-                                        v.confirm_append_repositories_ui(
+                                        v.prepare_append_repositories_ui(
                                             id_ok.clone(),
                                             chosen,
                                             desc,
@@ -2006,8 +2017,8 @@ impl WorkspacePreview {
         });
     }
 
-    /// 后台校验登记与策略后，原子追加新分工仓并写入人工决策收据，联动刷新工作台矩阵。
-    fn confirm_append_repositories_ui(
+    /// 第一阶段：后台只读生成追加分工仓预览计划与全责任仓生效策略核对结果，再弹出确认框供用户复核。
+    fn prepare_append_repositories_ui(
         &mut self,
         req_id: String,
         selected_repos: Vec<String>,
@@ -2019,12 +2030,15 @@ impl WorkspacePreview {
             return;
         }
         let Some(b) = &self.board else { return };
+        let Ok(db) = self.workspace_db() else { return };
         let vault = b.data.vault.clone();
         let expected_catalog = self.session.catalog.clone();
         let Some(ws_key) = self.workspace_key() else {
             return;
         };
-        self.run("追加分工仓", None, window, cx, move |db| {
+        let ticket = self.ticket;
+        let req_id_bg = req_id.clone();
+        let task = cx.background_spawn(async move {
             let live_catalog = db.load()?;
             if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
                 return Err(io::Error::other(
@@ -2038,9 +2052,9 @@ impl WorkspacePreview {
             let title = shelf
                 .library
                 .pages
-                .get(&req_id)
+                .get(&req_id_bg)
                 .map(|p| p.document.title.clone())
-                .ok_or_else(|| io::Error::other(format!("未找到需求 {req_id}")))?;
+                .ok_or_else(|| io::Error::other(format!("未找到需求 {req_id_bg}")))?;
             let mut added = Vec::with_capacity(selected_repos.len());
             for repo_rel in &selected_repos {
                 let co = profile
@@ -2060,16 +2074,213 @@ impl WorkspacePreview {
                     overrides: gitspace_domain::discovery::Layer::new(),
                 });
             }
-            let plan = prepare_append_repositories(
+            prepare_append_repositories(
                 &db,
                 &reader,
                 &vault,
                 &live_catalog,
                 &shelf.library,
-                &req_id,
+                &req_id_bg,
                 added,
                 ProjectApproval::Human,
-            )?;
+            )
+        });
+        cx.spawn_in(window, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket
+                        || v.workspace_key() != Some(ws_key)
+                        || v.busy()
+                        || w.has_active_dialog(cx)
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(plan) => v.open_append_repo_preview_dialog(req_id, plan, w, cx),
+                        Err(e) => {
+                            v.error = Some(format!("预览追加分工仓失败 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 展示追加分工仓的策略核对与冲突摘要；仅无冲突时允许消费预览计划落盘。
+    fn open_append_repo_preview_dialog(
+        &mut self,
+        req_id: String,
+        plan: gitspace_application::work::AppendReposPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allowed = plan.allowed();
+        let added_repos: Vec<String> = plan.added().iter().map(|a| a.repo.clone()).collect();
+        let repo_rows: Vec<(String, Option<String>)> = plan
+            .policy()
+            .repositories()
+            .iter()
+            .map(|r| {
+                let name = r.checkout.relative_path.display().to_string();
+                let conflicts: Vec<String> = r
+                    .proposed
+                    .fields
+                    .iter()
+                    .filter_map(|(k, f)| f.conflict.as_deref().map(|msg| format!("{k}: {msg}")))
+                    .collect();
+                let conflict = (!conflicts.is_empty()).then(|| conflicts.join("；"));
+                (name, conflict)
+            })
+            .collect();
+        let total_repos = repo_rows.len();
+        let added_count = added_repos.len();
+        let plan_slot = cx.new(|_| Some(plan));
+        let ticket = self.ticket;
+        let owner = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let mut list = v_flex().w_full().gap_1p5();
+            for (name, conflict) in &repo_rows {
+                let is_added = added_repos.iter().any(|r| r == name);
+                let label = if is_added {
+                    format!("{name}（拟追加）")
+                } else {
+                    name.clone()
+                };
+                let badge = if conflict.is_some() {
+                    shell::badge("策略冲突", shell::Tone::Danger, cx)
+                } else {
+                    shell::badge("核验通过", shell::Tone::Success, cx)
+                };
+                let mut item = v_flex()
+                    .w_full()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().child(label))
+                            .child(badge),
+                    );
+                if let Some(msg) = conflict {
+                    item = item.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(msg.clone()),
+                    );
+                }
+                list = list.child(item);
+            }
+            let notice = if allowed {
+                shell::dialog_notice(
+                    "check",
+                    "全部责任仓策略核验通过。确认后将消费本预览计划原子追加分工并写入人工决策收据。",
+                    shell::Tone::Neutral,
+                    cx,
+                )
+            } else {
+                shell::dialog_notice(
+                    "alert-triangle",
+                    "存在策略冲突，已阻止追加分工仓。请先修正策略配置后重新预览。",
+                    shell::Tone::Danger,
+                    cx,
+                )
+            };
+            let body = v_flex()
+                .w_full()
+                .gap_2p5()
+                .child(shell::dialog_kv_card(
+                    &[
+                        ("需求编号", req_id.clone()),
+                        ("拟追加仓", format!("{added_count} 个")),
+                        ("追加后责任仓", format!("{total_repos} 个")),
+                        (
+                            "策略核验",
+                            if allowed {
+                                "通过".to_owned()
+                            } else {
+                                "存在冲突".to_owned()
+                            },
+                        ),
+                    ],
+                    !allowed,
+                    cx,
+                ))
+                .child(shell::dialog_scroll_card(
+                    "append-repo-preview-list",
+                    px(190.),
+                    list,
+                    cx,
+                ))
+                .child(notice);
+            let o_ok = owner.clone();
+            let slot_ok = plan_slot.clone();
+            dialog
+                .width(px(520.))
+                .title("核对追加分工仓计划")
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("append-repo-preview-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("append-repo-preview-confirm")
+                                .small()
+                                .primary()
+                                .disabled(!allowed)
+                                .label("确认追加分工仓")
+                                .on_click(move |_, w, cx| {
+                                    let taken = slot_ok.update(cx, |s, _| s.take());
+                                    w.close_dialog(cx);
+                                    let Some(plan) = taken else {
+                                        return;
+                                    };
+                                    let _ = o_ok.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        v.confirm_append_repositories_ui(plan, w, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 第二阶段：仅消费经用户复核的预览计划，原子追加新分工仓并写入人工决策收据。
+    fn confirm_append_repositories_ui(
+        &mut self,
+        plan: gitspace_application::work::AppendReposPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(b) = &self.board else { return };
+        let vault = b.data.vault.clone();
+        let expected_catalog = self.session.catalog.clone();
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
+        self.run("追加分工仓", None, window, cx, move |db| {
+            let live_catalog = db.load()?;
+            if !live_catalog.same_workspace_entry(&expected_catalog, ws_key) {
+                return Err(io::Error::other(
+                    "当前工作区登记或仓库列表已变化，请刷新后重试",
+                ));
+            }
+            let reader = LocalWorkspace::new(db.clone(), live_catalog.clone());
+            let shelf = vault.refresh(None, false)?;
             let saved = confirm_append_repositories(
                 &db,
                 &reader,

@@ -498,10 +498,13 @@ impl WorkspacePreview {
                 r.conflict.is_some()
                     || r.disabled
                     || r.trace.iter().any(|t| {
-                        t.starts_with("仓库")
-                            || t.starts_with("工作区")
-                            || t.starts_with("需求")
-                            || t.starts_with("预设覆写")
+                        !t.contains("恢复继承")
+                            && !t.contains("Inherit")
+                            && (t.starts_with("仓库")
+                                || t.starts_with("工作区")
+                                || t.starts_with("需求")
+                                || t.starts_with("预设 · ")
+                                || t.starts_with("全局"))
                     })
             });
             if page.only_overrides && !changed && !is_override {
@@ -1012,13 +1015,22 @@ fn source_badge(field: Option<&Resolution>) -> (&'static str, shell::Tone) {
     if r.disabled {
         return ("禁用", shell::Tone::Warning);
     }
-    if r.trace.iter().any(|t| t.starts_with("需求")) {
+    let effective_trace = |prefix: &str| {
+        r.trace
+            .iter()
+            .any(|t| !t.contains("恢复继承") && !t.contains("Inherit") && t.starts_with(prefix))
+    };
+    if effective_trace("需求") {
         ("需求", shell::Tone::Primary)
-    } else if r.trace.iter().any(|t| t.starts_with("仓库")) {
+    } else if effective_trace("仓库") {
         ("单仓", shell::Tone::Primary)
-    } else if r.trace.iter().any(|t| t.starts_with("工作区")) {
+    } else if effective_trace("工作区") {
         ("工作区", shell::Tone::Primary)
-    } else if r.trace.iter().any(|t| t.starts_with("预设包")) {
+    } else if effective_trace("预设 · ") {
+        ("预设", shell::Tone::Primary)
+    } else if effective_trace("全局") {
+        ("全局", shell::Tone::Primary)
+    } else if effective_trace("预设包") {
         ("预设包", shell::Tone::Neutral)
     } else if r
         .trace

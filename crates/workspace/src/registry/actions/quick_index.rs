@@ -36,17 +36,19 @@ impl LocalWorkspace {
             return Err(io::Error::other("当前区与仓库不符"));
         }
         let root = self.checkout_root(co)?;
+        let _repo = self.repo_lock(co)?;
+        // 硬不变量（人工验收、进行中步骤、审阅锁定）在锁内且无论是否 pure_git 均强制生效。
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other("本区人工验收保护中"));
+        }
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("所选仓尚未在本区登记"))?;
         if !pure_git {
-            if self.registry.manual(co.repo.workspace)? {
-                return Err(io::Error::other("本区人工验收保护中"));
-            }
-            let entry = self.catalog.find(co.repo.workspace)?;
-            let profile = self.registry.read(entry)?;
-            let primary_co = profile
-                .repositories
-                .into_iter()
-                .find(|r| r.repo == co.repo)
-                .ok_or_else(|| io::Error::other("所选仓尚未在本区登记"))?;
             let primary_name = primary_co
                 .relative_path
                 .to_str()
@@ -70,64 +72,41 @@ impl LocalWorkspace {
                 .active
                 .allows_git_action_with_global(Some(&inputs.global), primary_name, policy_action)
                 .map_err(io::Error::other)?;
-            let journal = self.journal(&primary_co)?;
-            if journal
-                .steps
-                .iter()
-                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-            {
-                return Err(io::Error::other(
-                    "当前或目标分支存在进行中任务或绑定，请核对后再操作",
-                ));
-            }
-            // 受管需求任务树下，已纳入审阅确认锁定的文件不得经快速索引路径被绕过改写。
-            let co_git_canon = canonical_git_dir(&co.git_dir);
-            if let Some(binding) = journal
-                .bindings
-                .iter()
-                .find(|b| canonical_git_dir(&b.checkout.git_dir) == co_git_canon)
-                && let Some(task) = &binding.owner
-            {
-                let book = <Self as ReviewPort>::book(self, task)?;
-                if !book.accepted.is_empty() {
-                    let mut protected_paths: BTreeSet<&Path> = BTreeSet::new();
-                    for c in &book.accepted {
-                        protected_paths.insert(c.path.as_path());
-                        if let Some(prev) = &c.previous {
-                            protected_paths.insert(prev.as_path());
-                        }
-                    }
-                    let blocked = match &op {
-                        QuickIndexOp::StageAll | QuickIndexOp::UnstageAll => {
-                            !protected_paths.is_empty()
-                        }
-                        QuickIndexOp::StageFile(c)
-                        | QuickIndexOp::UnstageFile(c)
-                        | QuickIndexOp::StageSelection { change: c, .. }
-                        | QuickIndexOp::UnstageSelection { change: c, .. }
-                        | QuickIndexOp::DiscardSelection { change: c, .. } => {
-                            protected_paths.contains(c.path.as_path())
-                                || c.previous
-                                    .as_deref()
-                                    .is_some_and(|p| protected_paths.contains(p))
-                        }
-                        QuickIndexOp::StagePaths(ps)
-                        | QuickIndexOp::UnstagePaths(ps)
-                        | QuickIndexOp::DiscardTrackedPaths(ps)
-                        | QuickIndexOp::DeleteUntrackedPaths(ps) => {
-                            ps.iter().any(|p| protected_paths.contains(p.as_path()))
-                        }
-                        QuickIndexOp::IgnorePath(_) => false,
-                    };
-                    if blocked {
-                        return Err(io::Error::other(
-                            "目标文件已纳入需求审阅锁定，请在需求审阅视图中核对变更",
-                        ));
-                    }
-                }
-            }
         }
-        let _repo = self.repo_lock(co)?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前或目标分支存在进行中任务或绑定，请核对后再操作",
+            ));
+        }
+        match &op {
+            QuickIndexOp::StageAll | QuickIndexOp::UnstageAll => {
+                self.ensure_review_book_unlocked(&journal, co, None, true)?;
+            }
+            QuickIndexOp::StageFile(c)
+            | QuickIndexOp::UnstageFile(c)
+            | QuickIndexOp::StageSelection { change: c, .. }
+            | QuickIndexOp::UnstageSelection { change: c, .. }
+            | QuickIndexOp::DiscardSelection { change: c, .. } => {
+                let mut paths = vec![c.path.as_path()];
+                if let Some(prev) = c.previous.as_deref() {
+                    paths.push(prev);
+                }
+                self.ensure_review_book_unlocked(&journal, co, Some(&paths), false)?;
+            }
+            QuickIndexOp::StagePaths(ps)
+            | QuickIndexOp::UnstagePaths(ps)
+            | QuickIndexOp::DiscardTrackedPaths(ps)
+            | QuickIndexOp::DeleteUntrackedPaths(ps) => {
+                let refs: Vec<&Path> = ps.iter().map(PathBuf::as_path).collect();
+                self.ensure_review_book_unlocked(&journal, co, Some(&refs), false)?;
+            }
+            QuickIndexOp::IgnorePath(_) => {}
+        }
         if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
             return Err(io::Error::other(format!(
                 "仓库存在锁文件（{}），已阻止执行索引变更",
@@ -176,13 +155,43 @@ impl LocalWorkspace {
         );
         let audit_info = if is_destructive {
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
-            let before_stamp = Stamp::capture_quick(&root, &co.git_dir, &status_before)?;
-            let operation = Uuid::new_v4();
-            let co_fp = Fingerprint::of(co)?;
-            let file = self
-                .registry
-                .folder(co.repo.workspace)
-                .join(format!("action-{}-{operation}.json", co_fp.0));
+            match &op {
+                QuickIndexOp::DiscardTrackedPaths(paths) => {
+                    if paths.is_empty() {
+                        return Err(io::Error::other("未指定要丢弃的已跟踪文件路径"));
+                    }
+                    for p in paths {
+                        if !status_before
+                            .changes
+                            .iter()
+                            .any(|c| c.side != Side::New && c.path == *p)
+                        {
+                            return Err(io::Error::other(format!(
+                                "文件状态已变化或非已跟踪变更，拒绝丢弃：{}",
+                                p.display()
+                            )));
+                        }
+                    }
+                }
+                QuickIndexOp::DeleteUntrackedPaths(paths) => {
+                    if paths.is_empty() {
+                        return Err(io::Error::other("未指定要删除的未跟踪文件路径"));
+                    }
+                    for p in paths {
+                        if !status_before
+                            .changes
+                            .iter()
+                            .any(|c| c.side == Side::New && c.path == *p)
+                        {
+                            return Err(io::Error::other(format!(
+                                "文件状态已变化或非未跟踪文件，拒绝删除：{}",
+                                p.display()
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
             let plan_fp = match &op {
                 QuickIndexOp::DiscardTrackedPaths(ps) | QuickIndexOp::DeleteUntrackedPaths(ps) => {
                     Fingerprint::of(&(DiscardFile.key(), ps.as_slice()))?
@@ -192,24 +201,13 @@ impl LocalWorkspace {
                 } => Fingerprint::of(&(DiscardFile.key(), &change.path, selection))?,
                 _ => Fingerprint::of(&DiscardFile.key())?,
             };
-            let receipt = Receipt {
-                checkout: co_fp,
-                operation,
-                action: DiscardFile.key().into(),
-                before: before_stamp,
-                after: None,
-                plan: plan_fp,
-                target: None,
-                started: SystemTime::now(),
-                state: "started".into(),
-            };
-            write_json(&file, &receipt, false)?;
-            Self::prune_action_receipts(
-                &self.registry.folder(co.repo.workspace),
-                &receipt.checkout,
-                &file,
-            );
-            Some((file, receipt))
+            Some(self.begin_workflow_receipt(
+                co,
+                &root,
+                DiscardFile.key(),
+                &status_before,
+                plan_fp,
+            )?)
         } else {
             None
         };

@@ -182,27 +182,30 @@ pub(super) fn record_workspace_event(
         r => r?,
     };
     events.retain(Event::retain);
-    let inputs = gitspace_application::policy::PolicyStore::inputs(
+    let days = gitspace_application::policy::PolicyStore::inputs(
         db,
         key,
         gitspace_application::policy::Source::Active,
-    )?;
-    let days = inputs
-        .active
-        .resolve_with_global(
-            Some(&inputs.global),
-            ".",
-            None,
-            &gitspace_domain::discovery::Evidence::default(),
-            &[],
-        )
-        .ok()
-        .and_then(|eff| {
-            eff.value("mcp.audit_days")
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|n| (1..=365).contains(n))
-        })
-        .unwrap_or(30);
+    )
+    .ok()
+    .and_then(|inputs| {
+        inputs
+            .active
+            .resolve_with_global(
+                Some(&inputs.global),
+                ".",
+                None,
+                &gitspace_domain::discovery::Evidence::default(),
+                gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+            )
+            .ok()
+    })
+    .and_then(|eff| {
+        eff.value("mcp.audit_days")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (1..=365).contains(n))
+    })
+    .unwrap_or(30);
     events.insert(
         0,
         Event {

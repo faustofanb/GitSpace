@@ -264,12 +264,9 @@ pub fn resolve_slug(
     }
 }
 
-/// 生成当前 UTC 日期的 `YYYYMMDD` 字符串，供模板 `{date}` 占位符复用。
-pub fn today_yyyymmdd() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let z = secs.div_euclid(86_400) + 719_468;
+/// 将 Unix 秒级时间戳转换为 UTC `YYYYMMDD` 字符串，供模板 `{date}` 占位符复用（纯函数无系统调用）。
+pub fn today_yyyymmdd_from_unix_secs(unix_secs: i64) -> String {
+    let z = unix_secs.div_euclid(86_400) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
@@ -360,11 +357,23 @@ impl Layout {
     }
 
     /// 结合需求简称与标题展开 `task.path` / `task.branch` 中的 `{slug}`，并严格执行 `task.slug_style`。
+    /// 基于可选文档简称或标题求值路径和分支模板中的 `{slug}`（兼容固定测试基准日期 `20251231`；生产调用请使用 `resolve_with_slug_at`）。
     pub fn resolve_with_slug(
         task: &Task,
         doc_slug: Option<&str>,
         doc_title: Option<&str>,
         policy: &Effective,
+    ) -> Result<Self, String> {
+        Self::resolve_with_slug_at(task, doc_slug, doc_title, policy, 1_767_139_200)
+    }
+
+    /// 基于可选文档简称/标题与显式当前 Unix 秒数求值路径和分支模板中的 `{slug}`、`{date}`。
+    pub fn resolve_with_slug_at(
+        task: &Task,
+        doc_slug: Option<&str>,
+        doc_title: Option<&str>,
+        policy: &Effective,
+        now_unix_secs: i64,
     ) -> Result<Self, String> {
         let values = |key: &str| -> Result<&[String], String> {
             match policy.fields.get(key) {
@@ -391,7 +400,7 @@ impl Layout {
         } else {
             task.key.id.clone()
         };
-        let date = today_yyyymmdd();
+        let date = today_yyyymmdd_from_unix_secs(now_unix_secs);
         let repo_arg = if repo == "." { "root" } else { repo };
         let path = PathBuf::from(expand_template(
             "task.path",

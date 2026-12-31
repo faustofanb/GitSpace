@@ -34,8 +34,20 @@ fn validate_json_entry(entry: &str) -> io::Result<&str> {
 }
 
 /// 读取归档或目录内的指定 JSON 文件。
+#[cfg(test)]
 fn read_json_entry(path: &std::path::Path, entry: &str) -> io::Result<Value> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    read_json_entry_with_cancel(path, entry, &never)
+}
+
+/// 读取归档或目录内的指定 JSON 文件（支持取消标志、4 MiB 输出上限与超时保护）。
+fn read_json_entry_with_cancel(
+    path: &std::path::Path,
+    entry: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Value> {
     let clean = validate_json_entry(entry)?;
+    const MAX_JSON_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
     let raw = if path.is_dir() {
         let root_canon = fs::canonicalize(path)?;
         let p = path.join(clean);
@@ -52,21 +64,90 @@ fn read_json_entry(path: &std::path::Path, entry: &str) -> io::Result<Value> {
                 format!("产物 JSON 入口越出产物目录边界 · {clean}"),
             ));
         }
+        let meta = fs::metadata(&p_canon)?;
+        if meta.len() > MAX_JSON_ENTRY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("产物 JSON 入口超过 4 MiB 上限 · {clean}"),
+            ));
+        }
         fs::read_to_string(p_canon)?
     } else {
         // 已在 `validate_json_entry` 严格拒绝 `-` 开头成员名，避免 Info-ZIP unzip 将其解析为选项。
-        let out = Command::new("unzip")
+        // 增加超时、取消与 4 MiB 输出上限，防御 zip bomb 与挂起。
+        use std::{
+            io::Read as _,
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+        let mut child = Command::new("unzip")
             .args(["-p"])
             .arg(path)
             .arg(clean)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| io::Error::other(format!("无法读取归档内 {clean} · {e}")))?;
-        if !out.status.success() {
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_handle = child.stdout.take().map(|so| {
+            let b = std::sync::Arc::clone(&out_buf);
+            let ov = std::sync::Arc::clone(&overflow);
+            std::thread::spawn(move || {
+                let mut raw = Vec::new();
+                let _ = so.take(MAX_JSON_ENTRY_BYTES + 1).read_to_end(&mut raw);
+                if raw.len() as u64 > MAX_JSON_ENTRY_BYTES {
+                    ov.store(true, std::sync::atomic::Ordering::Release);
+                    raw.truncate(MAX_JSON_ENTRY_BYTES as usize);
+                }
+                if let Ok(mut g) = b.lock() {
+                    *g = raw;
+                }
+            })
+        });
+        let started = Instant::now();
+        let status = loop {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = reader_handle {
+                    let _ = h.join();
+                }
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止归档核验"));
+            }
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if started.elapsed() >= Duration::from_secs(15) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = reader_handle {
+                    let _ = h.join();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("读取归档 JSON 入口 {clean} 超时"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        if let Some(h) = reader_handle {
+            let _ = h.join();
+        }
+        if overflow.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("归档 JSON 入口 {clean} 超过 4 MiB 上限"),
+            ));
+        }
+        if !status.success() {
             return Err(io::Error::other(format!(
                 "归档缺少或无法读取 JSON 入口 · {clean}"
             )));
         }
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        let raw_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&raw_bytes).into_owned()
     };
     serde_json::from_str(&raw).map_err(|e| {
         io::Error::new(
@@ -124,7 +205,7 @@ pub(super) fn run_artifact_verify(
         && !json_entry.trim().is_empty()
         && !spec.json_assertions.is_empty()
     {
-        let json_val = read_json_entry(&ver.path, json_entry)?;
+        let json_val = read_json_entry_with_cancel(&ver.path, json_entry, ctx.cancel)?;
         evaluate_json_assertions(&json_val, &spec.json_assertions, &|tpl| ctx.eval_str(tpl))?;
         ctx.emit(format!(
             "包内 {json_entry} 全部 {} 条断言通过",

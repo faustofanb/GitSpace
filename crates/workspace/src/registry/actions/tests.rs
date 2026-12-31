@@ -1026,9 +1026,9 @@ fn execute_action_with_after_reuses_snapshot_and_verifies_filtered_commit() -> i
     Ok(())
 }
 
-/// 纯净 Git 模式下，开启 manual() 保护与禁用 git.actions 后仍可正常暂存、提交与解决冲突，而受管模式维持原有阻断。
+/// 纯净 Git 模式下，非验收期可绕过 `git.actions` 策略门禁；一旦开启 `manual()` 人工验收保护，受管与纯净模式均须拦截。
 #[test]
-fn pure_git_mode_bypasses_manual_and_policy_gates() -> io::Result<()> {
+fn pure_git_mode_bypasses_policy_but_enforces_manual_guard() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
         let out = std::process::Command::new("git")
@@ -1089,12 +1089,11 @@ fn pure_git_mode_bypasses_manual_and_policy_gates() -> io::Result<()> {
     db.publish(&Catalog::default(), &catalog, Some(&profile))?;
     let lw = LocalWorkspace::new(db.clone(), catalog.clone());
 
-    // 禁用全部 git.actions 并开启 manual() 人工验收保护
+    // 禁用全部 git.actions（尚未开启 manual 保护）
     let deny_raw = r#"{"schema_version":1,"workspace":{"git.actions":"disable"}}"#;
     std::fs::write(db.policy_path(ws_key), deny_raw)?;
     let prev = preview_policy(&db, &lw, &catalog, Source::Draft)?;
     confirm_policy(&db, &lw, prev)?;
-    db.protect_acceptance(ws_key, false)?;
 
     std::fs::write(repo.join("a.txt"), "pure-edit\n")?;
     // 受管模式必须被拦截
@@ -1102,7 +1101,7 @@ fn pure_git_mode_bypasses_manual_and_policy_gates() -> io::Result<()> {
         lw.quick_index_action_with_mode(&primary_co, true, QuickIndexOp::StageAll, false)
             .is_err()
     );
-    // 纯净模式应允许暂存并提交
+    // 非验收期，纯净模式允许绕过策略门禁暂存并提交
     let staged =
         lw.quick_index_action_with_mode(&primary_co, true, QuickIndexOp::StageAll, true)?;
     assert!(staged.status.changes.iter().any(|c| c.side == Side::Index));
@@ -1143,5 +1142,33 @@ fn pure_git_mode_bypasses_manual_and_policy_gates() -> io::Result<()> {
     );
     let msg = lw.execute_action(&pure_plan)?;
     assert!(msg.contains("提交暂存区"));
+
+    // 开启 manual() 人工验收保护后，受管模式与纯净模式都必须被拦截（硬不变量）。
+    db.protect_acceptance(ws_key, false)?;
+    std::fs::write(repo.join("a.txt"), "manual-edit\n")?;
+    assert!(
+        lw.quick_index_action_with_mode(&primary_co, true, QuickIndexOp::StageAll, false)
+            .is_err()
+    );
+    assert!(
+        lw.quick_index_action_with_mode(&primary_co, true, QuickIndexOp::StageAll, true)
+            .is_err()
+    );
+    let h2 = std::sync::Arc::new(lw.history(&primary_co, None, 32)?);
+    let pure_blocked = lw.prepare_action_with(
+        h2,
+        vec![],
+        32,
+        Intent {
+            action: StageAll,
+            parameter: String::new(),
+            commit: None,
+        },
+        ActionPlanOptions {
+            pure_git: true,
+            ..ActionPlanOptions::default()
+        },
+    )?;
+    assert!(!pure_blocked.preview().reasons.is_empty());
     Ok(())
 }

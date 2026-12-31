@@ -574,12 +574,30 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let autohide_secs = shell::capsule_style(cx).duration_secs;
+        let active_tab_ref = |t: &WorkspaceTab| match &t.state {
+            TabState::Active(ent) => Some(ent.read(cx)),
+            TabState::Dormant | TabState::Loading(..) | TabState::Unavailable { .. } => None,
+        };
         let (use_local, max_items) = self
-            .registry
-            .as_ref()
-            .ok()
-            .and_then(|db| db.load_app_prefs().ok())
-            .map(|p| (p.shell.notify_use_local_time, p.shell.notify_max_items))
+            .tabs
+            .iter()
+            .filter(|t| Some(t.entry.key) == workspace)
+            .find_map(active_tab_ref)
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .filter(|t| {
+                        matches!(self.active, Some(ActiveTab::Workspace(k)) if k == t.entry.key)
+                    })
+                    .find_map(active_tab_ref)
+            })
+            .or_else(|| self.tabs.iter().find_map(active_tab_ref))
+            .map(|v| {
+                (
+                    v.app_prefs.shell.notify_use_local_time,
+                    v.app_prefs.shell.notify_max_items,
+                )
+            })
             .unwrap_or((true, 60));
         let (_id, generation, secs) = self.notifications.push_with_prefs(
             level,
@@ -1065,7 +1083,35 @@ impl AppShell {
                         });
                     }),
             );
-            if has_drafts {
+            if has_drafts && has_sessions {
+                footer = footer.child(
+                    Button::new("tab-save-both-close")
+                        .small()
+                        .primary()
+                        .label("暂存草稿、保存会话并关闭")
+                        .on_click(move |_, w, cx| {
+                            w.close_dialog(cx);
+                            let _ = owner_save.update(cx, |this, cx| {
+                                if let Some(tab) = this.tabs.iter().find(|t| t.entry.key == key)
+                                    && let TabState::Active(entity) = &tab.state
+                                {
+                                    entity.update(cx, |v, cx| {
+                                        v.persist_saved_bg_sessions_sync(true);
+                                        let tasks = v.take_all_exit_terminate_tasks(cx);
+                                        if !tasks.is_empty() {
+                                            std::thread::spawn(move || {
+                                                for t in tasks {
+                                                    t();
+                                                }
+                                            });
+                                        }
+                                        v.save_drafts_for_close(false, w, cx);
+                                    });
+                                }
+                            });
+                        }),
+                );
+            } else if has_drafts {
                 footer = footer.child(
                     Button::new("tab-save-close")
                         .small()

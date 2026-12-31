@@ -322,11 +322,13 @@ impl LocalRegistry {
             }
             Ok(_) => {
                 super::backup_corrupt_json(&path);
-                Ok(WorkspaceUiState::default())
+                let prefs = self.load_app_prefs().unwrap_or_default();
+                Ok(WorkspaceUiState::from_global_prefs(&prefs))
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 super::backup_corrupt_json(&path);
-                Ok(WorkspaceUiState::default())
+                let prefs = self.load_app_prefs().unwrap_or_default();
+                Ok(WorkspaceUiState::from_global_prefs(&prefs))
             }
             Err(e) => Err(e),
         }

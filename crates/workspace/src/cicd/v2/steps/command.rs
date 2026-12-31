@@ -10,7 +10,7 @@ use crate::cicd::{
 use gitspace_domain::cicd::CommandStep;
 use std::{
     collections::BTreeMap,
-    fs, io,
+    io,
     path::{Component, PathBuf},
 };
 
@@ -29,11 +29,27 @@ pub(super) fn run_command(
         && !rel.trim().is_empty()
     {
         let p = PathBuf::from(ctx.eval_str(rel)?);
-        if p.is_absolute() {
-            p
-        } else {
-            ctx.work_dir.join(p)
+        if p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "命令步骤 cwd_rel 须为工作目录内的安全相对路径（禁止绝对路径或 `..`）",
+            ));
         }
+        let work_canon = std::fs::canonicalize(&ctx.work_dir)?;
+        let joined = ctx.work_dir.join(p);
+        let joined_canon = std::fs::canonicalize(&joined).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("命令步骤工作目录不可用（{}）· {e}", joined.display()),
+            )
+        })?;
+        if !joined_canon.starts_with(&work_canon) || !joined_canon.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "命令步骤 cwd_rel 越出工作目录边界（拒绝符号链接逃逸）",
+            ));
+        }
+        joined_canon
     } else {
         ctx.work_dir.clone()
     };
@@ -191,7 +207,9 @@ pub(super) fn run_command(
     let out_file = tempfile::NamedTempFile::new().ok();
     let mut final_env = BTreeMap::new();
     for (k, v) in &spec.env {
-        final_env.insert(k.clone(), ctx.eval_str(v)?);
+        let ev = ctx.eval_str(v)?;
+        crate::repo_ops::validate_env_entry(k, &ev).map_err(io::Error::other)?;
+        final_env.insert(k.clone(), ev);
     }
     if let Some(ref f) = out_file {
         final_env.insert("GITSPACE_OUTPUT".into(), f.path().display().to_string());
@@ -215,8 +233,9 @@ pub(super) fn run_command(
 
     let mut outputs_public = BTreeMap::new();
     if let Some(ref f) = out_file
-        && let Ok(text) = fs::read_to_string(f.path())
+        && let Ok(bytes) = crate::registry::read_regular(f.path(), 1024 * 1024)
     {
+        let text = String::from_utf8_lossy(&bytes);
         for raw in text.lines() {
             if let Some((k, v)) = raw.split_once('=')
                 && !k.trim().is_empty()

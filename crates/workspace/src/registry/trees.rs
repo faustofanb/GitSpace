@@ -210,6 +210,24 @@ fn linked_identity(
     Ok((checkout, oid))
 }
 
+/// 限制 `journal.steps` 历史体积：保留全部 `Started` 条目、活跃绑定引用的凭据以及最近 256 条记录。
+fn prune_journal_steps(journal: &mut Journal) {
+    const KEEP_RECENT: usize = 256;
+    let active_receipts: std::collections::BTreeSet<Uuid> =
+        journal.bindings.iter().map(|b| b.receipt).collect();
+    let keep_from = journal.steps.len().saturating_sub(KEEP_RECENT);
+    let mut kept = Vec::with_capacity(journal.steps.len().min(KEEP_RECENT + active_receipts.len()));
+    for (idx, step) in journal.steps.drain(..).enumerate() {
+        if idx >= keep_from
+            || step.state == ResultState::Started
+            || active_receipts.contains(&step.operation)
+        {
+            kept.push(step);
+        }
+    }
+    journal.steps = kept;
+}
+
 impl LocalWorkspace {
     /// 受管映射独立于可重建的全文索引。
     pub(crate) fn tree_file(&self, primary: &CheckoutIdentity) -> io::Result<PathBuf> {
@@ -504,7 +522,41 @@ impl LocalWorkspace {
                     return Err(io::Error::other("人工验收中，初始化与安装已暂停"));
                 }
                 let _resource = self.registry.heavy()?;
-                let result = run::execute(&cwd, &data.root, args, self.cancel.flag())?;
+                let ops_prefs = self
+                    .registry
+                    .load_app_prefs()
+                    .map(|p| p.ops)
+                    .unwrap_or_default();
+                let (cmd_policy, extra_allowed) =
+                    gitspace_application::policy::PolicyStore::inputs(
+                        &self.registry,
+                        data.task.key.workspace,
+                        gitspace_application::policy::Source::Active,
+                    )
+                    .ok()
+                    .and_then(|inputs| {
+                        inputs
+                            .active
+                            .resolve_with_global(
+                                Some(&inputs.global),
+                                data.task.primary.relative_path.to_str().unwrap_or("."),
+                                None,
+                                &gitspace_domain::discovery::Evidence::default(),
+                                gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+                            )
+                            .ok()
+                    })
+                    .map(|eff| (eff.command_policy(), eff.extra_allowed_executables()))
+                    .unwrap_or((gitspace_domain::jobs::CommandPolicy::Strict, Vec::new()));
+                let result = run::execute_with_policy(
+                    &cwd,
+                    &data.root,
+                    args,
+                    self.cancel.flag(),
+                    &ops_prefs,
+                    cmd_policy,
+                    &extra_allowed,
+                )?;
                 if !result.state.passed() {
                     return Err(io::Error::other(result.state.label()));
                 }
@@ -615,6 +667,7 @@ impl TreePort for LocalWorkspace {
         let mut receipt = command.recheck(self)?;
         let file = self.tree_file(primary)?;
         journal.steps.push(receipt.clone());
+        prune_journal_steps(&mut journal);
         write_json(&file, &journal, true)?;
         // 意图落盘后释放工作区锁，避免慢 Git 建树阻塞同工作区其他操作；物理仓锁 `_repo` 仍独占。
         drop(_guard);
@@ -777,7 +830,16 @@ impl LocalWorkspace {
         ws: gitspace_domain::WorkspaceKey,
         path: &Path,
     ) -> io::Result<()> {
-        self.ensure_path_vacant_except(ws, path, None)
+        self.ensure_path_vacant_except_inner(ws, path, None, false)
+    }
+
+    /// 调用方已持有 `workspace.lock` 时的路径占用校验（避免同线程重复尝试加锁）。
+    pub(super) fn ensure_path_vacant_locked(
+        &self,
+        ws: gitspace_domain::WorkspaceKey,
+        path: &Path,
+    ) -> io::Result<()> {
+        self.ensure_path_vacant_except_inner(ws, path, None, true)
     }
 
     /// 校验挂载路径可用；当 `replacing` 为待替换的失效受管绑定时，仅允许与该绑定自身原路径重合。
@@ -786,6 +848,16 @@ impl LocalWorkspace {
         ws: gitspace_domain::WorkspaceKey,
         path: &Path,
         replacing: Option<&Binding>,
+    ) -> io::Result<()> {
+        self.ensure_path_vacant_except_inner(ws, path, replacing, false)
+    }
+
+    fn ensure_path_vacant_except_inner(
+        &self,
+        ws: gitspace_domain::WorkspaceKey,
+        path: &Path,
+        replacing: Option<&Binding>,
+        locked: bool,
     ) -> io::Result<()> {
         let entry = self.catalog.find(ws)?;
         let absolute = files::destination(&entry.root.path, path, false)?;
@@ -799,7 +871,12 @@ impl LocalWorkspace {
         {
             return Err(io::Error::other("目录与其他工作区或受管数据重叠"));
         }
-        if let VaultStatus::Ready(v) = self.registry.inspect_vault(entry)?
+        let vault_status = if locked {
+            self.registry.inspect_vault_locked(entry)?
+        } else {
+            self.registry.inspect_vault(entry)?
+        };
+        if let VaultStatus::Ready(v) = vault_status
             && overlaps(v.root())
         {
             return Err(io::Error::other("目录与文档库重叠"));
@@ -997,6 +1074,7 @@ impl ClaimPort for LocalWorkspace {
         let mut receipt = command.recheck(self)?;
         let file = self.tree_file(primary)?;
         journal.steps.push(receipt.clone());
+        prune_journal_steps(&mut journal);
         write_json(&file, &journal, true)?;
 
         let verify = self
@@ -1290,11 +1368,15 @@ impl LocalWorkspace {
                 },
                 Ok(None) => {
                     let row = &policy.repositories()[0];
-                    match Layout::resolve_with_slug(
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    match Layout::resolve_with_slug_at(
                         &task,
                         doc.slug.as_deref(),
                         Some(doc.title.as_str()),
                         &row.proposed,
+                        now_secs,
                     ) {
                         Ok(layout) => match git::resolve(&root, &layout.branch) {
                             Ok(oid) => {
@@ -1385,6 +1467,7 @@ impl RecoveryPort for LocalWorkspace {
         let mut receipt = command.recheck(self)?;
         let file = self.tree_file(primary)?;
         journal.steps.push(receipt.clone());
+        prune_journal_steps(&mut journal);
         write_json(&file, &journal, true)?;
 
         let still_stale = self.binding_is_stale(primary, plan.binding())?;
@@ -1435,6 +1518,7 @@ impl RecoveryPort for LocalWorkspace {
         let mut receipt = command.recheck(self)?;
         let file = self.tree_file(primary)?;
         journal.steps.push(receipt.clone());
+        prune_journal_steps(&mut journal);
         write_json(&file, &journal, true)?;
         // 意图落盘后释放工作区锁，避免慢 Git 挂载阻塞其他操作；物理仓锁 `_repo` 仍独占。
         drop(_guard);

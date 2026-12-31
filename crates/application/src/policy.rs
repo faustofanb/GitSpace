@@ -6,32 +6,15 @@ use super::{
 use gitspace_domain::{
     CheckoutIdentity, Head, Preview, Repository, RepositoryState, WorkspaceKey,
     discovery::Layer,
-    policy::{Effective, Operation, Pack, Placement, Policy},
+    policy::{Effective, Pack, Placement, Policy},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io, path::PathBuf, time::SystemTime};
 use uuid::Uuid;
 
-/// 此入口仅规划受限动作。变基不在桌面默认上限中，所有参数仍缺执行授权。
-const LIMIT: &[Operation] = &[
-    Operation::Mount,
-    Operation::Sync,
-    Operation::SingleGit,
-    Operation::Reorder,
-    Operation::Install,
-    Operation::Compile,
-    Operation::Check,
-    Operation::Test,
-    Operation::Package,
-    Operation::McpRead,
-    Operation::McpReply,
-    Operation::McpEdit,
-    Operation::Pipeline,
-    Operation::Trigger,
-    Operation::Service,
-    Operation::Terminal,
-];
+/// 默认项目权限上限单一真相（复用领域层 `DEFAULT_PROJECT_CEILING`；不含模板变基 `Operation::Rebase`）。
+pub use gitspace_domain::policy::DEFAULT_PROJECT_CEILING as LIMIT;
 
 /// 严格分开已生效版本、本地草稿与上一版。回退也必须重新预览。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

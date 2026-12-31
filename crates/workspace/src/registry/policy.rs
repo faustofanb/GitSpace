@@ -87,10 +87,10 @@ impl LocalRegistry {
         let resolved = Policy::default()
             .resolve_with_global(
                 Some(layer),
-                ".",
+                "_sample",
                 None,
                 &gitspace_domain::discovery::Evidence::default(),
-                &[],
+                gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
             )
             .map_err(io::Error::other)?;
         if let Some((k, f)) = resolved.fields.iter().find(|(_, f)| f.conflict.is_some()) {
@@ -99,9 +99,7 @@ impl LocalRegistry {
                 f.conflict.as_deref().unwrap_or("请核对配置值")
             )));
         }
-        if !self.directory.exists() {
-            std::fs::create_dir_all(&self.directory)?;
-        }
+        self.ensure_registry_initialized()?;
         let _guard = self.lock_registry()?;
         if let Some(want) = expected {
             let (_, cur_fp) = self.load_global_policy_layer_with_fingerprint()?;
@@ -119,7 +117,33 @@ impl LocalRegistry {
             },
             overwrite,
         )?;
-        Fingerprint::of(layer)
+        let fp = Fingerprint::of(layer)?;
+        // 追加精简全局策略审计记录（仅保留最近 64 条，避免无界膨胀）。
+        let audit_path = self.directory.join("global-policy-audit.json");
+        let mut audit: Vec<serde_json::Value> = match read_json(&audit_path) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => {
+                super::backup_corrupt_json(&audit_path);
+                Vec::new()
+            }
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let keys: Vec<&String> = layer.keys().collect();
+        audit.insert(
+            0,
+            serde_json::json!({
+                "timestamp": ts,
+                "fingerprint": fp.0,
+                "keys": keys,
+            }),
+        );
+        audit.truncate(64);
+        let _ = write_json(&audit_path, &audit, audit_path.exists());
+        Ok(fp)
     }
 
     /// 原子保存全局默认策略层（校验合法性后在全局登记锁下写入，无需重启立即对 GUI/MCP 生效）。
@@ -374,6 +398,41 @@ mod tests {
         let (loaded, loaded_fp) = db.load_global_policy_layer_with_fingerprint()?;
         assert_eq!(fp, loaded_fp);
         assert_eq!(loaded, good);
+        Ok(())
+    }
+
+    #[test]
+    fn save_global_policy_initializes_registry_allows_permissions_and_caps_audit() -> io::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("fresh-data");
+        let db = LocalRegistry::at(data_dir.clone());
+
+        // 尚未显式 initialize() 时保存全局策略应自动初始化登记目录，且允许包含 permissions（按 _sample + DEFAULT_PROJECT_CEILING 校验）。
+        let mut layer = Layer::new();
+        layer.insert(
+            "permissions".into(),
+            gitspace_domain::discovery::Override::Set(vec!["mount".into(), "mcp_read".into()]),
+        );
+        let fp = db.save_global_policy_layer_checked(&layer, None)?;
+        assert!(data_dir.join("index.json").is_file());
+        let (loaded, loaded_fp) = db.load_global_policy_layer_with_fingerprint()?;
+        assert_eq!(loaded_fp, fp);
+        assert_eq!(loaded, layer);
+
+        // 连续写入超过 64 次，global-policy-audit.json 必须封顶在 64 条。
+        for i in 1..=68u32 {
+            let mut l = layer.clone();
+            l.insert(
+                "mcp.timeout_minutes".into(),
+                gitspace_domain::discovery::Override::Set(vec![(30 + i).to_string()]),
+            );
+            db.save_global_policy_layer_checked(&l, None)?;
+        }
+        let audit_raw = std::fs::read_to_string(data_dir.join("global-policy-audit.json"))?;
+        let audit: Vec<serde_json::Value> =
+            serde_json::from_str(&audit_raw).map_err(io::Error::other)?;
+        assert_eq!(audit.len(), 64);
         Ok(())
     }
 }

@@ -107,7 +107,7 @@ impl WorkspacePreview {
 
     /// 返回当前工作区偏好的提交历史分页大小（钳制在 50..=1000）。
     pub(in crate::preview) fn default_page_size(&self) -> usize {
-        self.ui_state.git_page_size.clamp(50, 1000)
+        self.app_prefs.git.default_page_size.clamp(50, 1000)
     }
 
     /// 构造带持久化分支显隐筛选状态的初始查询（合并工作区默认规则与仓库级显隐配置）。

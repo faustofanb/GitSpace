@@ -23,16 +23,11 @@ impl WorkspacePreview {
             .as_ref()
             .ok()
             .and_then(|db| db.load_global_policy_layer().ok());
-        let policy: Option<Policy> = self
-            .session
-            .catalog
-            .active
-            .and_then(|key| {
-                self.workspace_db()
-                    .ok()
-                    .and_then(|db| db.read_policy_draft_text(key).ok())
-            })
-            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok());
+        let policy: Option<Policy> = self.session.catalog.active.and_then(|key| {
+            self.workspace_db()
+                .ok()
+                .and_then(|db| db.load_effective_policy_checked(key).ok())
+        });
         let features = self.detected_features_for(repo_rel);
         resolve_repo_openers_with_global(
             &cfg,

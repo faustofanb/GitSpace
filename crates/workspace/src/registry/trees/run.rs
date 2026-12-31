@@ -7,11 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// macOS 资源压力未知时也不发起新步骤（默认开启内存压力保护；可通过显式偏好关闭）。
-pub(crate) fn resources() -> io::Result<()> {
-    resources_with_prefs(&crate::OpsPrefs::default())
-}
-
 /// 按调用方传入的运维偏好检查系统内存压力（不直读宿主用户配置，确保测试与隔离工作区纯净）。
 pub(crate) fn resources_with_prefs(prefs: &crate::OpsPrefs) -> io::Result<()> {
     if !prefs.vm_pressure_guard {
@@ -29,24 +24,37 @@ pub(crate) fn resources_with_prefs(prefs: &crate::OpsPrefs) -> io::Result<()> {
     Ok(())
 }
 
-/// 只从用户已有的绝对程序目录定位。不会因 PATH 中有当前目录而执行同名仓内程序。
-pub(crate) fn command(cwd: &Path, workspace: &Path, args: &[String]) -> io::Result<Command> {
-    command_with_prefs(cwd, workspace, args, &crate::OpsPrefs::default())
-}
-
-/// 按显式传入的运维偏好构造受控初始化命令（应用 Node/JVM 堆上限与内存压力检查）。
+/// 按显式传入的运维偏好构造受控初始化命令（应用 Node/JVM 堆上限与内存压力检查，默认严格模式）。
 pub(crate) fn command_with_prefs(
     cwd: &Path,
     workspace: &Path,
     args: &[String],
     prefs: &crate::OpsPrefs,
 ) -> io::Result<Command> {
+    command_with_policy(
+        cwd,
+        workspace,
+        args,
+        prefs,
+        gitspace_domain::jobs::CommandPolicy::Strict,
+        &[],
+    )
+}
+
+/// 按显式运维偏好、已激活命令策略及白名单构造受控命令。
+pub(crate) fn command_with_policy(
+    cwd: &Path,
+    workspace: &Path,
+    args: &[String],
+    prefs: &crate::OpsPrefs,
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> io::Result<Command> {
     let (name, rest) = args
         .split_first()
         .ok_or_else(|| io::Error::other("缺少初始化程序"))?;
-    if !gitspace_domain::jobs::command(args) {
-        return Err(io::Error::other("初始化只接受独立程序和分项参数"));
-    }
+    gitspace_domain::jobs::validate_command_with_policy(args, policy, extra_allowed)
+        .map_err(io::Error::other)?;
     let original = env::var_os("PATH").ok_or_else(|| io::Error::other("未配置程序搜索路径"))?;
     let dirs = env::split_paths(&original)
         .filter(|dir| dir.is_absolute())
@@ -174,17 +182,6 @@ pub(crate) fn terminate(child: &mut std::process::Child) {
     }
 }
 
-/// 安装器、编译和测试共用受控运行器（默认偏好封装，避免直读宿主用户配置）。
-#[allow(dead_code)]
-pub(crate) fn execute(
-    cwd: &Path,
-    workspace: &Path,
-    args: &[String],
-    cancel: &AtomicBool,
-) -> io::Result<Output> {
-    execute_with_prefs(cwd, workspace, args, cancel, &crate::OpsPrefs::default())
-}
-
 /// 按调用方传入的运维偏好执行受控任务（循环外预计算超时上限，不重复读盘）。
 pub(crate) fn execute_with_prefs(
     cwd: &Path,
@@ -193,7 +190,28 @@ pub(crate) fn execute_with_prefs(
     cancel: &AtomicBool,
     prefs: &crate::OpsPrefs,
 ) -> io::Result<Output> {
-    let mut cmd = command_with_prefs(cwd, workspace, args, prefs)?;
+    execute_with_policy(
+        cwd,
+        workspace,
+        args,
+        cancel,
+        prefs,
+        gitspace_domain::jobs::CommandPolicy::Strict,
+        &[],
+    )
+}
+
+/// 按显式运维偏好、已激活命令策略及额外白名单执行受控任务。
+pub(crate) fn execute_with_policy(
+    cwd: &Path,
+    workspace: &Path,
+    args: &[String],
+    cancel: &AtomicBool,
+    prefs: &crate::OpsPrefs,
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+) -> io::Result<Output> {
+    let mut cmd = command_with_policy(cwd, workspace, args, prefs, policy, extra_allowed)?;
     let timeout_limit = Duration::from_secs(prefs.default_timeout_secs.clamp(30, 3600));
     let start = Instant::now();
     if cancel.load(Ordering::Acquire) {
@@ -246,7 +264,8 @@ pub(crate) fn execute_with_prefs(
             lines.extend(String::from_utf8_lossy(&buf).lines().filter_map(safe_line))
         }
     }
-    lines.drain(..lines.len().saturating_sub(140));
+    let line_cap = prefs.max_log_lines.clamp(200, 5000);
+    lines.drain(..lines.len().saturating_sub(line_cap));
     let locations = lines
         .iter()
         .filter_map(|s| Location::parse(s))

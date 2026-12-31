@@ -297,7 +297,7 @@ impl WorkspacePreview {
                         layout.split = ui.git_split;
                         layout.wrap = ui.git_wrap.unwrap_or(true);
                         layout.full = ui.git_full.unwrap_or(false);
-                        layout.ignore_ws = ui.git_ignore_ws;
+                        layout.ignore_ws = self.app_prefs.git.diff_ignore_whitespace;
                         layout.bottom = ui.git_detail_bottom;
                         (
                             cx.new(|cx| {
@@ -800,7 +800,7 @@ impl WorkspacePreview {
                     && p.detail.row == Some(row)
                     && p.detail.files.get(row) == Some(&change)
                 {
-                    let tab_width = self.ui_state.git_tab_width;
+                    let tab_width = self.app_prefs.git.default_tab_width.clamp(2, 8);
                     let mut next = *patch;
                     next.apply_tab_width(tab_width);
                     p.detail.patch = next;

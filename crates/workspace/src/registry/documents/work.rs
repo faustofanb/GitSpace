@@ -39,6 +39,19 @@ impl LocalVault {
         if book == current {
             return Ok(book);
         }
+        const MAX_WORK_DRAFTS: usize = 64;
+        const MAX_WORK_DRAFTS_BYTES: usize = 2 * 1024 * 1024;
+        if book.drafts.len() > MAX_WORK_DRAFTS {
+            return Err(io::Error::other(format!(
+                "未立项草稿数量超过上限（最多 {MAX_WORK_DRAFTS} 条），请先清理或立项后再保存"
+            )));
+        }
+        let encoded_len = serde_json::to_vec(&book).map_err(io::Error::other)?.len();
+        if encoded_len > MAX_WORK_DRAFTS_BYTES {
+            return Err(io::Error::other(
+                "未立项草稿总大小超过 2 MiB 上限，请精简草稿内容后再保存",
+            ));
+        }
         book.revision = Some(Uuid::new_v4());
         write_json(
             &self.data().join("work-drafts.json"),

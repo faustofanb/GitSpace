@@ -634,7 +634,7 @@ impl WorkspacePreview {
                                     let raw = fb_lines.get(i)?;
                                     let disp = expand_tabs(
                                         raw,
-                                        v.ui_state.git_tab_width.clamp(2, 8) as usize,
+                                        v.app_prefs.git.default_tab_width.clamp(2, 8) as usize,
                                     );
                                     let (hl_range, empty_bg) =
                                         sel.selection_range_for_line(i, &disp);
@@ -1997,7 +1997,13 @@ impl WorkspacePreview {
                 cx,
             ));
         } else {
-            for (ni, (note, anchor_status)) in visible_notes.into_iter().enumerate() {
+            const MAX_VISIBLE_NOTES: usize = 100;
+            let total_notes = visible_notes.len();
+            for (ni, (note, anchor_status)) in visible_notes
+                .into_iter()
+                .take(MAX_VISIBLE_NOTES)
+                .enumerate()
+            {
                 let target_line_no = match anchor_status {
                     Some(AnchorStatus::Exact(at) | AnchorStatus::Shifted(at)) => at,
                     _ => note.line_no,
@@ -2313,6 +2319,18 @@ impl WorkspacePreview {
                                         })),
                                 ),
                         ),
+                );
+            }
+            if total_notes > MAX_VISIBLE_NOTES {
+                notes_list = notes_list.child(
+                    div()
+                        .py_2()
+                        .text_center()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "仅展示前 {MAX_VISIBLE_NOTES} 项（共 {total_notes} 项），请使用筛选收窄"
+                        )),
                 );
             }
         }

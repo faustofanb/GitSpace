@@ -13,7 +13,7 @@ mod config;
 mod discovery;
 pub mod logs;
 pub mod pipeline;
-mod process;
+pub(crate) mod process;
 pub mod toolchain;
 pub mod v2;
 

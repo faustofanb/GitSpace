@@ -70,7 +70,9 @@ impl LocalWorkspace {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
         let root = self.checkout_root(co)?;
-        if !pure_git {
+        {
+            let _lock = self.registry.lock_workspace(co.repo.workspace)?;
+            let _repo = self.repo_lock(co)?;
             if self.registry.manual(co.repo.workspace)? {
                 return Err(io::Error::other(
                     "当前工作区处于人工验收保护期，已阻止丢弃变更并拉取",
@@ -83,19 +85,21 @@ impl LocalWorkspace {
                 .into_iter()
                 .find(|r| r.repo == co.repo)
                 .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
-            let primary_name = primary_co
-                .relative_path
-                .to_str()
-                .ok_or_else(|| io::Error::other("仓库路径无法表示为 UTF-8"))?;
-            let inputs = self.registry.inputs(co.repo.workspace, Source::Active)?;
-            inputs
-                .active
-                .allows_git_action_with_global(Some(&inputs.global), primary_name, DiscardFile)
-                .map_err(|e| io::Error::other(format!("策略不允许丢弃变更：{e}")))?;
-            inputs
-                .active
-                .allows_git_action_with_global(Some(&inputs.global), primary_name, Pull)
-                .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            if !pure_git {
+                let primary_name = primary_co
+                    .relative_path
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("仓库路径无法表示为 UTF-8"))?;
+                let inputs = self.registry.inputs(co.repo.workspace, Source::Active)?;
+                inputs
+                    .active
+                    .allows_git_action_with_global(Some(&inputs.global), primary_name, DiscardFile)
+                    .map_err(|e| io::Error::other(format!("策略不允许丢弃变更：{e}")))?;
+                inputs
+                    .active
+                    .allows_git_action_with_global(Some(&inputs.global), primary_name, Pull)
+                    .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            }
             let journal = self.journal(&primary_co)?;
             if journal
                 .steps
@@ -105,6 +109,21 @@ impl LocalWorkspace {
                 return Err(io::Error::other(
                     "当前仓库存在进行中的任务步骤，请先核对后再丢弃变更并拉取",
                 ));
+            }
+            self.ensure_review_book_unlocked(&journal, co, None, true)?;
+            if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+                return Err(io::Error::other(format!(
+                    "仓库存在锁文件（{}），已阻止丢弃变更并拉取",
+                    lock.file_name
+                )));
+            }
+            if let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)?
+                && !self.is_op_kind_owned_by_gitspace(co, kind)
+            {
+                return Err(io::Error::other(format!(
+                    "检测到未接管的外部 Git 操作（{}），请先确认接管后再丢弃变更并拉取",
+                    kind.label()
+                )));
             }
         }
         // 在丢弃任何本地文件之前，先校验除「未提交变更」之外的所有拉取前置条件（游离 HEAD、远程不存在、策略限制、冲突等）。
@@ -147,8 +166,58 @@ impl LocalWorkspace {
         let discarded_count = {
             let _lock = self.registry.lock_workspace(co.repo.workspace)?;
             let _repo = self.repo_lock(co)?;
-            // 仅需物理仓锁保护后续仓内丢弃操作，提前释放工作区锁。
-            drop(_lock);
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止丢弃变更并拉取",
+                ));
+            }
+            let entry = self.catalog.find(co.repo.workspace)?;
+            let profile = self.registry.read(entry)?;
+            let primary_co = profile
+                .repositories
+                .into_iter()
+                .find(|r| r.repo == co.repo)
+                .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+            if !pure_git {
+                let primary_name = primary_co
+                    .relative_path
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("仓库路径无法表示为 UTF-8"))?;
+                let inputs = self.registry.inputs(co.repo.workspace, Source::Active)?;
+                inputs
+                    .active
+                    .allows_git_action_with_global(Some(&inputs.global), primary_name, DiscardFile)
+                    .map_err(|e| io::Error::other(format!("策略不允许丢弃变更：{e}")))?;
+                inputs
+                    .active
+                    .allows_git_action_with_global(Some(&inputs.global), primary_name, Pull)
+                    .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            }
+            let journal = self.journal(&primary_co)?;
+            if journal
+                .steps
+                .iter()
+                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+            {
+                return Err(io::Error::other(
+                    "当前仓库存在进行中的任务步骤，请先核对后再丢弃变更并拉取",
+                ));
+            }
+            self.ensure_review_book_unlocked(&journal, co, None, true)?;
+            if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+                return Err(io::Error::other(format!(
+                    "仓库存在锁文件（{}），已阻止丢弃变更并拉取",
+                    lock.file_name
+                )));
+            }
+            if let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)?
+                && !self.is_op_kind_owned_by_gitspace(co, kind)
+            {
+                return Err(io::Error::other(format!(
+                    "检测到未接管的外部 Git 操作（{}），请先确认接管后再丢弃变更并拉取",
+                    kind.label()
+                )));
+            }
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
             if let Some(op) = &status_before.operation {
                 return Err(io::Error::other(format!(
@@ -164,17 +233,40 @@ impl LocalWorkspace {
                     "仓库存在未解决冲突，拒绝自动丢弃变更，请前往「工作区变更」解决冲突",
                 ));
             }
+            let plan_fp = Fingerprint::of(&("discard_all_and_pull", remote, pure_git))?;
+            let (file, mut receipt) = self.begin_workflow_receipt(
+                co,
+                &root,
+                "discard_all_and_pull",
+                &status_before,
+                plan_fp,
+            )?;
             let count = status_before.changes.len();
             let inspected =
-                gitspace_git::inspect_checkout(&root, co.git_dir == co.repo.common.path)?;
+                match gitspace_git::inspect_checkout(&root, co.git_dir == co.repo.common.path) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "failed");
+                        return Err(e);
+                    }
+                };
             let after =
-                actions::discard_all_uncommitted(&root, &co.git_dir, inspected.oid.is_some())?;
+                match actions::discard_all_uncommitted(&root, &co.git_dir, inspected.oid.is_some())
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "failed");
+                        return Err(e);
+                    }
+                };
             if !after.changes.is_empty() {
+                Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "failed");
                 return Err(io::Error::other(format!(
                     "丢弃后仍有 {} 项未提交变更，已取消拉取，请前往「工作区变更」核对",
                     after.changes.len()
                 )));
             }
+            Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "verified");
             count
         };
         let fresh_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
@@ -237,22 +329,27 @@ impl LocalWorkspace {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
         let root = self.checkout_root(co)?;
-        if !pure_git {
+        {
+            let _lock = self.registry.lock_workspace(co.repo.workspace)?;
+            let _repo = self.repo_lock(co)?;
             if self.registry.manual(co.repo.workspace)? {
                 return Err(io::Error::other(
                     "当前工作区处于人工验收保护期，已阻止自动储藏并拉取",
                 ));
             }
-            let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
-            active_policy
-                .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
-                .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
-            active_policy
-                .allows_git_action_with_global(Some(&global_layer), &primary_name, PopStash)
-                .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
-            active_policy
-                .allows_git_action_with_global(Some(&global_layer), &primary_name, Pull)
-                .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            if !pure_git {
+                let (primary_name, global_layer, active_policy) =
+                    self.checkout_policy_context(co)?;
+                active_policy
+                    .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
+                    .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
+                active_policy
+                    .allows_git_action_with_global(Some(&global_layer), &primary_name, PopStash)
+                    .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
+                active_policy
+                    .allows_git_action_with_global(Some(&global_layer), &primary_name, Pull)
+                    .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+            }
             let entry = self.catalog.find(co.repo.workspace)?;
             let profile = self.registry.read(entry)?;
             let primary_co = profile
@@ -269,6 +366,21 @@ impl LocalWorkspace {
                 return Err(io::Error::other(
                     "当前仓库存在进行中的任务步骤，请先核对后再自动储藏并拉取",
                 ));
+            }
+            self.ensure_review_book_unlocked(&journal, co, None, true)?;
+            if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+                return Err(io::Error::other(format!(
+                    "仓库存在锁文件（{}），已阻止自动储藏拉取",
+                    lock.file_name
+                )));
+            }
+            if let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)?
+                && !self.is_op_kind_owned_by_gitspace(co, kind)
+            {
+                return Err(io::Error::other(format!(
+                    "检测到未接管的外部 Git 操作（{}），请先确认接管后再自动储藏拉取",
+                    kind.label()
+                )));
             }
         }
         let pre_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
@@ -301,8 +413,43 @@ impl LocalWorkspace {
         let stash_oid = {
             let _lock = self.registry.lock_workspace(co.repo.workspace)?;
             let _repo = self.repo_lock(co)?;
-            // 仅需物理仓锁保护后续储藏操作，提前释放工作区锁。
-            drop(_lock);
+            if self.registry.manual(co.repo.workspace)? {
+                return Err(io::Error::other(
+                    "当前工作区处于人工验收保护期，已阻止自动储藏并拉取",
+                ));
+            }
+            let entry = self.catalog.find(co.repo.workspace)?;
+            let profile = self.registry.read(entry)?;
+            let primary_co = profile
+                .repositories
+                .into_iter()
+                .find(|r| r.repo == co.repo)
+                .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+            let journal = self.journal(&primary_co)?;
+            if journal
+                .steps
+                .iter()
+                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+            {
+                return Err(io::Error::other(
+                    "当前仓库存在进行中的任务步骤，请先核对后再自动储藏并拉取",
+                ));
+            }
+            self.ensure_review_book_unlocked(&journal, co, None, true)?;
+            if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+                return Err(io::Error::other(format!(
+                    "仓库存在锁文件（{}），已阻止自动储藏拉取",
+                    lock.file_name
+                )));
+            }
+            if let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)?
+                && !self.is_op_kind_owned_by_gitspace(co, kind)
+            {
+                return Err(io::Error::other(format!(
+                    "检测到未接管的外部 Git 操作（{}），请先确认接管后再自动储藏拉取",
+                    kind.label()
+                )));
+            }
             let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
             if let Some(op) = &status_before.operation {
                 return Err(io::Error::other(format!(
@@ -318,14 +465,37 @@ impl LocalWorkspace {
                     "仓库存在未解决冲突，请先前往「工作区变更」解决冲突",
                 ));
             }
-            let created = actions::stash_push_with_oid(&root, "gitspace-autostash", true, false)?;
-            let after = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            let plan_fp = Fingerprint::of(&("auto_stash_and_pull", remote, pure_git))?;
+            let (file, mut receipt) = self.begin_workflow_receipt(
+                co,
+                &root,
+                "auto_stash_and_pull",
+                &status_before,
+                plan_fp,
+            )?;
+            let created =
+                match actions::stash_push_with_oid(&root, "gitspace-autostash", true, false) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "failed");
+                        return Err(e);
+                    }
+                };
+            let after = match gitspace_git::history::read_status(&root, &co.git_dir) {
+                Ok(a) => a,
+                Err(e) => {
+                    Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "failed");
+                    return Err(e);
+                }
+            };
             if !after.changes.is_empty() {
+                Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "failed");
                 return Err(io::Error::other(format!(
                     "自动储藏后仍有 {} 项未提交变更，已取消拉取",
                     after.changes.len()
                 )));
             }
+            Self::finish_workflow_receipt(&file, &mut receipt, &root, co, "verified");
             created
         };
         let restore_hint = |err: io::Error| -> io::Error {
@@ -507,12 +677,20 @@ impl LocalWorkspace {
             return Err(io::Error::other("工作树目标相对路径无效或越界"));
         }
         let entry = self.catalog.find(co.repo.workspace)?;
+        let ws_root = entry.root.path.clone();
+        let target_abs = ws_root.join(&target_clean);
+        let parent = target_abs
+            .parent()
+            .ok_or_else(|| io::Error::other("无法定位工作树父目录"))?;
+        let root = self.checkout_root(co)?;
+        let _lock = self.registry.lock_workspace(co.repo.workspace)?;
+        let _repo = self.repo_lock(co)?;
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止迁移未提交变更",
+            ));
+        }
         if !pure_git {
-            if self.registry.manual(co.repo.workspace)? {
-                return Err(io::Error::other(
-                    "当前工作区处于人工验收保护期，已阻止迁移未提交变更",
-                ));
-            }
             let (primary_name, global_layer, active_policy) = self.checkout_policy_context(co)?;
             active_policy
                 .allows_git_action_with_global(Some(&global_layer), &primary_name, SaveStash)
@@ -523,31 +701,38 @@ impl LocalWorkspace {
             active_policy
                 .allows_git_action_with_global(Some(&global_layer), &primary_name, WorktreeAdd)
                 .map_err(|e| io::Error::other(format!("策略不允许创建工作树：{e}")))?;
-            let profile = self.registry.read(entry)?;
-            let primary_co = profile
-                .repositories
-                .into_iter()
-                .find(|r| r.repo == co.repo)
-                .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
-            let journal = self.journal(&primary_co)?;
-            if journal
-                .steps
-                .iter()
-                .any(|s| s.state == gitspace_application::trees::ResultState::Started)
-            {
-                return Err(io::Error::other(
-                    "当前仓库存在进行中的任务步骤，请先核对后再迁移变更",
-                ));
-            }
         }
-        let ws_root = entry.root.path.clone();
-        let target_abs = ws_root.join(&target_clean);
-        let parent = target_abs
-            .parent()
-            .ok_or_else(|| io::Error::other("无法定位工作树父目录"))?;
-        let root = self.checkout_root(co)?;
-        let _lock = self.registry.lock_workspace(co.repo.workspace)?;
-        let _repo = self.repo_lock(co)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前仓库存在进行中的任务步骤，请先核对后再迁移变更",
+            ));
+        }
+        self.ensure_review_book_unlocked(&journal, co, None, true)?;
+        if let Some(lock) = gitspace_git::history::detect_lock_info(&root, &co.git_dir)? {
+            return Err(io::Error::other(format!(
+                "仓库存在锁文件（{}），已阻止迁移未提交变更",
+                lock.file_name
+            )));
+        }
+        if let Some(kind) = gitspace_git::history::active_operation_kind(&co.git_dir)?
+            && !self.is_op_kind_owned_by_gitspace(co, kind)
+        {
+            return Err(io::Error::other(format!(
+                "检测到未接管的外部 Git 操作（{}），请先确认接管后再迁移变更",
+                kind.label()
+            )));
+        }
         let inspected = gitspace_git::inspect_checkout(&root, true)?;
         if inspected.oid.is_none() {
             return Err(io::Error::other("主检出尚无初始提交，无法创建关联工作树"));
@@ -576,8 +761,9 @@ impl LocalWorkspace {
                 target_rel.display()
             )));
         }
-        self.ensure_path_vacant(co.repo.workspace, &target_clean)?;
-        // 路径占用核验完成后释放工作区锁，避免后续 Git 建树与迁移阻塞其他操作；物理仓锁 `_repo` 仍独占。
+        self.ensure_path_vacant_locked(co.repo.workspace, &target_clean)?;
+        let plan_fp =
+            Fingerprint::of(&("migrate_dirty_to_worktree", branch, &target_clean, pure_git))?;
         drop(_lock);
         let ws_canon = ws_root.canonicalize()?;
         let mut cur = Some(parent);
@@ -610,21 +796,40 @@ impl LocalWorkspace {
         if !parent_canon.starts_with(&ws_canon) {
             return Err(io::Error::other("目标工作树路径超出当前工作区根目录"));
         }
+        // 在所有只读前置校验与父目录创建完成后才落盘 `started` 收据，避免前置错误残留孤立收据。
+        let (receipt_file, mut receipt) =
+            self.begin_workflow_receipt(co, &root, "migrate_dirty_to_worktree", &status, plan_fp)?;
         let raw_stash_msg = format!("gitspace-migrate:{branch}");
         let mut msg_end = raw_stash_msg.len().min(200);
         while !raw_stash_msg.is_char_boundary(msg_end) {
             msg_end -= 1;
         }
         let stash_msg = &raw_stash_msg[..msg_end];
-        let stash_oid = actions::stash_push_with_oid(&root, stash_msg, true, false)?
-            .ok_or_else(|| io::Error::other("未生成待迁移的储藏快照，请刷新后重试"))?;
+        let stash_oid = match actions::stash_push_with_oid(&root, stash_msg, true, false) {
+            Ok(Some(oid)) => oid,
+            Ok(None) => {
+                Self::finish_workflow_receipt(&receipt_file, &mut receipt, &root, co, "failed");
+                return Err(io::Error::other("未生成待迁移的储藏快照，请刷新后重试"));
+            }
+            Err(e) => {
+                Self::finish_workflow_receipt(&receipt_file, &mut receipt, &root, co, "failed");
+                return Err(e);
+            }
+        };
         if let Err(err) = actions::worktree_add_abs(&root, branch, &target_abs) {
             let _ = actions::stash_pop_by_oid(&root, &stash_oid);
+            Self::finish_workflow_receipt(&receipt_file, &mut receipt, &root, co, "failed");
             return Err(io::Error::other(format!(
                 "创建新工作树失败（已尝试恢复原改动）：{err}"
             )));
         }
-        let wt_git_dir = actions::resolve_git_dir(&target_abs)?;
+        let wt_git_dir = match actions::resolve_git_dir(&target_abs) {
+            Ok(gd) => gd,
+            Err(err) => {
+                Self::finish_workflow_receipt(&receipt_file, &mut receipt, &root, co, "failed");
+                return Err(err);
+            }
+        };
         let new_co = CheckoutIdentity {
             repo: co.repo.clone(),
             relative_path: target_clean.clone(),
@@ -632,21 +837,27 @@ impl LocalWorkspace {
         };
         let (popped_cleanly, mut message) = match actions::stash_pop_by_oid(&target_abs, &stash_oid)
         {
-            Ok(()) => (
-                true,
-                format!(
-                    "已将未提交变更迁移至新工作树 {}（分支 {branch}）",
-                    target_clean.display()
-                ),
-            ),
-            Err(e) => (
-                false,
-                format!(
-                    "已创建新工作树 {}（分支 {branch}），但恢复储藏 {} 时有冲突或异常（储藏已保留）：{e}",
-                    target_clean.display(),
-                    stash_oid.short()
-                ),
-            ),
+            Ok(()) => {
+                Self::finish_workflow_receipt(&receipt_file, &mut receipt, &root, co, "verified");
+                (
+                    true,
+                    format!(
+                        "已将未提交变更迁移至新工作树 {}（分支 {branch}）",
+                        target_clean.display()
+                    ),
+                )
+            }
+            Err(e) => {
+                Self::finish_workflow_receipt(&receipt_file, &mut receipt, &root, co, "verified");
+                (
+                    false,
+                    format!(
+                        "已创建新工作树 {}（分支 {branch}），但恢复储藏 {} 时有冲突或异常（储藏已保留）：{e}",
+                        target_clean.display(),
+                        stash_oid.short()
+                    ),
+                )
+            }
         };
         if !pure_git && self.should_auto_sync_init_files(co) {
             match self.active_seed_entries(co) {

@@ -34,7 +34,11 @@ impl Invocation {
 }
 
 /// 只保留符合完整契约的小型响应。不向 UI 传递 stderr 或调试日志。
-fn invoke(mut cmd: Command, record: &Record) -> io::Result<(Option<ResultSet>, bool)> {
+fn invoke(
+    mut cmd: Command,
+    record: &Record,
+    ops_prefs: &crate::OpsPrefs,
+) -> io::Result<(Option<ResultSet>, bool)> {
     let mut request = serde_json::to_vec(&record.input)?;
     request.push(b'\n');
     if request.len() > 4096 {
@@ -59,7 +63,10 @@ fn invoke(mut cmd: Command, record: &Record) -> io::Result<(Option<ResultSet>, b
     let ok = loop {
         match child.try_wait() {
             Ok(Some(exit)) => break exit.success(),
-            Ok(None) if start.elapsed() < Duration::from_secs(30) && run::resources().is_ok() => {
+            Ok(None)
+                if start.elapsed() < Duration::from_secs(30)
+                    && run::resources_with_prefs(ops_prefs).is_ok() =>
+            {
                 std::thread::sleep(Duration::from_millis(220))
             }
             _ => {
@@ -194,15 +201,19 @@ impl LocalWorkspace {
         }
         let latest = self.registry.pipeline_path(&row.tree, &row.adapter.id)?;
         let mut record = call.plan.record().clone();
-        let history = self
-            .registry
-            .folder(row.page.document.key.workspace)
-            .join(format!("remote-{}.json", record.operation));
+        let ws_dir = self.registry.folder(row.page.document.key.workspace);
+        let history = ws_dir.join(format!("remote-{}.json", record.operation));
         write_json(&history, &record, false)?;
+        crate::registry::prune_prefixed_files(&ws_dir, "remote-", ".json", 64, None, &history);
         write_json(&latest, &record, true)?;
         // 意图落盘后释放工作区锁，避免外部 CLI/网络调用阻塞其他操作；物理仓与重任务槽仍保持独占。
         drop(_guard);
-        let (value, ok) = invoke(cmd, &record).unwrap_or((None, false));
+        let ops_prefs = self
+            .registry
+            .load_app_prefs()
+            .map(|p| p.ops)
+            .unwrap_or_default();
+        let (value, ok) = invoke(cmd, &record, &ops_prefs).unwrap_or((None, false));
         record.observe(value, ok);
         write_json(&history, &record, true)?;
         write_json(&latest, &record, true)

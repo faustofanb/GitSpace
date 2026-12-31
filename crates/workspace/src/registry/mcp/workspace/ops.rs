@@ -10,14 +10,12 @@ use crate::{
     repo_ops::{
         CommandOrigin, RepoCommand, RepoCommandMetaPatch, SaveRepoCommandRequest,
         assemble_repo_commands, assemble_repo_commands_full,
-        normalize_repo_command_spec_with_policy, read_ops_policy,
-        run_repo_command_blocking_with_policy, save_repo_command, upsert_repo_command_policy,
+        normalize_repo_command_spec_with_policy, read_ops_policy, save_repo_command,
     },
 };
 use gitspace_application::{Registry, WorkspaceRef};
 use gitspace_domain::{
     CheckoutIdentity,
-    discovery::Override,
     policy::{Operation, Policy},
 };
 use serde_json::{Value, json};
@@ -213,28 +211,59 @@ impl WorkspaceMcpHandler<'_> {
                 return Err("当前工作区处于人工验收保护期，禁止通过 MCP 新增或修改仓库命令".into());
             }
             let is_repo_scope = scope == "repo";
-            let repo_rel = if is_repo_scope {
-                let profile = self.read_profile(&entry)?;
-                pick_repo(&profile.repositories, opt_str(args, "repo"))?
+            let profile = if is_repo_scope {
+                Some(self.read_profile(&entry)?)
+            } else {
+                None
+            };
+            let repo_rel = if let Some(ref p) = profile {
+                pick_repo(&p.repositories, opt_str(args, "repo"))?
                     .relative_path
                     .display()
                     .to_string()
             } else {
                 String::new()
             };
-            let (_, active_eff) = self.resolve_effective_policy(
-                &entry,
-                if is_repo_scope { &repo_rel } else { "." },
-                None,
-                &[Operation::McpEdit],
-            )?;
-            let perms_conflicted = active_eff
-                .fields
-                .get("permissions")
-                .is_some_and(|f| f.conflict.is_some());
-            if perms_conflicted || !active_eff.allowed.contains(&Operation::McpEdit) {
-                return Err("当前已激活策略不允许通过 MCP 修改仓库命令（需 mcp_edit 权限）".into());
-            }
+            let active_eff = if is_repo_scope {
+                let (_, eff) = self.resolve_effective_policy(
+                    &entry,
+                    &repo_rel,
+                    None,
+                    gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+                )?;
+                let perms_conflicted = eff
+                    .fields
+                    .get("permissions")
+                    .is_some_and(|f| f.conflict.is_some());
+                if perms_conflicted || !eff.allowed.contains(&Operation::McpEdit) {
+                    return Err(
+                        "当前已激活策略不允许通过 MCP 修改仓库命令（需 mcp_edit 权限）".into(),
+                    );
+                }
+                eff
+            } else {
+                let p = self.read_profile(&entry)?;
+                for r in &p.repositories {
+                    let rel = r.relative_path.display().to_string();
+                    self.ensure_mcp_edit_allowed(&entry, &rel)?;
+                }
+                let (_, eff) = self.resolve_effective_policy(
+                    &entry,
+                    ".",
+                    None,
+                    gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+                )?;
+                let perms_conflicted = eff
+                    .fields
+                    .get("permissions")
+                    .is_some_and(|f| f.conflict.is_some());
+                if perms_conflicted || !eff.allowed.contains(&Operation::McpEdit) {
+                    return Err(
+                        "当前已激活策略不允许通过 MCP 修改工作区命令（需 mcp_edit 权限）".into(),
+                    );
+                }
+                eff
+            };
             let cmd_policy = active_eff.command_policy();
             let extra_allowed = Self::active_extra_executables(&active_eff);
             let (policy_key, _) = normalize_repo_command_spec_with_policy(
@@ -394,20 +423,28 @@ impl WorkspaceMcpHandler<'_> {
             {
                 return Err("当前工作区处于人工验收保护期，禁止通过 MCP 修改仓库命令状态".into());
             }
-            let (_, active_eff) = self.resolve_effective_policy(
-                &entry,
-                if is_repo_scope { &repo_rel } else { "." },
-                None,
-                &[Operation::McpEdit],
-            )?;
-            let perms_conflicted = active_eff
-                .fields
-                .get("permissions")
-                .is_some_and(|f| f.conflict.is_some());
-            if perms_conflicted || !active_eff.allowed.contains(&Operation::McpEdit) {
-                return Err(
-                    "当前已激活策略不允许通过 MCP 修改仓库命令状态（需 mcp_edit 权限）".into(),
-                );
+            if is_repo_scope {
+                let (_, active_eff) = self.resolve_effective_policy(
+                    &entry,
+                    &repo_rel,
+                    None,
+                    gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+                )?;
+                let perms_conflicted = active_eff
+                    .fields
+                    .get("permissions")
+                    .is_some_and(|f| f.conflict.is_some());
+                if perms_conflicted || !active_eff.allowed.contains(&Operation::McpEdit) {
+                    return Err(
+                        "当前已激活策略不允许通过 MCP 修改仓库命令状态（需 mcp_edit 权限）".into(),
+                    );
+                }
+            } else {
+                let p = self.read_profile(&entry)?;
+                for r in &p.repositories {
+                    let rel = r.relative_path.display().to_string();
+                    self.ensure_mcp_edit_allowed(&entry, &rel)?;
+                }
             }
             let policy_key = if raw_key.contains('.') {
                 if !(raw_key.starts_with("job.")
@@ -458,15 +495,14 @@ impl WorkspaceMcpHandler<'_> {
                 }
                 has
             } else {
-                upsert_repo_command_policy(
+                crate::repo_ops::set_repo_command_state(
                     self.db,
                     entry.key,
                     &repo_rel,
                     is_repo_scope,
                     &policy_key,
-                    Some(Override::Disable),
-                )
-                .map_err(|e| e.to_string())?;
+                    crate::repo_ops::CommandStateAction::Disable,
+                )?;
                 true
             };
             Ok(json!({
@@ -504,11 +540,6 @@ impl WorkspaceMcpHandler<'_> {
             .ok()
             .map(|p| p.ops.default_timeout_secs)
             .unwrap_or(DEFAULT_OPS_TIMEOUT_SECS);
-        let timeout_secs = args
-            .get("timeout_secs")
-            .and_then(Value::as_u64)
-            .unwrap_or(default_timeout)
-            .clamp(10, 3600);
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
             let profile = self.read_profile(&entry)?;
@@ -522,8 +553,12 @@ impl WorkspaceMcpHandler<'_> {
                 .db
                 .effective_ops_require_command_activation(entry.key)
                 .map_err(|e| format!("读取命令激活策略失败 · {e}"))?;
-            // 按配置决定是否允许直接执行草稿新增命令；但权限上限与命令校验策略始终严格取自已激活策略与全局层。
-            let policy = if require_activation {
+            let manual_protected = self
+                .db
+                .manual(entry.key)
+                .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?;
+            // 人工验收保护期或开启激活门禁时，严格仅读取已激活策略（绝不允许草稿绕过）。
+            let policy = if require_activation || manual_protected {
                 self.load_active_ops_policy(&entry)?
             } else {
                 self.load_ops_policy(&entry)?
@@ -538,9 +573,9 @@ impl WorkspaceMcpHandler<'_> {
                 match by_name.as_slice() {
                     [only] => *only,
                     [] => {
-                        return Err(if require_activation {
+                        return Err(if require_activation || manual_protected {
                             format!(
-                                "仓库 {repo_rel} 的已激活策略中未找到命令：{raw_key}（可在「设置 → 运维与自动化」关闭“MCP 新增命令须先激活策略”，或在桌面端预览并激活策略）"
+                                "仓库 {repo_rel} 的已激活策略中未找到命令：{raw_key}（可在「设置 → 运维与 CI/CD」关闭“MCP 新增命令须先激活策略”，或在桌面端预览并激活策略）"
                             )
                         } else {
                             format!("仓库 {repo_rel} 中未找到命令：{raw_key}")
@@ -568,8 +603,12 @@ impl WorkspaceMcpHandler<'_> {
                     cmd.key, cmd.kind_key
                 )
             })?;
-            let (_, active_eff) =
-                self.resolve_effective_policy(&entry, &repo_rel, None, &[required_op])?;
+            let (_, active_eff) = self.resolve_effective_policy(
+                &entry,
+                &repo_rel,
+                None,
+                gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+            )?;
             let perms_conflicted = active_eff
                 .fields
                 .get("permissions")
@@ -581,7 +620,7 @@ impl WorkspaceMcpHandler<'_> {
                     required_op.key()
                 ));
             }
-            if require_activation
+            if (require_activation || manual_protected)
                 && active_eff
                     .fields
                     .get(&cmd.key)
@@ -601,30 +640,80 @@ impl WorkspaceMcpHandler<'_> {
                 &extra_allowed,
             )
             .map_err(|reason| format!("命令 {} 校验未通过 · {reason}", cmd.key))?;
-            let manual_protected = self
-                .db
-                .manual(entry.key)
-                .map_err(|e| format!("读取人工验收保护状态失败 · {e}"))?;
-            if manual_protected && !cmd.allowed_under_manual() {
-                return Err(format!(
-                    "当前工作区处于人工验收保护期，仅允许执行 compile 类命令，已拦截 {}（类别：{}）",
-                    cmd.key, cmd.kind_key
-                ));
+            if manual_protected {
+                if !cmd.allowed_under_manual() {
+                    return Err(format!(
+                        "当前工作区处于人工验收保护期，仅允许执行 compile 类命令，已拦截 {}（类别：{}）",
+                        cmd.key, cmd.kind_key
+                    ));
+                }
+                if gitspace_domain::jobs::is_hard_forbidden_shell_or_system(&cmd.args[0]) {
+                    return Err(format!(
+                        "当前工作区处于人工验收保护期，禁止执行壳或系统包装程序：{}",
+                        cmd.args[0]
+                    ));
+                }
             }
+            let run_cwd = if let Some(rel_cwd) = cmd.cwd.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                let rel_path = std::path::Path::new(rel_cwd);
+                if rel_path.is_absolute()
+                    || rel_path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(format!("命令 {} 的工作目录配置越界：{rel_cwd}", cmd.key));
+                }
+                let joined = target_dir.join(rel_path);
+                let target_canon = target_dir
+                    .canonicalize()
+                    .map_err(|e| format!("无法核验仓库目录 · {e}"))?;
+                let joined_canon = joined
+                    .canonicalize()
+                    .map_err(|e| format!("命令工作目录不可用 · {e}"))?;
+                if !joined_canon.starts_with(&target_canon) || !joined_canon.is_dir() {
+                    return Err(format!(
+                        "命令 {} 的工作目录越出检出边界：{rel_cwd}",
+                        cmd.key
+                    ));
+                }
+                joined_canon
+            } else {
+                target_dir.clone()
+            };
+            let effective_timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .or(cmd.timeout_secs)
+                .unwrap_or(default_timeout)
+                .clamp(10, 3600);
+            let max_log_lines = self
+                .db
+                .load_app_prefs()
+                .map(|p| p.ops.max_log_lines)
+                .unwrap_or_else(|_| crate::OpsPrefs::default().max_log_lines);
             let toolchain = self
                 .db
                 .load_cicd_config(entry.key)
                 .map(|c| c.toolchain)
                 .unwrap_or_default();
-            let out = run_repo_command_blocking_with_policy(
-                &target_dir,
+            let out = crate::repo_ops::run_repo_command_full(
+                &run_cwd,
                 &cmd.args,
                 &toolchain,
-                Some(Duration::from_secs(timeout_secs)),
+                (!cmd.env.is_empty()).then_some(&cmd.env),
+                Some(Duration::from_secs(effective_timeout_secs)),
+                None,
                 None,
                 None,
                 cmd_policy,
                 &extra_allowed,
+                max_log_lines,
             )
             .map_err(|e| format!("启动或执行命令失败 · {e}"))?;
             let line_truncated = out.lines.len() > MAX_OPS_OUTPUT_LINES;

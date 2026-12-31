@@ -737,7 +737,7 @@ impl WorkspacePreview {
             .unwrap_or_else(|| "image".into());
         let task = cx.background_spawn(async move {
             const MAX_PASTE_BYTES: u64 = 16 * 1024 * 1024;
-            match source {
+            let (abs_path, rel_ref) = match source {
                 PasteSource::Bytes(name, bytes) => {
                     if bytes.len() as u64 > MAX_PASTE_BYTES {
                         return Err(io::Error::new(
@@ -745,7 +745,7 @@ impl WorkspacePreview {
                             "图片超过 16 MiB 上限",
                         ));
                     }
-                    vault.save_pasted_image(&doc_path, &name, &bytes)
+                    vault.save_pasted_image(&doc_path, &name, &bytes)?
                 }
                 PasteSource::File(path, name) => {
                     let meta = std::fs::symlink_metadata(&path)?;
@@ -768,9 +768,11 @@ impl WorkspacePreview {
                             "图片超过 16 MiB 上限",
                         ));
                     }
-                    vault.save_pasted_image(&doc_path, &name, &bytes)
+                    vault.save_pasted_image(&doc_path, &name, &bytes)?
                 }
-            }
+            };
+            let preview_path = crate::preview::image_support::prepare_display_image_path(&abs_path);
+            Ok::<_, io::Error>((preview_path, rel_ref))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -788,7 +790,7 @@ impl WorkspacePreview {
                         return;
                     }
                     match res {
-                        Ok((abs_path, rel_ref)) => {
+                        Ok((preview_path, rel_ref)) => {
                             let md_ref = {
                                 let state_ref = target_state.read(cx);
                                 let text = state_ref.value();
@@ -818,10 +820,6 @@ impl WorkspacePreview {
                             v.receipt = Some(format!("已粘贴图片：{rel_ref}"));
                             v.error = None;
                             if let Some(d) = &mut v.desk {
-                                let preview_path =
-                                    crate::preview::image_support::prepare_display_image_path(
-                                        &abs_path,
-                                    );
                                 d.selected_images.insert(rel_ref, preview_path);
                                 if let Some(ed) = &mut d.editor {
                                     ed.dirty = true;

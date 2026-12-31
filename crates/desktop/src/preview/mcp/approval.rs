@@ -496,8 +496,7 @@ impl WorkspacePreview {
             )
             .child(div().w(px(46.)).flex_shrink_0().text_right().child("操作"));
 
-        let mut body = v_flex().w_full();
-        if filtered.is_empty() {
+        let content: AnyElement = if filtered.is_empty() {
             let (title, note) = if p.audit.is_empty() {
                 (
                     "暂无审计记录",
@@ -509,187 +508,206 @@ impl WorkspacePreview {
                     "切换顶部「全部 / 成功 / 失败」筛选条件以查看其它记录。",
                 )
             };
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .py_12()
-                    .px_6()
-                    .gap_2()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(38.))
-                            .rounded_full()
-                            .bg(cx.theme().muted.opacity(0.6))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .child(
-                                shell::icon("file-text")
-                                    .size(px(16.))
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().foreground)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(360.))
-                            .text_xs()
-                            .text_center()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(note),
-                    ),
-            );
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .py_12()
+                .px_6()
+                .gap_2()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(38.))
+                        .rounded_full()
+                        .bg(cx.theme().muted.opacity(0.6))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .child(
+                            shell::icon("file-text")
+                                .size(px(16.))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w(px(360.))
+                        .text_xs()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note),
+                )
+                .into_any_element()
         } else {
-            for (i, e) in filtered.into_iter().enumerate() {
-                let (tone, state_label) = audit_state_meta(&e.state);
-                let is_selected = p.selected_audit == Some(e.operation);
-                let is_workspace_src = e.source == "mcp-workspace";
-                let op_uuid = e.operation;
-                let op_short: String = op_uuid.to_string().chars().take(8).collect();
-                let slow = e.millis >= 5000;
-                let duration_color = if slow {
-                    cx.theme().warning
-                } else {
-                    cx.theme().muted_foreground
-                };
-                let event_for_detail = e.clone();
+            let rows_data: Vec<_> = filtered.into_iter().cloned().collect();
+            let row_count = rows_data.len();
+            let selected_audit = p.selected_audit;
+            uniform_list(
+                "mcp-audit-uniform-list",
+                row_count,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for i in range {
+                        let Some(e) = rows_data.get(i) else {
+                            continue;
+                        };
+                        let (tone, state_label) = audit_state_meta(&e.state);
+                        let is_selected = selected_audit == Some(e.operation);
+                        let is_workspace_src = e.source == "mcp-workspace";
+                        let op_uuid = e.operation;
+                        let op_short: String = op_uuid.to_string().chars().take(8).collect();
+                        let slow = e.millis >= 5000;
+                        let duration_color = if slow {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().muted_foreground
+                        };
+                        let event_for_detail = e.clone();
 
-                let row = h_flex()
-                    .id(("audit-row", i))
-                    .w_full()
-                    .h(px(38.))
-                    .flex_shrink_0()
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.45))
-                    .when(is_selected, |el| el.bg(cx.theme().accent.opacity(0.65)))
-                    .when(!is_selected, |el| {
-                        el.hover(|s| s.bg(cx.theme().muted.opacity(0.35)))
-                    })
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(p) = &mut v.mcp {
-                            p.selected_audit = Some(op_uuid);
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(62.))
+                        let row = h_flex()
+                            .id(("audit-row", i))
+                            .w_full()
+                            .h(px(38.))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(shell::badge(state_label, tone, cx)),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
+                            .px_3()
                             .gap_2()
                             .items_center()
+                            .cursor_pointer()
+                            .border_b_1()
+                            .border_color(cx.theme().border.opacity(0.45))
+                            .when(is_selected, |el| el.bg(cx.theme().accent.opacity(0.65)))
+                            .when(!is_selected, |el| {
+                                el.hover(|s| s.bg(cx.theme().muted.opacity(0.35)))
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Some(p) = &mut v.mcp {
+                                    p.selected_audit = Some(op_uuid);
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 div()
+                                    .w(px(62.))
                                     .flex_shrink_0()
-                                    .max_w(px(210.))
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().foreground)
-                                    .child(e.command.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .child(shell::badge(state_label, tone, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(210.))
+                                            .truncate()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .child(e.command.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tool_cn_label(&e.command)),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .w(px(86.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(shell::badge(
+                                        if is_workspace_src {
+                                            "工作区".to_owned()
+                                        } else {
+                                            e.source.clone()
+                                        },
+                                        if is_workspace_src {
+                                            shell::Tone::Primary
+                                        } else {
+                                            shell::Tone::Neutral
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(68.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(duration_color)
+                                    .child(format_duration(e.millis)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(74.))
+                                    .flex_shrink_0()
+                                    .text_right()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(tool_cn_label(&e.command)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(86.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(shell::badge(
-                                if is_workspace_src {
-                                    "工作区".to_owned()
-                                } else {
-                                    e.source.clone()
-                                },
-                                if is_workspace_src {
-                                    shell::Tone::Primary
-                                } else {
-                                    shell::Tone::Neutral
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(68.))
-                            .flex_shrink_0()
-                            .text_right()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(duration_color)
-                            .child(format_duration(e.millis)),
-                    )
-                    .child(
-                        div()
-                            .w(px(74.))
-                            .flex_shrink_0()
-                            .text_right()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format_relative_time(e.at)),
-                    )
-                    .child(
-                        div()
-                            .w(px(76.))
-                            .flex_shrink_0()
-                            .text_right()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(op_short),
-                    )
-                    .child(
-                        h_flex()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .justify_end()
-                            .items_center()
+                                    .child(format_relative_time(e.at)),
+                            )
                             .child(
-                                Button::new(("audit-detail-btn", i))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("详情")
-                                    .on_click(move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        open_audit_detail_dialog(event_for_detail.clone(), w, cx);
-                                    }),
-                            ),
-                    );
-                body = body.child(row);
-            }
-        }
+                                div()
+                                    .w(px(76.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(op_short),
+                            )
+                            .child(
+                                h_flex()
+                                    .w(px(46.))
+                                    .flex_shrink_0()
+                                    .justify_end()
+                                    .items_center()
+                                    .child(
+                                        Button::new(("audit-detail-btn", i))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("详情")
+                                            .on_click(move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                open_audit_detail_dialog(
+                                                    event_for_detail.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            );
+                        out.push(row);
+                    }
+                    out
+                }),
+            )
+            .size_full()
+            .into_any_element()
+        };
 
         v_flex()
             .flex_1()
@@ -697,14 +715,6 @@ impl WorkspacePreview {
             .w_full()
             .overflow_hidden()
             .child(header)
-            .child(
-                div()
-                    .id("mcp-audit-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(content))
     }
 }

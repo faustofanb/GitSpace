@@ -382,7 +382,7 @@ impl Default for CellMetrics {
     }
 }
 
-/// 在后台安全终止 PTY 进程及其整个后代进程树（无 `unsafe`，通过 `/bin/kill` 派发信号）。
+/// 在后台安全终止 PTY 进程及其整个后代进程树（无 `unsafe`，通过 `/bin/kill` 派发信号；`wait_for_kill == false` 时整段在后台线程执行，不阻塞 UI 线程）。
 #[cfg(unix)]
 fn terminate_pty_tree(
     root_pid: Option<u32>,
@@ -391,48 +391,51 @@ fn terminate_pty_tree(
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
     wait_for_kill: bool,
 ) {
-    // 立即发送 Ctrl-C 与 SIGTERM，确保退出竞态前子进程组已收到终止信号。
-    let (desc_pids, desc_pgids) = root_pid.map(collect_descendant_tree).unwrap_or_default();
-    let own_pgid = std::process::Command::new("/bin/ps")
-        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok()
-        });
-    let mut pgids: BTreeSet<u32> = desc_pgids;
-    if let Some(g) = pgid.and_then(|v| u32::try_from(v).ok())
-        && g > 1
-    {
-        pgids.insert(g);
-    }
-    if let Some(self_g) = own_pgid {
-        pgids.remove(&self_g);
-    }
-    if let Ok(mut guard) = writer_tx.lock()
-        && let Some(tx) = guard.take()
-    {
-        let _ = tx.send(b"\x03".to_vec());
-    }
-    let send_sig = |sig: &str, target: &str| {
-        let _ = std::process::Command::new("/bin/kill")
-            .args([sig, target])
-            .status();
-    };
-    for g in &pgids {
-        send_sig("-TERM", &format!("-{g}"));
-    }
-    for p in &desc_pids {
-        send_sig("-TERM", &p.to_string());
-    }
-    if let Some(root) = root_pid {
-        send_sig("-TERM", &root.to_string());
-    }
-
-    let finish_kill = move || {
+    let run = move || {
+        // 先收集子孙树并发送 Ctrl-C 与 SIGTERM。
+        let (desc_pids, desc_pgids) = root_pid.map(collect_descendant_tree).unwrap_or_default();
+        let ps_bin = ["/bin/ps", "/usr/bin/ps"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("/bin/ps");
+        let own_pgid = std::process::Command::new(ps_bin)
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            });
+        let mut pgids: BTreeSet<u32> = desc_pgids;
+        if let Some(g) = pgid.and_then(|v| u32::try_from(v).ok())
+            && g > 1
+        {
+            pgids.insert(g);
+        }
+        if let Some(self_g) = own_pgid {
+            pgids.remove(&self_g);
+        }
+        if let Ok(mut guard) = writer_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(b"\x03".to_vec());
+        }
+        let send_sig = |sig: &str, target: &str| {
+            let _ = std::process::Command::new("/bin/kill")
+                .args([sig, target])
+                .status();
+        };
+        for g in &pgids {
+            send_sig("-TERM", &format!("-{g}"));
+        }
+        for p in &desc_pids {
+            send_sig("-TERM", &p.to_string());
+        }
+        if let Some(root) = root_pid {
+            send_sig("-TERM", &root.to_string());
+        }
         // 最多等待 200ms（4 × 50ms），若根进程已退出则提前结束。
         for _ in 0..4 {
             let alive = root_pid.is_some_and(|root| {
@@ -470,9 +473,9 @@ fn terminate_pty_tree(
     };
 
     if wait_for_kill {
-        finish_kill();
+        run();
     } else {
-        std::thread::spawn(finish_kill);
+        std::thread::spawn(run);
     }
 }
 

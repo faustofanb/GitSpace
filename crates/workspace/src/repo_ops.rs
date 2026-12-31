@@ -447,10 +447,20 @@ fn command_matches_repo_stack(args: &[String], detected: &[String]) -> bool {
     }
 }
 
-/// 读取仓库根清单并叠加 `policy.json` 的工作区/单仓覆写，自动装配默认命令。
+/// 读取仓库根清单并叠加 `policy.json` 的预设/工作区/单仓覆写，自动装配默认命令。
 pub fn assemble_repo_commands(
     root: &Path,
     rel: &str,
+    policy: &Policy,
+) -> (Vec<RepoCommand>, Vec<String>) {
+    assemble_repo_commands_with_global(root, rel, None, policy)
+}
+
+/// 读取仓库根清单并叠加全局默认层与 `policy.json` 的预设/工作区/单仓覆写，自动装配默认命令。
+pub fn assemble_repo_commands_with_global(
+    root: &Path,
+    rel: &str,
+    global: Option<&gitspace_domain::discovery::Layer>,
     policy: &Policy,
 ) -> (Vec<RepoCommand>, Vec<String>) {
     let mut map: BTreeMap<String, RepoCommand> = BTreeMap::new();
@@ -563,16 +573,13 @@ pub fn assemble_repo_commands(
 
     let apply_layer = |map: &mut BTreeMap<String, RepoCommand>,
                        layer: &gitspace_domain::discovery::Layer,
-                       is_repo: bool| {
+                       src_label: &str,
+                       is_repo: bool,
+                       is_ws: bool| {
         for (k, v) in layer {
             if !(k.starts_with("job.") || k.starts_with("service.") || k.starts_with("terminal.")) {
                 continue;
             }
-            let src_label = if is_repo {
-                "单仓覆写"
-            } else {
-                "工作区配置"
-            };
             let name = k.split_once('.').map_or(k.as_str(), |(_, t)| t).to_owned();
             match v {
                 Override::Disable => {
@@ -618,7 +625,7 @@ pub fn assemble_repo_commands(
                     entry.source = format!("{src_label}（已禁用）");
                     if is_repo {
                         entry.repo_override = true;
-                    } else {
+                    } else if is_ws {
                         entry.ws_override = true;
                     }
                 }
@@ -634,7 +641,7 @@ pub fn assemble_repo_commands(
                         entry.source = format!("{src_label}（已清空）");
                         if is_repo {
                             entry.repo_override = true;
-                        } else {
+                        } else if is_ws {
                             entry.ws_override = true;
                         }
                     }
@@ -690,7 +697,7 @@ pub fn assemble_repo_commands(
                         worktree_path: None,
                         notes: None,
                         repo_override: is_repo,
-                        ws_override: !is_repo || prev_ws,
+                        ws_override: is_ws || prev_ws,
                         has_auto_default: prev_auto,
                         auto_origin_file: prev_auto_file,
                     };
@@ -704,9 +711,13 @@ pub fn assemble_repo_commands(
         }
     };
 
-    apply_layer(&mut map, &policy.workspace, false);
+    if let Some(g) = global {
+        apply_layer(&mut map, g, "全局默认", false, false);
+    }
+    apply_layer(&mut map, &policy.preset, "预设", false, false);
+    apply_layer(&mut map, &policy.workspace, "工作区配置", false, true);
     if let Some(repo_layer) = policy.repositories.get(rel) {
-        apply_layer(&mut map, repo_layer, true);
+        apply_layer(&mut map, repo_layer, "单仓覆写", true, false);
     }
 
     let mut commands: Vec<RepoCommand> = map.into_values().collect();
@@ -936,7 +947,9 @@ pub fn assemble_repo_commands_full(
     repo_rel: &str,
     policy: &Policy,
 ) -> (Vec<RepoCommand>, Vec<String>) {
-    let (mut commands, detected) = assemble_repo_commands(root, repo_rel, policy);
+    let global = db.load_global_policy_layer().ok();
+    let (mut commands, detected) =
+        assemble_repo_commands_with_global(root, repo_rel, global.as_ref(), policy);
     let origins = db.load_command_origins(ws_key).unwrap_or_default();
     let metas = db.load_command_metas(ws_key).unwrap_or_default();
     apply_command_origins(&mut commands, repo_rel, &origins);
@@ -1423,31 +1436,34 @@ pub fn save_repo_command(
     ws_key: WorkspaceKey,
     req: SaveRepoCommandRequest,
 ) -> Result<SaveRepoCommandOutcome, String> {
+    let guard = db
+        .lock_workspace(ws_key)
+        .map_err(|e| format!("获取工作区锁失败 · {e}"))?;
     let pol = read_ops_policy(db, ws_key).map_err(|e| e.to_string())?;
-    let global = db.load_global_policy_layer().ok();
-    let (cmd_policy, _) = pol
-        .effective_ops_command_policy(global.as_ref(), &req.repo_rel)
-        .unwrap_or((gitspace_domain::jobs::CommandPolicy::Strict, "默认".into()));
-    let mut merged_extra: Vec<String> = Vec::new();
-    for layer in [
-        global.as_ref(),
-        Some(&pol.preset),
-        Some(&pol.workspace),
-        pol.repositories.get(&req.repo_rel),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(Override::Set(vs)) = layer.get("ops.allowed_executables") {
-            merged_extra.extend(vs.iter().cloned());
-        }
-    }
+    let active_inputs = gitspace_application::policy::PolicyStore::inputs(
+        db,
+        ws_key,
+        gitspace_application::policy::Source::Active,
+    )
+    .map_err(|e| format!("读取已激活策略失败 · {e}"))?;
+    let eff = active_inputs
+        .active
+        .resolve_with_global(
+            Some(&active_inputs.global),
+            &req.repo_rel,
+            None,
+            &gitspace_domain::discovery::Evidence::default(),
+            gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+        )
+        .map_err(|e| format!("解析已激活策略失败 · {e}"))?;
+    let cmd_policy = eff.command_policy();
+    let extra_allowed = eff.extra_allowed_executables();
     let (new_key, values) = normalize_repo_command_spec_with_policy(
         &req.name,
         &req.kind,
         &req.args,
         cmd_policy,
-        &merged_extra,
+        &extra_allowed,
     )?;
     let target_layer_has = |repo_scope: bool, key: &str| {
         if repo_scope {
@@ -1516,9 +1532,6 @@ pub fn save_repo_command(
             .and_then(|m| m.get(sk).and_then(|sm| sm.get(old_key).copied()))
     });
 
-    let guard = db
-        .lock_workspace(ws_key)
-        .map_err(|e| format!("获取工作区锁失败 · {e}"))?;
     let updated = upsert_repo_command_policy_locked(
         db,
         ws_key,
@@ -2007,7 +2020,7 @@ fn push_decoded_segment(
     if trimmed.trim().is_empty() {
         return;
     }
-    let line = trimmed.to_owned();
+    let line = crate::ai_agent::redact_secret_line(trimmed);
     if let Some(sink) = live {
         sink.push(line.clone());
     }
@@ -2059,7 +2072,8 @@ fn drain_stream_to_live(
                         sink.set_partial(String::new());
                     } else {
                         let decoded = String::from_utf8_lossy(&pending);
-                        sink.set_partial(strip_ansi_and_control(&decoded));
+                        let cleaned = strip_ansi_and_control(&decoded);
+                        sink.set_partial(crate::ai_agent::redact_secret_line(&cleaned));
                     }
                 }
             }
@@ -2083,6 +2097,7 @@ fn spawn_streaming_command(
     args: &[String],
     cwd: &Path,
     env_map: &BTreeMap<String, String>,
+    extra_env: Option<&BTreeMap<String, String>>,
     use_pty: bool,
 ) -> io::Result<(std::process::Child, Option<std::process::ChildStdin>)> {
     let want_pty = use_pty && cfg!(target_os = "macos") && Path::new("/usr/bin/script").is_file();
@@ -2096,9 +2111,19 @@ fn spawn_streaming_command(
         direct
     };
     cmd.current_dir(cwd)
-        .envs(env_map)
+        .env_clear()
+        .envs(crate::cicd::process::sanitized_host_env())
+        .envs(
+            env_map
+                .iter()
+                .filter(|(k, _)| !crate::cicd::process::is_sensitive_env_key(k)),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // 用户显式配置的命令 env 在过滤工具链环境后叠加，确保 DATABASE_URL/AUTH_* 等合法业务变量不被静默丢弃。
+    if let Some(extras) = extra_env {
+        cmd.envs(extras);
+    }
     if want_pty {
         cmd.env("TERM", "dumb")
             .env("NO_COLOR", "1")
@@ -2126,7 +2151,11 @@ pub fn collect_descendant_tree(root_pid: u32) -> (Vec<u32>, BTreeSet<u32>) {
     #[cfg(unix)]
     {
         let self_pid = std::process::id();
-        let Ok(out) = Command::new("/bin/ps")
+        let ps_bin = ["/bin/ps", "/usr/bin/ps"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("/bin/ps");
+        let Ok(out) = Command::new(ps_bin)
             .args(["-eo", "pid=,ppid=,pgid="])
             .env("LC_ALL", "C")
             .output()
@@ -2376,6 +2405,64 @@ pub fn run_repo_command_with_stdin_and_policy(
     policy: gitspace_domain::jobs::CommandPolicy,
     extra_allowed: &[String],
 ) -> io::Result<RepoCommandOutput> {
+    run_repo_command_with_stdin_and_policy_and_limit(
+        cwd,
+        args,
+        toolchain_cfg,
+        timeout,
+        cancel,
+        live,
+        live_stdin,
+        policy,
+        extra_allowed,
+        crate::OpsPrefs::default().max_log_lines,
+    )
+}
+
+/// 在指定工作目录内按指定策略与日志行数上限受控执行命令（支持实时日志、标准输入与额外环境变量）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_repo_command_with_stdin_and_policy_and_limit(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+    max_log_lines: usize,
+) -> io::Result<RepoCommandOutput> {
+    run_repo_command_full(
+        cwd,
+        args,
+        toolchain_cfg,
+        None,
+        timeout,
+        cancel,
+        live,
+        live_stdin,
+        policy,
+        extra_allowed,
+        max_log_lines,
+    )
+}
+
+/// 完整参数受控执行命令（支持附加环境变量校验、命令策略、白名单及可配置日志行数上限）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_repo_command_full(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    extra_env: Option<&BTreeMap<String, String>>,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
+    policy: gitspace_domain::jobs::CommandPolicy,
+    extra_allowed: &[String],
+    max_log_lines: usize,
+) -> io::Result<RepoCommandOutput> {
     gitspace_domain::jobs::validate_command_with_policy(args, policy, extra_allowed)
         .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     if !cwd.is_dir() {
@@ -2389,6 +2476,11 @@ pub fn run_repo_command_with_stdin_and_policy(
     };
     let (effective_path, env_map) =
         toolchain::build_effective_toolchain_env_for_dir(toolchain_cfg, &[], Some(cwd));
+    if let Some(extras) = extra_env {
+        for (k, v) in extras {
+            validate_env_entry(k, v).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+    }
     let resolved_prog = toolchain::resolve_executable_in_path(prog, &effective_path);
     if let Some(sink) = live
         && matches!(prog.as_str(), "mvn" | "java" | "javac" | "gradle")
@@ -2398,8 +2490,14 @@ pub fn run_repo_command_with_stdin_and_policy(
     }
 
     let started = Instant::now();
-    let (child, child_stdin) =
-        spawn_streaming_command(&resolved_prog, rest, cwd, &env_map, live.is_some())?;
+    let (child, child_stdin) = spawn_streaming_command(
+        &resolved_prog,
+        rest,
+        cwd,
+        &env_map,
+        extra_env,
+        live.is_some(),
+    )?;
     collect_streaming_child(
         child,
         child_stdin,
@@ -2409,7 +2507,7 @@ pub fn run_repo_command_with_stdin_and_policy(
         cancel,
         live,
         live_stdin,
-        800,
+        max_log_lines,
     )
 }
 
@@ -2432,6 +2530,27 @@ pub fn run_shell_command_with_stdin(
     cancel: Option<&Arc<AtomicBool>>,
     live: Option<&Arc<LiveLogBuffer>>,
     live_stdin: Option<&Arc<LiveStdinHandle>>,
+) -> io::Result<RepoCommandOutput> {
+    run_shell_command_with_stdin_and_limit(
+        cwd,
+        script,
+        toolchain_cfg,
+        cancel,
+        live,
+        live_stdin,
+        crate::OpsPrefs::default().max_log_lines,
+    )
+}
+
+/// 在指定工作目录内通过用户 Shell 执行终端命令并指定日志行数上限。
+pub fn run_shell_command_with_stdin_and_limit(
+    cwd: &Path,
+    script: &str,
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
+    max_log_lines: usize,
 ) -> io::Result<RepoCommandOutput> {
     if !cwd.is_dir() {
         return Err(io::Error::new(
@@ -2458,7 +2577,7 @@ pub fn run_shell_command_with_stdin(
     let started = Instant::now();
     let shell_args = ["-c".to_owned(), trimmed.to_owned()];
     let (child, child_stdin) =
-        spawn_streaming_command(&shell, &shell_args, cwd, &env_map, live.is_some())?;
+        spawn_streaming_command(&shell, &shell_args, cwd, &env_map, None, live.is_some())?;
     collect_streaming_child(
         child,
         child_stdin,
@@ -2468,7 +2587,7 @@ pub fn run_shell_command_with_stdin(
         cancel,
         live,
         live_stdin,
-        800,
+        max_log_lines,
     )
 }
 
@@ -2936,5 +3055,39 @@ mod tests {
             &["echo".into(), "hello".into()],
             &maven_markers
         ));
+    }
+
+    /// 验证用户显式配置的 `DATABASE_URL` / `AUTH_MODE` 在过滤宿主环境后仍透传，而敏感宿主变量不继承。
+    #[test]
+    fn run_repo_command_full_preserves_explicit_extra_env() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let extras = BTreeMap::from([
+            ("DATABASE_URL".into(), "postgres://demo/db".into()),
+            ("AUTH_MODE".into(), "local".into()),
+        ]);
+        let out = run_repo_command_full(
+            tmp.path(),
+            &[
+                "python3".into(),
+                "-c".into(),
+                "import os; print(os.environ.get('DATABASE_URL',''), os.environ.get('AUTH_MODE',''), os.environ.get('OPENAI_API_KEY','MISSING'))".into(),
+            ],
+            &toolchain::CicdToolchainConfig::default(),
+            Some(&extras),
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            None,
+            gitspace_domain::jobs::CommandPolicy::Dev,
+            &[],
+            200,
+        )?;
+        assert_eq!(out.exit_code, Some(0), "stderr/lines: {:?}", out.lines);
+        let joined = out.lines.join("\n");
+        assert!(
+            joined.contains("postgres://demo/db local MISSING"),
+            "unexpected env output: {joined}"
+        );
+        Ok(())
     }
 }

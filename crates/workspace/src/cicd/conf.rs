@@ -189,10 +189,10 @@ impl SecretScrubber {
         Self::new(items)
     }
 
-    /// 将输入文本中出现的全部敏感凭据替换为 `***`。
+    /// 将输入文本中出现的全部敏感凭据替换为 `***`，并叠加通用敏感键值/令牌模式脱敏兜底。
     pub fn scrub(&self, text: &str) -> String {
-        if self.secrets.is_empty() || text.is_empty() {
-            return text.to_owned();
+        if text.is_empty() {
+            return String::new();
         }
         let mut out = text.to_owned();
         for secret in &self.secrets {
@@ -200,7 +200,7 @@ impl SecretScrubber {
                 out = out.replace(secret.as_str(), "***");
             }
         }
-        out
+        crate::ai_agent::redact_secret_line(&out)
     }
 }
 

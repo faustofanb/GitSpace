@@ -17,7 +17,7 @@ use gitspace_domain::cicd::*;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -301,6 +301,14 @@ pub(super) fn flush_log_dir(dir: &Path) {
 
 /// 追加单行至指定日志文件（复用缓冲写句柄，每 100ms 或 64 行自动 flush，消除逐行 open/close）。
 pub(super) fn append_line(path: &Path, line: &str) {
+    append_line_inner(path, line);
+}
+
+fn open_private_log_file(path: &Path) -> io::Result<std::fs::File> {
+    super::super::process::open_private_log_file(path)
+}
+
+fn append_line_inner(path: &Path, line: &str) {
     let now = std::time::Instant::now();
     if let Ok(mut pool) = log_writer_pool().lock() {
         if !pool.contains_key(path) {
@@ -310,10 +318,7 @@ pub(super) fn append_line(path: &Path, line: &str) {
             {
                 let _ = evicted.writer.flush();
             }
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(f) = open_private_log_file(path) {
                 pool.insert(
                     path.to_path_buf(),
                     BufferedLogEntry {
@@ -338,10 +343,7 @@ pub(super) fn append_line(path: &Path, line: &str) {
             return;
         }
     }
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = open_private_log_file(path) {
         let _ = writeln!(f, "{line}");
         let _ = f.flush();
     }

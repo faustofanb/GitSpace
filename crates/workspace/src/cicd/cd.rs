@@ -8,8 +8,8 @@ use super::conf::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    fs::{self, File},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -425,12 +425,8 @@ fn run_remote_transport_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut log_file: Option<File> = target_log.and_then(|p| {
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        OpenOptions::new().create(true).append(true).open(p).ok()
-    });
+    let mut log_file: Option<File> =
+        target_log.and_then(|p| super::process::open_private_log_file(p).ok());
 
     super::configure_child_process_group(&mut cmd);
     let mut child = cmd
@@ -438,34 +434,38 @@ fn run_remote_transport_cmd(
         .map_err(|e| io::Error::other(format!("无法启动远端传输命令「{}」· {e}", bin.display())))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let buf = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let mut handles = Vec::new();
     if let Some(out) = stdout {
         let b = Arc::clone(&buf);
         handles.push(std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let clean = line.trim_end_matches('\r').to_owned();
+            super::process::for_each_bounded_line(out, |clean| {
                 if let Ok(mut guard) = b.lock() {
-                    guard.push(clean);
+                    if guard.len() >= super::process::MAX_BUFFERED_OUTPUT_LINES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(clean);
                 }
-            }
+            });
         }));
     }
     if let Some(err) = stderr {
         let b = Arc::clone(&buf);
         handles.push(std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                let clean = line.trim_end_matches('\r').to_owned();
+            super::process::for_each_bounded_line(err, |clean| {
                 if let Ok(mut guard) = b.lock() {
-                    guard.push(clean);
+                    if guard.len() >= super::process::MAX_BUFFERED_OUTPUT_LINES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(clean);
                 }
-            }
+            });
         }));
     }
 
     let mut tail: VecDeque<String> = VecDeque::with_capacity(500);
     let consume_batch =
-        |batch: Vec<String>, tail: &mut VecDeque<String>, log_file: &mut Option<File>| {
+        |batch: VecDeque<String>, tail: &mut VecDeque<String>, log_file: &mut Option<File>| {
             for raw in batch {
                 let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&raw));
                 if let Some(f) = log_file.as_mut() {

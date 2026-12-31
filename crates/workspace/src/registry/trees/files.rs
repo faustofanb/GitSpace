@@ -174,6 +174,8 @@ pub(crate) fn sync_seeds_between(
                 temp.write_all(&bytes)?;
                 temp.as_file().sync_all()?;
                 temp.persist_noclobber(&file).map_err(|e| e.error)?;
+                #[cfg(unix)]
+                std::fs::File::open(dir)?.sync_all()?;
                 Ok(())
             })();
             match copy_res {
@@ -330,6 +332,9 @@ impl LocalWorkspace {
             return Err(io::Error::other("当前为主检出目录，无需同步初始化配置文件"));
         }
         let _repo = self.repo_lock(co)?;
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other("本区人工验收保护中，已阻止同步初始化文件"));
+        }
         let (primary_co, entries) = self.active_seed_entries(co)?;
         if entries.is_empty() {
             return Ok(SeedSyncReport::default());
@@ -441,6 +446,8 @@ impl LocalWorkspace {
             temp.write_all(&bytes)?;
             temp.as_file().sync_all()?;
             temp.persist_noclobber(&file).map_err(|e| e.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
         }
         if !matches!(
             self.check_seed(task, Some(tree), path, link, true)?.0,

@@ -101,15 +101,17 @@ impl LocalRegistry {
         current.keep = !old.keep;
         self.record_instances(key, &mut records)
     }
-    /// 以范围预览为上限，按依赖逆序逐项核实退出。超时保留现场。
+    /// 以范围预览为上限，按依赖逆序逐项核实退出。等待退出期间释放工作区锁，超时保留现场。
     pub fn stop_instances(&self, key: WorkspaceKey, plan: &Stop) -> io::Result<()> {
-        let _guard = self.lock_workspace(key)?;
-        if self.load()?.active != Some(key) {
-            return Err(io::Error::other("活动区已变"));
-        }
-        plan.check(&self.services(key)?, self.manual(key)?)?;
-        let mut records = self.instances(key)?;
-        for it in plan.selected() {
+        let selected = {
+            let _guard = self.lock_workspace(key)?;
+            if self.load()?.active != Some(key) {
+                return Err(io::Error::other("活动区已变"));
+            }
+            plan.check(&self.services(key)?, self.manual(key)?)?;
+            plan.selected().to_vec()
+        };
+        for it in &selected {
             system::stop(it)?;
             let start = Instant::now();
             loop {
@@ -121,6 +123,8 @@ impl LocalRegistry {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            let _guard = self.lock_workspace(key)?;
+            let mut records = self.instances(key)?;
             if let Some(r) = records.iter_mut().find(|r| r.id == it.id) {
                 r.ended = true
             }
@@ -195,16 +199,46 @@ impl LocalWorkspace {
             return Err(io::Error::other("已批准过或本区实例数达到上限"));
         }
         // 独立操作号在退出记录轮换后也不能复用。
-        let stamp = self
-            .registry
-            .folder(key)
-            .join(format!("launch-{}.json", p.instance().id));
+        let ws_dir = self.registry.folder(key);
+        let stamp = ws_dir.join(format!("launch-{}.json", p.instance().id));
         write_json(&stamp, &p.instance().input, false)?;
+        crate::registry::prune_prefixed_files(&ws_dir, "launch-", ".json", 64, None, &stamp);
+        let ops_prefs = self
+            .registry
+            .load_app_prefs()
+            .map(|p| p.ops)
+            .unwrap_or_default();
+        let (cmd_policy, extra_allowed) = gitspace_application::policy::PolicyStore::inputs(
+            &self.registry,
+            key,
+            gitspace_application::policy::Source::Active,
+        )
+        .ok()
+        .and_then(|inputs| {
+            inputs
+                .active
+                .resolve_with_global(
+                    Some(&inputs.global),
+                    &p.instance().owner.repo,
+                    None,
+                    &gitspace_domain::discovery::Evidence::default(),
+                    gitspace_domain::policy::DEFAULT_PROJECT_CEILING,
+                )
+                .ok()
+        })
+        .map(|eff| (eff.command_policy(), eff.extra_allowed_executables()))
+        .unwrap_or((gitspace_domain::jobs::CommandPolicy::Strict, Vec::new()));
         let mut it = p.instance().clone();
         records.push(it.clone());
         self.registry.record_instances(key, &mut records)?;
         let idx = records.len() - 1;
-        match system::spawn(p, &self.catalog.find(key)?.root.path) {
+        match system::spawn(
+            p,
+            &self.catalog.find(key)?.root.path,
+            &ops_prefs,
+            cmd_policy,
+            &extra_allowed,
+        ) {
             Err(e) => {
                 records[idx].ended = true;
                 self.registry.record_instances(key, &mut records)?;
@@ -217,11 +251,10 @@ impl LocalWorkspace {
             let _ = system::stop(&it);
             return Err(e);
         }
-        let ops_prefs = self
-            .registry
-            .load_app_prefs()
-            .map(|p| p.ops)
-            .unwrap_or_default();
+        // 启动意图与进程身份已落盘，释放全部锁后再执行最长 10s 健康探测。
+        drop(_resource);
+        drop(_repo);
+        drop(_guard);
         let start = Instant::now();
         loop {
             if let Err(e) = run::resources_with_prefs(&ops_prefs) {

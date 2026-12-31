@@ -183,12 +183,14 @@ impl LocalWorkspace {
             millis: 0,
             locations: vec![],
         };
-        let archive = self.registry.folder(key).join(format!(
+        let ws_dir = self.registry.folder(key);
+        let archive = ws_dir.join(format!(
             "run-{}-{}.json",
             record.operation,
             Fingerprint::of(&id)?.0
         ));
         write_json(&archive, &record, false)?;
+        crate::registry::prune_prefixed_files(&ws_dir, "run-", ".json", 64, None, &archive);
         write_json(&path, &record, true)?;
         // 意图与运行态落盘后立即释放工作区锁，避免长命令阻塞文档/其他仓库；物理仓与重任务槽仍保持独占。
         drop(_guard);

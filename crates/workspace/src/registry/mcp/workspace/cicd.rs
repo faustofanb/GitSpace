@@ -444,7 +444,9 @@ impl WorkspaceMcpHandler<'_> {
                                         .into(),
                                 );
                             }
-                            if field == "http_fallback" && row["production"] == true {
+                            if field == "http_fallback"
+                                && (row["production"] == true || row["require_approval"] == true)
+                            {
                                 return Err(
                                     "涉及生产或需审批环境的 `http_fallback` 变更须在桌面端确认，禁止 MCP 自确认"
                                         .into(),
@@ -475,30 +477,35 @@ impl WorkspaceMcpHandler<'_> {
                                     .any(|s| matches!(s.kind, StepKind::ApprovalGate(_)))
                             });
                             let uses_prod_conn = p.jobs.iter().any(|j| {
-                                j.steps.iter().any(|s| {
-                                    let (cid, is_ssh) = match &s.kind {
-                                        StepKind::SshUpload(u) => {
-                                            (Some(u.connection_id.as_str()), true)
-                                        }
-                                        StepKind::SshExec(x) => {
-                                            (Some(x.connection_id.as_str()), true)
-                                        }
-                                        StepKind::HttpRequest(h) => {
-                                            (h.connection_id.as_deref(), false)
-                                        }
-                                        _ => (None, false),
-                                    };
-                                    cid.is_some_and(|id| {
-                                        prod_env_conn_ids.contains(id)
-                                            || (is_ssh
-                                                && id.trim().is_empty()
+                                j.steps.iter().any(|s| match &s.kind {
+                                    StepKind::SshUpload(u) => {
+                                        prod_env_conn_ids.contains(u.connection_id.as_str())
+                                            || (u.connection_id.trim().is_empty()
                                                 && prod_envs_have_ssh)
-                                    })
+                                    }
+                                    StepKind::SshExec(x) => {
+                                        prod_env_conn_ids.contains(x.connection_id.as_str())
+                                            || (x.connection_id.trim().is_empty()
+                                                && prod_envs_have_ssh)
+                                    }
+                                    StepKind::HttpRequest(h) => h.connection_id.as_deref().map_or(
+                                        !h.url.trim().is_empty(),
+                                        |id| {
+                                            id.trim().is_empty() && !h.url.trim().is_empty()
+                                                || prod_env_conn_ids.contains(id)
+                                        },
+                                    ),
+                                    StepKind::LocalScript(ls) => {
+                                        ls.connection_id.as_deref().is_none_or(|id| {
+                                            id.trim().is_empty() || prod_env_conn_ids.contains(id)
+                                        })
+                                    }
+                                    _ => false,
                                 })
                             });
                             if has_gate || uses_prod_conn {
                                 return Err(
-                                    "涉及审批门禁或生产/需审批环境连接的流水线变更须在桌面端确认，禁止 MCP 自确认"
+                                    "涉及审批门禁、生产/需审批环境连接或本地脚本/内联 HTTP URL 的流水线变更须在桌面端确认，禁止 MCP 自确认"
                                         .into(),
                                 );
                             }

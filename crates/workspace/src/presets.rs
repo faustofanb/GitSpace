@@ -386,19 +386,10 @@ pub fn generate_workspace_preset(
                     );
                 }
             } else {
-                // Web 工程：仅在本地存在对应 .env.development 时建议复制
-                let mut copies = Vec::new();
-                for candidate in [
-                    "apps/web-shell/.env.development",
-                    "apps/web-antd/.env.development",
-                    ".env.development.local",
-                ] {
-                    if root.join(candidate).is_file()
-                        && gitspace_git::trees::ignored(root, Path::new(candidate)).is_ok()
-                    {
-                        copies.push(candidate.to_owned());
-                    }
-                }
+                // Web 工程：通用浅层探测根目录及一级 `apps/*/`、`packages/*/` 下被 Git 忽略的 `.env.development*` / `.env.local`。
+                let mut copies = discover_ignored_env_files(root);
+                copies.sort();
+                copies.dedup();
                 if !copies.is_empty() {
                     env_copies += copies.len();
                     layer.insert("init.copy".into(), Override::Set(copies));
@@ -506,6 +497,65 @@ pub fn generate_workspace_preset(
     }
 }
 
+/// 通用浅层探测根目录及一级 `apps/*/`、`packages/*/` 下被 Git 忽略的 `.env.development*` 与 `.env.local` 文件。
+fn discover_ignored_env_files(root: &Path) -> Vec<String> {
+    let mut scan_dirs: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    for group in ["apps", "packages"] {
+        let group_dir = root.join(group);
+        let Ok(meta) = std::fs::symlink_metadata(&group_dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&group_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            scan_dirs.push((entry.path(), format!("{group}/{name_str}/")));
+        }
+    }
+    let mut out = Vec::new();
+    for (dir, prefix) in scan_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !(name_str == ".env.local" || name_str.starts_with(".env.development")) {
+                continue;
+            }
+            let rel = format!("{prefix}{name_str}");
+            if gitspace_git::trees::ignored(root, Path::new(&rel)).is_ok() {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +618,40 @@ mod tests {
                 "release/v1".to_owned(),
                 "prod".to_owned()
             ]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discover_ignored_env_files_scans_root_apps_and_packages_only() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(root)
+            .status()?;
+        assert!(status.success());
+        fs::write(root.join(".gitignore"), ".env.local\n.env.development*\n")?;
+        fs::write(root.join(".env.local"), "A=1\n")?;
+        fs::write(root.join(".env"), "TRACKED=1\n")?;
+        fs::create_dir_all(root.join("apps/web-a"))?;
+        fs::write(root.join("apps/web-a/.env.development.local"), "B=2\n")?;
+        fs::create_dir_all(root.join("packages/ui"))?;
+        fs::write(root.join("packages/ui/.env.local"), "C=3\n")?;
+        fs::create_dir_all(root.join("apps/.hidden"))?;
+        fs::write(root.join("apps/.hidden/.env.local"), "SKIP=1\n")?;
+        fs::create_dir_all(root.join("apps/deep/nested"))?;
+        fs::write(root.join("apps/deep/nested/.env.local"), "SKIP=2\n")?;
+
+        let mut found = discover_ignored_env_files(root);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ".env.local".to_owned(),
+                "apps/web-a/.env.development.local".to_owned(),
+                "packages/ui/.env.local".to_owned(),
+            ]
         );
         Ok(())
     }

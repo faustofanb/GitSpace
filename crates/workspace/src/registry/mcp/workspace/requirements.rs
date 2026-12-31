@@ -675,6 +675,12 @@ impl WorkspaceMcpHandler<'_> {
                     .into(),
             );
         }
+        if workflow == "lightweight" && workflow_mode.forbids_lightweight() {
+            return Err(format!(
+                "当前工作流模式（{} · {workflow_mode_source}）禁止创建 lightweight 轻量需求",
+                workflow_mode.key()
+            ));
+        }
         let original = opt_str(args, "original_text").filter(|s| !s.trim().is_empty());
         let images: Vec<PathBuf> = opt_str_vec(args, "image_paths")
             .into_iter()
@@ -2175,7 +2181,10 @@ impl WorkspaceMcpHandler<'_> {
             let orig_excerpt = vault
                 .resolve_requirement_dir(&req_id)
                 .ok()
-                .and_then(|d| fs::read_to_string(d.join("原始需求.md")).ok())
+                .and_then(|d| {
+                    crate::registry::read_regular(&d.join("原始需求.md"), 256 * 1024).ok()
+                })
+                .and_then(|b| String::from_utf8(b).ok())
                 .map(|s| truncate_utf8(&s, 8192).0);
             let recent_versions: Vec<Value> = spec_ledger
                 .as_ref()

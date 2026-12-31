@@ -995,17 +995,7 @@ pub fn confirm_append_repositories(
     if current.digest != plan.digest || current.policy != plan.policy {
         return Err(invalid("登记、策略、原文或 Git 证据发生变化，请重新预览").into());
     }
-    let action = if current
-        .result
-        .document
-        .project
-        .as_ref()
-        .is_some_and(|p| p.delivery.is_some())
-    {
-        Action::Advance
-    } else {
-        Action::Adopt
-    };
+    let action = Action::Advance;
     let decision = Decision {
         schema_version: 1,
         operation: current.operation,

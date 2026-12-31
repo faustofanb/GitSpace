@@ -29,7 +29,7 @@ flowchart LR
 
 未配置缺省值时，字段缺失仍会中断该步骤。若发布协议明确允许缺省值，在 GET 步骤先设置业务码等值或集合断言，再于「提取输出」填写 `region=data.profile.region | staging=west`。接口有值时优先使用接口返回值。仅在指定环境、响应容器有效且字段缺失、为 null 或为空白时使用缺省值，并记录告警。其他环境、敏感输出、写入请求以及 HTTP 或业务校验失败均不回退。
 
-MCP 可通过 `cicd_change_plan` 预览单个输出的改动。指定流水线、节点和步骤，设置 `field` 为 `http_fallback`，`value` 为 `{"environment":"staging","output_key":"region","default":"west"}`。将 `default` 设为 null 可移除此环境的回退。核对计划后使用同一会话和版本通过 `cicd_change_apply` 保存。保存不会发送 HTTP 请求。
+MCP 可通过 `cicd_change_plan` 预览单个输出的改动。指定流水线、节点和步骤，设置 `field` 为 `http_fallback`，`value` 为 `{"environment":"staging","output_key":"region","default":"west"}`。将 `default` 设为 null 可移除此环境的回退。生产环境或开启人工审批保护（`production || require_approval`）时禁止通过 `cicd_change_apply` 写入 `http_fallback`，同时保护内联 `HttpRequest` URL 与 `LocalScript` 步骤。核对计划后使用同一会话和版本通过 `cicd_change_apply` 保存。保存不会发送 HTTP 请求。
 
 ### 提取步骤组并在三个应用使用
 
@@ -90,7 +90,7 @@ MCP 可通过 `cicd_change_plan` 预览单个输出的改动。指定流水线�
 > [!NOTE]
 > CI/CD v1 执行器已退役，当前仅 **v2 正式配置与执行引擎** 为权威实现（`v1` 仅保留旧配置的兼容读取与迁移转换）。
 
-桌面与 MCP 用同一版本检查、校验、锁、备份、原子写入和回读。旧运行不批量修改，运行按已确认快照执行。正式配置有变更时重新生成计划。保存失败可重试，或明确放弃当前草稿重读磁盘版。文件损坏时保留原件，先检查解析位置、权限和最近备份。恢复原件属于另行核对的维护操作，不能用默认模板覆盖。
+桌面与 MCP 用同一版本检查、校验、锁（基于 `flock` 的 `<path>.flock`，`0600`、`O_NOFOLLOW | O_NONBLOCK`）、备份、原子写入和回读。旧运行不批量修改，运行按已确认快照执行。私有日志文件在 `0700` 目录下以 `0600` 创建，子进程仅继承清洗后的工具链与代理环境变量，单行输出与缓冲均设有界上限（64 KiB / 4,096 行）。正式配置有变更时重新生成计划。保存失败可重试，或明确放弃当前草稿重读磁盘版。文件损坏时保留原件，先检查解析位置、权限和最近备份。恢复原件属于另行核对的维护操作，不能用默认模板覆盖。
 
 YAML 是显式导出快照，配置保存会校验序列化往返，不在客户仓库自动写文件。导出到 `.gitspace/pipelines/<id>.yaml`，摘要头用于检查外部编辑。已改写或无管理标记的旧文件要先比对保留。导入展示节点和步骤影响，确认后替换同 ID 流水线。导出的是展开后的流水线，工作区级模板库、实例关联和凭据不会随单条流水线完整迁移。
 
